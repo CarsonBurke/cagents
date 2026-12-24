@@ -57,6 +57,12 @@ internal sealed interface MarkdownBlock {
         /** Whether a row had more cells than [header], which are left out. */
         val cut: Boolean = false,
     ) : MarkdownBlock
+
+    /**
+     * Pictures that belong together, or one alone; [depth] as for [Code], and
+     * [row] whether they are a table row's. Only [withFigures] makes them.
+     */
+    data class Figures(val figures: List<Figure>, val depth: Int = 0, val row: Boolean = false) : MarkdownBlock
 }
 
 enum class CellAlignment { Start, Center, End }
@@ -119,6 +125,7 @@ private fun MarkdownBlock.drawsAll(): Boolean = when (this) {
     is MarkdownBlock.Table -> !cut && header.size <= WHOLE_TABLE_COLUMNS && (header + rows.flatten()).all { inlineDrawsAll(it) }
     is MarkdownBlock.Code -> !cut
     MarkdownBlock.Rule -> true
+    is MarkdownBlock.Figures -> false
 }
 
 /** Whether [inlineRuns] says all of [text] with its stars kept: where a link leads can't be seen on a phone. */
@@ -138,7 +145,7 @@ private fun StringBuilder.said(block: MarkdownBlock) {
             inline(block.text)
         }
         is MarkdownBlock.Quote -> block.blocks.forEach { said(it) }
-        MarkdownBlock.Rule -> Unit
+        MarkdownBlock.Rule, is MarkdownBlock.Figures -> Unit
         is MarkdownBlock.Table -> (block.header + block.rows.flatten()).forEach { inline(it) }
     }
 }
@@ -725,7 +732,8 @@ private fun MutableList<InlineRun>.inlineRuns(text: String, set: InlineRun, star
 }
 
 private const val CODE_OR_EMPHASIS = """`([^`]+)`|\*\*(?=\S)(.+?)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])"""
-private const val LINK = """\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
+// A picture that isn't drawn is its name, leading where the picture is; its mark goes.
+private const val LINK = """(?:(?<![\w!])!)?\[((?:[^\[\]`]|`[^`]*`)+)\]\((<[^>]*>|(?:[^\s()]|\([^\s()]*\))+)(?:\s+"[^"]*")?\)"""
 private const val WEB_ADDRESS = """\bhttps?://[^\s<>"'`\[\]()|*]+(?:\([^\s()]*\)[^\s<>"'`\[\]()|*]*)*"""
 private val inlinePattern = Regex("$CODE_OR_EMPHASIS|$LINK|$WEB_ADDRESS")
 private val inlineWithoutLinks = Regex(CODE_OR_EMPHASIS)

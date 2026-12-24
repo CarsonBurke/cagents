@@ -1,6 +1,7 @@
 //! Host chat command execution, resume preparation, queue pagination, and actor update processing.
 
 use super::*;
+use crate::host::unfinished;
 
 mod attachment;
 mod starting;
@@ -121,6 +122,11 @@ pub(super) fn begin_chat_command(
 ) -> Result<Begun, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
+    // Whether the person says something with it. Send now does, though the
+    // messages it hurries were given earlier: a Stop holds those back.
+    let writes = gives_work && !matches!(command, chat::Command::Compact)
+        || matches!(command, chat::Command::SendQueuedNow);
+    let stops = unfinished::stops(host);
     let delivery = delivery.filter(|_| gives_work);
     if host.lifecycle().shutting_down() {
         return Err(unavailable("Daemon is shutting down"));
@@ -284,6 +290,7 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
+                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
                 return Ok(Begun::Unanswered(Unanswered(unanswered)));
             }
             delivery => delivery.settle(),
@@ -313,6 +320,9 @@ pub(super) fn begin_chat_command(
             awaits_prompt_receipt || delivery.is_some(),
         )
     })?;
+    if writes {
+        unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+    }
     if let Some(mode) = set_mode {
         super::super::agent_execution::continuation::mode_chosen(host, chat_id, &handle, mode);
     }
@@ -370,6 +380,7 @@ pub(in crate::host) fn answer_pending(
             false,
         ));
     }
+    let stops = unfinished::stops(host);
     let gone = || {
         pending_refusal(chat::runtime::Rejection::Refused(
             chat::REVIEW_SUPERSEDED.into(),
@@ -421,7 +432,9 @@ pub(in crate::host) fn answer_pending(
     super::super::agent_execution::submit_work(Some(host), chat_id, &handle, || {
         handle.answer_pending(pending)
     })
-    .map_err(pending_refusal)
+    .map_err(pending_refusal)?;
+    unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+    Ok(())
 }
 
 /// How a conversation's refusal of an answer given outside it reads to the

@@ -636,6 +636,7 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
         read: Some(work::Read {
             at_unix_ms: NOW,
             reader: 1,
+            checks_at_unix_ms: NOW,
         }),
         ..pull_request(48, "Keep labels upright")
     });
@@ -865,6 +866,7 @@ fn a_row_says_both_that_its_agent_stopped_and_what_blocks_the_work() {
         read: Some(work::Read {
             at_unix_ms: NOW,
             reader: 1,
+            checks_at_unix_ms: NOW,
         }),
         ..pull_request(48, "Labels")
     });

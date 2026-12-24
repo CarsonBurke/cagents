@@ -384,6 +384,10 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<bool>,
+    /// The last confirmed turn known to have ended. A helper that predates
+    /// it reports none, so no Stop is held back from its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_turn: Option<chat::EndedTurn>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -851,6 +855,36 @@ impl RemoteActor {
         remote.identity.record.build = Some(build);
         actor
     }
+    /// A chat of a current helper at rest or, given what its provider asks,
+    /// one that waits for the answers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn current_fixture(requests: Vec<chat::Request>) -> Self {
+        let mut actor = if requests.is_empty() {
+            Self::fixture()
+        } else {
+            Self::open_waiting_fixture()
+        };
+        let remote = Arc::get_mut(&mut actor.0).expect("a new fixture proxy is unshared");
+        let mut build = registry::BuildIdentity::current(Kind::Native);
+        build.capabilities.extend(
+            [
+                crate::agent_execution::mailbox::EVIDENCE_CAPABILITY,
+                crate::agent_execution::mailbox::CAGENTS_FRAMES_CAPABILITY,
+            ]
+            .map(Into::into),
+        );
+        remote.identity.record.build = Some(build);
+        Arc::make_mut(remote.state.get_mut().unwrap()).requests = requests;
+        actor
+    }
+    /// [`Self::current_fixture`] at rest since its provider refused a turn with
+    /// `failure`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn refused_fixture(failure: &str) -> Self {
+        let actor = Self::current_fixture(Vec::new());
+        Arc::make_mut(&mut actor.0.state.lock().unwrap()).failure = Some(failure.into());
+        actor
+    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.
@@ -942,6 +976,7 @@ impl RemoteActor {
             stops_schedule: false,
             scheduled_turn: Some(false),
             parent_turn: Some(false),
+            ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),

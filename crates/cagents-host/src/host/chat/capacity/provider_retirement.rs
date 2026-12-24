@@ -389,20 +389,20 @@ impl Retirement {
                 true
             }
         };
-        let retired = if supports_retirement {
-            self.candidate
-                .handle
-                .try_retire_idle_provider(self.candidate.generation, detached)
-        } else {
-            // Older retained helpers (such as 0.2.9) predate
-            // `try_retire_idle_provider` but support `try_stop_if_idle`, which
-            // enforces all helper-side `IdleClose::Capacity` safety checks
-            // (background tasks, scheduled work, queued messages, pending
-            // inputs). Never fall back to `try_close_if_idle`, which skips them.
-            self.candidate
-                .handle
-                .try_stop_if_idle(self.candidate.generation, detached)
-        };
+        let handle = &self.candidate.handle;
+        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
+            if supports_retirement {
+                handle.try_retire_idle_provider(generation, detached)
+            } else {
+                // Older retained helpers (such as 0.2.9) predate
+                // `try_retire_idle_provider` but support `try_stop_if_idle`,
+                // which enforces all helper-side `IdleClose::Capacity` safety
+                // checks (background tasks, scheduled work, queued messages,
+                // pending inputs). Never fall back to `try_close_if_idle`,
+                // which skips them.
+                handle.try_stop_if_idle(generation, detached)
+            }
+        });
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {
@@ -1113,6 +1113,37 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .count(),
             2
         );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// Text and items are not announced to the daemon, which then holds an
+    /// older generation than the provider's helper.
+    #[test]
+    fn output_after_the_turn_does_not_put_off_a_retirement() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        request.prompt = "TRAILING_OUTPUT".into();
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        std::fs::write(path.parent().unwrap().join("trailing-output"), "").unwrap();
+        agent_execution::tests::eventually(
+            || {
+                handle.snapshot(None).is_some_and(|snapshot| {
+                    snapshot.generation > handle.resident_generation()
+                        && snapshot.items.iter().any(|item| item.id == "trailing-4")
+                })
+            },
+            "the output after the turn was announced or never arrived",
+        );
+
+        Sweep::default().collect(&host, u64::MAX);
+        assert!(handle.provider_parked());
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 

@@ -19,7 +19,7 @@ use crate::chat::{
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     path::PathBuf,
 };
 
@@ -678,6 +678,7 @@ fn create_inner(
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
+            stopped_by_updates: super::turns_stopped_by_updates(),
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -1182,6 +1183,8 @@ struct Codex {
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,
+    /// The turns updates interrupted, in any conversation.
+    stopped_by_updates: HashSet<String>,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
@@ -2302,7 +2305,7 @@ fn parse_item_with_windows(
         "userMessage" => {
             let mut items = Vec::new();
             let contents = array(value, "content")?;
-            let mut synthetic = std::collections::HashSet::new();
+            let mut synthetic = HashSet::new();
             let mut references = std::collections::HashMap::new();
             let mut unverified = std::collections::HashMap::new();
             for (index, pair) in contents.windows(2).enumerate() {

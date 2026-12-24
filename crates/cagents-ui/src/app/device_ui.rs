@@ -209,6 +209,14 @@ impl State {
         self.saved_commits = saved;
     }
 
+    /// Drops the commit messages saved for folders of the worktree at `path`,
+    /// which was deleted from the device this window is on.
+    pub(super) fn forget_saved_commits(&mut self, path: &Path) {
+        let device = selected_device();
+        self.saved_commits
+            .retain(|saved| saved.device != device || !saved.directory.starts_with(path));
+    }
+
     /// Puts back the commit message saved for the open folder, unless another
     /// is being written.
     fn restore_commit_here(&mut self) {
@@ -3817,9 +3825,13 @@ impl Cagents {
                     design::caption(image.device.as_deref().unwrap_or("This computer")).into(),
                 ])
                 .spacing(space::M),
-                crate::ui_controls::button::secondary("Cancel")
-                    .id(widget::Id::new(IMAGE_CANCEL_ID))
-                    .on_press(Message::Device(Action::Close)),
+                dialog_ui::closing_actions(
+                    None,
+                    [crate::ui_controls::button::secondary("Cancel")
+                        .id(widget::Id::new(IMAGE_CANCEL_ID))
+                        .on_press(Message::Device(Action::Close))
+                        .into()],
+                ),
                 600.0,
                 dialog_ui::MAX_HEIGHT,
             );
@@ -3902,8 +3914,7 @@ impl Cagents {
                 .on_press_maybe(submit());
             return dialog_ui::scrolling_surface_with_actions(
                 widget::column::with_children(rows).spacing(space::M),
-                widget::row::with_children(vec![button("Cancel", Action::Close), connect.into()])
-                    .spacing(space::S),
+                dialog_ui::confirmation_actions(button("Cancel", Action::Close), connect),
                 560.0,
                 dialog_ui::MAX_HEIGHT,
             );
@@ -4579,7 +4590,7 @@ impl Cagents {
             .on_press_maybe((!state.busy).then_some(Message::Device(Action::Close)));
         dialog_ui::scrolling_surface_with_actions(
             widget::column::with_children(fields).spacing(space::M),
-            widget::row::with_children(vec![cancel.into(), create.into()]).spacing(space::S),
+            dialog_ui::confirmation_actions(cancel, create),
             600.0,
             dialog_ui::MAX_HEIGHT,
         )

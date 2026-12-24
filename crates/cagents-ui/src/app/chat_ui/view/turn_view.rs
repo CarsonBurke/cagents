@@ -1634,6 +1634,7 @@ impl Runtime {
         let held = self.queue_held();
         let send_now = self.send_now_standing();
         let compacting = self.waiting_for_compaction();
+        let after_stop = self.queue_after_stop();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -1704,6 +1705,7 @@ impl Runtime {
                     held,
                     send_now,
                     compacting,
+                    after_stop,
                 ),
                 text: preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
@@ -1754,6 +1756,8 @@ impl Runtime {
                 key: queue_row_key("outgoing", outgoing.delivery.as_bytes()),
                 timing: match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
+                    // Written since the stop, it goes after it.
+                    PromptMode::Queue if after_stop.is_some() => QueueTiming::AfterStop,
                     PromptMode::Steer if compacting => QueueTiming::AfterCompaction,
                     PromptMode::Steer => QueueTiming::NextStep,
                     _ => QueueTiming::NextTurn,
@@ -1775,14 +1779,20 @@ impl Runtime {
                 key: queue_row_key("followup", &followup.id.to_le_bytes()),
                 timing: if sending {
                     QueueTiming::Leaving
-                } else if self.followups_wait_for_reader() {
+                } else if followup.restored == Some(update_held::Restored::Doubtful) {
+                    QueueTiming::Check
+                } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if self.provider_stopped() && !self.silently_parked() {
+                    QueueTiming::OnceRunning
                 } else if self.followups_wait_for_usage(&self.snapshot) {
                     QueueTiming::WithUsage
+                } else if self.provider_stopped() {
+                    QueueTiming::OnceRunning
                 } else {
-                    QueueTiming::NextTurn
+                    self.followups_after_stop().unwrap_or(QueueTiming::NextTurn)
                 },
                 text: followup.preview.as_str().into(),
                 full: &followup.text,
@@ -1951,13 +1961,18 @@ impl Runtime {
             let mixed = timings.any(|timing| Some(timing) != first);
             let send_now = self.send_now_standing();
             let heading_says = match first {
-                Some(QueueTiming::AfterUpdate | QueueTiming::WithUsage | QueueTiming::Held) => {
-                    send_now != Some(chat::SendNow::Declined)
-                }
-                _ => {
-                    (self.snapshot.stopping() && self.send_now_count() > 0)
-                        || send_now.is_some_and(chat::SendNow::in_flight)
-                }
+                // The heading tells of the turn's own while one runs.
+                Some(QueueTiming::Check) if self.snapshot.busy => false,
+                Some(
+                    QueueTiming::AfterUpdate
+                    | QueueTiming::WithUsage
+                    | QueueTiming::OnceRunning
+                    | QueueTiming::Held
+                    | QueueTiming::Check,
+                ) => send_now != Some(chat::SendNow::Declined),
+                // A stop decides what happens to them, whatever Send now did.
+                Some(QueueTiming::AfterStop | QueueTiming::HeldByStop) => true,
+                _ => send_now.is_some_and(chat::SendNow::in_flight),
             };
             let mut place = 0;
             let mut list: Vec<([u8; 32], Element<'a, Message>)> =

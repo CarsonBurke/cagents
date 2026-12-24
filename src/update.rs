@@ -76,6 +76,8 @@ mod retention;
 mod review_fixture;
 pub use recovery::TargetRecoveryRequired;
 pub mod source;
+#[cfg(feature = "host")]
+pub mod stopped_turns;
 pub use confirmation::{
     Choice as UpdateChoice, Confirmation as UpdateConfirmation, cancel, decide,
 };

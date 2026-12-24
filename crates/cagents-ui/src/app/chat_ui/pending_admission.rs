@@ -387,10 +387,10 @@ impl Runtime {
     ) -> Element<'_, Message> {
         let fenced = matches!(pending, PendingPane::Fenced);
         let card = self.target.card;
-        let text = self.unsent_text();
+        // What waits in the queue is shown with it, as the next pane sends it.
+        let (text, attachments) = self.persistent_draft();
         // Files and images wait with the text; their names say they were kept.
-        let attached = self
-            .unsent_attachments()
+        let attached = attachments
             .iter()
             .map(Attachment::label)
             .collect::<Vec<_>>();
@@ -1133,7 +1133,8 @@ impl Cagents {
             .remove(&target.card);
         self.install_chat_session(target.card, session);
         self.persist();
-        Task::none()
+        // An idle conversation reports no change that would send its queue.
+        self.dispatch_queued(target)
     }
 
     fn restore_reopening_saved_queue(
@@ -1230,6 +1231,18 @@ impl Cagents {
     /// pane reopens as `session` with the same draft, attachments, queued
     /// prompts and model, and with its caret and selection where they were.
     pub(in crate::app) fn stash_for_reopen(&mut self, card: CardId, session: &chat::Session) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && !session.is_unstarted()
+        {
+            let held = runtime.take_held_prompts();
+            if !held.is_empty() {
+                self.chat_ui
+                    .held_for_update
+                    .entry(card)
+                    .or_default()
+                    .extend(held);
+            }
+        }
         self.stash_unsent_chat(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.remove(&card)
             && let Some(draft) = self.chat_ui.drafts.get(&card)
@@ -1258,6 +1271,11 @@ impl Cagents {
             visible,
             self.settings.syntax_theme(),
         );
+        // What waited in its queue waits on, for the conversation to open. A
+        // copy kept here never opens it, and has only a composer.
+        if self.durable.local_only_cards.contains(&card) {
+            self.draft_saved_queue(card);
+        }
         self.restore_saved_draft(card, &mut runtime);
         runtime.update_wait = self.chat_ui.update_recovery.wait;
         // Deliberately no provider connection, draft skill discovery, retirement,
@@ -1546,12 +1564,18 @@ impl Cagents {
             && !same_source
             && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
+        // What waited for the old conversation's turn must not go to another.
+        // What is already on its way is kept as unconfirmed instead.
+        if !same_source && !same_conversation && !runtime.followups_sending() {
+            runtime.return_followups();
+        }
         // The copy can only be read and copied, so only text and attachments
         // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is
         // not offered to the replacement, and whitespace is not text.
         if !same_source
             && !same_conversation
             && (runtime.has_unsent_words_or_attachments()
+                || !runtime.followups.is_empty()
                 || !runtime.commands.unconfirmed().is_empty())
         {
             let retained = CardId::new();
@@ -1646,7 +1670,8 @@ impl Cagents {
                 .drafts
                 .get(&pane.id)
                 .is_some_and(|draft| !draft.trim().is_empty())
-                || self.chat_ui.draft_attachments.contains_key(&pane.id);
+                || self.chat_ui.draft_attachments.contains_key(&pane.id)
+                || self.chat_ui.held_for_update.contains_key(&pane.id);
             let notice = if saved_copy.is_some() {
                 "Could not reconnect this chat. Your draft is in the pane beside it. Retry to reconnect."
             } else if kept_here {

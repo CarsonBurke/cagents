@@ -885,6 +885,18 @@ fn kept_for_its_agent() -> KeptPane {
     KeptPane::from(crate::close_proof::held_agent_refusal(&agent))
 }
 
+/// A device's daemon says it in these words, and may be older or newer than
+/// this window, so they stay the same until it says so in another way.
+#[test]
+fn a_window_knows_a_devices_answer_about_its_running_agent() {
+    let sent = "This pane's agent may still be working, but its console couldn't reconnect, so the pane was kept. Use Retry on the pane to reconnect it.";
+    assert!(crate::close_proof::kept_for_held_agent(&KeptPane::from(
+        sent
+    )));
+    let said = kept_for_its_agent().reason;
+    assert!(said.starts_with(sent.trim_end_matches('.')), "{said}");
+}
+
 /// #8982: Close asks before it ends an agent that runs on without its
 /// console. Once the person agreed, a failure is told rather than asked again.
 #[test]

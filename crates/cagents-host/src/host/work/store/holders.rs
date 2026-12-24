@@ -1,10 +1,10 @@
 //! What each conversation did to pull requests and branches, and how far its
 //! transcripts have been read. A lost write is read again from them.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
-use super::{Store, failed, millis, placeholders, stored};
+use super::{Store, bytes, failed, millis, path, placeholders, stored};
 use crate::{agent::Provider, agent_execution::Lineage, model::TerminalId, work::Relation};
 
 pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
@@ -17,6 +17,9 @@ pub(super) const TABLES: &str = "CREATE TABLE IF NOT EXISTS conversations (
          conversation INTEGER NOT NULL, file TEXT NOT NULL, read_to INTEGER NOT NULL,
          before BLOB NOT NULL,
          PRIMARY KEY (conversation, file)) WITHOUT ROWID;
+     CREATE TABLE IF NOT EXISTS conversation_sources (
+         conversation INTEGER PRIMARY KEY, transcript BLOB NOT NULL, home BLOB NOT NULL,
+         directory BLOB NOT NULL);
      CREATE TABLE IF NOT EXISTS conversation_work (
          id INTEGER PRIMARY KEY, conversation INTEGER NOT NULL, target TEXT NOT NULL,
          relation TEXT NOT NULL,
@@ -46,6 +49,26 @@ pub(in crate::host::work) struct Conversation {
 pub(in crate::host::work) struct Position {
     pub read_to: u64,
     pub before: Vec<u8>,
+}
+
+/// Where a conversation's transcripts are, for when no session can say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host::work) struct Source {
+    pub transcript: PathBuf,
+    /// The provider's directory, which holds all its transcripts.
+    pub home: PathBuf,
+    /// Where its agent was started.
+    pub directory: PathBuf,
+}
+
+/// A conversation as it was last kept, and how much of its own transcript has
+/// been read: nothing of it while one of its subagents' is unread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host::work) struct Left {
+    pub row: i64,
+    pub conversation: Conversation,
+    pub source: Source,
+    pub read_to: u64,
 }
 
 /// Once that a conversation worked on a pull request or branch.
@@ -141,6 +164,35 @@ fn worked(row: &Row<'_>) -> rusqlite::Result<Option<Worked>> {
     }))
 }
 
+/// A row of [`Store::conversations_left`], or `None` for a provider this
+/// version does not know.
+fn left(row: &Row<'_>) -> rusqlite::Result<Option<Left>> {
+    let provider = row.get::<_, String>(1)?;
+    let Some(provider) = Provider::ALL
+        .into_iter()
+        .find(|known| known.executable() == provider)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(Left {
+        row: row.get(0)?,
+        conversation: Conversation {
+            provider,
+            id: row.get(2)?,
+            session: parsed(row, 3)?,
+            lineage: Lineage(parsed(row, 4)?),
+            title: row.get(5).unwrap_or_default(),
+            written_at_unix_ms: millis(row.get(6)?),
+        },
+        source: Source {
+            transcript: path(row.get(7)?),
+            home: path(row.get(8)?),
+            directory: path(row.get(9)?),
+        },
+        read_to: millis(row.get::<_, Option<i64>>(10)?.unwrap_or_default()),
+    }))
+}
+
 impl Store {
     /// The row that keeps `conversation`, whose work now belongs to its
     /// session, and whether another session had it: one that isn't `running`
@@ -217,6 +269,60 @@ impl Store {
             .map_err(failed)?;
         tx.commit().map_err(failed)?;
         Ok((id, taken_over))
+    }
+
+    /// Saves where the transcripts of `conversation` are. Nothing is written
+    /// when that is known already.
+    pub(in crate::host::work) fn keep_source(
+        &mut self,
+        conversation: i64,
+        source: &Source,
+    ) -> Result<(), String> {
+        self.0
+            .prepare_cached(
+                "INSERT INTO conversation_sources (conversation, transcript, home, directory)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (conversation) DO UPDATE SET
+                     transcript = excluded.transcript,
+                     home = excluded.home,
+                     directory = excluded.directory
+                 WHERE (transcript, home, directory)
+                     != (excluded.transcript, excluded.home, excluded.directory)",
+            )
+            .map_err(failed)?
+            .execute(params![
+                conversation,
+                bytes(&source.transcript),
+                bytes(&source.home),
+                bytes(&source.directory),
+            ])
+            .map_err(failed)?;
+        Ok(())
+    }
+
+    /// Every conversation whose transcripts it is known where to find. A
+    /// damaged row is left out.
+    pub(in crate::host::work) fn conversations_left(&mut self) -> Result<Vec<Left>, String> {
+        let mut statement = self
+            .0
+            .prepare(
+                "SELECT conversations.id, provider, conversations.conversation, session, lineage,
+                     title, written_at_unix_ms, transcript, home, directory,
+                     (SELECT CASE WHEN min(read_to) = 0 THEN 0
+                             ELSE max(CASE WHEN file = conversations.conversation
+                                      THEN read_to ELSE 0 END) END
+                         FROM conversation_files
+                         WHERE conversation_files.conversation = conversations.id)
+                 FROM conversations
+                 JOIN conversation_sources ON conversation_sources.conversation = conversations.id",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| Ok(left(row).ok().flatten()))
+            .map_err(failed)?;
+        rows.filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failed)
     }
 
     /// How far each of a conversation's transcript files has been read.
@@ -404,6 +510,47 @@ impl Store {
             .map(Option::flatten)
     }
 
+    /// Each time `provider`'s conversation `id` edited files on a branch whose
+    /// target starts with `prefix`.
+    pub(in crate::host::work) fn edits_on(
+        &mut self,
+        provider: Provider,
+        id: &str,
+        prefix: &str,
+    ) -> Result<Vec<Touch>, String> {
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT work.target, times.at_unix_ms, times.by_subagent
+                 FROM conversations
+                 JOIN conversation_work AS work ON work.conversation = conversations.id
+                 JOIN conversation_work_times AS times ON times.work = work.id
+                 WHERE conversations.provider = ?1 AND conversations.conversation = ?2
+                 AND work.relation = ?3 AND substr(work.target, 1, length(?4)) = ?4",
+            )
+            .map_err(failed)?;
+        let rows = statement
+            .query_map(
+                params![provider.executable(), id, Relation::Edited.as_str(), prefix],
+                |row| {
+                    let touch = || -> rusqlite::Result<Touch> {
+                        Ok(Touch {
+                            target: row.get(0)?,
+                            relation: Relation::Edited,
+                            at_unix_ms: millis(row.get(1)?),
+                            by_subagent: row.get(2)?,
+                        })
+                    };
+                    // A damaged time is none.
+                    Ok(touch().ok())
+                },
+            )
+            .map_err(failed)?;
+        rows.filter_map(Result::transpose)
+            .collect::<rusqlite::Result<_>>()
+            .map_err(failed)
+    }
+
     /// Forgets the conversations last written before `before_unix_ms`.
     pub(in crate::host::work) fn forget_conversations(
         &mut self,
@@ -418,7 +565,11 @@ impl Store {
             [before],
         )
         .map_err(failed)?;
-        for table in ["conversation_files", "conversation_work"] {
+        for table in [
+            "conversation_files",
+            "conversation_sources",
+            "conversation_work",
+        ] {
             tx.execute(
                 &format!(
                     "DELETE FROM {table} WHERE conversation IN

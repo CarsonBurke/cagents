@@ -490,14 +490,9 @@ impl Cagents {
                         self.settings.syntax_theme(),
                     );
                     // Whatever was typed before this card last left the
-                    // chat surface comes back with it.
+                    // chat surface comes back with it, and what waited to
+                    // be sent waits again.
                     self.restore_saved_draft(target.card, &mut runtime);
-                    // Prompts an update held were written before
-                    // anything this window can send here, so they
-                    // are queued before anything can be.
-                    if let Some(prompts) = self.chat_ui.held_for_update.remove(&target.card) {
-                        runtime.hold_update_prompts(prompts);
-                    }
                     runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
                     runtime.show(visible);

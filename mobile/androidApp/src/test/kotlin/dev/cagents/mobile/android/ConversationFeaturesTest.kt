@@ -39,6 +39,15 @@ class ConversationFeaturesTest {
     }
 
     @Test
+    fun whatThisPhoneIsNotAllowedIsNoReasonToUpdate() {
+        val reader = Welcome(api = 1, serverVersion = "9", features = setOf("conversation_details"), withheld = setOf("pictures"))
+        assertNull(view(reader).capabilities.updateFor(Feature.Pictures))
+        assertEquals("desk", view(reader).capabilities.allowOn(Feature.Pictures))
+        assertNull(view(reader.copy(withheld = emptySet())).capabilities.allowOn(Feature.Pictures))
+        assertEquals("desk", view(reader.copy(withheld = emptySet())).capabilities.updateFor(Feature.Pictures))
+    }
+
+    @Test
     fun theComputerIsNamedAsThePersonPairedIt() {
         val welcome = Welcome(api = 1, serverVersion = "0.1.0", host = "workstation")
         assertEquals("desk", view(welcome).computer)

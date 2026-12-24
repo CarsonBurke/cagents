@@ -28,6 +28,7 @@ fn a_branch_has_its_pull_requests_in_order_and_until_when() {
     let read = |at_unix_ms| Read {
         at_unix_ms,
         reader: 1,
+        checks_at_unix_ms: at_unix_ms,
     };
     let snapshot = forge::Snapshot {
         repository: repository.clone(),
@@ -112,6 +113,7 @@ fn what_a_poll_learns_settles_the_comments() {
             read: Some(Read {
                 at_unix_ms: u64::MAX,
                 reader: 1,
+                checks_at_unix_ms: u64::MAX,
             }),
             others_read: BTreeMap::new(),
             validator: None,
