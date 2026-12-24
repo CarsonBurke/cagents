@@ -1625,6 +1625,7 @@ impl Cagents {
                 Task::none()
             }
             Action::SignInWorked(card) => self.sign_in_worked(card),
+            Action::ReadSignInAgain { id, owner } => self.read_sign_in_again(&id, owner),
             Action::LeaveSignIn(card) => self.leave_sign_in(card),
             Action::SendAgainShown(card) => self.send_again_shown(card),
             Action::Tick => {
@@ -2608,19 +2609,28 @@ impl Cagents {
         };
         let Completion::Applied(effects) = completion else {
             state.queued = None;
+            if let Some(reading) = &mut state.reading_sign_in {
+                reading.unanswered = true;
+            }
             return self.routing_probe_finished(&id);
         };
         if effects.clear_login_terminal {
             state.end_sign_in();
         }
-        // One begun before the sign-in worked has the next one behind it.
-        if state.queued.is_none() {
-            state.reading_sign_in = None;
-        }
         // A failed read leaves the last answer standing, which confirms
         // nothing about a sign-in since; nor does one begun before that
         // sign-in worked.
-        if state.login_confirmed() && state.usage().failure.is_none() {
+        let confirmed = state.login_confirmed() && state.usage().failure.is_none();
+        // One begun before the sign-in worked has the next one behind it.
+        let ask_again = if state.queued.is_some() {
+            None
+        } else if effects.answered || confirmed {
+            state.reading_sign_in = None;
+            None
+        } else {
+            state.sign_in_not_read()
+        };
+        if confirmed {
             let answers = state.queued.is_none() && std::mem::take(&mut state.sign_in_unread);
             let signed_in = answers || !was_confirmed;
             state.confirmed.readings += 1;
@@ -2653,7 +2663,14 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([remember, publish, self.probe_queued(provider), routing])
+        let ask_again = ask_again.unwrap_or_else(Task::none);
+        Task::batch([
+            remember,
+            publish,
+            self.probe_queued(provider),
+            routing,
+            ask_again,
+        ])
     }
 
     /// Records who a registered account's home reported it is.
@@ -2967,12 +2984,26 @@ impl Cagents {
     /// Whether a sign-in to `account` has just worked in this window, which
     /// is still reading what it signed in as.
     pub(in crate::app) fn account_reading_sign_in(&self, account: &Account) -> bool {
-        /// A reading that takes longer has no answer to wait for.
-        const WAIT_MS: Millis = 30_000;
         self.account_ui
             .account(&account.id())
             .and_then(|state| state.reading_sign_in)
-            .is_some_and(|since| now_ms().saturating_sub(since) < WAIT_MS)
+            .is_some_and(|reading| reading.awaited(now_ms()))
+    }
+
+    /// Whether a sign-in to `account` worked in this window since a
+    /// conversation failed at `failed_at`, and the account hasn't said what
+    /// it signed in as. A later failure is about that sign-in itself.
+    pub(in crate::app) fn account_sign_in_unread(
+        &self,
+        account: &Account,
+        failed_at: Option<Millis>,
+    ) -> bool {
+        self.account_ui
+            .account(&account.id())
+            .and_then(|state| state.reading_sign_in)
+            .is_some_and(|reading| {
+                !reading.awaited(now_ms()) && failed_at.is_none_or(|at| at <= reading.since)
+            })
     }
 
     /// Whether a sign-in to the account `id` is open.

@@ -188,7 +188,7 @@ fn setup(
     if cagents::device::is_remote() {
         return Err(AppError::new(
             "work_setup_local_only",
-            "Worktree setup operates on local checkouts; omit --device or use --device local",
+            "Worktree setup operates on worktrees on this computer; omit --device or use --device local",
         ));
     }
     let cancel = cagents::process::CancellationToken::new();
@@ -329,7 +329,7 @@ fn setup(
             if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
-                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside a hosted agent session",
+                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside cagents chats and terminals",
                 ));
             }
             let start = match project {
@@ -376,7 +376,7 @@ fn setup(
             if context.hosted_agent() {
                 return Err(AppError::new(
                     "work_setup_user_only",
-                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside a hosted agent session",
+                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside cagents chats and terminals",
                 ));
             }
             let start = match project {
@@ -1445,7 +1445,7 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             )
         }))
         .chain(listing.holders.reading.then(|| {
-            "The background service is still reading what earlier sessions did, so a card may miss its holder."
+            "The background service is still reading what earlier chats did, so a card may miss its holder."
                 .to_owned()
         }))
         .collect::<Vec<_>>();

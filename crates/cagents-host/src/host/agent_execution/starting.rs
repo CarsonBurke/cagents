@@ -1,7 +1,7 @@
 //! What a person's new agent starts with where the request leaves it out:
 //! the defaults they set for new chats ([`crate::new_agents`]), checked
-//! against the account it was given. While new chats start with what was
-//! used last, a request that leaves something out leaves it to the provider
+//! against the account it was given. What was only used last is no default:
+//! a request that leaves it out leaves it to the provider
 //! ([`Defaults::are_set`]).
 //!
 //! An agent's own requests never come here. A mode one omits is its own, or
@@ -13,7 +13,7 @@ use crate::{
     account::{Account, observations::CatalogObservation},
     agent_execution::{Spec, valid_reasoning_effort},
     chat::permission_mode,
-    new_agents::{self, Defaults, Replaced, Subject},
+    new_agents::{self, Defaults, Replaced},
     settings::AppSettings,
 };
 
@@ -59,8 +59,10 @@ impl Starting {
         if !model && !mode {
             return Ok(None);
         }
-        let defaults = Defaults::of(&settings()?);
-        Ok(defaults.are_set().then_some(Self {
+        let defaults = Defaults::elsewhere(&settings()?);
+        let model = model && defaults.sets_model(spec.provider);
+        let mode = mode && defaults.sets_permission_mode(spec.provider);
+        Ok((model || mode).then_some(Self {
             defaults,
             model,
             effort: model && spec.reasoning_effort.is_none(),
@@ -131,7 +133,7 @@ impl Starting {
                     used: permission.mode.map(str::to_owned),
                 };
                 if permission.must_choose() {
-                    return Err(gone.sentence(Subject::ThisOne));
+                    return Err(gone.sentence());
                 }
                 replaced.push(gone);
             }

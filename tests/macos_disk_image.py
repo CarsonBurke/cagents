@@ -353,13 +353,13 @@ printf '%s\\n' "$*" "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" > "$HOME/installed"'
                 self.run_app()
                 command = self.run_command()
                 self.assertEqual((self.home / "stops").read_text(), "stopped\n")
-                self.assertIn("Stopping the cagents daemon.", command.stdout)
+                self.assertIn("Stopping the cagents background service.", command.stdout)
                 self.assertEqual(self.launched.exists(), stops)
                 if stops:
                     self.assertEqual(command.returncode, 0, command.stderr)
                 else:
                     self.assertEqual(command.returncode, 1)
-                    self.assertIn("The daemon is still running, so nothing was changed.", command.stdout)
+                    self.assertIn("The background service is still running, so nothing was changed.", command.stdout)
                     self.assertIn("open Cagents again; it runs the installer for you.", command.stdout)
                     self.assertFalse(self.opens.exists())
                 self.launched.unlink(missing_ok=True)

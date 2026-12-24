@@ -63,7 +63,8 @@ pub(super) enum TerminalRelaunch {
     SignInAgain,
     /// A sign-in that worked goes back to the conversation it was for.
     BackToChat,
-    /// A sign-in that worked, with no conversation behind it, is over.
+    /// A sign-in that worked, or that another one has settled, with no
+    /// conversation behind it, is over.
     Done,
 }
 
@@ -176,6 +177,16 @@ pub(super) struct TerminalEndReport {
     pub status: String,
     pub outcome: TerminalOutcome,
     pub at_unix_ms: Option<i64>,
+}
+
+impl TerminalEndReport {
+    /// Says of a sign-in that didn't finish that another one has worked
+    /// since, rather than that something went wrong.
+    fn settle_sign_in(&mut self, provider: crate::agent::Provider) {
+        self.headline = format!("You've since signed in to {}", sign_in_name(provider));
+        self.status = "Not needed".to_owned();
+        self.outcome = TerminalOutcome::Unknown;
+    }
 }
 
 pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndReport {
@@ -494,8 +505,12 @@ impl Cagents {
     ) -> TerminalRelaunch {
         if let Some(end) = self.sign_in_end(card, session) {
             return match end {
-                SignInEnd::Worked { to_chat: true } => TerminalRelaunch::BackToChat,
-                SignInEnd::Worked { to_chat: false } => TerminalRelaunch::Done,
+                SignInEnd::Worked { to_chat: true } | SignInEnd::Settled { to_chat: true } => {
+                    TerminalRelaunch::BackToChat
+                }
+                SignInEnd::Worked { to_chat: false } | SignInEnd::Settled { to_chat: false } => {
+                    TerminalRelaunch::Done
+                }
                 SignInEnd::Unfinished => TerminalRelaunch::SignInAgain,
             };
         }
@@ -672,7 +687,12 @@ impl Cagents {
         session: &TerminalSession,
         pane_offers_actions: bool,
     ) -> EndedTerminalFooterProps {
-        let report = terminal_end_report(session);
+        let mut report = terminal_end_report(session);
+        if let Some(SignInEnd::Settled { .. }) = self.sign_in_end(card, session)
+            && let Some(provider) = sign_in_provider(&session.launch)
+        {
+            report.settle_sign_in(provider);
+        }
         let ended_time = report
             .at_unix_ms
             .filter(|at| *at > 0)

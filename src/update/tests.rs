@@ -79,7 +79,7 @@ fn a_drain_names_each_conversation_as_its_turn_finishes() {
     let all = named(&[(lead, "lead"), (review, "review"), (build, "build")]);
     let started = idle_wait_progress(None, &all).unwrap();
     assert!(started.starts_with(
-        "The update installs once these conversations finish their current turn:\n  lead\n  review\n  build\n"
+        "The update installs once these chats finish their current turn:\n  lead\n  review\n  build\n"
     ));
     assert!(started.contains("Ctrl-C cancels the update"));
     // An unchanged list says nothing more.
@@ -122,7 +122,7 @@ fn a_drain_says_a_terminal_waits_for_its_input_rather_than_a_turn() {
     let both = vec![lead.clone(), shell.clone()];
     assert_eq!(
         idle_wait_progress(None, &both).unwrap(),
-        "The update installs once these conversations finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
+        "The update installs once these chats finish their current turn:\n  lead\nNew messages to them wait and are sent after the update.\nIt also waits until input sent to this terminal reaches its program:\n  zsh\nCtrl-C cancels the update; nothing has been interrupted.\n"
     );
     assert_eq!(
         idle_wait_progress(Some(&both), std::slice::from_ref(&lead)).unwrap(),
@@ -177,7 +177,7 @@ fn recovery_installer_shell_requires_high_descriptor_support_before_shutdown() {
     for shell in ["/bin/false", "/missing-cagents-recovery-shell"] {
         let error = preflight_recovery_shell(Path::new(shell)).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("source daemon and panes are still running"));
+        assert!(message.contains("background service and its panes are still running"));
         assert!(message.contains("nothing was changed in the installation"));
     }
 }
@@ -201,7 +201,7 @@ fn replacement_requires_retained_candidate_support_before_shutdown() {
     assert!(
         error
             .to_string()
-            .contains("source daemon and panes are still running")
+            .contains("background service and its panes are still running")
     );
     assert!(error.to_string().contains("prepared-candidate support"));
 }

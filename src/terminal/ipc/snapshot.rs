@@ -412,6 +412,10 @@ pub enum WireTerminalEvent {
         request: uuid::Uuid,
         message: String,
     },
+    ClipboardWrite {
+        clipboard: crate::terminal::ProgramClipboard,
+        text: String,
+    },
 }
 
 impl WireTerminalEvent {
@@ -424,6 +428,13 @@ impl WireTerminalEvent {
                 message: message.clone(),
             }
             .serialize(serializer);
+        }
+        // Nothing an older client knows could stand for it.
+        if matches!(self, Self::ClipboardWrite { .. }) && encoding_before(TERMINAL_CLIPBOARD_WRITES)
+        {
+            return Err(serde::ser::Error::custom(format!(
+                "a program's clipboard write needs protocol {TERMINAL_CLIPBOARD_WRITES}"
+            )));
         }
         self.serialize(serializer)
     }
@@ -449,6 +460,9 @@ impl From<TerminalEvent> for WireTerminalEvent {
                 matches,
                 truncated,
             },
+            TerminalEvent::ClipboardWrite { clipboard, text } => {
+                Self::ClipboardWrite { clipboard, text }
+            }
             TerminalEvent::WorkingDirectoryChanged(path) => Self::WorkingDirectoryChanged { path },
             TerminalEvent::ConversationTitleChanged(title) => {
                 Self::ConversationTitleChanged { title }
@@ -521,6 +535,9 @@ impl From<WireTerminalEvent> for TerminalEvent {
                 matches,
                 truncated,
             },
+            WireTerminalEvent::ClipboardWrite { clipboard, text } => {
+                Self::ClipboardWrite { clipboard, text }
+            }
             WireTerminalEvent::WorkingDirectoryChanged { path } => {
                 Self::WorkingDirectoryChanged(path)
             }
@@ -571,6 +588,7 @@ impl From<WireTerminalEvent> for TerminalEvent {
                     "encode mouse" => "encode mouse",
                     "resize terminal" => "resize terminal",
                     "wait for child" => "wait for child",
+                    "wait for processes left running" => "wait for processes left running",
                     "terminate child" => "terminate child",
                     "reap child" => "reap child",
                     "write transcript" => "write transcript",

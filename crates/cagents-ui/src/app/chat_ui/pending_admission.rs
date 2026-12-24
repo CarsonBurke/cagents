@@ -395,6 +395,9 @@ impl Runtime {
             .map(Attachment::label)
             .collect::<Vec<_>>();
         let mut children = Vec::new();
+        // What was just tried here, answered where the composer will be read
+        // once the pane is open, and so ahead of what the pane says of itself.
+        children.extend(self.composer_note_view(None, false));
         // Why the pane waits leads: an update restore the daemon is still
         // running or holds, when that is the reason, above the draft it kept.
         if let PendingPane::Waiting { held, retry } = pending {
