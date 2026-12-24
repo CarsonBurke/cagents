@@ -1720,6 +1720,9 @@ impl<'a> Attempt<'a> {
                     return Outcome::refused();
                 }
             }
+            // Its model had no capacity, which says nothing of the account's
+            // usage.
+            Some(Cause::Capacity) => {}
             // Saved before anything changes, so that no daemon takes it back
             // to an account that is still out.
             _ => {
@@ -1785,6 +1788,7 @@ impl<'a> Attempt<'a> {
         }
         let why = match picked {
             Some(Cause::SignIn) => chat::CONTINUE_SIGNED_OUT,
+            Some(Cause::Capacity) => chat::CONTINUE_ELSEWHERE,
             _ if self.wait.waits_for_usage() => chat::CONTINUE_ON_ACCOUNT,
             _ => chat::CONTINUE_ELSEWHERE,
         };
@@ -2411,11 +2415,15 @@ fn picked(
         Cause::SignIn
     } else if super::current_chat_limit(provider, &handle).is_some()
         || refused_before_it_began(failure.as_deref())
-        || with_registry(host, |registry| registry.limit_wait_of(chat))?.is_some()
     {
         Cause::Usage
     } else {
-        return Err(WORKS_AGAIN.into());
+        let wait =
+            with_registry(host, |registry| registry.limit_wait_of(chat))?.ok_or(WORKS_AGAIN)?;
+        match wait.automation.map(|automation| automation.cause) {
+            Some(Cause::Capacity) => Cause::Capacity,
+            _ => Cause::Usage,
+        }
     };
     let accounts = AccountSelection::installation()?;
     let other = accounts
@@ -2530,7 +2538,7 @@ fn stays_for(
             None
         } else if !handle.requests().is_empty() {
             Some("This chat is waiting for your answer. Answer it first.")
-        } else if left == Cause::Usage && !handle.background_subagents().is_empty() {
+        } else if left != Cause::SignIn && !handle.background_subagents().is_empty() {
             Some("A subagent is still working here. Try again once it has finished, so its work isn't lost.")
         } else if !handle.takes_courier() {
             Some("This chat is working or has a message waiting. Try again once it stops.")

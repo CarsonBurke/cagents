@@ -822,6 +822,51 @@ fn a_run_the_models_capacity_stopped_goes_on_later() {
     assert!(on.contains("had no capacity"), "{on}");
 }
 
+/// The person need not wait for the model, and the account it leaves has usage
+/// left all the same.
+#[test]
+fn a_person_moves_a_run_the_models_capacity_stopped() {
+    if isolated(
+        "host::automations::broker::account_tests::a_person_moves_a_run_the_models_capacity_stopped",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    fixture.keeps_history();
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    let agent = fixture.saved(&firing).agent.unwrap();
+    let registry = || fixture.handle.0.registry.lock().unwrap();
+    let Some(HostedSession::Chat(chat)) = registry().agent(agent).unwrap().session else {
+        panic!("the agent runs in a chat");
+    };
+    let lineage = registry().session_lineage(chat.id).unwrap().unwrap();
+    assert_eq!(
+        crate::host::agent_execution::continuation::continue_on(
+            &fixture.host,
+            1,
+            chat.id,
+            &fixture.accounts.other.id(),
+        ),
+        Ok(crate::terminal_ipc::named::ChatContinueOnReply::Continued)
+    );
+    eventually("the message being read", || fixture.prompts().len() == 2);
+    let on = fixture.prompts().pop().unwrap();
+    assert!(
+        on.contains("Continued on Work. Personal had no capacity for the model.")
+            && on.contains(chat::CONTINUE_ELSEWHERE),
+        "{on}"
+    );
+    assert!(
+        registry()
+            .accounts_left(lineage, service::now().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// It may wait for days, so it holds neither an agent slot nor an update.
 #[test]
 fn a_waiting_run_holds_nothing_up_and_takes_a_slot_to_go_on() {
