@@ -280,6 +280,8 @@ pub(super) struct SettingsSave {
     pub(super) lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     /// Where a save that fails leaves its generation.
     pub(super) failed: Arc<AtomicU64>,
+    /// Where a save that makes a reset leaves the reset's generation.
+    pub(super) made_reset: Arc<AtomicU64>,
     pub(super) chat_preferences: HashMap<settings::ChatPreference, u64>,
     pub(super) reset_generation: Option<u64>,
     /// The copy the settings a pending reset replaces are kept in.
@@ -344,6 +346,10 @@ impl SettingsSave {
                 .map(|()| None)
         }
         .map_err(|error| error.to_string())?;
+        if let Some(reset) = &reset {
+            self.made_reset
+                .fetch_max(reset.generation, Ordering::AcqRel);
+        }
         let saved = SettingsSaved {
             generation: self.generation,
             path: self.path,

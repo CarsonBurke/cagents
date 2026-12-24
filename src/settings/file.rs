@@ -285,7 +285,11 @@ pub fn apply_changes(
         &mut merged,
         MergePolicy::Settings,
     );
-    merged.try_into::<AppSettings>()?.validate()
+    let mut settings = merged.try_into::<AppSettings>()?;
+    settings
+        .keyboard_shortcuts
+        .yield_conflicts_to(&changed.keyboard_shortcuts);
+    settings.validate()
 }
 
 /// Copies the settings file beside itself under a name of its own, readable

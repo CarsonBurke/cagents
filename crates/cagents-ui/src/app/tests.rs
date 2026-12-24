@@ -3571,6 +3571,45 @@ fn a_save_that_overtakes_a_failed_reset_writes_no_defaults() {
 }
 
 #[test]
+fn a_reset_that_was_made_is_not_undone_when_the_save_after_it_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let default = AppSettings::default().terminal_font_size;
+    drop(app.reset_settings_keeping(None));
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    app.settings.ui_scale = 1.25;
+    let later = app.capture_settings_save().unwrap();
+    let reset = Message::SettingsSaved {
+        generation: reset.generation,
+        result: reset.run(),
+    };
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, default);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let later = Message::SettingsSaved {
+        generation: later.generation,
+        result: later.run(),
+    };
+
+    // Both answers reach the window only now.
+    drop(app.update(reset));
+    assert!(
+        app.status
+            .as_ref()
+            .unwrap()
+            .message
+            .starts_with("Settings reset.")
+    );
+    drop(app.update(later));
+    assert_eq!(app.settings.terminal_font_size, default);
+    assert_eq!(app.settings.ui_scale, 1.25);
+}
+
+#[test]
 fn a_custom_terminal_theme_added_by_hand_can_be_chosen_without_a_restart() {
     use crate::terminal::TerminalTheme;
     let directory = tempfile::tempdir().unwrap();

@@ -17,6 +17,9 @@ pub(super) struct State {
     /// part of the app asked for it; see [`Self::is_settled_at`].
     pub(super) failed_generation: Arc<AtomicU64>,
     pub(super) reset_generation: Option<u64>,
+    /// The newest reset a save has made, written by the save itself, so a
+    /// later save that fails is not mistaken for the reset failing.
+    pub(super) made_reset: Arc<AtomicU64>,
     /// The newest save that would make the pending reset.
     reset_carried: u64,
     /// The last reset the person was told of. A later save can finish it, or
@@ -52,6 +55,7 @@ impl State {
             ack_generation: 0,
             failed_generation: Default::default(),
             reset_generation: None,
+            made_reset: Default::default(),
             reset_carried: 0,
             told_reset: 0,
             kept_copy: None,
@@ -82,10 +86,13 @@ impl State {
         self.failed_generation.load(Ordering::Acquire)
     }
 
-    /// Whether no save can still make the pending reset: every one that
-    /// carried it failed.
+    /// Whether the pending reset was not made and no save can still make it:
+    /// every one that carried it failed.
     fn reset_failed(&self) -> bool {
-        self.reset_generation.is_some() && self.failed_generation() >= self.reset_carried
+        self.reset_generation.is_some_and(|reset| {
+            self.failed_generation() >= self.reset_carried
+                && self.made_reset.load(Ordering::Acquire) < reset
+        })
     }
 
     pub(super) fn record_chat_preference(&mut self, preference: settings::ChatPreference) {
@@ -122,6 +129,13 @@ impl State {
             self.reset_generation = None;
             self.kept_copy = None;
             self.before_reset = None;
+        } else if saved.reset.is_some()
+            && let Some((before, write_blocked)) = &mut self.before_reset
+        {
+            // Another reset is under way. If it fails, the file is as this
+            // one left it.
+            **before = (*self.base).clone();
+            *write_blocked = false;
         }
         Some(saved.path)
     }
@@ -419,16 +433,15 @@ impl Cagents {
         let generation = self.settings_persistence.advance_save_generation();
         // A save must not write the defaults of a reset that failed, nor
         // reset the file after all, before the window hears of the failure.
-        let undone = self
-            .settings_persistence
-            .reset_failed()
+        // The save lane can fail it at any moment, so this is asked once.
+        let reset_failed = self.settings_persistence.reset_failed();
+        let undone = reset_failed
             .then(|| self.settings_without_reset())
             .flatten();
-        let reset_generation = if self.settings_persistence.reset_failed() {
-            None
-        } else {
-            self.settings_persistence.reset_generation
-        };
+        let reset_generation = self
+            .settings_persistence
+            .reset_generation
+            .filter(|_| !reset_failed);
         if reset_generation.is_some() {
             self.settings_persistence.reset_carried = generation;
         }
@@ -442,6 +455,7 @@ impl Cagents {
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_persistence.save_lane),
             failed: Arc::clone(&self.settings_persistence.failed_generation),
+            made_reset: Arc::clone(&self.settings_persistence.made_reset),
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
             reset_generation,
             kept_copy: self.settings_persistence.kept_copy.clone(),
