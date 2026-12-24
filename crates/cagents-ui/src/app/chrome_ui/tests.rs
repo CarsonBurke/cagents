@@ -226,6 +226,8 @@ fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
         let mut app = tab_fixture(count, 1_200.0);
         // Not the focused one, whose close control shares its room.
         let card = app.workspace.order().nth(1).unwrap();
+        // One still starting shows that instead.
+        app.cards.insert(card, CardRuntime::Completed);
         let title = |app: &Cagents| {
             let (bounds, _) = mounted_header(app, 1_200.0);
             bounds[&app.card_header_widget_id(card).to_string()].width

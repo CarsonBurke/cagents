@@ -203,7 +203,8 @@ pub struct Hover<'a, Message> {
 
 /// A [`reorderable`] strip, known by `id`, that `strip` builds for the width
 /// it is laid out at, so that the frame that resizes it draws its tabs at
-/// their new width.
+/// their new width. `strip` may read nothing else that changes between two
+/// layouts.
 ///
 /// `on_resize` hears that width too, on the first layout and whenever it
 /// changes, for what its owner works out between layouts, such as where to
@@ -214,8 +215,9 @@ pub fn laid_out<'a, Message: Clone + 'a>(
     on_resize: impl Fn(f32) -> Message + 'a,
     strip: impl Fn(f32) -> Element<'a, Message> + 'a,
 ) -> Element<'a, Message> {
-    let strip =
-        crate::ui_controls::responsive(move |size| strip(size.width)).height(Length::Shrink);
+    let strip = crate::ui_controls::responsive(move |size| strip(size.width))
+        .height(Length::Shrink)
+        .only_by_size();
     let strip = crate::interaction::hover_region(
         widget::container(strip).id(id),
         hover.held,
