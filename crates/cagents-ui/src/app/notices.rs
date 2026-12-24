@@ -586,6 +586,12 @@ impl SaveHealthState {
         }
     }
 
+    /// Whether this window has nothing to read its saved state from, nor to
+    /// write it to.
+    pub(super) fn writer_is_unavailable(&self) -> bool {
+        self.health == SessionSaveHealth::WriterUnavailable
+    }
+
     pub(super) fn apply(&mut self, event: SessionSaveHealthEvent) -> bool {
         if event.revision <= self.revision {
             return false;

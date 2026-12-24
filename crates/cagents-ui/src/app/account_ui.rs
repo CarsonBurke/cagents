@@ -329,6 +329,19 @@ impl State {
 
     /// Records that `provider`'s own account answered a check just now, as
     /// signed in to `email` where it names one.
+    /// `provider`'s own account as it is while its home doesn't exist.
+    #[cfg(test)]
+    pub(super) fn never_set_up_for_test(&mut self, provider: Provider) {
+        let now = self.now_ms;
+        let account = self
+            .account_mut(&Account::system(provider).id())
+            .expect("the CLI's own account");
+        let usage = account.usage_for_test();
+        usage.absent_since = Some(now);
+        usage.snapshot = None;
+        usage.identity = None;
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn set_answer_for_test(
         &mut self,
@@ -938,11 +951,13 @@ impl State {
     pub(super) fn standing(&self, provider: Provider) -> crate::new_agents::Standing {
         use crate::new_agents::{Standing, Unavailable, signed_out};
         let status = |account: &AccountState| {
-            account
-                .usage()
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.status)
+            let usage = account.usage();
+            match &usage.snapshot {
+                Some(snapshot) => Some(snapshot.status),
+                // A home nobody ever created has never been signed in to, as
+                // the first screen says of it.
+                None => usage.absent_since.map(|_| UsageStatus::NeedsLogin),
+            }
         };
         let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
             .contains(&provider);
