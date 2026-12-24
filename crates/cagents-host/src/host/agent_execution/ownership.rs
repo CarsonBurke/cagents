@@ -372,6 +372,11 @@ fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingeri
     }
 }
 
+/// A provider tells an agent what a subagent found in a turn of its own, which
+/// starts a while after the subagent ends. Closing the chat before that turn
+/// would lose the report.
+const LAST_REPORT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
@@ -533,6 +538,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 .ok_or("Provider state is unavailable")?;
             if snapshot.ready && snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
             {
+                host.execution().turn_after_work(expected.id);
                 return Ok(Reconciliation::Busy);
             }
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
@@ -561,6 +567,14 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
                     Lingering::GiveUp => {}
                 }
+            } else if release == AutomationRelease::Fresh
+                && expected.state == State::Succeeded
+                && host
+                    .execution()
+                    .quiet_after_work(expected.id, std::time::Instant::now())
+                    .is_some_and(|quiet| quiet < LAST_REPORT)
+            {
+                return Ok(Reconciliation::LeftAtWork);
             }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {

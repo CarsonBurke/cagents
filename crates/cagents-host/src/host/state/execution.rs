@@ -46,6 +46,8 @@ struct LeftAtWork {
     seen: Instant,
     /// The names of those asked to stop.
     stopped: Option<String>,
+    /// Since when neither they nor their agent have worked.
+    quiet: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -212,13 +214,37 @@ impl ExecutionCoordination {
             waiting: None,
             seen: now,
             stopped: None,
+            quiet: None,
         });
         left.seen = now;
+        left.quiet = None;
         left.waiting = waiting.then(|| left.waiting.unwrap_or(now));
         (
             now.duration_since(left.since),
             left.waiting.map(|since| now.duration_since(since)),
         )
+    }
+
+    /// Records that `run`'s agent has a turn again, perhaps to read what its
+    /// subagents reported.
+    pub(in crate::host) fn turn_after_work(&self, run: RunId) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(left) = inner.left_at_work.get_mut(&run) {
+            left.quiet = None;
+        }
+    }
+
+    /// For how long both `run`'s subagents and its agent have been done.
+    /// `None` if no subagent outlived the run's turn, or they were stopped and
+    /// have nothing to report.
+    pub(in crate::host) fn quiet_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = inner.left_at_work.get_mut(&run)?;
+        if left.stopped.is_some() {
+            return None;
+        }
+        left.seen = now;
+        Some(now.duration_since(*left.quiet.get_or_insert(now)))
     }
 
     /// Remembers the names of the subagents of `run` that were asked to stop.
@@ -398,7 +424,22 @@ mod tests {
                 (minutes(at), only_waited.map(minutes))
             );
         }
+        // Its agent may only now be told what they found.
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(80)),
+            Some(minutes(0))
+        );
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(81)),
+            Some(minutes(1))
+        );
+        execution.turn_after_work(run);
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(90)),
+            Some(minutes(0))
+        );
         execution.stopped_at_work(run, Some("“Server”".into()));
+        assert_eq!(execution.quiet_after_work(run, start + minutes(91)), None);
         assert_eq!(
             execution.none_left_at_work(run).as_deref(),
             Some("“Server”")

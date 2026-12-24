@@ -1581,9 +1581,10 @@ slot until verified idle. The schedule stays enabled, overlapping occurrences
 are skipped, and the finished prompt is never resent.
 
 Subagents that a fresh run leaves at work when it ends may go on for up to six
-hours, and the run's chat closes once they are done. One that only waits for
-something it started, such as a server, is stopped once it has waited for an
-hour. Those of a run you stopped, or that failed, are stopped at once, where the
+hours. The run's chat closes about a minute after they are done, so its agent
+can still read and pass on what they found. One that only waits for something it
+started, such as a server, is stopped once it has waited for an hour. Those of a
+run you stopped, or that failed, are stopped at once, where the
 provider can. If one is still there five minutes later, the automation pauses
 and names it. Time the computer sleeps doesn't count.
 
