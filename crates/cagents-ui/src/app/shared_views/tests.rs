@@ -13022,6 +13022,12 @@ fn window_pages_stay_on_a_project_page_across_view_edges() {
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
     assert_eq!(app.workspace.focused(), Some(page));
 
+    // The history of a folder that is gone keeps its pages as well.
+    app.read_only_history_workspace = app.active_workspace.clone();
+    drop(app.refresh_managed_display_strip(None));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), strip);
+    app.read_only_history_workspace = None;
+
     // The folder's last pane leaving does not take the page with it.
     let view = &mut app.workspace_model.views[0];
     view.revision += 1;

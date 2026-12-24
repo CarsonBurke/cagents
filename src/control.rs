@@ -104,7 +104,7 @@ const DEVICE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a handshake with a device's daemon waits for its first answer,
 /// which crosses SSH and may start the daemon.
-pub(crate) const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The ordinary budget in force on this thread. A test that has to wait one
 /// out lowers it for its own threads with [`ordinary_budget::quick`]; nothing
 /// else can change it.
@@ -727,7 +727,7 @@ impl ControlClient {
         read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 
-    pub(crate) fn protocol(&self) -> u16 {
+    pub fn protocol(&self) -> u16 {
         self.protocol
     }
 
@@ -3780,6 +3780,17 @@ impl ControlClient {
             operation,
             RequestDeadline::Request(Instant::now() + DEVICE_OPERATION_DEADLINE),
         )
+    }
+
+    /// [`Self::device_operation`] answered by `deadline`, or failed with a
+    /// timeout.
+    #[cfg(feature = "ui")]
+    pub(crate) fn device_operation_until(
+        &mut self,
+        operation: crate::device_service::Operation,
+        deadline: Instant,
+    ) -> Result<crate::device_service::Reply, ControlError> {
+        self.device_operation_by(operation, RequestDeadline::Request(deadline))
     }
 
     #[cfg(feature = "ui")]

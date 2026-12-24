@@ -1321,6 +1321,39 @@ names those and fails. Remove a worktree that stays by naming its branch.
 Commits only its own reflog still reaches, such as those a `git reset --hard`
 left behind, go with a worktree, as they do when Git removes one.
 
+### Delete finished worktrees by themselves
+
+On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
+the daemon deletes worktrees whose work is done, with or without a window open.
+It is off until you turn it on, and applies to every project on that computer.
+A worktree goes only if all of this holds:
+
+- its branch counts as **Landed** on the Work board, everything in it is in the
+  default branch, and you haven't pinned its card
+- for a day, nothing was committed, its pull request didn't change, and no file
+  or folder at its top level did
+- it lies in the project's worktree directory, and isn't locked
+- no pane, agent or automation opens in it, even one that is stopped or turned
+  off, and none of your programs on that computer is in it
+- `cagents work rm --landed` would remove it: there are no uncommitted changes,
+  untracked files or ignored files outside folders that tools recreate
+
+Its branch always stays, so `git worktree add` brings the worktree back. Files
+in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
+not kept.
+
+The daemon looks every 10 minutes and deletes one worktree at a time, with a
+rest after each. Its log names each one it deleted, and why a finished one
+stays.
+Turning the setting off stops it before the next one.
+
+Everything is checked again right before the deletion. A program outside cagents
+that starts writing into the worktree in the moment Git deletes it can still
+lose what it writes. The daemon also can't see a container that has the folder
+mounted, another user's programs, or another computer that shares the disk.
+Lock a worktree that any of these uses, with `git worktree lock`, or leave the
+setting off.
+
 ### Restore what a removal kept
 
 `cagents work restore SNAPSHOT` makes the removed worktree again at the same
@@ -1431,7 +1464,7 @@ overlapping deadline is skipped rather than queued behind it.
 
 You get a notification on this computer when a scheduled run is skipped, whether
 cagents could not start it in time or the run before it hadn't finished. It opens
-the automation, whose history says which, and where **Run now** makes up for it.
+the automation, whose history says why, and where **Run now** makes up for it.
 A scheduled run that fails before its agent starts, as when its first command
 times out, is told of the same way. There is at most one a day for each
 automation; its history lists every such run. A precheck that says no is not a
@@ -1446,8 +1479,8 @@ automatically. Precheck supervision uses two short-lived helper processes per
 active precheck, with at most four prechecks at once. A scheduled run that is due
 while four are running waits for one to end, for up to 15 minutes.
 
-A run that reaches the limit on concurrent agent runs is not failed. It stays
-**Queued** and its details say how many runs hold the slots. It starts when
+A run that reaches the limit on concurrent agent runs is not failed. It reads
+**Waiting for an agent slot** and its details say how many runs hold the slots. It starts when
 another run ends and frees a slot, and within a minute when a slot frees some
 other way. Deadlines that pass meanwhile are skipped as overlapping, and only
 the automation's name can be edited while the run waits. Cancel the run to stop
@@ -1740,7 +1773,8 @@ worktrees by their paths.
 
 The steward queue holds branches and pull requests you marked for an agent to
 take further. Mark them in the Candidates list, on their page, on a pull
-request's page or with `cagents work steward add`, in one of two ways:
+request's page, in a worktree's menu in the sidebar or in Worktrees, or with
+`cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. Marking
 starts nothing by itself: an automation of yours does, once you choose **When
 the steward queue has items** under **Starts** in its editor and turn it on.
@@ -1994,6 +2028,16 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor or terminal.
 
+### Typing
+
+- **Tab** and **Shift+Tab** indent and outdent the selected lines, and **Enter**
+  keeps the indentation, in the style the file or its `.editorconfig` uses.
+- An opening bracket or quote brings its closing one, or goes around the
+  selection. Turn off **Close brackets and quotes** in Settings to type both.
+  The bracket beside the caret and the one it pairs with are outlined.
+- **Ctrl+/** (**Cmd+/** on macOS) turns the selected lines into comments and
+  back. **Ctrl+Shift+Up** / **Ctrl+Shift+Down** moves them past the line above or below.
+
 ### Find and replace in a file
 
 - **Ctrl+F** opens Find and focuses its query. Click the buffer to keep editing,
@@ -2027,6 +2071,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   unless macOS uses it to switch input sources, where **Option+Escape** does; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+  **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
+  its language server does.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
   definition, a line or another file took you away, and **Alt+Right** goes forward
   again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
@@ -2810,9 +2856,10 @@ it, and provider session storage remains the source for resumed history.
 
 ### Find, copy and paste in a terminal
 
-- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
-  navigate matches; the search controls can match case. The current match has
-  a stronger highlight than the other matches.
+- **Ctrl+Shift+F** searches retained terminal scrollback, starting at the newest
+  match in view or above it. **Enter** and **Shift+Enter** navigate matches; the
+  search controls can match case. The current match has a stronger highlight than
+  the other matches.
 - **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
   **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
   go to the previous and next command, in a shell that marks its prompts: fish
@@ -2837,6 +2884,13 @@ it, and provider session storage remains the source for resumed history.
 
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
+
+### After the computer restarts
+
+A shell or command pane that starts again, by itself or with **Retry**, first
+shows the end of what it last printed, above a line that says where it started
+again. The programs that ran in it are not started again. Output is recorded
+for this in a private log per terminal, which keeps the newest 1 MiB at most.
 
 ### Search a finished terminal
 

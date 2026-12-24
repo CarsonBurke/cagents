@@ -1,0 +1,288 @@
+//! What a person can do about a refusal that Git words for a terminal, where
+//! it could ask or be tried again by hand.
+
+use crate::process::{ProcessFailure, ProcessFailureKind};
+
+/// What to do about `failure`, when Git's own words for it don't say or say
+/// only for a terminal. `None` leaves them to speak.
+///
+/// A hook's output comes before Git's and may quote any of these, so only
+/// what stands where Git itself ends with it counts.
+pub fn git_remedy(failure: &ProcessFailure) -> Option<String> {
+    if failure.kind != ProcessFailureKind::Exit {
+        return None;
+    }
+    let lines = failure.output_lines();
+    let verdict = || lines.iter().rev().take_while(|line| is_verdict(line));
+    locked(&lines)
+        .or_else(|| verdict().find_map(|line| unidentified(line)))
+        .or_else(|| verdict().find_map(|line| unauthorized(line)))
+        .or_else(|| unreachable(&lines))
+        .or_else(|| {
+            verdict()
+                .any(|line| line == "fatal: failed to write commit object")
+                .then(|| unsigned(&lines))
+                .flatten()
+        })
+}
+
+fn is_verdict(line: &str) -> bool {
+    line.starts_with("fatal: ") || line.starts_with("error: ")
+}
+
+/// A lock file that was there already: another command's, or left behind.
+fn locked(lines: &[String]) -> Option<String> {
+    let lock = lines
+        .iter()
+        .rev()
+        .take_while(|line| is_verdict(line) || follows_lock(line))
+        .find_map(|line| lock_file(line))?;
+    Some(format!(
+        "Another Git command is at work in this repository. Try again in a moment. If nothing is running, one that crashed left its lock behind: delete {lock}, then try again."
+    ))
+}
+
+/// Whether Git prints `line` after saying what is locked: its advice, which
+/// ran to five lines before Git 2.54, or its table of the refs a fetch or push
+/// went over.
+fn follows_lock(line: &str) -> bool {
+    if line.contains(" -> ") && line.starts_with(' ') {
+        return true;
+    }
+    [
+        "Another git process seems to be running in this repository",
+        "Lock may be held by process ",
+        "Lock was held by process ",
+        "From ",
+        "To ",
+        "! ",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || [
+            "an editor opened by 'git commit'. Please make sure all processes",
+            "are terminated then try again. If it still fails, a git process",
+            "may have crashed in this repository earlier:",
+            "remove the file manually to continue.",
+        ]
+        .contains(&line)
+}
+
+fn lock_file(line: &str) -> Option<String> {
+    let said = line.strip_suffix('.').unwrap_or(line);
+    let taken = said.strip_suffix(": File exists")?;
+    let lock = if let Some((_, path)) = taken.split_once("Unable to create '") {
+        path.strip_suffix('\'')?.to_owned()
+    } else {
+        let (_, file) = taken.split_once("could not lock config file ")?;
+        format!("{file}.lock")
+    };
+    lock.ends_with(".lock").then_some(lock)
+}
+
+fn unidentified(line: &str) -> Option<String> {
+    line.contains("auto-detect").then(|| {
+        "Git doesn’t know whose name to put on commits. In a terminal, run git config --global user.name \"Your Name\" and git config --global user.email you@example.com with your own, then try again.".to_owned()
+    })
+}
+
+fn unauthorized(line: &str) -> Option<String> {
+    let asked = line
+        .strip_prefix("fatal: could not read Username for '")
+        .or_else(|| line.strip_prefix("fatal: could not read Password for '"))?;
+    let (address, _) = asked.split_once("': ")?;
+    let host = address.rsplit(['/', '@']).next();
+    let how = if host == Some("github.com") {
+        "In a terminal, run gh auth login and let it sign Git in"
+    } else {
+        "Save one with a Git credential helper"
+    };
+    Some(format!(
+        "Git has no saved sign-in for {address}, and can’t ask for one here. {how}, then try again."
+    ))
+}
+
+/// What SSH said right before Git gave up on it.
+fn unreachable(lines: &[String]) -> Option<String> {
+    let said = lines.windows(2).rev().find_map(|pair| {
+        (pair[1] == "fatal: Could not read from remote repository.").then_some(&pair[0])
+    })?;
+    if said.contains("Permission denied (publickey") {
+        return Some(
+            "The remote didn’t accept an SSH key from here. If yours has a passphrase, unlock it with ssh-add in a terminal; otherwise add a key to your account there. Then try again."
+                .to_owned(),
+        );
+    }
+    if said != "Host key verification failed." {
+        return None;
+    }
+    let changed = lines
+        .iter()
+        .any(|line| line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"));
+    Some(if changed {
+        "The remote’s host key isn’t the one SSH knows, so it refused to connect. Check with whoever runs the remote that the key was changed on purpose, then remove the old one with ssh-keygen -R and its host name in a terminal."
+    } else {
+        "SSH doesn’t know the remote’s host key yet. Connect to it once with ssh in a terminal to check and accept the key, then try again."
+    }
+    .to_owned())
+}
+
+fn unsigned(lines: &[String]) -> Option<String> {
+    let signing = lines
+        .iter()
+        .rposition(|line| line.contains("gpg failed to sign the data"))?;
+    let why = lines[signing..]
+        .iter()
+        .find_map(|line| line.strip_prefix("gpg: signing failed: "))
+        .map(|why| format!(" ({why})"))
+        .unwrap_or_default();
+    Some(format!(
+        "Git couldn’t sign the commit{why}. Sign something with the key in a terminal, to unlock it or see what’s wrong with it, then try again."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(kind: ProcessFailureKind, said: &str) -> ProcessFailure {
+        ProcessFailure {
+            kind,
+            program: "git".into(),
+            exit_code: Some(128),
+            signal: None,
+            stdout: Vec::new(),
+            stderr: said.into(),
+            message: String::new(),
+            started: true,
+        }
+    }
+
+    fn remedy(said: &str) -> Option<String> {
+        git_remedy(&failure(ProcessFailureKind::Exit, said))
+    }
+
+    #[test]
+    fn a_lock_left_behind_is_named() {
+        for (said, lock) in [
+            (
+                "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                 Another git process seems to be running in this repository, or the lock file may be stale",
+                "/srv/demo/.git/index.lock",
+            ),
+            (
+                "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                 Another git process seems to be running in this repository, e.g.\n\
+                 an editor opened by 'git commit'. Please make sure all processes\n\
+                 are terminated then try again. If it still fails, a git process\n\
+                 may have crashed in this repository earlier:\n\
+                 remove the file manually to continue.",
+                "/srv/demo/.git/index.lock",
+            ),
+            (
+                "error: cannot lock ref 'refs/remotes/origin/main': Unable to create \
+                 '/srv/demo/.git/refs/remotes/origin/main.lock': File exists.\n\n\
+                 Another git process seems to be running in this repository, or the lock file may be stale\n\
+                 From /srv/demo\n \
+                 ! a704f72..5a5c091  main       -> origin/main  (unable to update local ref)",
+                "/srv/demo/.git/refs/remotes/origin/main.lock",
+            ),
+            (
+                "error: cannot lock ref 'refs/remotes/origin/main': Unable to create \
+                 '/srv/demo/.git/refs/remotes/origin/main.lock': File exists.\n\
+                 From /srv/demo\n \
+                 ! b930408..8f0f455  main       -> origin/main  (unable to update local ref)\n   \
+                 b930408..8f0f455  other      -> origin/other\n \
+                 * [new branch]      zed        -> origin/zed",
+                "/srv/demo/.git/refs/remotes/origin/main.lock",
+            ),
+            (
+                "error: could not lock config file .git/config: File exists\n\
+                 error: unable to write upstream branch configuration",
+                ".git/config.lock",
+            ),
+            (
+                "error: update_ref failed for ref 'refs/heads/main': cannot lock ref 'refs/heads/main': \
+                 Unable to create '/srv/demo/.git/refs/heads/main.lock': File exists.",
+                "/srv/demo/.git/refs/heads/main.lock",
+            ),
+        ] {
+            let remedy = remedy(said).expect(said);
+            assert!(remedy.contains(&format!("delete {lock}, ")), "{remedy}");
+        }
+        for said in [
+            // The remote's files can't be deleted here.
+            "remote: fatal: Unable to create '/srv/x.git/shallow.lock': File exists.",
+            "fatal: Unable to create '/srv/demo/.git/index.lock': Permission denied",
+            "error: 'notes': File exists",
+        ] {
+            assert_eq!(remedy(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn what_git_would_ask_a_terminal_for_is_said() {
+        for (said, expected) in [
+            (
+                "Author identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n\
+                 fatal: unable to auto-detect email address (got 'dev@host.(none)')",
+                "whose name",
+            ),
+            (
+                "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
+                "sign-in for https://git.example.com, and can’t ask for one here. Save one",
+            ),
+            (
+                "fatal: could not read Password for 'https://dev@github.com': terminal prompts disabled",
+                "gh auth login",
+            ),
+            (
+                "git@git.example.com: Permission denied (publickey).\n\
+                 fatal: Could not read from remote repository.\n\n\
+                 Please make sure you have the correct access rights\nand the repository exists.",
+                "ssh-add",
+            ),
+            (
+                "Host key verification failed.\nfatal: Could not read from remote repository.",
+                "accept the key",
+            ),
+            (
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 Host key verification failed.\nfatal: Could not read from remote repository.",
+                "ssh-keygen -R",
+            ),
+            (
+                "error: gpg failed to sign the data:\n[GNUPG:] KEY_CONSIDERED 0 0\n\
+                 gpg: signing failed: No pinentry\n\nfatal: failed to write commit object",
+                "sign the commit (No pinentry).",
+            ),
+        ] {
+            let remedy = remedy(said).expect(said);
+            assert!(remedy.contains(expected), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn what_a_hook_quotes_is_not_gits_verdict() {
+        for quoted in [
+            "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.\n\n\
+             Another git process seems to be running in this repository",
+            "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.\n\n\
+             Another git process seems to be running in this repository, e.g.\n\
+             remove the file manually to continue.",
+            "fatal: unable to auto-detect email address (got 'ci@host.(none)')",
+            "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
+            "Host key verification failed.",
+        ] {
+            let said = format!("{quoted}\n2 tests failed");
+            assert_eq!(remedy(&said), None, "{said}");
+        }
+        assert_eq!(
+            git_remedy(&failure(
+                ProcessFailureKind::TimedOut,
+                "Host key verification failed.\nfatal: Could not read from remote repository."
+            )),
+            None
+        );
+    }
+}

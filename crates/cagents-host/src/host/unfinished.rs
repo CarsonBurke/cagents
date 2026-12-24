@@ -151,6 +151,21 @@ impl Entry {
         self.failed || matches!(self.state, State::Left(_))
     }
 
+    /// What a chat that stopped lost, in a line, for a listing of stopped ones.
+    fn lost(&self) -> Option<String> {
+        let State::Left(left) = self.state else {
+            return None;
+        };
+        let how = match left {
+            Left::CutOff => "cut off",
+            Left::Crashed => "crashed",
+        };
+        Some(match still_running(&self.commands) {
+            Some(commands) => format!("{how}; {commands}"),
+            None => format!("{how} while it was working"),
+        })
+    }
+
     fn fact(&self) -> Option<Fact> {
         let (kind, words, detail) = match self.state {
             State::Left(Left::CutOff) => (CUT_OFF, "cut off", still_running(&self.commands)),
@@ -335,6 +350,22 @@ impl Record {
         }
         self.put(id, entry);
         !taken_up.is_empty()
+    }
+
+    /// See [`Handle::lost`]. Matched as [`Self::observe`] takes it up.
+    fn lost(&self, session: &Session) -> Option<String> {
+        if let Some(entry) = self.entries.get(&session.id) {
+            return entry.lost();
+        }
+        let conversation = session.launch.session_id.as_ref()?;
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.provider == session.launch.provider
+                    && entry.conversation.as_ref() == Some(conversation)
+            })
+            .max_by_key(|entry| entry.changed_at)
+            .and_then(Entry::lost)
     }
 
     /// The chat's last turn failed, by its provider's account.
@@ -737,6 +768,18 @@ impl Handle {
         sessions
             .iter()
             .any(|id| inner.record.halted.contains_key(id))
+    }
+
+    /// What the conversation of `session` lost when it stopped, in a line,
+    /// until it works again or the person settles it. A session that reopened
+    /// it may be another than the one that stopped.
+    pub(super) fn lost(&self, session: &Session) -> Option<String> {
+        self.lock().record.lost(session)
+    }
+
+    /// As [`Self::lost`], of what session `id` itself lost.
+    pub(super) fn lost_in(&self, id: TerminalId) -> Option<String> {
+        self.lock().record.entries.get(&id).and_then(Entry::lost)
     }
 
     /// `who` interrupted the chat.

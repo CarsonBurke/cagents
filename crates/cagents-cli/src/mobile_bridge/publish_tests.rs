@@ -4,7 +4,7 @@ use cagents::{
     github::{GitHubRepoKey, PullRequest},
     github_identity::PullRequestKey,
     process::CancellationToken,
-    repository::{GitHubRead, RepositoryReply, RepositoryService, git_failure},
+    repository::{GitHubRead, HeadState, RepositoryReply, RepositoryService, git_failure},
     work::{Forge, Item},
 };
 
@@ -246,7 +246,14 @@ impl Change for Desk {
                 request,
                 amend: false,
                 amends: None,
+                shown: Some(shown),
             } => {
+                let branch = git(&request.worktree, &["symbolic-ref", "--short", "HEAD"]);
+                assert_eq!(shown.operation, None);
+                assert!(
+                    matches!(&shown.head, HeadState::Branch { name, .. } if *name == branch),
+                    "{shown:?}"
+                );
                 let commit = service
                     .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])
                     .arg(&request.message);

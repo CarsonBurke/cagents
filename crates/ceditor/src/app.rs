@@ -4,7 +4,7 @@ use cagents::{
     process::ProcessExecutor,
     repository::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
-        MutationOutcome, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
+        MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
         RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
         StageRequest, UnstageRequest,
     },
@@ -626,6 +626,8 @@ pub enum Message {
     Discarded(CardId, Vec<RepoPath>, Result<Discarded, String>),
     /// Undoing the discard this names finished.
     DiscardUndone(CardId, SavedDiscard, Result<Discarded, String>),
+    /// The last commit's message, for a tab's draft that is to amend it.
+    AmendedMessageRead(CardId, SidebarAction),
     Committed(CardId, String, Result<CommitOutcome, String>),
     Pushed(CardId, Result<PushOutcome, String>),
     FileNameChanged(String),
@@ -658,6 +660,7 @@ pub enum Message {
         result: Result<quick_open::Listing, String>,
     },
     AutoSave(bool),
+    AutoClose(bool),
     WrapLines(bool),
     WrapProse(bool),
     LineHeightChanged(String),
@@ -1367,24 +1370,6 @@ fn preference_task(save: PreferenceSave) -> Task<Message> {
     })
 }
 
-/// Whether an event is the fixed Ctrl+Space completion request.
-///
-/// The space bar has no `Named` variant in this toolkit, and a modifier-held
-/// press usually carries no text, so the logical `Character(" ")` arm this
-/// used to rely on alone could never fire. The physical code is the reliable
-/// signal; the character form stays for backends that do report the text.
-fn is_completion_chord(
-    key: &keyboard::Key,
-    physical_key: keyboard::key::Physical,
-    modifiers: keyboard::Modifiers,
-) -> bool {
-    modifiers.control()
-        && (matches!(
-            physical_key,
-            keyboard::key::Physical::Code(keyboard::key::Code::Space)
-        ) || matches!(key, keyboard::Key::Character(value) if value == " "))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SidebarTransition {
     started_at: Instant,
@@ -1796,6 +1781,8 @@ impl Editor {
                         self.settings.editor_wrap(),
                         self.settings.editor_syntax_theme,
                         Message::AutoSave,
+                        self.settings.editor_auto_close,
+                        Message::AutoClose,
                         Message::WrapLines,
                         Message::WrapProse,
                         Message::SyntaxTheme,

@@ -361,6 +361,7 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            saw_disk_is_full: self.device_ui.disk_notice.seen,
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
         };
@@ -1187,6 +1188,13 @@ impl Cagents {
         }
         if previous.expand_description_sections != self.settings.expand_description_sections {
             self.synchronize_descriptions();
+        }
+        if previous.editor_auto_close != self.settings.editor_auto_close {
+            for runtime in self.cards.values_mut() {
+                if let CardRuntime::Repository(runtime) = runtime {
+                    runtime.set_auto_close(self.settings.editor_auto_close);
+                }
+            }
         }
         if previous.editor_auto_save != self.settings.editor_auto_save {
             let auto_save = self.settings.editor_auto_save;
