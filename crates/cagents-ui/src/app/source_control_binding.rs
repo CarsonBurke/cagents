@@ -760,7 +760,7 @@ impl Cagents {
             amends: self.commit_to_amend(key).filter(|_| amend),
             shown: self
                 .source_control_model(key)
-                .map(|source| source.head.clone()),
+                .map(SourceControlModel::shown_checkout),
         }
     }
 

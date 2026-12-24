@@ -56,10 +56,11 @@ pub enum RepositoryRequest {
         /// made since, isn't amended. A device from before this ignores it.
         #[serde(default)]
         amends: Option<Oid>,
-        /// What the person saw checked out: nothing is committed to another
-        /// branch. A device from before this ignores it.
+        /// The checkout as the person saw it: nothing is committed to another
+        /// branch, or into a merge or the like begun since. A device from
+        /// before this ignores it.
         #[serde(default)]
-        shown: Option<HeadState>,
+        shown: Option<ShownCheckout>,
     },
     Push(PushRequest),
     /// [`RepositoryService::push_commit`]. A device from before this refuses
@@ -725,5 +726,93 @@ mod tests {
                 "{json}"
             );
         }
+    }
+
+    /// The types as 0.2.19 has them, which is what a linked computer may read
+    /// these with, and write its own.
+    #[test]
+    fn what_was_shown_is_optional_to_older_and_newer_peers() {
+        #[derive(Debug, Serialize, Deserialize)]
+        enum OldRequest {
+            Commit {
+                request: CommitRequest,
+                amend: bool,
+            },
+            Continue {
+                worktree: PathBuf,
+                kind: OperationKind,
+                message: Option<String>,
+            },
+        }
+        #[derive(Debug, Serialize, Deserialize)]
+        #[serde(tag = "outcome", rename_all = "snake_case")]
+        enum OldPushOutcome {
+            Pushed {
+                remote: String,
+                remote_ref: RemoteSideRef,
+                oid: Oid,
+            },
+        }
+        let oid = Oid::parse_object("1111111111111111111111111111111111111111").unwrap();
+        let commit = |shown| RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: "/srv/demo".into(),
+                message: "subject".into(),
+            },
+            amend: true,
+            amends: None,
+            shown,
+        };
+        let go_on = |shown| RepositoryRequest::Continue {
+            worktree: "/srv/demo".into(),
+            kind: OperationKind::Rebase,
+            message: Some("resolved".into()),
+            shown,
+        };
+        let pushed = |warnings| PushOutcome::Pushed {
+            remote: "origin".into(),
+            remote_ref: RemoteSideRef::branch(&ValidatedBranchName::parse("main").unwrap()),
+            oid: oid.clone(),
+            warnings,
+        };
+
+        // Each is read by the older shape, and comes back without the field.
+        let requests = [
+            (
+                commit(Some(ShownCheckout {
+                    head: HeadState::Detached { oid: oid.clone() },
+                    operation: Some(OperationKind::Merge),
+                })),
+                commit(None),
+            ),
+            (
+                go_on(Some(ShownStep {
+                    head: Some(oid.as_str().to_owned()),
+                    progress: Some((2, 5)),
+                })),
+                go_on(None),
+            ),
+        ];
+        for (sent, without) in requests {
+            let old: OldRequest =
+                serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+            let old = serde_json::to_string(&old).unwrap();
+            assert!(!old.contains("shown"), "{old}");
+            assert_eq!(
+                serde_json::from_str::<RepositoryRequest>(&old).unwrap(),
+                without
+            );
+        }
+        let sent = pushed(vec![MutationFailure::Rejected {
+            reason: "no upstream".into(),
+        }]);
+        let old: OldPushOutcome =
+            serde_json::from_str(&serde_json::to_string(&sent).unwrap()).unwrap();
+        let old = serde_json::to_string(&old).unwrap();
+        assert!(!old.contains("warnings"), "{old}");
+        assert_eq!(
+            serde_json::from_str::<PushOutcome>(&old).unwrap(),
+            pushed(Vec::new())
+        );
     }
 }

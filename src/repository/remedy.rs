@@ -32,12 +32,13 @@ fn is_verdict(line: &str) -> bool {
 
 /// A lock file that was there already: another command's, or left behind.
 fn locked(lines: &[String]) -> Option<String> {
-    let lock = lines.iter().enumerate().rev().find_map(|(at, line)| {
-        let ends = lines.get(at + 1).is_none_or(|next| {
-            is_verdict(next) || next.starts_with("! ") || next.starts_with("Another git process")
-        });
-        (ends && is_verdict(line)).then(|| lock_file(line))?
-    })?;
+    let lock = lines
+        .iter()
+        .rev()
+        .take_while(|line| {
+            is_verdict(line) || line.starts_with("! ") || line.starts_with("Another git process")
+        })
+        .find_map(|line| lock_file(line))?;
     Some(format!(
         "Another Git command is at work in this repository. Try again in a moment. If nothing is running, one that crashed left its lock behind: delete {lock}, then try again."
     ))
@@ -88,9 +89,18 @@ fn unreachable(lines: &[String]) -> Option<String> {
                 .to_owned(),
         );
     }
-    (said == "Host key verification failed.").then(|| {
-        "SSH doesn’t know the remote’s host key, or it has changed. Connect to it once with ssh in a terminal to check the key, then try again.".to_owned()
-    })
+    if said != "Host key verification failed." {
+        return None;
+    }
+    let changed = lines
+        .iter()
+        .any(|line| line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"));
+    Some(if changed {
+        "The remote’s host key isn’t the one SSH knows, so it refused to connect. Check with whoever runs the remote that the key was changed on purpose, then remove the old one with ssh-keygen -R and its host name in a terminal."
+    } else {
+        "SSH doesn’t know the remote’s host key yet. Connect to it once with ssh in a terminal to check and accept the key, then try again."
+    }
+    .to_owned())
 }
 
 fn unsigned(lines: &[String]) -> Option<String> {
@@ -103,7 +113,7 @@ fn unsigned(lines: &[String]) -> Option<String> {
         .map(|why| format!(" ({why})"))
         .unwrap_or_default();
     Some(format!(
-        "Git couldn’t sign the commit{why}. Commit once in a terminal to unlock the key or see what’s wrong with it, then try again here."
+        "Git couldn’t sign the commit{why}. Sign something with the key in a terminal, to unlock it or see what’s wrong with it, then try again."
     ))
 }
 
@@ -184,7 +194,12 @@ mod tests {
             ),
             (
                 "Host key verification failed.\nfatal: Could not read from remote repository.",
-                "host key",
+                "accept the key",
+            ),
+            (
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+                 Host key verification failed.\nfatal: Could not read from remote repository.",
+                "ssh-keygen -R",
             ),
             (
                 "error: gpg failed to sign the data:\n[GNUPG:] KEY_CONSIDERED 0 0\n\
@@ -200,7 +215,8 @@ mod tests {
     #[test]
     fn what_a_hook_quotes_is_not_gits_verdict() {
         for quoted in [
-            "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.",
+            "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.\n\n\
+             Another git process seems to be running in this repository",
             "fatal: unable to auto-detect email address (got 'ci@host.(none)')",
             "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
             "Host key verification failed.",

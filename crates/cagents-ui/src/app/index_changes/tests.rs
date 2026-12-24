@@ -1,6 +1,8 @@
 use super::super::tests::{context_inspector_test_app, install_panel, source_control};
 use super::*;
-use crate::repository::{HeadState, InProgressOperation, Oid, OperationKind, RepoPath, ShownStep};
+use crate::repository::{
+    HeadState, InProgressOperation, Oid, OperationKind, RepoPath, ShownCheckout, ShownStep,
+};
 
 fn selection(path: &str) -> Vec<PathSelection> {
     vec![PathSelection::new(RepoPath::parse(path).unwrap())]
@@ -192,7 +194,13 @@ fn a_commit_and_a_continue_say_what_the_panel_showed() {
     else {
         panic!("a commit");
     };
-    assert_eq!(shown, Some(detached));
+    assert_eq!(
+        shown,
+        Some(ShownCheckout {
+            head: detached,
+            operation: Some(OperationKind::Rebase),
+        })
+    );
     assert_eq!(amends, None);
     let RepositoryRequest::Continue { shown, .. } =
         app.continue_request(&key, OperationKind::Rebase, None)

@@ -1765,6 +1765,13 @@ pub struct DiscardRequest {
     pub confirmed: bool,
 }
 
+/// What a person saw checked out, and what it was in the middle of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownCheckout {
+    pub head: HeadState,
+    pub operation: Option<OperationKind>,
+}
+
 /// Where a stopped rebase, cherry-pick or revert was as a person saw it. Each
 /// step it commits moves `HEAD`; one a rebase drops only moves its count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

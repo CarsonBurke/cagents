@@ -27,8 +27,8 @@ use cagents::repository::{
     HistoryRequest, HistoryRevision, InProgressOperation, IndexPatchRequest, MutationFailure,
     MutationLocks, MutationOutcome, Oid, OperationKind, PathSelection, ProcessExecutor,
     ProcessFailure, ProcessFailureKind, ProcessOutput, PullRequestFetch, PushOutcome, PushRequest,
-    PushTarget, RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, ShownStep,
-    SnapshotDigest, SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor,
+    PushTarget, RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, ShownCheckout,
+    ShownStep, SnapshotDigest, SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor,
     TrackingState, UnstageRequest, ValidatedBranchName, ValidatedRefName,
 };
 use cagents_source_control::{HistoryMutations, Index};
@@ -6916,11 +6916,16 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
     };
     let service = fixture.service();
     let cancel = CancellationToken::new();
-    let head = || {
-        let snapshot = service.snapshot(&fixture.work(), &cancel);
-        snapshot.expect("snapshot").status.head
+    let look = || {
+        let snapshot = service
+            .snapshot(&fixture.work(), &cancel)
+            .expect("snapshot");
+        ShownCheckout {
+            head: snapshot.status.head,
+            operation: snapshot.operation.map(|operation| operation.kind),
+        }
     };
-    let commit = |shown: &HeadState| {
+    let commit = |shown: &ShownCheckout| {
         HistoryMutations::new(&service)
             .commit_shown(
                 &CommitRequest {
@@ -6934,7 +6939,7 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
             )
             .expect("commit")
     };
-    let refused = |shown: &HeadState, says: &str| {
+    let refused = |shown: &ShownCheckout, says: &str| {
         let before = fixture.text(&["for-each-ref"]);
         let outcome = commit(shown);
         assert!(
@@ -6954,8 +6959,11 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
     };
 
     edit(b"first\n");
-    let unborn = head();
-    assert!(matches!(unborn, HeadState::Unborn { .. }), "{unborn:?}");
+    let unborn = look();
+    assert!(
+        matches!(unborn.head, HeadState::Unborn { .. }),
+        "{unborn:?}"
+    );
     fixture.git_in_work(&["symbolic-ref", "HEAD", "refs/heads/elsewhere"]);
     refused(&unborn, "main is no longer checked out; elsewhere is");
     fixture.git_in_work(&["symbolic-ref", "HEAD", "refs/heads/main"]);
@@ -6965,19 +6973,19 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
         "{created:?}"
     );
 
-    let main = head();
+    let main = look();
     fixture.git_in_work(&["checkout", "--quiet", "-b", "another"]);
     edit(b"second\n");
     refused(&main, "main is no longer checked out; another is");
     fixture.git_in_work(&["checkout", "--quiet", "--detach"]);
     refused(&main, "no other branch is");
-    let detached = head();
+    let detached = look();
     assert!(
-        matches!(detached, HeadState::Detached { .. }),
+        matches!(detached.head, HeadState::Detached { .. }),
         "{detached:?}"
     );
     fixture.git_in_work(&["checkout", "--quiet", "main"]);
-    refused(&detached, "main is");
+    refused(&detached, "main is checked out now");
     // A commit an agent made on the branch since is no reason to refuse.
     fixture.git_in_work(&["commit", "--quiet", "--message", "an agent's"]);
     edit(b"third\n");
@@ -6985,6 +6993,92 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
     assert!(
         matches!(created, CommitOutcome::Created { .. }),
         "{created:?}"
+    );
+
+    // Nor is one on a detached HEAD, but another place in history is.
+    fixture.git_in_work(&["checkout", "--quiet", "--detach"]);
+    let detached = look();
+    fixture.git_in_work(&["commit", "--quiet", "--allow-empty", "-m", "an agent's"]);
+    edit(b"fourth\n");
+    let created = commit(&detached);
+    assert!(
+        matches!(created, CommitOutcome::Created { .. }),
+        "{created:?}"
+    );
+    let detached = look();
+    fixture.git_in_work(&["checkout", "--quiet", "--detach", "main"]);
+    edit(b"fifth\n");
+    refused(&detached, "Another commit is checked out now");
+}
+
+/// A commit made while a merge is under way concludes it. An agent may have
+/// begun one since the panel showed ordinary changes, or ended one it showed.
+#[test]
+fn a_commit_does_not_conclude_a_merge_that_was_not_shown() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    diverged(&fixture);
+    let service = fixture.service();
+    let cancel = CancellationToken::new();
+    let look = || {
+        let snapshot = service
+            .snapshot(&fixture.work(), &cancel)
+            .expect("snapshot");
+        ShownCheckout {
+            head: snapshot.status.head,
+            operation: snapshot.operation.map(|operation| operation.kind),
+        }
+    };
+    let commit = |shown: &ShownCheckout| {
+        HistoryMutations::new(&service)
+            .commit_shown(
+                &CommitRequest {
+                    worktree: fixture.work(),
+                    message: "mine".into(),
+                },
+                false,
+                None,
+                Some(shown),
+                &cancel,
+            )
+            .expect("commit")
+    };
+    let ordinary = look();
+    fixture.run_failing(&fixture.work(), &["merge", "--no-edit", "side"]);
+    fixture.write("f.txt", b"resolved\n");
+    fixture.write("g.txt", b"resolved\n");
+    fixture.git_in_work(&["add", "f.txt", "g.txt"]);
+    let merging = look();
+    assert_eq!(merging.operation, Some(OperationKind::Merge));
+    let before = fixture.head();
+    let refused = commit(&ordinary);
+    assert!(
+        matches!(
+            &refused,
+            CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected { reason }
+            } if reason.contains("A merge is in progress now")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fixture.head(), before);
+    let created = commit(&merging);
+    assert!(
+        matches!(created, CommitOutcome::Created { .. }),
+        "{created:?}"
+    );
+    fixture.write("f.txt", b"later\n");
+    fixture.git_in_work(&["add", "f.txt"]);
+    let refused = commit(&merging);
+    assert!(
+        matches!(
+            &refused,
+            CommitOutcome::NotCreated {
+                failure: MutationFailure::Rejected { reason }
+            } if reason.contains("The merge is over")
+        ),
+        "{refused:?}"
     );
 }
 

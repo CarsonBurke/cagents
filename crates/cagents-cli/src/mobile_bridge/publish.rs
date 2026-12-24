@@ -30,8 +30,8 @@ use cagents::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
         RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
-        StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
-        WorkRange, git_remedy, submodules_unpushed,
+        ShownCheckout, StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName,
+        ValidatedRefName, WorkRange, git_remedy, submodules_unpushed,
     },
     work::{Forge, PullRequestState},
 };
@@ -775,7 +775,10 @@ impl<R: Repository + Change> Steps<'_, R> {
             },
             amend: false,
             amends: None,
-            shown: Some(standing.snapshot.status.head.clone()),
+            shown: Some(ShownCheckout {
+                head: standing.snapshot.status.head.clone(),
+                operation: standing.snapshot.operation.as_ref().map(|now| now.kind),
+            }),
         };
         let outcome = self
             .reader
@@ -1033,7 +1036,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 text: match warnings.first() {
                     None => format!("Pushed to {place}."),
                     Some(warning) => format!(
-                        "Pushed to {place}, but Git couldn't note that the branch follows it: {}",
+                        "Pushed to {place}, but the computer's branch isn't linked to it yet. Publish it from the computer to link it.\n\n{}",
                         reason(warning)
                     ),
                 },

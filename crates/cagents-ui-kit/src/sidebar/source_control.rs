@@ -720,6 +720,14 @@ impl SourceControlModel {
             && self.staged_count == 0
     }
 
+    /// The checkout as it is shown, for a commit to be held to.
+    pub fn shown_checkout(&self) -> crate::repository::ShownCheckout {
+        crate::repository::ShownCheckout {
+            head: self.head.clone(),
+            operation: self.operation.as_ref().map(|operation| operation.kind),
+        }
+    }
+
     /// The step the operation in progress is shown at.
     pub fn shown_step(&self) -> Option<crate::repository::ShownStep> {
         let operation = self.operation.as_ref()?;
@@ -1286,7 +1294,7 @@ impl MutationReport {
                 match self.operation {
                     MutationOperation::Commit => format!("Committed{in_loc}, {suffix}."),
                     MutationOperation::Push => format!(
-                        "Published{in_loc}, but Git couldn't note that the branch follows the remote's. Publish it again for that."
+                        "Published{in_loc}, but this branch isn’t linked to the remote one yet. Publish again to link it."
                     ),
                     MutationOperation::Discard if !self.paths.is_empty() => format!(
                         "Discarded {}{in_loc}, {suffix}.",

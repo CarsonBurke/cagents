@@ -373,6 +373,72 @@ fn source_control_requests_are_answered_by_the_devices_git() {
     assert!(snapshot(&answer).status.entries.is_empty());
 }
 
+/// What a 0.2.19 window sends names neither the checkout nor the step it
+/// showed. This device still commits and continues for it.
+#[test]
+fn a_commit_and_a_continue_from_an_older_window_are_carried_out() {
+    use cagents::repository::{CommitOutcome, MutationOutcome, RepositoryReply};
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    git_output(&root, &["init", "-q", "--template=", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["config", "commit.gpgSign", "false"]);
+    let answer = |request: serde_json::Value| -> RepositoryReply {
+        let Reply::Repository(reply) = execute(request.to_string()).unwrap() else {
+            panic!("a repository request has a repository reply");
+        };
+        serde_json::from_str(&reply).unwrap()
+    };
+    let edit = |contents: &str| {
+        std::fs::write(root.join("file"), contents).unwrap();
+        git_output(&root, &["add", "file"]);
+    };
+    edit("base\n");
+    let committed = answer(serde_json::json!({
+        "Commit": {
+            "request": { "worktree": root, "message": "base" },
+            "amend": false,
+        }
+    }));
+    assert!(
+        matches!(
+            committed,
+            RepositoryReply::Commit(CommitOutcome::Created { .. })
+        ),
+        "{committed:?}"
+    );
+
+    git_output(&root, &["checkout", "-q", "-b", "side"]);
+    edit("side\n");
+    git_output(&root, &["commit", "-qm", "side"]);
+    git_output(&root, &["checkout", "-q", "main"]);
+    edit("main\n");
+    git_output(&root, &["commit", "-qm", "main"]);
+    git_output(&root, &["checkout", "-q", "side"]);
+    let rebase = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["rebase", "-q", "main"])
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "it stops at a conflict");
+    edit("both\n");
+    let continued = answer(serde_json::json!({
+        "Continue": { "worktree": root, "kind": "rebase", "message": "side, resolved" }
+    }));
+    assert!(
+        matches!(
+            continued,
+            RepositoryReply::Mutation(MutationOutcome::Applied { .. })
+        ),
+        "{continued:?}"
+    );
+    assert_eq!(
+        git_output(&root, &["log", "--format=%s"]),
+        b"side, resolved\nmain\nbase\n"
+    );
+}
+
 /// A device window's Files panel draws ignored entries muted beside the
 /// rest, as a local one does, so the device's Git names them with the read.
 #[test]

@@ -1502,9 +1502,9 @@ impl Application for Editor {
                             let shown = self.tab(id).and_then(|tab| {
                                 let source = tab.sidebar.source_control.as_ref()?;
                                 let amends = tab.navigation.commit_to_amend(source);
-                                Some((amends.filter(|_| amend), source.head.clone()))
+                                Some((amends.filter(|_| amend), source.shown_checkout()))
                             });
-                            let (amends, head) = shown.unzip();
+                            let (amends, checkout) = shown.unzip();
                             let amends = amends.flatten();
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
                             else {
@@ -1518,7 +1518,7 @@ impl Application for Editor {
                                         &CommitRequest { worktree, message },
                                         amend,
                                         amends.as_ref(),
-                                        head.as_ref(),
+                                        checkout.as_ref(),
                                         &CancellationToken::default(),
                                     )
                                 })
