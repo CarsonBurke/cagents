@@ -73,6 +73,7 @@ pub use source_control::{
     failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
+pub use state::ChatPlaces;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};

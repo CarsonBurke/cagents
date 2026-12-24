@@ -256,8 +256,7 @@ impl Cagents {
     fn row_unfinished_cards(&self, row: sidebar::ChatRow) -> BTreeSet<CardId> {
         self.sidebar_state
             .chat_rows(
-                &self.durable,
-                &self.sidebar_model.projects,
+                &sidebar::ChatPlaces::new(&self.durable, &self.sidebar_model.projects),
                 self.unfinished_cards().map(|(card, _)| (card, card)),
             )
             .remove(&row)

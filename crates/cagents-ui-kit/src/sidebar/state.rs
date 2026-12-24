@@ -1,4 +1,102 @@
+use std::cell::OnceCell;
+
 use super::*;
+use crate::model::{CardKind, TerminalId};
+
+/// Where the window's channels and projects put its chats: what
+/// [`SidebarState::chat_rows`] looks up for each, indexed once for a whole
+/// refresh. Each index is built when a chat first needs it, so a refresh with
+/// nothing to tell of builds none.
+pub struct ChatPlaces<'a> {
+    durable: &'a crate::model::WorkspaceState,
+    projects: &'a [SidebarProject],
+    conversations: OnceCell<Conversations>,
+    roots: OnceCell<HashMap<&'a Path, Option<Checkout<'a>>>>,
+}
+
+/// A worktree or a Folder's root, with its project and its path.
+type Checkout<'a> = (&'a SidebarProject, WorktreeId, &'a Path);
+
+struct Conversations {
+    /// The conversation of each open chat.
+    chats: HashMap<CardId, TerminalId>,
+    /// The project whose channels hold a conversation, through any open card
+    /// of it. `None` where channels of two projects do.
+    channels: HashMap<TerminalId, Option<ProjectId>>,
+}
+
+impl<'a> ChatPlaces<'a> {
+    pub fn new(durable: &'a crate::model::WorkspaceState, projects: &'a [SidebarProject]) -> Self {
+        Self {
+            durable,
+            projects,
+            conversations: OnceCell::new(),
+            roots: OnceCell::new(),
+        }
+    }
+
+    fn conversations(&self) -> &Conversations {
+        self.conversations.get_or_init(|| {
+            let mut chats = HashMap::new();
+            let mut terminals = HashMap::new();
+            for card in self.durable.cards.iter() {
+                if !card.existence.is_open() {
+                    continue;
+                }
+                match &card.kind {
+                    CardKind::Chat(session) => {
+                        chats.insert(card.id, session.id);
+                    }
+                    CardKind::Terminal(session) => {
+                        terminals.insert(card.id, session.id);
+                    }
+                    _ => {}
+                }
+            }
+            let mut channels = HashMap::new();
+            for channel in &self.durable.channels {
+                for card in &channel.cards {
+                    let Some(conversation) = chats.get(card).or_else(|| terminals.get(card)) else {
+                        continue;
+                    };
+                    let holder = channels
+                        .entry(*conversation)
+                        .or_insert(Some(channel.project_id));
+                    if *holder != Some(channel.project_id) {
+                        *holder = None;
+                    }
+                }
+            }
+            Conversations { chats, channels }
+        })
+    }
+
+    /// The one checkout at `path`. A path two rows share places nothing, as
+    /// in the attention fold.
+    fn checkout_at(&self, path: &Path) -> Option<Checkout<'a>> {
+        let roots = self.roots.get_or_init(|| {
+            let mut roots = HashMap::new();
+            for project in self.projects {
+                for (worktree, root) in attention_roots(project) {
+                    roots
+                        .entry(root)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((project, worktree, root)));
+                }
+            }
+            roots
+        });
+        *roots.get(path)?
+    }
+
+    /// The checkout `worktree` of `project`, if the sidebar still has it.
+    fn checkout(&self, project: ProjectId, worktree: WorktreeId) -> Option<Checkout<'a>> {
+        let project = self.projects.iter().find(|entity| entity.id == project)?;
+        attention_roots(project)
+            .find(|(id, _)| *id == worktree)
+            .map(|(id, root)| (project, id, root))
+    }
+}
 
 impl SidebarState {
     /// Clears the count of attention rebuilds, so two states compare by
@@ -956,8 +1054,7 @@ impl SidebarState {
     /// running; see [`Self::chat_rows`].
     pub fn background_rows(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
     ) -> BTreeMap<
         ChatRow,
         Vec<(
@@ -966,8 +1063,7 @@ impl SidebarState {
         )>,
     > {
         self.chat_rows(
-            durable,
-            projects,
+            places,
             self.card_backgrounds
                 .keys()
                 .filter_map(|&card| Some((card, self.card_background(card)?))),
@@ -995,12 +1091,10 @@ impl SidebarState {
     /// for; see [`Self::chat_rows`].
     pub fn scheduled_rows(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
     ) -> BTreeMap<ChatRow, Vec<&crate::chat::Schedule>> {
         self.chat_rows(
-            durable,
-            projects,
+            places,
             self.card_schedules
                 .keys()
                 .filter_map(|&card| Some((card, self.card_schedule(card)?))),
@@ -1016,93 +1110,43 @@ impl SidebarState {
     /// under.
     pub fn chat_rows<T: Copy>(
         &self,
-        durable: &crate::model::WorkspaceState,
-        projects: &[SidebarProject],
+        places: &ChatPlaces<'_>,
         chats: impl IntoIterator<Item = (CardId, T)>,
     ) -> BTreeMap<ChatRow, Vec<T>> {
         let mut rows = BTreeMap::<_, Vec<_>>::new();
         for (card, told) in chats {
+            let conversations = places.conversations();
             // Only a chat is told of here, so a card since handed to a
             // terminal is stale.
-            if !durable.cards.iter().any(|open| {
-                open.id == card
-                    && open.existence.is_open()
-                    && matches!(open.kind, crate::model::CardKind::Chat(_))
-            }) {
+            let Some(conversation) = conversations.chats.get(&card) else {
                 continue;
-            }
+            };
             // As the attention fold counts a conversation once, a chat whose
             // conversation any channel holds, through this card or another,
             // shows on that channel's row, which words its own; no worktree
             // row shows it. Channels of two projects place it
             // nowhere, as the fold refuses to.
-            let session = durable
-                .cards
-                .iter()
-                .find(|open| open.id == card)
-                .and_then(|open| match &open.kind {
-                    crate::model::CardKind::Chat(session) => Some(session.id.as_uuid()),
-                    _ => None,
-                });
-            let conversation = durable
-                .cards
-                .iter()
-                .filter(|open| {
-                    open.id == card
-                        || open.existence.is_open()
-                            && match &open.kind {
-                                crate::model::CardKind::Chat(other) => {
-                                    Some(other.id.as_uuid()) == session
-                                }
-                                crate::model::CardKind::Terminal(other) => {
-                                    Some(other.id.as_uuid()) == session
-                                }
-                                _ => false,
-                            }
-                })
-                .map(|open| open.id)
-                .collect::<BTreeSet<_>>();
-            let channels = durable
-                .channels
-                .iter()
-                .filter(|channel| channel.cards.iter().any(|id| conversation.contains(id)))
-                .map(|channel| channel.project_id)
-                .collect::<BTreeSet<_>>();
-            match channels.len() {
-                0 => {}
-                1 => {
-                    rows.entry(ChatRow::Project(*channels.first().unwrap()))
+            if let Some(holder) = conversations.channels.get(conversation) {
+                if let Some(project) = holder {
+                    rows.entry(ChatRow::Project(*project))
                         .or_default()
                         .push(told);
-                    continue;
                 }
-                _ => continue,
+                continue;
             }
-            let placed = match durable.card_scopes.get(&card) {
-                Some(scope) => {
-                    let mut owners = projects.iter().flat_map(|project| {
-                        attention_roots(project)
-                            .filter(|(_, root)| *root == scope.as_path())
-                            .map(|(worktree, _)| (project.id, worktree))
-                    });
-                    // A path two rows share places nothing, as in the fold.
-                    owners.next().filter(|_| owners.next().is_none())
-                }
+            let placed = match places.durable.card_scopes.get(&card) {
+                Some(scope) => places.checkout_at(scope),
                 None => self
                     .attention_owner(card)
-                    .or_else(|| self.pane_checkouts.get(&card).copied()),
-            };
-            let Some((project, worktree)) = placed else {
-                continue;
-            };
-            let Some(entity) = projects.iter().find(|entity| entity.id == project) else {
-                continue;
+                    .or_else(|| self.pane_checkouts.get(&card).copied())
+                    .and_then(|(project, worktree)| places.checkout(project, worktree)),
             };
             // A Folder's root has no row; its header shows the root's chats
             // as it shows their activity.
-            let Some((_, root)) = attention_roots(entity).find(|(id, _)| *id == worktree) else {
+            let Some((entity, worktree, root)) = placed else {
                 continue;
             };
+            let project = entity.id;
             rows.entry(ChatRow::Worktree(project, worktree))
                 .or_default()
                 .push(told);

@@ -4433,10 +4433,8 @@ impl Cagents {
     pub(super) fn refresh_chat_rows(&mut self, now: u64) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
-        for (row, schedules) in self
-            .sidebar_state
-            .scheduled_rows(&self.durable, &self.sidebar_model.projects)
-        {
+        let places = sidebar::ChatPlaces::new(&self.durable, &self.sidebar_model.projects);
+        for (row, schedules) in self.sidebar_state.scheduled_rows(&places) {
             if let Some(at) = schedules
                 .iter()
                 .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
@@ -4456,18 +4454,14 @@ impl Cagents {
         let window_facts = self.window_facts();
         let unfinished = self
             .sidebar_state
-            .chat_rows(
-                &self.durable,
-                &self.sidebar_model.projects,
-                self.row_facts(&window_facts),
-            )
+            .chat_rows(&places, self.row_facts(&window_facts))
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
             .collect();
         self.sidebar_state.set_row_unfinished(unfinished);
         let backgrounds = self
             .sidebar_state
-            .background_rows(&self.durable, &self.sidebar_model.projects)
+            .background_rows(&places)
             .into_iter()
             .filter_map(|(row, agents)| {
                 Some((row, Arc::from(sidebar::background_line(agents, now)?)))

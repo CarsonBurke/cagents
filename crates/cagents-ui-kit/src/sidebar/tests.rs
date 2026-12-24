@@ -391,6 +391,90 @@ fn compact_attention_terminal(id: CardId) -> crate::model::CardState {
     }
 }
 
+/// A chat is told of on its channel's project, through any open pane of its
+/// conversation; on no row when channels of two projects hold it or two rows
+/// share its checkout; and not at all once its own pane closes.
+#[test]
+fn a_chat_is_placed_by_its_whole_conversation() {
+    use crate::model::{CardKind, Existence, ProjectChannel, Tombstone, WorkspaceState};
+
+    let closed = || Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let first = project();
+    let mut second = project();
+    second.id = project_id(99);
+    let terminal = compact_attention_terminal(CardId::new());
+    let CardKind::Terminal(session) = &terminal.kind else {
+        unreachable!("the card holds a terminal");
+    };
+    let mut chat = terminal.clone();
+    chat.id = CardId::new();
+    chat.kind = CardKind::Chat(crate::chat::Session {
+        id: session.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: session.launch.clone(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    });
+    // Each holds the conversation's terminal rather than its chat.
+    let channel = |project: ProjectId| ProjectChannel {
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Tokens".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![terminal.id],
+        focused: None,
+        checkout: None,
+    };
+    let state = SidebarState::default();
+    let told = |durable: &WorkspaceState, projects: &[SidebarProject]| {
+        state
+            .chat_rows(&ChatPlaces::new(durable, projects), [(chat.id, ())])
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let mut durable = WorkspaceState {
+        cards: vec![terminal.clone(), chat.clone()].into(),
+        channels: vec![channel(first.id)],
+        ..Default::default()
+    };
+    let linked = &first.worktrees[1];
+    durable.card_scopes.insert(chat.id, linked.path.clone());
+    let alone = [first.clone()];
+    let both = [first.clone(), second.clone()];
+    assert_eq!(told(&durable, &alone), vec![ChatRow::Project(first.id)]);
+    durable.channels.push(channel(second.id));
+    assert!(told(&durable, &alone).is_empty(), "two projects hold it");
+
+    // A closed pane keeps its conversation in no channel.
+    durable.cards[0].existence = closed();
+    assert_eq!(
+        told(&durable, &alone),
+        vec![
+            ChatRow::Worktree(first.id, linked.id),
+            ChatRow::Worktrees(first.id),
+            ChatRow::Project(first.id),
+        ]
+    );
+    assert!(told(&durable, &both).is_empty(), "two rows share the path");
+
+    durable.cards[1].existence = closed();
+    assert!(told(&durable, &alone).is_empty(), "its pane closed");
+}
+
 #[test]
 fn compact_attention_projection_counts_open_logical_conversations_once_and_reuses_unchanged_metadata()
  {
