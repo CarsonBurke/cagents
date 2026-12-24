@@ -95,7 +95,8 @@ struct Reconnect {
     opening_here: bool,
     /// The network didn't get to the device, so it may only be asleep.
     away: bool,
-    /// How often the screen tried by itself since the device was last away.
+    /// How often the window was tried since the device was last away. A press
+    /// starts the count again, as the first of them.
     woken: u8,
     /// Numbers the waits between looks; an older one's answer means nothing.
     wait: u64,
@@ -326,6 +327,10 @@ impl cosmic::Application for Reconnect {
                     self.woken += 1;
                     return self.connect();
                 }
+                if look == Look::Away {
+                    // Back to sleep; the next time it wakes counts afresh.
+                    self.woken = 0;
+                }
                 self.look_later()
             }
             ReconnectMessage::Retry => {
@@ -334,7 +339,7 @@ impl cosmic::Application for Reconnect {
                 }
                 self.notice = None;
                 self.retries += 1;
-                self.woken = 0;
+                self.woken = u8::from(self.away || self.woken > 0);
                 self.last_retry = Some(std::time::SystemTime::now());
                 self.connect()
             }
@@ -749,13 +754,33 @@ mod tests {
         }
         fails(&mut screen, stuck, Reachability::Unresponsive);
         assert!(!screen.away, "it isn't only waking");
-        let mut screen = away();
-        fails(
-            &mut screen,
+        // SSH says no more than the last of these when the device took the
+        // key and then refused the account.
+        for refused in [
             "me@build-host: Permission denied (publickey)",
-            Reachability::Unreachable,
-        );
-        assert!(!screen.away);
+            "Connection closed by 192.0.2.1 port 22",
+        ] {
+            let mut screen = away();
+            fails(&mut screen, refused, Reachability::Unreachable);
+            assert!(!screen.away, "{refused}");
+        }
+
+        // Each time it wakes counts afresh, and a press that meets it waking
+        // doesn't end the waiting.
+        let hung_up = "Connection closed by 192.0.2.1 port 22 before signing in";
+        let mut screen = away();
+        for _ in 0..=WAKING_TRIES {
+            fails(&mut screen, hung_up, Reachability::Unreachable);
+            assert!(screen.away);
+            drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Away)));
+            assert_eq!(screen.woken, 0);
+        }
+        drop(screen.update(ReconnectMessage::Retry));
+        drop(screen.update(ReconnectMessage::Connected(Err((
+            hung_up.into(),
+            Some(Reachability::Unreachable),
+        )))));
+        assert!(screen.away);
 
         // Opening here meanwhile is the person's choice, and stands.
         let mut screen = away();
