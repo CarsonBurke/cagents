@@ -289,6 +289,41 @@ fn merged_worktree_notices_are_opt_in_for_old_and_new_settings() {
     assert!(restored.notify_merged_worktrees);
 }
 
+/// Deleting needs a clear yes from the file: not a missing key, not one that
+/// can't be read, and not the old name of the notice's option.
+#[test]
+fn finished_worktrees_are_deleted_only_when_the_file_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let read = |document: &str| {
+        fs::write(&path, document).unwrap();
+        super::finished_worktrees_deleted_in(&path)
+    };
+    assert!(!super::AppSettings::default().delete_finished_worktrees);
+    assert_eq!(super::finished_worktrees_deleted_in(&path), Ok(None));
+    assert_eq!(read(""), Ok(None));
+    assert_eq!(read("auto_delete_merged_worktrees = true\n"), Ok(None));
+    assert_eq!(read("delete_finished_worktrees = false\n"), Ok(None));
+    assert!(read("delete_finished_worktrees = \"yes\"\n").is_err());
+    assert!(read("delete_finished_worktrees = true\nbroken").is_err());
+    let on = "delete_finished_worktrees = true\n";
+    assert_eq!(read(on), Ok(Some(".worktrees/".into())));
+    assert_eq!(
+        read(&format!("{on}managed_worktree_directory = \"../trees\"\n")),
+        Ok(Some("../trees".into()))
+    );
+    for directory in ["\"\"", "3"] {
+        assert!(read(&format!("{on}managed_worktree_directory = {directory}\n")).is_err());
+    }
+    // What the window saves is what the daemon reads.
+    let saved = super::AppSettings {
+        delete_finished_worktrees: true,
+        ..Default::default()
+    };
+    super::save(&path, &saved).unwrap();
+    assert!(super::finished_worktrees_deleted_in(&path).unwrap().is_some());
+}
+
 /// The notice's option was saved under a name that said it deleted
 /// worktrees, which it never did; the choice carries over to the new name.
 #[test]

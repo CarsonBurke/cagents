@@ -21,6 +21,7 @@
 mod board;
 mod census;
 mod conversations;
+pub(in crate::host) mod finished;
 mod forge;
 mod holders;
 mod items;

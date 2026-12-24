@@ -1,7 +1,7 @@
 //! Whether a landed worktree may be cleared together with others. The person
 //! sees a list and not each worktree's plan, so whatever one might miss is
 //! left for a decision about that worktree alone.
-use super::{Handle, SharedHost, analysis};
+use super::{Handle, SharedHost, Subject, analysis};
 use crate::{
     repository::{RepoPath, RepositoryService},
     work::{
@@ -21,6 +21,15 @@ impl Handle {
         request: &PlanClearing,
     ) -> Result<ClearingPlan, String> {
         let subject = self.subject(host, &request.scope, &request.item)?;
+        self.clearing_plan_of(host, &subject)
+    }
+
+    /// [`Self::clearing_plan`] for a card already found.
+    pub(in crate::host::work) fn clearing_plan_of(
+        &self,
+        host: &SharedHost,
+        subject: &Subject,
+    ) -> Result<ClearingPlan, String> {
         let path = &subject.request.path;
         let cancellation = &self.0.cancellation;
         let inspection =
