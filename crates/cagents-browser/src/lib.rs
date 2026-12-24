@@ -26,8 +26,6 @@ pub mod keyring;
 #[cfg(feature = "engine")]
 pub mod keys;
 #[cfg(feature = "engine")]
-pub mod parts;
-#[cfg(feature = "engine")]
 pub mod profile_state;
 pub mod protocol;
 #[cfg(all(feature = "engine", target_os = "linux"))]

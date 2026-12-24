@@ -57,6 +57,10 @@ fn serve() -> String {
                     ),
                     "/plain" => ("200 OK", "<title>plain</title>"),
                     "/favicon.ico" => ("404 Not Found", ""),
+                    "/private/bare" if !known => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cagents says hello\"",
+                        "",
+                    ),
                     _ if !known => (
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cagents says hello\"",
                         "<title>denied</title>",
@@ -125,21 +129,12 @@ fn go(host: &Host, url: String) {
     });
 }
 
-/// What a server asks over the server's own page, or over none.
 const fn asks(refused: bool) -> DialogKind {
     DialogKind::SignIn {
         encrypted: false,
         refused,
-        elsewhere: false,
     }
 }
-
-/// What a server asks first over another's page.
-const ASKS_ELSEWHERE: DialogKind = DialogKind::SignIn {
-    encrypted: false,
-    refused: false,
-    elsewhere: true,
-};
 
 #[test]
 fn the_person_signs_in_for_as_long_as_they_stay() {
@@ -147,6 +142,8 @@ fn the_person_signs_in_for_as_long_as_they_stay() {
     let private = format!("{base}/private/");
     let host = Host::start("sign-in");
     host.open(private.clone(), None);
+    // What the server says to someone it doesn't know shows beneath.
+    opened(&host, "denied");
     let first = asked(&host);
     assert_eq!(first.kind, asks(false));
     assert_eq!(first.origin.as_ref(), Some(&base));
@@ -155,7 +152,7 @@ fn the_person_signs_in_for_as_long_as_they_stay() {
     sign_in(&host, &first, "wrong");
     let again = asked(&host);
     assert_eq!(again.kind, asks(true));
-    // Cancelled, the server's own page shows.
+    // Cancelled, the server's own page stays, and opening it again asks.
     host.send(Request::AnswerDialog {
         pane: PANE,
         id: again.id,
@@ -163,7 +160,6 @@ fn the_person_signs_in_for_as_long_as_they_stay() {
         text: None,
         silence: false,
     });
-    opened(&host, "denied");
 
     go(&host, private.clone());
     let dialog = asked(&host);
@@ -176,7 +172,7 @@ fn the_person_signs_in_for_as_long_as_they_stay() {
     go(&host, "data:text/html,<title>elsewhere</title>".into());
     opened(&host, "elsewhere");
     go(&host, private);
-    assert_eq!(asked(&host).kind, ASKS_ELSEWHERE);
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
 #[test]
@@ -188,16 +184,26 @@ fn signing_in_to_one_server_forgets_another() {
     opened(&host, "inside 200");
     go(&host, format!("{second}/private/"));
     let dialog = asked(&host);
-    assert_eq!(dialog.kind, ASKS_ELSEWHERE);
+    assert_eq!(dialog.kind, asks(false));
     sign_in(&host, &dialog, "engine");
     opened(&host, "inside 200");
     go(&host, format!("{first}/private/"));
-    assert_eq!(asked(&host).kind, ASKS_ELSEWHERE);
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
-/// The page before still shows, and could go on using what was given for it.
+/// Chromium shows a page of its own for a refusal that has none.
 #[test]
-fn a_sign_in_for_a_download_is_forgotten() {
+fn a_server_that_refuses_with_an_empty_page_asks() {
+    let base = serve();
+    let host = Host::start("sign-in-bare");
+    host.open(format!("{base}/private/bare"), None);
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "inside 200");
+}
+
+/// A download opens no page, so the refusal goes on showing.
+#[test]
+fn a_sign_in_for_a_download_lasts_until_another_site_shows() {
     let (plain, files) = (serve(), serve());
     let host = Host::start("sign-in-download");
     host.open(format!("{plain}/plain"), None);
@@ -217,8 +223,10 @@ fn a_sign_in_for_a_download_is_forgotten() {
         id,
         decision: DownloadDecision::Cancel,
     });
+    go(&host, format!("{plain}/plain"));
+    opened(&host, "plain");
     go(&host, format!("{files}/private/"));
-    assert_eq!(asked(&host).kind, ASKS_ELSEWHERE);
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
 #[test]
@@ -241,9 +249,10 @@ fn a_sign_in_is_forgotten_when_its_pane_closes() {
     assert_eq!(asked(&host).kind, asks(false));
 }
 
-/// It is asked for by the address the person is going to, but isn't the page.
+/// CEF names only the address that asks, and a part of the page before can be
+/// at the one the person is opening.
 #[test]
-fn a_part_at_the_address_being_opened_doesnt_ask() {
+fn only_the_page_itself_asks_at_the_address_being_opened() {
     let base = serve();
     // Another site than the page, so neither waits for the other's answer.
     let late = format!("{}/private/late", base.replace("127.0.0.1", "localhost"));
@@ -259,12 +268,9 @@ fn a_part_at_the_address_being_opened_doesnt_ask() {
     let host = Host::start("sign-in-race");
     host.open(page, None);
     opened(&host, "part refused");
-    // Nor can the page be told from it, until it is opened from another.
     opened(&host, "denied");
-    go(&host, format!("{base}/plain"));
-    opened(&host, "plain");
-    go(&host, late);
-    assert_eq!(asked(&host).kind, ASKS_ELSEWHERE);
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "inside 200");
 }
 
 #[test]

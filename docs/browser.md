@@ -335,22 +335,18 @@ Chromium's subprocesses.
   parts from. With names of their own, such as `app.localhost` and
   `api.localhost`, two servers' certificates can stand at once.
 - A server that asks for a name and a password by HTTP's own means (Basic or
-  Digest) is answered in the same dialog, which names the origin, says when
-  the answer isn't encrypted and when the page still showing is another site's,
-  and leaves out the server's own words. Only the page the person is opening
-  asks; images, frames, a page's requests, proxies and agents' panes get the
-  server's refusal. So does the page itself when the one before loaded
-  something from the very same address, as CEF doesn't say which of the two is
-  asked; opened from another page, it asks. A page that its own service worker
-  fetches gets the refusal too. CEF names only the address, so a part of a page
-  kept for going back, or one asked just as its page leaves, can raise the
-  dialog while the person opens that very address; what they answer goes to the
-  origin the dialog names either way. What they typed is in no log or saved
-  state. Chromium keeps it in memory until the pane shows another origin or
-  closes, or the navigation it was for ends without a page, as a download's
-  does; as in any browser, what another pane loads from that server meanwhile
-  carries it too. Chromium can forget only everything at once, so another pane
-  signed in the same way is then asked again when it next opens a page.
+  Digest) is refused at first, whatever asked, as CEF doesn't tell a page from
+  an image at the same address. When the page the person opened is what came
+  back refused (401), the same dialog asks them over it. It names the origin and
+  says when the answer isn't encrypted, and leaves out the server's own words.
+  Signed in, the page loads again and gets the answer; cancelled, the refusal
+  stays. So images, frames, a page's requests, proxies and agents' panes never
+  ask, and neither does a page that a form was sent to, which would be sent
+  again. What they typed is in no log or saved state. Chromium keeps it in
+  memory until the pane shows another origin or closes, and gives it to
+  whatever loads from that origin meanwhile, in another pane too, as any
+  browser does. It can forget only everything at once, so another pane signed
+  in the same way is then asked again when it next opens a page.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

@@ -122,18 +122,13 @@ struct Wording {
 
 const REFUSED: &str = "That user name or password wasn't accepted.";
 const UNENCRYPTED: &str = "This page uses http, so your password is sent unencrypted.";
-const ELSEWHERE: &str = "The page below is from another site.";
 
 /// What there is to know before signing in.
-fn sign_in_text(encrypted: bool, refused: bool, elsewhere: bool) -> Option<Cow<'static, str>> {
-    let said: Vec<_> = [
-        (refused, REFUSED),
-        (elsewhere, ELSEWHERE),
-        (!encrypted, UNENCRYPTED),
-    ]
-    .into_iter()
-    .filter_map(|(holds, text)| holds.then_some(text))
-    .collect();
+fn sign_in_text(encrypted: bool, refused: bool) -> Option<Cow<'static, str>> {
+    let said: Vec<_> = [(refused, REFUSED), (!encrypted, UNENCRYPTED)]
+        .into_iter()
+        .filter_map(|(holds, text)| holds.then_some(text))
+        .collect();
     (!said.is_empty()).then(|| said.join(" ").into())
 }
 
@@ -180,16 +175,12 @@ fn wording(dialog: &Dialog, device: Option<&(String, u16)>) -> Wording {
             accept: "Open anyway",
             cancel: Some("Cancel"),
         },
-        DialogKind::SignIn {
-            encrypted,
-            refused,
-            elsewhere,
-        } => Wording {
+        DialogKind::SignIn { encrypted, refused } => Wording {
             title: format!(
                 "Sign in to {}",
                 dialog.origin.as_deref().map_or("this server", shown)
             ),
-            body: sign_in_text(encrypted, refused, elsewhere),
+            body: sign_in_text(encrypted, refused),
             accept: "Sign in",
             cancel: Some("Cancel"),
         },
@@ -610,17 +601,9 @@ mod tests {
         let asks = |encrypted, refused| Dialog {
             origin: Some("http://intranet.example".into()),
             message: String::new(),
-            ..dialog(
-                7,
-                DialogKind::SignIn {
-                    encrypted,
-                    refused,
-                    elsewhere: false,
-                },
-            )
+            ..dialog(7, DialogKind::SignIn { encrypted, refused })
         };
         assert!(wording(&asks(true, false), None).body.is_none());
-        assert_eq!(sign_in_text(true, false, true).unwrap(), ELSEWHERE);
         let first = wording(&asks(false, false), None);
         assert_eq!(first.title, "Sign in to http://intranet.example");
         assert_eq!(first.body.unwrap(), UNENCRYPTED);

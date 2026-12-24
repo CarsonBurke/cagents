@@ -890,15 +890,13 @@ pub enum DialogKind {
         /// They let another certificate of this server's stand before.
         changed: bool,
     },
-    /// The server of the page the person is opening asks who they are, by
-    /// HTTP's own means. Answered with [`Request::SignIn`].
+    /// The server of the page that shows refused to open it to someone it
+    /// doesn't know, and asks who they are by HTTP's own means. Answered with [`Request::SignIn`].
     SignIn {
         /// What they answer travels encrypted.
         encrypted: bool,
         /// The server refused what they answered before.
         refused: bool,
-        /// The page that shows until this one opens is another origin's.
-        elsewhere: bool,
     },
 }
 

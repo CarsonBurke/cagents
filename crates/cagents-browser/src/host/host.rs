@@ -23,7 +23,6 @@ use cagents_browser::{
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
-    parts::without_fragment,
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
     touch::{Finger, Fingers, Heard},
     transport::{self, Channel},
@@ -177,10 +176,15 @@ struct Pane {
     asked: bool,
     /// They want no more of its dialogs.
     silenced: bool,
-    /// Where the person's page is going, until it is there.
-    going: Option<Going>,
-    /// The origin the person signed in to by HTTP's own means, while its
-    /// pages show: see [`sign_in`].
+    /// Where servers asked who the person is, and were refused, latest last.
+    /// Anything a page loads can be among them: see [`challenged`].
+    challenges: VecDeque<String>,
+    /// What they sign in with, until the server that asked asks again.
+    signing_in: Option<SignIn>,
+    /// The address that was given an answer, until its page opens.
+    tried: Option<String>,
+    /// The origin they signed in to by HTTP's own means, while its pages
+    /// show: see [`sign_in`].
     signed_in: Option<String>,
     /// Keeps the observer that hears which DevTools target the pane is,
     /// until it has.
@@ -315,7 +319,9 @@ impl Pane {
             dialog: None,
             stands_at: None,
             cut_off: false,
-            going: None,
+            challenges: VecDeque::new(),
+            signing_in: None,
+            tried: None,
             signed_in: None,
             waiting: VecDeque::new(),
             leaving: None,
@@ -355,13 +361,15 @@ struct Menu {
     frame: String,
 }
 
-/// A navigation of the person's main frame that hasn't opened its page.
-struct Going {
-    /// Its address, or where the last redirect led, without a fragment.
+/// What the person signs in with, at an address without a fragment.
+struct SignIn {
     url: String,
-    /// They signed in for it already.
-    signed_in: bool,
+    name: wire::Secret,
+    password: wire::Secret,
 }
+
+/// The most addresses kept in [`Pane::challenges`].
+const MAX_CHALLENGES: usize = 64;
 
 /// A page's JavaScript dialog that waits for the person, whom the UI asks,
 /// or, with nothing shown, for the agent's `Page.handleJavaScriptDialog`.
@@ -384,16 +392,17 @@ enum Reply {
         place: Place,
         certificate: Vec<u8>,
     },
-    /// The navigation whose server asks who the person is.
-    SignIn(AuthCallback),
+    /// The page at this address, which the server refused to open to someone
+    /// it doesn't know. Nothing waits: signed in, it is loaded again.
+    SignIn(String),
 }
 
 impl Reply {
     fn give(self, accept: bool, text: Option<&CefString>) {
         match self {
             Self::Script(callback) => callback.cont(accept.into(), text),
-            // Signed in, it is answered by `sign_in` instead.
-            Self::SignIn(callback) => callback.cancel(),
+            // Answered by `sign_in`. Refused, the server's page stays.
+            Self::SignIn(_) => {}
             Self::Certificate { callback, .. } if !accept => callback.cancel(),
             Self::Certificate {
                 callback,
@@ -425,14 +434,9 @@ impl Question {
         matches!(self.kind, wire::DialogKind::Leave { .. })
     }
 
-    /// The navigation under way asks it, and it ends with that.
-    fn navigations(&self) -> bool {
-        matches!(self.reply, Reply::Certificate { .. } | Reply::SignIn(_))
-    }
-
     /// The browser asks it, not the page, which can't be told to stop.
     fn browsers(&self) -> bool {
-        self.unload() || self.navigations()
+        self.unload() || self.certificate() || matches!(self.reply, Reply::SignIn(_))
     }
 
     /// A navigation waits on it for its server's certificate.
@@ -1001,18 +1005,7 @@ pub fn handle(request: Option<Request>) {
             pane,
             fresh: false,
             past_cache,
-        } => {
-            let cut_off = with_host(|host| Some(host.panes.get(&pane)?.cut_off)) == Some(true);
-            if let Some(browser) = browser(pane) {
-                if cut_off {
-                    load_anew(&browser);
-                } else if past_cache {
-                    browser.reload_ignore_cache();
-                } else {
-                    browser.reload();
-                }
-            }
-        }
+        } => reload(pane, past_cache),
         Request::Reload {
             pane, fresh: true, ..
         } => {
@@ -1265,7 +1258,7 @@ pub fn handle(request: Option<Request>) {
             id,
             name,
             password,
-        } => sign_in(pane, id, &name, &password),
+        } => sign_in(pane, id, name, password),
         Request::SetDriven { pane, driven } => {
             let changed = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
@@ -1772,17 +1765,7 @@ pub fn overreaching(url: &str) -> bool {
 /// Whether the person's page may go to `url`, in its main frame or another.
 /// Only a main frame can ask about a certificate, which Chromium does once
 /// it has forgotten the exceptions it would take to cover it.
-pub fn may_browse(pane: PaneId, url: &str, main: bool) -> bool {
-    if main {
-        with_host(|host| {
-            if let Some(state) = host.panes.get_mut(&pane) {
-                state.going = Some(Going {
-                    url: without_fragment(url).to_owned(),
-                    signed_in: false,
-                });
-            }
-        });
-    }
+pub fn may_browse(url: &str, main: bool) -> bool {
     let overreaching = overreaching(url);
     if overreaching && main {
         clear_exceptions();
@@ -1854,151 +1837,13 @@ pub fn certificate_refused(
     )
 }
 
-/// The server at `url` asks the person's `pane` for a name and a password.
-/// They are asked for the page they are opening and nothing else: it has gone
-/// by another address, or isn't on its way any more. The client has refused
-/// an address the page before loads a part from.
-pub fn sign_in_asked(pane: PaneId, url: &str, callback: &AuthCallback) {
-    let refused = with_host(|host| {
-        let state = host.panes.get(&pane)?;
-        let going = state.going.as_ref()?;
-        (state.profile.is_none()
-            && !state.driven
-            && !state.closing
-            && going.url == without_fragment(url))
-        .then_some(going.signed_in)
-    });
-    let (Some(refused), Some(origin)) = (refused, page_origin(url)) else {
-        callback.cancel();
-        return;
-    };
-    let encrypted = origin.starts_with("https://");
-    let elsewhere = shown_address(pane)
-        .is_some_and(|url| page_origin(&url).as_deref() != Some(origin.as_str()));
-    let held = ask(
-        pane,
-        Question {
-            reply: Reply::SignIn(callback.clone()),
-            kind: wire::DialogKind::SignIn {
-                encrypted,
-                refused,
-                elsewhere,
-            },
-            origin: Some(origin),
-            embedder: None,
-            message: String::new(),
-            again: None,
-        },
-    );
-    if !held {
-        callback.cancel();
-    }
-}
-
-/// The person signs in as the dialog `id` asked. Chromium keeps what they
-/// gave in memory, for the origin; [`settle_sign_in`] has it forget. What they
-/// gave another origin before is forgotten first, so no page has both.
-fn sign_in(pane: PaneId, id: u64, name: &wire::Secret, password: &wire::Secret) {
-    let answered = with_host(|host| {
-        let state = host.panes.get_mut(&pane)?;
-        let dialog = state.dialog.take_if(|dialog| {
-            dialog.shown == Some(id) && matches!(dialog.question.reply, Reply::SignIn(_))
-        })?;
-        if let Some(going) = &mut state.going {
-            going.signed_in = true;
-        }
-        let origin = dialog.question.origin.clone();
-        let before = std::mem::replace(&mut state.signed_in, origin);
-        let another = before.is_some() && before != state.signed_in;
-        Some((dialog, another))
-    });
-    let Some((dialog, another)) = answered else {
-        return;
-    };
-    if let Reply::SignIn(callback) = dialog.question.reply {
-        let answer = SignInAnswer {
-            callback,
-            name: name.clone(),
-            password: password.clone(),
-        };
-        if another {
-            forget_sign_ins(Some(answer));
-        } else {
-            answer.give();
-        }
-    }
-    next_dialog(pane);
-}
-
-/// What the person answers a server that asks who they are.
-#[derive(Clone)]
-struct SignInAnswer {
-    callback: AuthCallback,
-    name: wire::Secret,
-    password: wire::Secret,
-}
-
-impl SignInAnswer {
-    fn give(&self) {
-        let secret = |secret: &wire::Secret| CefString::from(secret.as_str());
-        self.callback
-            .cont(Some(&secret(&self.name)), Some(&secret(&self.password)));
-    }
-}
-
-wrap_completion_callback! {
-    struct SignInsForgottenBuilder {
-        then: Option<SignInAnswer>,
-    }
-
-    impl CompletionCallback {
-        fn on_complete(&self) {
-            if let Some(answer) = &self.then {
-                answer.give();
-            }
-        }
-    }
-}
-
-/// Has Chromium forget everything the person signed in with, which it can only
-/// do at once, so another pane is asked again. `then` is given after that; if
-/// it never comes to it, its navigation is cancelled. CEF takes the callback
-/// for granted.
-fn forget_sign_ins(then: Option<SignInAnswer>) {
-    if let Some(context) = request_context_get_global_context() {
-        context.clear_http_auth_credentials(Some(&mut SignInsForgottenBuilder::new(then)));
-    }
-}
-
-/// The address of the page `pane` shows, once it has one.
-fn shown_address(pane: PaneId) -> Option<String> {
-    let main = browser(pane)?.main_frame()?;
-    Some(CefString::from(&main.url()).to_string()).filter(|url| !url.is_empty())
-}
-
-/// A navigation of `pane`'s main frame came to its end: it opened its page, or
-/// it failed, was stopped or became a download, and the page before still
-/// shows. What the person signed in with is forgotten unless its origin shows.
-pub fn settle_sign_in(pane: PaneId) {
-    let signed_in = with_host(|host| host.panes.get(&pane)?.signed_in.clone());
-    if signed_in.is_some() && signed_in != shown_address(pane).and_then(|url| page_origin(&url)) {
-        with_host(|host| {
-            if let Some(state) = host.panes.get_mut(&pane) {
-                state.signed_in = None;
-            }
-        });
-        forget_sign_ins(None);
-    }
-}
-
-/// Nothing loads in `pane` any more, so no navigation waits on an answer: it
-/// was stopped, or went elsewhere.
-pub fn navigation_ended(pane: PaneId) {
-    let asks = Question::navigations;
+/// Nothing loads in `pane` any more, so no navigation waits on a
+/// certificate: it was stopped, or went elsewhere.
+pub fn certificate_gone(pane: PaneId) {
+    let asks = Question::certificate;
     // Released outside the borrow: that cancels the navigation.
     let gone = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
-        state.going = None;
         let shown = state.dialog.take_if(|dialog| asks(&dialog.question));
         let (gone, waiting): (VecDeque<_>, VecDeque<_>) = state.waiting.drain(..).partition(asks);
         state.waiting = waiting;
@@ -2011,6 +1856,165 @@ pub fn navigation_ended(pane: PaneId) {
     if let Some(dialog) = shown {
         dismiss(pane, dialog, false);
         next_dialog(pane);
+    }
+}
+
+/// `url` as a server is asked for it.
+fn without_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(url, _)| url)
+}
+
+/// The server at `url` asks who the person is, of something their `pane`
+/// loads: the page, or anything in it, which CEF doesn't tell apart. So it
+/// gets the answer they gave for that address, or none, and the person is
+/// asked once the page itself comes back refused: see [`answered`].
+pub fn challenged(pane: PaneId, url: &str, callback: &AuthCallback) {
+    let url = without_fragment(url);
+    let answer = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let answer = state.signing_in.take_if(|answer| answer.url == url);
+        if answer.is_some() {
+            state.tried = Some(url.to_owned());
+        } else {
+            state.challenges.retain(|asked| asked != url);
+            if state.challenges.len() == MAX_CHALLENGES {
+                state.challenges.pop_front();
+            }
+            state.challenges.push_back(url.to_owned());
+        }
+        answer
+    });
+    match answer {
+        Some(SignIn { name, password, .. }) => callback.cont(
+            Some(&CefString::from(name.as_str())),
+            Some(&CefString::from(password.as_str())),
+        ),
+        None => callback.cancel(),
+    }
+}
+
+/// The person's `pane` opened the page at `url`, or its server's refusal to
+/// open it to someone it doesn't know. They are asked then, if it asked by
+/// HTTP's own means and loading the page again sends no form twice.
+pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
+    let asked = without_fragment(url);
+    let ask_again = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let tried = state.tried.take_if(|tried| tried == asked).is_some();
+        let before = state.challenges.len();
+        state.challenges.retain(|challenge| challenge != asked);
+        (refused
+            && state.challenges.len() < before
+            && state.profile.is_none()
+            && !state.driven
+            && !state.closing)
+            .then_some(tried)
+    });
+    let (Some(refused), Some(origin)) = (ask_again, page_origin(url)) else {
+        return;
+    };
+    let posted = browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+        .is_some_and(|entry| entry.has_post_data() == 1);
+    if posted {
+        return;
+    }
+    ask(
+        pane,
+        Question {
+            reply: Reply::SignIn(asked.to_owned()),
+            kind: wire::DialogKind::SignIn {
+                encrypted: origin.starts_with("https://"),
+                refused,
+            },
+            origin: Some(origin),
+            embedder: None,
+            message: String::new(),
+            again: None,
+        },
+    );
+}
+
+/// The person signs in as the dialog `id` asked: the page loads again, and
+/// its server gets the answer when it asks. Chromium keeps that in memory
+/// from then on, for the origin; [`settle_sign_in`] has it forget.
+fn sign_in(pane: PaneId, id: u64, name: wire::Secret, password: wire::Secret) {
+    let answered = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let dialog = state.dialog.take_if(|dialog| {
+            dialog.shown == Some(id) && matches!(dialog.question.reply, Reply::SignIn(_))
+        })?;
+        if let Reply::SignIn(url) = dialog.question.reply {
+            state.signing_in = Some(SignIn {
+                url,
+                name,
+                password,
+            });
+        }
+        state.signed_in = dialog.question.origin;
+        Some(())
+    });
+    if answered.is_some() {
+        reload(pane, false);
+        next_dialog(pane);
+    }
+}
+
+wrap_completion_callback! {
+    struct SignInsForgottenBuilder;
+
+    impl CompletionCallback {
+        fn on_complete(&self) {}
+    }
+}
+
+/// Has Chromium forget everything the person signed in with, which it can only
+/// do at once, so another pane is asked again. CEF takes the callback for
+/// granted.
+fn forget_sign_ins() {
+    if let Some(context) = request_context_get_global_context() {
+        context.clear_http_auth_credentials(Some(&mut SignInsForgottenBuilder::new()));
+    }
+}
+
+/// `pane`'s main frame goes to `url`. An answer is for the address it was
+/// asked at, and for nothing the page goes to instead.
+pub fn sign_in_goes(pane: PaneId, url: Option<&str>) {
+    let url = url.map(without_fragment);
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state
+                .signing_in
+                .take_if(|answer| Some(answer.url.as_str()) != url);
+        }
+    });
+}
+
+/// A navigation of `pane`'s main frame opened its page, or failed or was
+/// stopped: no server is left to answer.
+pub fn sign_in_over(pane: PaneId) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.signing_in = None;
+        }
+    });
+    settle_sign_in(pane);
+}
+
+/// What the person signed in with is forgotten unless its origin shows.
+fn settle_sign_in(pane: PaneId) {
+    let shown = browser(pane)
+        .and_then(|browser| browser.main_frame())
+        .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()));
+    let gone = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state
+            .signed_in
+            .take_if(|origin| Some(&*origin) != shown.as_ref())
+    });
+    if gone.is_some() {
+        forget_sign_ins();
     }
 }
 
@@ -2055,6 +2059,20 @@ pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
     clear_exceptions();
     load_anew(browser);
     true
+}
+
+/// Loads the page `pane` shows again, over new connections if it was cut off.
+fn reload(pane: PaneId, past_cache: bool) {
+    let cut_off = with_host(|host| Some(host.panes.get(&pane)?.cut_off)) == Some(true);
+    if let Some(browser) = browser(pane) {
+        if cut_off {
+            load_anew(&browser);
+        } else if past_cache {
+            browser.reload_ignore_cache();
+        } else {
+            browser.reload();
+        }
+    }
 }
 
 /// Loads the page of the person's `browser` again over new connections, as
@@ -4323,7 +4341,7 @@ pub fn closed(pane: PaneId) {
     }
     dialog_gone(pane);
     if with_host(|host| host.panes.get_mut(&pane)?.signed_in.take()).is_some() {
-        forget_sign_ins(None);
+        forget_sign_ins();
     }
     let (last, retired, pending_downloads) = with_host(|host| {
         let (retired, pending_downloads) = match host.panes.remove(&pane) {
@@ -5273,12 +5291,7 @@ pub fn committed(pane: PaneId) {
     });
     // As is the document that asked.
     dialog_gone(pane);
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            state.going = None;
-        }
-    });
-    settle_sign_in(pane);
+    sign_in_over(pane);
     report_zoom();
     let first = with_host(|host| {
         host.panes.get_mut(&pane).is_some_and(|state| {
