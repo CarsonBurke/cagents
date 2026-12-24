@@ -3486,13 +3486,20 @@ impl RepositoryRuntime {
         self.subject_selection(stage)
     }
 
-    /// Whether a comparison of the open file is on screen, or why there is
-    /// none, rather than one on its way or one that has yet to be chosen.
+    /// Whether the open file's comparison is on screen as the file is now, or
+    /// why there is none: not one on its way, one kept on screen until its
+    /// successor is read, or one that has yet to be chosen. Behind what is
+    /// being typed it lags for a moment, which the person wrote themselves.
     pub fn shows_comparison(&self) -> bool {
         self.shows_diff()
             && self.basis_resolution.is_none()
             && (self.working_diff_failure().is_some()
-                || matches!(self.displayed_diff_state(), Some(DiffState::Ready(..))))
+                || matches!(
+                    self.diff_state(&self.diff_basis),
+                    Some(DiffState::Ready(..))
+                ) && (!self.editable_working_diff()
+                    || self.is_dirty()
+                    || self.working_model_current()))
     }
 
     /// Whether the person has yet to choose what to compare with, or that

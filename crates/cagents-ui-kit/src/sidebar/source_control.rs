@@ -622,30 +622,36 @@ impl SourceControlModel {
         scope: &ReviewScope,
         path: &RepoPath,
     ) -> Option<ReviewPosition<'_>> {
-        let files: Vec<&crate::repository::DiffEntry> = match scope {
-            ReviewScope::Changes(area) => {
-                self.group(*area)?.listed().map(|row| &row.entry).collect()
-            }
+        let files: Vec<ReviewEntry<'_>> = match scope {
+            ReviewScope::Changes(area) => self
+                .group(*area)?
+                .listed()
+                .map(|row| ReviewEntry::from(&row.entry))
+                .collect(),
             ReviewScope::Branch => {
                 let BranchChanges::Ready(branch) = &self.branch_changes else {
                     return None;
                 };
-                branch.listed().map(|row| &row.entry).collect()
+                branch
+                    .listed()
+                    .map(|row| ReviewEntry::from(&row.entry))
+                    .collect()
             }
             ReviewScope::Commit(oid) => {
                 let changes = self
                     .commit_changes
                     .as_ref()
                     .filter(|changes| changes.commit.oid == *oid)?;
-                changes.result.as_ref()?.as_ref().ok()?.iter().collect()
+                let files = changes.result.as_ref()?.as_ref().ok()?;
+                files.iter().map(ReviewEntry::from).collect()
             }
         };
         let at = match scope {
             // A commit's files are listed as Git gave them, and a commit
             // never loses one.
-            ReviewScope::Commit(_) => files.iter().position(|entry| entry.path == *path).ok_or(0),
+            ReviewScope::Commit(_) => files.iter().position(|entry| entry.path == path).ok_or(0),
             ReviewScope::Changes(_) | ReviewScope::Branch => {
-                let paths: Vec<&RepoPath> = files.iter().map(|entry| &entry.path).collect();
+                let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
                 tree_position(&paths, path)
             }
         };

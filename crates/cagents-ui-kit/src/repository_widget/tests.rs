@@ -6529,6 +6529,11 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
     runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     // The old rows stay readable while their successor is requested.
     assert!(runtime.diff_model().is_some());
+    runtime.source_surface = SourceSurface::Diff;
+    assert!(
+        !runtime.shows_comparison(),
+        "kept rows are not what the file has now"
+    );
     drop(runtime.refresh_diff_presentation(card));
     let Some(DiffState::Loading { request, .. }) = runtime.diff_state(&DiffBasis::IndexToWorktree)
     else {
@@ -6544,6 +6549,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
     assert_eq!(reading(&runtime), read);
     assert!((runtime.diff_viewport.offset - 10.5 * DIFF_ROW_HEIGHT).abs() < 0.01);
     assert!(runtime.stale_diff.is_none());
+    assert!(runtime.shows_comparison());
 }
 
 #[test]

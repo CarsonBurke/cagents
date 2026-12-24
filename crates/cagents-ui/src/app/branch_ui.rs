@@ -3,7 +3,9 @@ use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
     repository_widget::DiffBasisRefusal,
-    sidebar::{BranchChanges, BranchChangesModel, ReviewFile, ReviewPosition, ReviewScope},
+    sidebar::{
+        BranchChanges, BranchChangesModel, ReviewEntry, ReviewFile, ReviewPosition, ReviewScope,
+    },
 };
 use std::sync::Arc;
 
@@ -802,8 +804,20 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            let file = position.neighbor(true).map(ReviewFile::from)?;
-            Some((key, scope, file))
+            if let Some(file) = position.neighbor(true) {
+                return Some((key, scope, file.into()));
+            }
+            // New files are the rest of what there is to stage.
+            if scope != ReviewScope::Changes(ChangeArea::Unstaged) {
+                return None;
+            }
+            let source = self.sidebar_model.source_control.as_ref()?;
+            let new = source.group(ChangeArea::Untracked)?.listed().next()?;
+            Some((
+                key,
+                ReviewScope::Changes(ChangeArea::Untracked),
+                ReviewEntry::from(&new.entry).into(),
+            ))
         });
         if stage && runtime.is_dirty() {
             let Some(selection) = runtime
@@ -859,13 +873,16 @@ impl Cagents {
         if !accepted {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The file wasn’t staged: Git was busy with another change. Try again.",
+                if stage {
+                    "The file wasn’t staged: its changes were loading or Git was busy. Try again."
+                } else {
+                    "The file wasn’t unstaged: its changes were loading or Git was busy. Try again."
+                },
             ));
             return Task::none();
         }
-        if next.is_none()
-            && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
-        {
+        // For the last file, and for one whose successor can't be opened.
+        if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
             runtime.keep_comparison();
         }
         self.review_advanced = Some(Instant::now());

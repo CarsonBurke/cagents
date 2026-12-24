@@ -689,9 +689,10 @@ impl Cagents {
         {
             // A diff's header offers the file's staging, and the chord does
             // what that button does.
-            // Held down it would go on through files nobody has read.
-            if runtime.shows_diff() && self.finishes_file(card) {
-                if *repeat {
+            // Held down it would go on through files nobody has read, and
+            // where the header offers nothing there is nothing to do.
+            if runtime.shows_diff() {
+                if *repeat || !self.finishes_file(card) {
                     return (Task::none(), Projection::Unchanged);
                 }
                 return (self.finish_review_file(card), Projection::Full);
