@@ -1,4 +1,5 @@
 use super::*;
+use cagents_ui_kit::image_clipboard::not_copied;
 mod handlers;
 mod ready;
 
@@ -3926,8 +3927,12 @@ impl Cagents {
             Action::ImageCopied(intent, _) if !intent.is_current() => {}
             Action::ImageCopied(intent, result) => match result {
                 Ok(Some(png)) => {
-                    self.status = Some(TransientNotice::success(Raised::Asked, "Copied image"));
-                    return intent.write_data(png);
+                    return intent.write_data(png).map(move |result| {
+                        cosmic::Action::App(Message::ChatUi(Action::ImageWritten(
+                            intent.clone(),
+                            result,
+                        )))
+                    });
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -3937,6 +3942,28 @@ impl Cagents {
                     );
                 }
             },
+            // The newer copy says what became of it.
+            Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
+                if !intent.is_current() => {}
+            Action::ImageWritten(_, result) => {
+                self.status = Some(match result {
+                    Ok(()) => TransientNotice::success(Raised::Asked, "Copied image"),
+                    Err(error) => TransientNotice::error(Raised::Asked, not_copied("image", error)),
+                });
+            }
+            Action::TextWritten(_, target, key, Ok(())) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    return runtime.tell_copy(key, None);
+                }
+            }
+            // A notice waits for a reader who is in another window; what a
+            // copy control says soon goes.
+            Action::TextWritten(.., Err(error)) => {
+                self.status = Some(TransientNotice::error(
+                    Raised::Asked,
+                    not_copied("text", error),
+                ));
+            }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.restored_waiting = None;

@@ -568,7 +568,7 @@ mod tests {
         use iced::runtime::{Action, clipboard};
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
-        let task: Task<Message> = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
+        let task = intent.write_data(encode_rgba(1, 1, &[1, 2, 3, 4]).unwrap());
         let effect = iced::futures::executor::block_on(
             iced::runtime::task::into_stream(task).unwrap().next(),
         );

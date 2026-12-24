@@ -852,6 +852,7 @@ fn apply_clipboard_effects(effects: Vec<iced::runtime::clipboard::Action>) -> Ve
             Action::WriteIf {
                 contents,
                 is_current,
+                ..
             } => is_current().then_some(contents),
             _ => None,
         })

@@ -1,4 +1,5 @@
 use super::*;
+use iced::runtime::clipboard::WriteResult;
 
 /// Result of asking the daemon's `chat.account_route.v1` which account a new
 /// local draft should start on.
@@ -476,6 +477,10 @@ pub enum Action {
         text_copy::Intent,
         Result<Option<images::clipboard::Png>, String>,
     ),
+    /// The clipboard took a copied image, or didn't.
+    ImageWritten(text_copy::Intent, WriteResult),
+    /// The clipboard took text copied from the named control, or didn't.
+    TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -1139,6 +1144,8 @@ impl Action {
             Self::ImageExternal(..) => "ImageExternal",
             Self::Image(..) => "Image",
             Self::ImageCopied(..) => "ImageCopied",
+            Self::ImageWritten(..) => "ImageWritten",
+            Self::TextWritten(..) => "TextWritten",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1426,6 +1433,8 @@ impl Action {
                 // Nor is the canvas reporting what it draws.
                 | Self::ImageZoomed(..)
                 | Self::ImageCopied(..)
+                | Self::ImageWritten(..)
+                | Self::TextWritten(..)
         )
     }
 

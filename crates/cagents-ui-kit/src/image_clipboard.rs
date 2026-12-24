@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use cosmic::iced::clipboard::mime::AsMimeTypes;
 use cosmic::iced::keyboard;
+use cosmic::iced::runtime::clipboard::WriteError;
 use cosmic::iced::widget::image::Handle;
 
 use crate::image_surface::TiledImage;
@@ -19,8 +20,11 @@ use crate::image_surface::TiledImage;
 pub const PNG: &str = "image/png";
 
 /// Why Copy image cannot work here; see [`supported`].
+#[cfg(not(target_os = "macos"))]
 pub const UNSUPPORTED: &str =
     "Copying image data needs a Wayland session: the X11 clipboard here accepts only text.";
+#[cfg(target_os = "macos")]
+pub const UNSUPPORTED: &str = "Copying an image to the clipboard doesn't work on macOS yet.";
 
 /// Encoded PNG offered to the clipboard, shared rather than copied as it moves
 /// through messages. Each paste request receives its own copy on the clipboard
@@ -52,16 +56,30 @@ impl AsMimeTypes for Png {
     }
 }
 
-/// The pinned X11 clipboard backend accepts only text and silently drops
-/// image data, so do not claim a copy there. An unknown backend (tests,
-/// before the first window) is treated as capable.
+/// The pinned X11 and macOS clipboard backends accept only text, so an image
+/// is not encoded for them. An unknown backend (tests, before the first
+/// window) is treated as capable.
 #[must_use]
 pub fn supported() -> bool {
     use cosmic::app::cosmic::WindowingSystem;
     !matches!(
         cosmic::app::cosmic::windowing_system(),
-        Some(WindowingSystem::Xlib | WindowingSystem::Xcb)
+        Some(WindowingSystem::Xlib | WindowingSystem::Xcb | WindowingSystem::AppKit)
     )
+}
+
+/// What to tell the reader when `what`, an image or text, didn't reach the
+/// clipboard.
+#[must_use]
+pub fn not_copied(what: &str, error: WriteError) -> String {
+    match error {
+        WriteError::Unfocused => {
+            format!("The {what} wasn't copied because you left this window first. Copy it again.")
+        }
+        WriteError::Refused => {
+            format!("The {what} wasn't copied: the system clipboard didn't take it. Copy it again.")
+        }
+    }
 }
 
 /// Whether `event` presses the copy chord, the primary modifier alone with C

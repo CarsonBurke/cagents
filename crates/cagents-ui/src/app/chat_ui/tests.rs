@@ -594,25 +594,58 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
             .unwrap()
             .block_on(stream.collect())
     }
-    fn copied(app: &mut Cagents, effects: Vec<Effect>) -> Vec<String> {
+    /// Finishes a copy as the windowing shell does, answering its write with
+    /// `result`, and returns the types offered to the clipboard.
+    fn copied(
+        app: &mut Cagents,
+        effects: Vec<Effect>,
+        result: iced::runtime::clipboard::WriteResult,
+    ) -> Vec<String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let mut offered = Vec::new();
         for effect in effects {
             let iced::runtime::Action::Output(cosmic::Action::App(message)) = effect else {
                 panic!("encoding reports back before touching the clipboard");
             };
-            for effect in run(app.update(message)) {
-                if let iced::runtime::Action::Clipboard(
-                    iced::runtime::clipboard::Action::WriteDataIf {
-                        contents: data,
-                        is_current,
-                    },
-                ) = effect
-                {
-                    assert!(is_current());
-                    let png = data.as_bytes("image/png").expect("PNG is offered");
-                    let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
-                    assert_eq!(decoded.into_raw(), [9, 8, 7, 255]);
-                    offered.extend(data.available().iter().cloned());
+            let Some(mut effects) = iced::runtime::task::into_stream(app.update(message)) else {
+                continue;
+            };
+            // The write ends only once it is answered, so take each effect as
+            // it comes rather than collecting them.
+            while let Some(effect) = runtime.block_on(effects.next()) {
+                match effect {
+                    iced::runtime::Action::Clipboard(
+                        iced::runtime::clipboard::Action::WriteDataIf {
+                            contents: data,
+                            is_current,
+                            written,
+                        },
+                    ) => {
+                        assert!(is_current());
+                        let png = data.as_bytes("image/png").expect("PNG is offered");
+                        let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
+                        assert_eq!(decoded.into_raw(), [9, 8, 7, 255]);
+                        offered.extend(data.available().iter().cloned());
+                        let logged = app.notices.entries.iter().map(|entry| &entry.notice);
+                        assert!(
+                            !app.status
+                                .iter()
+                                .chain(logged)
+                                .any(|notice| notice.message == "Copied image"),
+                            "nothing is said before the clipboard answers"
+                        );
+                        written
+                            .expect("the copy asks for the outcome")
+                            .send(result)
+                            .unwrap();
+                    }
+                    iced::runtime::Action::Output(cosmic::Action::App(message)) => {
+                        drop(app.update(message));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -671,9 +704,20 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     ));
     assert_eq!(notice(&app).1, "Copied image path");
 
-    // Copy image: encoded off the UI thread, then offered as image/png.
+    // Copy image: encoded off the UI thread, then offered as image/png. A
+    // clipboard that didn't take it is told as such, and copying again works.
     let effects = run(app.image_command(preview, images::ImageCommand::Copy));
-    assert_eq!(copied(&mut app, effects), ["image/png"]);
+    let unfocused = Err(iced::runtime::clipboard::WriteError::Unfocused);
+    assert_eq!(copied(&mut app, effects, unfocused), ["image/png"]);
+    assert_eq!(
+        notice(&app),
+        (
+            NoticeSeverity::Error,
+            "The image wasn't copied because you left this window first. Copy it again.".into()
+        )
+    );
+    let effects = run(app.image_command(preview, images::ImageCommand::Copy));
+    assert_eq!(copied(&mut app, effects, Ok(())), ["image/png"]);
     assert_eq!(notice(&app).1, "Copied image");
 
     // A preview reduced to its tile is copied whole from its file, read
@@ -688,7 +732,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         .unwrap();
     cached.image_whole = false;
     let effects = run(app.image_command(preview, images::ImageCommand::Copy));
-    assert!(copied(&mut app, effects).is_empty());
+    assert!(copied(&mut app, effects, Ok(())).is_empty());
     assert_ne!(notice(&app).1, "Copied image");
     app.chat_runtime_mut(target)
         .unwrap()
@@ -773,7 +817,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         }))
         .is_empty()
     );
-    assert_eq!(copied(&mut app, run(press)), ["image/png"]);
+    assert_eq!(copied(&mut app, run(press), Ok(())), ["image/png"]);
     assert_eq!(notice(&app).1, "Copied image");
     assert!(
         app.image_viewer(host).is_some(),
@@ -36033,9 +36077,48 @@ pub(super) fn clipboard_text(
         Action::Clipboard(clipboard::Action::WriteIf {
             contents,
             is_current,
+            ..
         }) => is_current().then_some(contents),
         _ => None,
     }
+}
+
+/// Answers the text write `task` makes with `result`, as the windowing shell
+/// would, lets the app handle the outcome, and returns the text.
+pub(super) fn answer_text_write(
+    app: &mut Cagents,
+    task: Task<Message>,
+    result: iced::runtime::clipboard::WriteResult,
+) -> String {
+    use iced::futures::StreamExt;
+    use iced::runtime::{Action, clipboard};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut effects = iced::runtime::task::into_stream(task).expect("a clipboard write");
+    let mut text = None;
+    // The write ends only once it is answered, so take each effect as it
+    // comes rather than collecting them.
+    while let Some(effect) = runtime.block_on(effects.next()) {
+        match effect {
+            Action::Clipboard(clipboard::Action::WriteIf {
+                contents,
+                is_current,
+                written,
+            }) => {
+                assert!(is_current());
+                written
+                    .expect("the copy asks for the outcome")
+                    .send(result)
+                    .unwrap();
+                text = Some(contents);
+            }
+            Action::Output(cosmic::Action::App(message)) => drop(app.update(message)),
+            _ => {}
+        }
+    }
+    text.expect("the copy must write text")
 }
 
 fn chat_copy_clipboard_action(task: Task<Message>) -> iced::runtime::clipboard::Action {
@@ -36498,8 +36581,49 @@ fn logical_message_copy_completion_survives_parent_window_eviction() {
         Box::new(request),
         Ok(body.clone()),
     )));
-    assert_chat_copy_task_writes(task, &body);
+    assert!(
+        !shows_copied(app.chat_runtime_mut(target).unwrap()),
+        "nothing is said before the clipboard answers"
+    );
+    assert_eq!(answer_text_write(&mut app, task, Ok(())), body);
     assert!(shows_copied(app.chat_runtime_mut(target).unwrap()));
+}
+
+#[test]
+fn text_the_clipboard_did_not_take_is_not_said_to_be_copied() {
+    let _context = text_copy::isolated_context();
+    fn assert_refusal_told(app: &mut Cagents, target: Target) {
+        let notice = app
+            .status
+            .as_ref()
+            .or_else(|| app.notices.entries.back().map(|entry| &entry.notice))
+            .expect("the refusal is told");
+        assert_eq!(notice.severity, NoticeSeverity::Error);
+        assert_eq!(
+            notice.message,
+            "The text wasn't copied because you left this window first. Copy it again."
+        );
+        assert!(!shows_copied(app.chat_runtime_mut(target).unwrap()));
+    }
+    let unfocused = Err(iced::runtime::clipboard::WriteError::Unfocused);
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, request, body) = valid_message_copy_completion(&mut app);
+    let task = app.handle_chat_ui(Action::MessageCopied(
+        target,
+        "last-part".into(),
+        Box::new(request),
+        Ok(body.clone()),
+    ));
+    assert_eq!(answer_text_write(&mut app, task, unfocused), body);
+    assert_refusal_told(&mut app, target);
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (target, key, request, raw) =
+        valid_child_failure_copy_completion(&mut app, Provider::Codex);
+    let task = app.handle_chat_ui(Action::FailureCopied(target, key, request, Ok(raw.clone())));
+    assert_eq!(answer_text_write(&mut app, task, unfocused), raw);
+    assert_refusal_told(&mut app, target);
 }
 
 #[test]

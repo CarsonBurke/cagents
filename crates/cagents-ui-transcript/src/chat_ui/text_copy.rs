@@ -10,6 +10,7 @@ use cagents_ui_kit::interaction;
 use cagents_ui_kit::ui_controls::{FadeText, Icon};
 use cosmic::app::Task;
 use cosmic::{Element, iced};
+use iced::runtime::clipboard::WriteResult;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -140,14 +141,20 @@ impl Intent {
         iced::runtime::clipboard::write_if(text, move || self.is_current()).map(cosmic::Action::App)
     }
 
-    /// Writes `contents` if this is still the newest copy when the windowing
-    /// shell writes to the clipboard.
-    pub fn write_data<Message: Send + 'static>(
-        self,
+    /// Writes `text` as [`Self::write_literal`] does, and produces what became
+    /// of it. A write that a newer copy superseded produces nothing.
+    pub fn write_reported(&self, text: String) -> iced::Task<WriteResult> {
+        let intent = self.clone();
+        iced::runtime::clipboard::write_if_result(text, move || intent.is_current())
+    }
+
+    /// Writes `contents` as [`Self::write_reported`] does text.
+    pub fn write_data(
+        &self,
         contents: impl iced::clipboard::mime::AsMimeTypes + Send + Sync + 'static,
-    ) -> Task<Message> {
-        iced::runtime::clipboard::write_data_if(contents, move || self.is_current())
-            .map(cosmic::Action::App)
+    ) -> iced::Task<WriteResult> {
+        let intent = self.clone();
+        iced::runtime::clipboard::write_data_if_result(contents, move || intent.is_current())
     }
 
     /// Defers making a string from `text` until the task is polled.
@@ -162,23 +169,25 @@ impl Intent {
     }
 
     /// Checks the source when the task is polled and the copy order again when
-    /// the shell writes. If the source changed, `stale` handles the read as if
-    /// the change had come first.
+    /// the shell writes, then hands `written` the outcome. If the source
+    /// changed, `stale` handles the read as if the change had come first.
     pub fn write_text<Message: Send + 'static>(
         self,
         text: String,
         authority_is_current: impl Fn() -> bool + Send + 'static,
         stale: impl FnOnce(String) -> Message + Send + 'static,
+        written: impl FnMut(WriteResult) -> Message + Send + 'static,
     ) -> Task<Message> {
-        let mut pending = Some((text, stale));
+        let mut pending = Some((text, stale, written));
         iced::Task::done(()).then(move |_| {
-            let Some((text, stale)) = pending.take() else {
+            let Some((text, stale, mut written)) = pending.take() else {
                 return Task::none();
             };
             if !self.is_current() {
                 Task::none()
             } else if authority_is_current() {
-                self.clone().write_literal(text)
+                self.write_reported(text)
+                    .map(move |result| cosmic::Action::App(written(result)))
             } else {
                 cosmic::task::message(stale(text))
             }
@@ -284,6 +293,7 @@ mod tests {
             "first context source".into(),
             || true,
             |_| unreachable!("the source is current"),
+            |_| (),
         );
         let copied = std::thread::spawn(move || {
             // This thread has no injected context. The task must use its
@@ -295,6 +305,7 @@ mod tests {
                         iced::runtime::clipboard::Action::WriteIf {
                             contents,
                             is_current,
+                            ..
                         },
                     )) => is_current().then_some(contents),
                     _ => None,
@@ -327,6 +338,7 @@ mod tests {
             "older read".into(),
             || true,
             |_| unreachable!("the source is current"),
+            |_| (),
         );
         let read = poll(read);
         invalidate();
@@ -343,8 +355,12 @@ mod tests {
     fn a_source_that_changed_hands_its_read_to_stale() {
         use iced::futures::StreamExt;
         let _scope = isolated_context();
-        let task: Task<String> =
-            Intent::begin().write_text("read".into(), || false, |text| format!("stale: {text}"));
+        let task: Task<String> = Intent::begin().write_text(
+            "read".into(),
+            || false,
+            |text| format!("stale: {text}"),
+            |_| unreachable!("a stale read is not written"),
+        );
         let effects = iced::futures::executor::block_on(
             iced::runtime::task::into_stream(task)
                 .unwrap()
