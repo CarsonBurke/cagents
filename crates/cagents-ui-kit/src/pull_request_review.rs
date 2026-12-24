@@ -34,9 +34,12 @@ use crate::{
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
         PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_file_tree, line_change_counts,
+        build_change_tree, line_change_counts,
     },
-    sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
+    sidebar::{
+        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
+        toggle_folded,
+    },
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
 
@@ -57,6 +60,8 @@ struct QuestionIds {
     discard_in_composer: widget::Id,
     /// The comment being written beside the code.
     composer: widget::Id,
+    /// The review popover's summary, and what submits it.
+    summary: widget::Id,
     submit: widget::Id,
     /// Review / Finish review, which opens the review popover.
     review: widget::Id,
@@ -80,6 +85,7 @@ impl Default for QuestionIds {
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
             composer: widget::Id::unique(),
+            summary: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),
@@ -376,10 +382,13 @@ pub enum Action {
     ToggleViewedAndAdvance,
     ViewedApplied {
         sending: u64,
+        /// The pull request the marks are on, which may have been left.
+        number: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
         sending: u64,
+        number: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -414,6 +423,19 @@ impl Action {
     }
 }
 
+/// Where a step through the list goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// To this pull request.
+    Open(u64),
+    /// Past the last one loaded, with more to come.
+    More,
+    /// Past the first or the last.
+    End,
+    /// Nowhere: nothing is listed.
+    Empty,
+}
+
 /// Work the shell carries out on the state's behalf.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -444,6 +466,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Say that viewed marks on a pull request the person has left were
+    /// refused.
+    MarksRefused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -458,6 +483,9 @@ pub struct AgentAsk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    innermost: RepoPath,
     depth: usize,
     label: Box<str>,
     /// Index into [`State::files`] for a file row; `None` for a directory.
@@ -681,6 +709,11 @@ impl BrowserRequest {
         self.loading && self.generation == generation
     }
 
+    /// Whether the next page is on its way.
+    fn is_appending(&self) -> bool {
+        self.loading && self.appending
+    }
+
     fn due(&self, now: Instant) -> bool {
         !self.loading
             && (self.catch_up_owed
@@ -866,6 +899,10 @@ pub struct State {
     browser_keys: BTreeMap<u64, (String, String)>,
     /// Where the list of pull requests is scrolled, and how tall its view.
     browser_viewport: crate::interaction::ListScroll,
+    browser_scroll_id: widget::Id,
+    /// The pull request opened last, whose place in the list the reader keeps
+    /// after it is closed, couldn't be read, or left the list.
+    last_opened: Option<u64>,
     browser_filter: BrowserFilter,
     browser_held_at: u64,
     browser_lapse: Option<(u64, iced::task::Handle)>,
@@ -1166,6 +1203,8 @@ impl State {
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
+            browser_scroll_id: widget::Id::unique(),
+            last_opened: None,
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
             browser_lapse: None,
@@ -1246,6 +1285,7 @@ impl State {
         self.open_error = None;
         self.host_ready_cache = None;
         let closed = self.close();
+        self.last_opened = None;
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
             None => closed,
@@ -1545,6 +1585,9 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// Which viewed marks were refused after the person left, if any (last
+    /// wins).
+    pub marks_refused: Option<String>,
 }
 
 impl State {
@@ -1572,6 +1615,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            marks_refused: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1607,6 +1651,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
             }
         }
         applied
@@ -1763,6 +1808,8 @@ impl State {
                 }
                 // A failed open belongs to the number it was asked for.
                 self.open_error = None;
+                // Another list has no place to go on from yet.
+                self.last_opened = None;
                 self.browser_viewport.reset();
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
@@ -1771,7 +1818,7 @@ impl State {
                 self.search_request.error = None;
                 ActionTask::batch([
                     iced::widget::operation::scroll_to(
-                        widget::Id::new("pr.browser"),
+                        self.browser_scroll_id.clone(),
                         iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
                     ),
                     ActionTask::perform(
@@ -1801,11 +1848,14 @@ impl State {
             }
             Action::BrowserFilterIndex(index) => {
                 if let Some(filter) = BrowserFilter::ALL.get(index) {
+                    if self.browser_filter != *filter {
+                        self.last_opened = None;
+                    }
                     self.browser_filter = *filter;
                     self.browser_viewport.reset();
                 }
                 iced::widget::operation::scroll_to(
-                    widget::Id::new("pr.browser"),
+                    self.browser_scroll_id.clone(),
                     iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
                 )
             }
@@ -1884,7 +1934,7 @@ impl State {
                     Err(message) => {
                         self.opening = None;
                         self.open_error = Some((number, message));
-                        ActionTask::none()
+                        self.return_to_list()
                     }
                 }
             }
@@ -1959,7 +2009,15 @@ impl State {
                 self.mark_catch_up();
                 self.refresh_if_due(now)
             }
-            Action::Close => self.close(),
+            Action::Close => {
+                let was_open = self.is_open();
+                let closed = self.close();
+                if was_open && !self.is_open() {
+                    ActionTask::batch([closed, self.return_to_list()])
+                } else {
+                    closed
+                }
+            }
             Action::ShowDescription(number) => {
                 self.show_description(number);
                 ActionTask::none()
@@ -2004,9 +2062,12 @@ impl State {
                 ActionTask::none()
             }
             Action::ToggleDirectory(path) => {
-                if !self.collapsed_directories.remove(&path) {
-                    self.collapsed_directories.insert(path);
-                }
+                let innermost = self
+                    .rows
+                    .iter()
+                    .find(|row| row.file.is_none() && row.path == path)
+                    .map_or(&path, |row| &row.innermost);
+                toggle_folded(&mut self.collapsed_directories, &path, innermost);
                 self.clamp_file_viewport();
                 ActionTask::none()
             }
@@ -2077,16 +2138,25 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied { sending, results } => {
-                self.viewed_applied(sending, results);
+            Action::ViewedApplied {
+                sending,
+                number,
+                results,
+            } => {
+                self.viewed_applied(sending, number, results);
                 ActionTask::none()
             }
             Action::ViewedBatchSummary {
                 sending,
+                number,
                 shortfall,
                 total,
             } => {
-                if sending == self.viewed.id() && !shortfall.is_empty() {
+                if sending != self.viewed.id() {
+                    if shortfall.refused > 0 {
+                        self.refused_after_leaving(number, &shortfall.summary(total));
+                    }
+                } else if !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));
@@ -2154,6 +2224,7 @@ impl State {
         }
         let closed = self.close();
         self.opening = Some(number);
+        self.last_opened = Some(number);
         self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
@@ -2538,6 +2609,7 @@ impl State {
             self.discussion.restyle(self.syntax_theme);
         }
         self.target = Some(target);
+        self.last_opened = Some(number);
         self.return_to_viewed();
         self.load = LoadState::Loading;
         self.effects.push(Effect::SelectionChanged(Some(number)));
@@ -3855,7 +3927,7 @@ impl State {
     ) -> Element<'a, Action> {
         let state = (unknown == 0).then(|| CheckState::of(viewed, total));
         let all_viewed = state == Some(CheckState::Checked);
-        let collapsed = self.collapsed_directories.contains(&row.path);
+        let collapsed = is_folded(&self.collapsed_directories, &row.path, &row.innermost);
         let content = widget::row::with_children(vec![
             widget::Space::new()
                 .width(Length::Fixed(f32::from(
@@ -3879,7 +3951,7 @@ impl State {
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
-                row.path.display()
+                row.innermost.display()
             ))
             .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
             .padding([0.0, space::XS])
@@ -3888,7 +3960,7 @@ impl State {
         widget::row::with_children(vec![
             folder.into(),
             viewed_control(
-                &row.path,
+                &row.innermost,
                 state,
                 if all_viewed {
                     "Mark folder not viewed"
@@ -4051,6 +4123,129 @@ impl State {
         rows
     }
 
+    /// The numbers of the list's rows, in the order it shows them.
+    fn browser_numbers(&self) -> Vec<u64> {
+        (self.browser_matches().iter())
+            .map(|row| row.pull_request.number)
+            .chain(self.request_only_rows().iter().map(|row| row.entry.number))
+            .collect()
+    }
+
+    /// The pull request after the one opened last in the list, as it is
+    /// filtered now, or the one before it. One that has left the list, as by
+    /// merging, still has its place in it, by its number.
+    pub fn step(&self, forward: bool) -> Step {
+        let numbers = self.browser_numbers();
+        let index = match self.last_opened {
+            None => Some(0),
+            Some(last) => match numbers.iter().position(|number| *number == last) {
+                Some(index) if forward => Some(index + 1),
+                Some(index) => index.checked_sub(1),
+                // The list is newest first.
+                None if forward => numbers.iter().position(|number| *number < last),
+                None => numbers.iter().rposition(|number| *number > last),
+            },
+        };
+        match index.and_then(|index| numbers.get(index)) {
+            Some(&number) => Step::Open(number),
+            None if forward && self.lists_more() => Step::More,
+            None if numbers.is_empty() => Step::Empty,
+            None => Step::End,
+        }
+    }
+
+    /// What a step says that opened nothing, once [`Self::read_ahead`] has
+    /// asked for what it can.
+    pub fn stopped(&self, step: Step, forward: bool) -> String {
+        if step == Step::End {
+            let end = if forward { "last" } else { "first" };
+            return format!("That’s the {end} pull request in the list.");
+        }
+        if self.list_request.loading || self.search_request.loading {
+            return "Loading pull requests. Try again in a moment.".into();
+        }
+        let why = (self.source.as_ref())
+            .and_then(|source| browser_paused(self.api.as_ref(), source))
+            .or_else(|| match &self.list {
+                ListState::Failed(error) => Some(error.clone()),
+                _ => self.list_request.error.clone(),
+            })
+            .or_else(|| self.search_request.error.clone());
+        match why {
+            Some(why) => format!("Couldn’t list more pull requests. {why}"),
+            None if self.lists_more() => {
+                "GitHub can’t be read right now. Try again in a moment.".into()
+            }
+            None => "The list has no other pull request.".into(),
+        }
+    }
+
+    /// Whether GitHub has more of what the list shows, or is being asked.
+    fn lists_more(&self) -> bool {
+        if self.browser_query.trim().is_empty() {
+            self.list_request.is_appending() || self.list_cursor.is_some()
+        } else {
+            self.search_request.is_appending()
+                || (self.current_search()).is_some_and(|search| search.cursor.is_some())
+        }
+    }
+
+    /// Keeps the list good to step through while a pull request covers it,
+    /// which stops its own reads: loads the next page before its last rows
+    /// are reached, and reads it again before what its rows say lapses.
+    pub fn read_ahead(&mut self) -> ActionTask {
+        const ROWS_LEFT: usize = 5;
+        const READ_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
+        let Some(source) = &self.source else {
+            return ActionTask::none();
+        };
+        let authority = source.repository.authority();
+        if self.list_request.loading
+            || self.search_request.loading
+            || !self.api.polling_ready(&authority, false)
+        {
+            return ActionTask::none();
+        }
+        let old = |request: &BrowserRequest| {
+            (request.last_refresh).is_none_or(|last| last.elapsed() >= READ_AGAIN_AFTER)
+        };
+        if old(&self.list_request) {
+            let search = if self.search_refresh_eligible() {
+                self.load_search(false)
+            } else {
+                ActionTask::none()
+            };
+            return ActionTask::batch([self.load_open_list(false), search]);
+        }
+        let numbers = self.browser_numbers();
+        let left = (numbers.iter())
+            .position(|number| Some(*number) == self.last_opened)
+            .map_or(0, |index| numbers.len() - index - 1);
+        if left < ROWS_LEFT && self.lists_more() {
+            self.update(Action::LoadMore)
+        } else {
+            ActionTask::none()
+        }
+    }
+
+    /// Puts the list, which is drawn afresh once nothing covers it, back
+    /// where it was, or as far on as shows the row of what was open last.
+    fn return_to_list(&mut self) -> ActionTask {
+        let numbers = self.browser_numbers();
+        let current = self.browser_viewport.current();
+        let offset = numbers
+            .iter()
+            .position(|number| Some(*number) == self.last_opened)
+            .map_or(current, |index| {
+                BROWSER_ROWS.reveal(index, self.browser_view(), numbers.len(), current)
+            });
+        self.browser_viewport.scroll_to(offset);
+        iced::widget::operation::scroll_to(
+            self.browser_scroll_id.clone(),
+            iced::widget::operation::AbsoluteOffset { x: 0.0, y: offset },
+        )
+    }
+
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         if self.source.is_none() {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
@@ -4131,9 +4326,7 @@ impl State {
                         Holds::at(self.browser_held_at, Some(row.read_at)),
                         request_holds,
                         self.requests.label(pull_request.number),
-                        self.target.as_ref().is_some_and(|target| {
-                            target.pull_request.number == pull_request.number
-                        }),
+                        self.last_opened == Some(pull_request.number),
                         modal_open,
                     ))
                     .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4165,9 +4358,7 @@ impl State {
             let row: Element<'a, Action> = widget::container(request_row(
                 entry,
                 self.requests.label(entry.number),
-                self.target
-                    .as_ref()
-                    .is_some_and(|target| target.pull_request.number == entry.number),
+                self.last_opened == Some(entry.number),
                 modal_open,
             ))
             .height(design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
@@ -4212,7 +4403,7 @@ impl State {
                     ])))
                     .width(Length::Fill),
             )
-            .id(widget::Id::new("pr.browser"))
+            .id(self.browser_scroll_id.clone())
             .class(cosmic::style::iced::Scrollable::Minimal)
             .width(Length::Fill)
             .height(Length::Fill),
@@ -4740,7 +4931,7 @@ fn visible_review_rows<'a>(
             }
             skip_below = None;
         }
-        if row.file.is_none() && collapsed.contains(&row.path) {
+        if row.file.is_none() && is_folded(collapsed, &row.path, &row.innermost) {
             skip_below = Some(row.depth);
         }
         true
@@ -4755,10 +4946,10 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
         .enumerate()
         .map(|(index, path)| (path, index))
         .collect();
-    build_file_tree(&paths)
+    build_change_tree(&paths)
         .into_iter()
         .map(|entry| Row {
-            label: entry.path.file_name().into_owned().into_boxed_str(),
+            label: entry.label.into_boxed_str(),
             file: if entry.directory {
                 None
             } else {
@@ -4766,6 +4957,7 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
             },
             depth: entry.depth,
             path: entry.path,
+            innermost: entry.innermost,
         })
         .collect()
 }
@@ -5394,6 +5586,15 @@ pub mod test_support {
         crate::github::fixture_pull_request(number)
     }
 
+    /// Lists these pull requests, as if GitHub had just answered.
+    pub fn list(state: &mut State, numbers: &[u64]) {
+        let rows = numbers
+            .iter()
+            .map(|number| Arc::new(pull_request(*number)))
+            .map(|request| ListedPullRequest::from_arc(request, browser_unix_ms(), None));
+        state.list = ListState::Ready(rows.collect());
+    }
+
     pub fn target(number: u64) -> ReviewTarget {
         ReviewTarget {
             repository: GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
@@ -5446,6 +5647,10 @@ pub mod test_support {
         state.viewed.settle(&results);
         Action::ViewedApplied {
             sending: state.viewed.id(),
+            number: state
+                .target
+                .as_ref()
+                .map_or(1, |target| target.pull_request.number),
             results,
         }
     }

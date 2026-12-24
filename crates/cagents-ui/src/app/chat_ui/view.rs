@@ -2308,17 +2308,20 @@ fn queue_hairline<'a>() -> Element<'a, Message> {
 }
 
 /// Whether a key press takes every waiting message back into the composer:
-/// Ctrl+Up, which leaves the draft where it is, after them.
+/// Ctrl+Up, or Cmd+Up on macOS, where Mission Control has Ctrl+Up. It leaves
+/// the draft where it is, after them.
 fn queue_all_key(press: &text_editor::KeyPress) -> bool {
     matches!(press.status, text_editor::Status::Focused { .. })
         && matches!(
             press.key,
             keyboard::Key::Named(keyboard::key::Named::ArrowUp)
         )
-        && press.modifiers.control()
         && !press.modifiers.shift()
-        && !press.modifiers.alt()
-        && !press.modifiers.logo()
+        && crate::settings::primary_alone(
+            press.modifiers.control(),
+            press.modifiers.alt(),
+            press.modifiers.logo(),
+        )
 }
 
 /// A failure, as an entry of the transcript: what went wrong, set apart the
@@ -3688,6 +3691,7 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,

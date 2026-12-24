@@ -53,6 +53,27 @@ pub(super) fn git_command(repository: &std::path::Path) -> crate::repository::Co
         .timeout(std::time::Duration::from_secs(30))
 }
 
+/// Deletes `branch`, whose work landed, if it is still at `head`. The default
+/// branch stays whatever was asked: being landed is no sign that a person is
+/// done with it.
+pub(super) fn delete_landed(
+    repository: &std::path::Path,
+    branch: &str,
+    head: Option<&str>,
+    cancellation: &crate::repository::CancellationToken,
+) -> Result<(), String> {
+    let default = crate::repository::RepositoryService::system("git")
+        .default_branch_ref(repository, cancellation)
+        .map_err(|error| error.to_string())?;
+    if default.is_some_and(|default| crate::repository::is_ref_of_branch(&default, branch)) {
+        return Err(format!("{branch} is the default branch"));
+    }
+    // A squash-merged branch is not merged as far as Git can tell; the caller
+    // has proof that its work landed, at exactly this commit.
+    delete_branch_checked_at(repository, branch, true, head, cancellation)
+        .map_err(|failure| failure.to_string())
+}
+
 /// [`git_command`] for one that only reads the repository.
 pub(super) fn git_read_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
     crate::repository::RepositoryService::system("git")
@@ -239,6 +260,45 @@ mod branch_delete_tests {
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap().trim().into()
+    }
+
+    #[test]
+    fn a_landed_branch_goes_unless_it_is_the_default_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git(path, &["init", "-q", "-b", "develop"]);
+        git(path, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        for branch in ["main", "topic", "team/main"] {
+            git(path, &["branch", branch]);
+        }
+        let head = git(path, &["rev-parse", "HEAD"]);
+        let cancel = CancellationToken::new();
+        let delete = |branch| delete_landed(path, branch, Some(&head), &cancel);
+        assert_eq!(
+            delete("main").unwrap_err(),
+            "main is the default branch",
+            "with no remote"
+        );
+        delete("topic").unwrap();
+
+        // What the remote calls its default counts, not the name main.
+        git(path, &["update-ref", "refs/remotes/origin/trunk", &head]);
+        git(
+            path,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        );
+        git(path, &["branch", "trunk"]);
+        assert!(delete("trunk").is_err());
+        delete("main").unwrap();
+        delete("team/main").unwrap();
+        assert_eq!(
+            git(path, &["branch", "--format=%(refname:short)"]),
+            "develop\ntrunk"
+        );
     }
 
     #[test]

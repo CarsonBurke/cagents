@@ -93,6 +93,10 @@ if [ "$shape" = agy ]; then
     for argument in "$@"; do
         if [ "$argument" = --login ]; then
             rm -f -- "$FAKE_ACP_STATE/signed-out"
+            # Where the real one keeps it; Resume chat checks this file.
+            mkdir -p -- "$HOME/.gemini/antigravity-cli"
+            [ -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" ] ||
+                echo '{}' >"$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
             if [ -n "${AGY_CLI_FORCE_FILE_TOKEN_STORAGE:-}" ]; then
                 rm -f -- "$FAKE_ACP_STATE/keyring-only"
             fi

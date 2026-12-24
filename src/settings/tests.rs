@@ -1355,12 +1355,14 @@ fn old_settings_keep_lines_unwrapped_and_wrap_choice_survives_restart() {
     let mut old = toml::Value::try_from(&defaults).unwrap();
     old.as_table_mut().unwrap().remove("editor_wrap_lines");
     old.as_table_mut().unwrap().remove("editor_wrap_prose");
+    old.as_table_mut().unwrap().remove("editor_auto_close");
     old.as_table_mut().unwrap().remove("diff_hide_unchanged");
     fs::write(&path, toml::to_string(&old).unwrap()).unwrap();
     let mut settings = load(&path).unwrap();
     assert!(!settings.editor_wrap_lines);
     // Prose wraps for a settings file from before the choice existed.
     assert!(settings.editor_wrap_prose);
+    assert!(settings.editor_auto_close);
     assert!(settings.diff_hide_unchanged);
     settings.editor_wrap_lines = true;
     settings.editor_wrap_prose = false;

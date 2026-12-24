@@ -1148,6 +1148,11 @@ vec![settings_group("", "", fields),            settings_group(
                         field: SettingsField::EditorAutoSave,
                         value: enabled.to_string(),
                     },
+                    draft.editor_auto_close,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::EditorAutoClose,
+                        value: enabled.to_string(),
+                    },
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::EditorWrapLines,
                         value: enabled.to_string(),
@@ -2122,11 +2127,14 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::ReviewPreviousFile
         | Action::ReviewNextUnviewed
         | Action::ReviewNextChange
+        | Action::ReviewNextPullRequest
+        | Action::ReviewPreviousPullRequest
         | Action::ReviewPreviousChange => "Review",
         Action::CycleWorkspace(_)
         | Action::CommandPalette
         | Action::RunSavedCommand
         | Action::FocusProjectSearch
+        | Action::SearchFiles
         | Action::ToggleProjects
         | Action::FilterAttention
         | Action::ToggleCheckouts
@@ -3547,6 +3555,7 @@ mod keyboard_table_tests {
             ("Editor font family", SettingsField::EditorFontFamily),
             ("Editor font size", SettingsField::EditorFontSize),
             ("Auto-save", SettingsField::EditorAutoSave),
+            ("Auto-close", SettingsField::EditorAutoClose),
             ("Word wrap", SettingsField::EditorWrapLines),
             ("Syntax theme", SettingsField::EditorSyntaxTheme),
             (

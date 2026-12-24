@@ -154,7 +154,11 @@ nothing without **Allow** on the computer.
 
 The app tries the addresses in the code's order, Tailscale first, giving
 each a moment before trying the next as well, so it reaches the computer
-from home or away.
+from home or away. Next time it begins with the one that worked.
+
+A computer paired by its code can introduce your others, which then appear
+beside it, each trusted only by the host key it was introduced with. One you
+remove from the phone stays away until you pair it by its own code.
 
 If the system camera app reads the code, it can open it in cagents, which
 asks before pairing. **Paste a pairing code** takes one copied as text.

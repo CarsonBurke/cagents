@@ -127,6 +127,7 @@ pull_request_open_target = "review"
 managed_worktree_directory = ".worktrees/"
 worktree_sort = "newest"
 editor_auto_save = true
+editor_auto_close = true
 editor_wrap_lines = false
 editor_wrap_prose = true
 editor_syntax_theme = "auto"
@@ -182,6 +183,9 @@ quick_chat = ["Ctrl+Shift+A"]
 go_back = ["Alt+Left"]
 go_forward = ["Alt+Right"]
 go_to_line = ["Ctrl+G"]
+search_files = ["Ctrl+Alt+F"]
+review_next_pull_request = ["Alt+PageDown"]
+review_previous_pull_request = ["Alt+PageUp"]
 
 [notifications]
 enabled = true
@@ -247,6 +251,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
+| `editor_auto_close` | boolean | `true` | Typing an opening bracket or quote in the editor adds the closing one after it |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
@@ -608,9 +613,11 @@ them back as version 3 the next time it saves.
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
-  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
-  existing binding is kept and the new action stays unbound (`[]`) until you
-  give it a free chord.
+  `go_to_line` (Ctrl+G), `search_files` (Ctrl+Alt+F),
+  `review_next_pull_request` (Alt+PageDown), and
+  `review_previous_pull_request` (Alt+PageUp). If another action already uses
+  that chord, the existing binding is kept and the new action stays unbound
+  (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 

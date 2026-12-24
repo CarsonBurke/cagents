@@ -23,20 +23,33 @@ pub fn split_line<'a, Message: 'a>(
 ) -> SplitLine<'a, Message> {
     SplitLine {
         children: [name.into(), qualifier.into()],
+        share: QUALIFIER_SHARE,
     }
 }
 
 pub struct SplitLine<'a, Message> {
     children: [Element<'a, Message>; 2],
+    share: f32,
+}
+
+impl<Message> SplitLine<'_, Message> {
+    /// Keeps the qualifier whole for as long as the line has room for it,
+    /// however little that leaves the name: a figure, which cut short would
+    /// read as another.
+    pub fn whole_qualifier(mut self) -> Self {
+        self.share = 1.0;
+        self
+    }
 }
 
 /// The widths the name and the qualifier take of `room`, given how wide
-/// each would be with all the room it wants.
-fn shares(name: f32, qualifier: f32, room: f32) -> (f32, f32) {
+/// each would be with all the room it wants, and the `share` of a crowded
+/// line the qualifier may keep from the name.
+fn shares(name: f32, qualifier: f32, room: f32, share: f32) -> (f32, f32) {
     if name + qualifier <= room {
         return (name, qualifier);
     }
-    let qualifier = qualifier.min((room - name).max(room * QUALIFIER_SHARE));
+    let qualifier = qualifier.min((room - name).max(room * share));
     ((room - qualifier).max(0.0), qualifier)
 }
 
@@ -71,7 +84,8 @@ impl<Message> Widget<Message, Theme, Renderer> for SplitLine<'_, Message> {
         };
         let natural_name = lay_out(0, f32::INFINITY).size().width;
         let natural_qualifier = lay_out(1, f32::INFINITY).size().width;
-        let (name_width, qualifier_width) = shares(natural_name, natural_qualifier, room);
+        let (name_width, qualifier_width) =
+            shares(natural_name, natural_qualifier, room, self.share);
         let name = lay_out(0, name_width);
         let qualifier = lay_out(1, qualifier_width);
         let line = name.size().height.max(qualifier.size().height);
@@ -191,8 +205,12 @@ impl<Message> Widget<Message, Theme, Renderer> for SplitLine<'_, Message> {
                 .iter()
                 .zip(&tree.children)
                 .zip(layout.children())
-                .map(|((child, state), layout)| {
-                    child.as_widget().a11y_nodes(layout, state, cursor)
+                .map(|((child, state), child_layout)| {
+                    child.as_widget().a11y_nodes(
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        state,
+                        cursor,
+                    )
                 }),
         )
     }
@@ -212,13 +230,22 @@ mod tests {
 
     #[test]
     fn a_crowded_qualifier_keeps_up_to_half_the_line() {
+        let half = |name, qualifier| shares(name, qualifier, 100.0, QUALIFIER_SHARE);
         // Room for both.
-        assert_eq!(shares(60.0, 30.0, 100.0), (60.0, 30.0));
+        assert_eq!(half(60.0, 30.0), (60.0, 30.0));
         // The name gives way first, down to half the line.
-        assert_eq!(shares(80.0, 30.0, 100.0), (70.0, 30.0));
-        assert_eq!(shares(80.0, 70.0, 100.0), (50.0, 50.0));
+        assert_eq!(half(80.0, 30.0), (70.0, 30.0));
+        assert_eq!(half(80.0, 70.0), (50.0, 50.0));
         // A short name leaves the qualifier more than half.
-        assert_eq!(shares(20.0, 120.0, 100.0), (20.0, 80.0));
+        assert_eq!(half(20.0, 120.0), (20.0, 80.0));
+    }
+
+    #[test]
+    fn a_whole_qualifier_is_cut_only_where_the_line_is_shorter_than_it() {
+        let whole = |name, qualifier| shares(name, qualifier, 100.0, 1.0);
+        assert_eq!(whole(20.0, 70.0), (20.0, 70.0));
+        assert_eq!(whole(80.0, 70.0), (30.0, 70.0));
+        assert_eq!(whole(80.0, 120.0), (0.0, 100.0));
     }
 
     #[test]

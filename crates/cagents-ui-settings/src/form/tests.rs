@@ -452,6 +452,7 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::DefaultWorktreePane, "terminal"),
         (SettingsField::DefaultChannelPane, "terminal"),
         (SettingsField::EditorAutoSave, "false"),
+        (SettingsField::EditorAutoClose, "false"),
         (SettingsField::EditorFontFamily, "Iosevka"),
         (SettingsField::EditorFontSize, "13.5"),
         (SettingsField::ConfirmMultilinePaste, "false"),

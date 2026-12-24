@@ -3925,8 +3925,28 @@ fn a_merged_branch_goes_with_its_worktree_unless_unticked() {
     };
     inspection.verdict = Verdict::Landed;
     let merged = Answer::Reviewed(Arc::new(merged));
-    for (untick, deletes) in [(false, true), (true, false)] {
+    // A branch that an open pull request merges into isn't ticked either.
+    for (untick, base, deletes) in [
+        (false, "main", true),
+        (true, "main", false),
+        (false, "feature", false),
+    ] {
         let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        let mut open = crate::sidebar::SidebarPullRequest::new(
+            project,
+            13,
+            "Part two".into(),
+            "https://github.com/example/repo/pull/13".parse().unwrap(),
+            "feature-part-two".into(),
+            None,
+            false,
+            crate::sidebar::CheckStatus::Unknown,
+        );
+        open.base_ref = base.into();
+        open.state = Some(crate::sidebar::WorktreePullRequestState::Open);
+        app.sidebar_model.projects[0].pull_requests = vec![open];
+        // As after every reload, until GitHub answers again.
+        app.sidebar_model.projects[0].revoke_github();
         drop(app.handle_project_action(Action::Command {
             project_id: project,
             worktree_id: Some(id),

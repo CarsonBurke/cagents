@@ -11,6 +11,26 @@ impl Runtime {
         self.settle_draft_echo();
     }
 
+    /// [`Self::refresh`] unless the client's publication is the one already
+    /// installed. Opening a chat installs a message at a time, over a hundred
+    /// for a long one, and each would otherwise look through the whole window
+    /// and copy the session to find that nothing had been published.
+    pub(super) fn refresh_if_published(&mut self) {
+        if !self.shows_publication() {
+            self.refresh();
+        }
+    }
+
+    /// Whether this shows the client's publication as it stands.
+    pub(in crate::app::chat_ui) fn shows_publication(&self) -> bool {
+        !self.presentation_evicted
+            && !self.retains_source_body()
+            && self
+                .reader()
+                .and_then(|handle| handle.resident_snapshot_with_clock())
+                .is_some_and(|(snapshot, _)| self.logical_prose.has_projected(&snapshot))
+    }
+
     pub(in crate::app) fn refresh_snapshot(&mut self) {
         if self.retains_source_body() {
             // Warmth only owns disposable rendering. The retired source can

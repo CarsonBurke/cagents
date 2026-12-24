@@ -48,6 +48,7 @@ impl Cagents {
         runtime.restore_unsent_after_recall();
         let text = runtime.composer.text();
         let attachments = runtime.attachments.clone();
+        let unsent = runtime.attachment_inserts.unsent.clone();
         let mode_chosen = runtime.draft_mode_chosen;
         let mode_before_plan = runtime.mode_before_plan.clone();
         let may_have_arrived = runtime.may_have_arrived();
@@ -70,6 +71,7 @@ impl Cagents {
         composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
         moved.replace_draft(composer);
         moved.replace_attachments(attachments);
+        moved.attachment_inserts.unsent = unsent;
         moved.draft_mode_chosen = mode_chosen;
         moved.mode_before_plan = mode_before_plan;
         if may_have_arrived {
@@ -79,6 +81,7 @@ impl Cagents {
         if let Some(runtime) = self.chat_card_runtime_mut(target) {
             runtime.replace_edited_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
             runtime.error = None;
             runtime.identity_refusal = None;
         }
