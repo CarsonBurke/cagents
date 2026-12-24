@@ -1102,16 +1102,45 @@ impl Cagents {
         summary
     }
 
-    /// Whether `card` is an editor on a worktree Projects lists, other than
-    /// the one its channel is `missing`: a channel held in this window is
-    /// missing a worktree that may still be listed.
+    /// Whether `card` is an editor on a file in a worktree Projects lists,
+    /// other than the one its channel is `missing`: a channel held in this
+    /// window is missing a worktree that may still be listed.
     fn edits_listed_worktree(&self, card: CardId, missing: &Path) -> bool {
         let Some(CardKind::Repository(view)) = self.card_state(card).map(|card| &card.kind) else {
             return false;
         };
-        self.lists_worktree(&view.worktree)
-            && view.worktree != missing
-            && !self.known_worktree_roots.is_alias(missing, &view.worktree)
+        let Some(checkout) = self.editor_checkout(view) else {
+            return false;
+        };
+        // The missing worktree may be nested in the listed one.
+        !view
+            .worktree
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(checkout))
+            .any(|ancestor| {
+                ancestor == missing || self.known_worktree_roots.is_alias(missing, ancestor)
+            })
+    }
+
+    /// The listed checkout holding an editor's file. An editor opened on one
+    /// file names the file's folder, which may be anywhere in its worktree.
+    fn editor_checkout(&self, view: &RepositoryView) -> Option<&Path> {
+        self.worktree_paths
+            .checkout_holding(&view.worktree, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
+    }
+
+    /// The directory whose worktree `card`'s inspector shows and acts on: the
+    /// checkout holding an editor's file, and otherwise the pane's own.
+    pub(super) fn inspected_directory(&self, card: CardId) -> Option<&Path> {
+        let state = self.card_state(card)?;
+        if let CardKind::Repository(view) = &state.kind
+            && let Some(checkout) = self.editor_checkout(view)
+        {
+            return Some(checkout);
+        }
+        super::worktree_ui::card_directory(state)
     }
 
     fn conversation_work_summary(&self, card: CardId) -> WorkSummary {
@@ -1176,10 +1205,9 @@ impl Cagents {
         );
         match self.work_summary(owner).scope {
             WorkScope::Worktree { path, .. } => Some(path),
-            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => self
-                .card_state(owner)
-                .and_then(super::worktree_ui::card_directory)
-                .map(Path::to_path_buf),
+            WorkScope::Focus if editor || self.workspace.focused() != Some(owner) => {
+                self.inspected_directory(owner).map(Path::to_path_buf)
+            }
             WorkScope::Focus | WorkScope::Removed(_) => None,
         }
     }

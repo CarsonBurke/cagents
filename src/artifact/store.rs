@@ -98,7 +98,7 @@ pub fn record(directory: &Path, id: Uuid) -> Result<Record, String> {
     let store = open_existing(directory)?;
     let _lock = lock(&store)?;
     entries(&store)?;
-    read_record(&store, id)
+    read_record(&store, id, validate_private)
 }
 
 /// Removes the operator-selected page and record. A retry removes whichever
@@ -388,6 +388,58 @@ mod tests {
         assert_eq!(
             kept::shown_page(&directory, &shown).unwrap_err(),
             kept::NotKept::Unreadable("The page's saved copy changed after it was shown.".into())
+        );
+    }
+
+    /// A page restored from a backup, hard-linked, or reached through a moved
+    /// data directory still opens from its card while its bytes are the ones
+    /// kept; every other reader still wants the store as it was written.
+    #[test]
+    fn a_card_opens_a_page_whose_store_is_no_longer_private() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let directory = data.join("artifacts");
+        let body = b"<p>kept</p>";
+        let shown = save(&directory, page(body)).unwrap();
+        let opens = |directory: &Path| {
+            assert_eq!(kept::shown_page(directory, &shown).unwrap().bytes, body);
+            assert!(kept::page(directory, shown.id).is_err());
+            assert!(record(directory, shown.id).is_err());
+        };
+        let set_mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let record_path = directory.join(record_name(shown.id));
+
+        let moved = root.path().join("moved");
+        std::os::unix::fs::symlink(&data, &moved).unwrap();
+        opens(&moved.join("artifacts"));
+
+        set_mode(&directory, 0o755);
+        opens(&directory);
+        set_mode(&directory, 0o700);
+
+        for path in [&shown.path, &record_path] {
+            set_mode(path, 0o644);
+        }
+        opens(&directory);
+        for path in [&shown.path, &record_path] {
+            set_mode(path, 0o600);
+            std::fs::hard_link(path, root.path().join(path.file_name().unwrap())).unwrap();
+        }
+        opens(&directory);
+
+        // The bytes still have to be the ones kept.
+        std::fs::write(&shown.path, b"<p>else</p>").unwrap();
+        assert!(matches!(
+            kept::shown_page(&directory, &shown),
+            Err(kept::NotKept::Unreadable(_))
+        ));
+        std::fs::remove_file(&shown.path).unwrap();
+        assert_eq!(
+            kept::shown_page(&directory, &shown).unwrap_err(),
+            kept::NotKept::Gone
         );
     }
 
