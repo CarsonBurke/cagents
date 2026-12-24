@@ -922,6 +922,9 @@ struct DraftStartCheckpoint {
     model: Option<(String, Option<String>)>,
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
+    /// The candidate's arguments before its start named the read-only mode
+    /// the draft shows, which nobody chose.
+    unnamed_arguments: Option<Vec<String>>,
     automatic_account: bool,
 }
 
@@ -3680,6 +3683,9 @@ struct Queued {
     model: Option<(String, Option<String>)>,
     expected_permission: Option<String>,
     device_draft_recipe: Option<LaunchRecipe>,
+    /// The arguments the draft goes back to where its start named the
+    /// read-only mode it showed, so that it doesn't come back as one chosen.
+    unnamed_arguments: Option<Vec<String>>,
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
     draft: chat::Session,

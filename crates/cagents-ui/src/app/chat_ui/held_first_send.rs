@@ -100,9 +100,11 @@ impl Cagents {
             .queued
             .as_ref()
             .and_then(|queued| queued.shared_source.clone());
-        runtime.unqueue();
-        runtime.view_refused = Some(scope.clone());
-        runtime.error = Some(refusal(scope).into());
+        self.unqueue_draft(target.card);
+        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+            runtime.view_refused = Some(scope.clone());
+            runtime.error = Some(refusal(scope).into());
+        }
         self.chat_ui.view_refusals.insert(target.card);
         self.restore_held_first_send(target, source)
     }
@@ -268,8 +270,10 @@ impl Cagents {
             .queued
             .as_ref()
             .and_then(|queued| queued.shared_source.clone());
-        runtime.unqueue();
-        runtime.error = Some(error.into());
+        self.unqueue_draft(target.card);
+        if let Some(runtime) = self.chat_card_runtime_mut(target) {
+            runtime.error = Some(error.into());
+        }
         self.restore_held_first_send(target, source)
     }
 

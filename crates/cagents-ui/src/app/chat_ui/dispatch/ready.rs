@@ -825,15 +825,18 @@ impl Cagents {
                         Provider::Antigravity,
                         &attempt.session.launch.recipe,
                     );
+                let shared_source = match self.cards.get(&target.card) {
+                    Some(CardRuntime::Chat(runtime)) => runtime
+                        .queued
+                        .as_ref()
+                        .and_then(|queued| queued.shared_source.clone()),
+                    _ => None,
+                };
+                self.unqueue_draft(target.card);
                 let mut returning = None;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
-                    returning = runtime.queued.as_ref().and_then(|queued| {
-                        queued
-                            .shared_source
-                            .clone()
-                            .map(|source| (runtime.target, queued.draft.clone(), source))
-                    });
-                    runtime.unqueue();
+                    returning = shared_source
+                        .map(|source| (runtime.target, runtime.session.clone(), source));
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
                     runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);

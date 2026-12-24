@@ -365,22 +365,48 @@ pub(super) fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Pro
     if provider != Provider::Codex || !matches!(mode, "yolo" | "readOnly" | "workspaceWrite") {
         return;
     }
-    clear_codex_draft_permission_mode(recipe);
     match mode {
-        "yolo" => recipe.arguments.push("--yolo".into()),
-        "readOnly" | "workspaceWrite" => recipe.arguments.extend([
-            "--ask-for-approval".into(),
-            "on-request".into(),
-            "--sandbox".into(),
-            if mode == "readOnly" {
-                "read-only"
-            } else {
-                "workspace-write"
-            }
-            .into(),
-        ]),
-        _ => {}
+        "readOnly" => set_codex_policy(recipe, "on-request", "read-only"),
+        "workspaceWrite" => set_codex_policy(recipe, "on-request", "workspace-write"),
+        _ => {
+            clear_codex_draft_permission_mode(recipe);
+            recipe.arguments.push("--yolo".into());
+        }
     }
+}
+
+fn set_codex_policy(recipe: &mut LaunchRecipe, approval: &str, sandbox: &str) {
+    clear_codex_draft_permission_mode(recipe);
+    recipe.arguments.extend([
+        "--ask-for-approval".into(),
+        approval.into(),
+        "--sandbox".into(),
+        sandbox.into(),
+    ]);
+}
+
+/// Names `shown`, the read-only mode a Codex draft shows, in a launch that
+/// leaves its mode to Codex's configuration, which may allow more by the time
+/// Codex reads it. Returns the arguments the launch had, or `None` where it
+/// stays as it was.
+pub(super) fn name_shown_read_only(
+    recipe: &mut LaunchRecipe,
+    provider: Provider,
+    shown: Option<&str>,
+) -> Option<Vec<String>> {
+    let shown = shown.filter(|mode| chat::permission_mode::codex_reads_only(mode))?;
+    if provider != Provider::Codex
+        || recipe_permission_mode(recipe, provider) != PermissionPreview::ReadConfig
+    {
+        return None;
+    }
+    let approval = shown
+        .strip_suffix("/read-only")
+        .unwrap_or("on-request")
+        .to_owned();
+    let unnamed = recipe.arguments.clone();
+    set_codex_policy(recipe, &approval, "read-only");
+    Some(unnamed)
 }
 
 pub(super) fn clear_codex_draft_permission_mode(recipe: &mut LaunchRecipe) {

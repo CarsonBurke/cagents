@@ -854,6 +854,7 @@ impl Cagents {
             attachments,
             model,
             expected_permission,
+            unnamed_arguments: None,
             automatic_account,
         };
         if let Some((shown, account)) = verify_route {
@@ -869,8 +870,16 @@ impl Cagents {
     /// project where the person wants to be asked.
     pub(super) fn checkpoint_draft_start(
         &mut self,
-        pending: DraftStartCheckpoint,
+        mut pending: DraftStartCheckpoint,
     ) -> Task<Message> {
+        // The draft was read some time ago, and Codex may have been told to
+        // trust its project since. What reads "Read only" starts that way.
+        let shown = self
+            .chat_runtime(pending.target)
+            .and_then(|runtime| runtime.chosen_permission_mode());
+        let launch = &mut pending.candidate.launch;
+        pending.unnamed_arguments =
+            name_shown_read_only(&mut launch.recipe, launch.provider, shown);
         match self.check_project_trust(pending) {
             Ok(checking) => checking,
             Err(pending) => self.save_draft_start(*pending),
@@ -1615,6 +1624,7 @@ impl Cagents {
                     .environment
                     .contains_key(REMEMBERED_DRAFT_PERMISSION))
             .then(|| pending.source.launch.recipe.clone()),
+            unnamed_arguments: pending.unnamed_arguments,
             draft: pending.candidate.clone(),
             shared_source: (!allow_local).then(|| CardKind::Chat(pending.source.clone())),
             chosen,
@@ -2507,6 +2517,29 @@ impl Cagents {
         self.restore_unadmitted_first_send(rollback.composer, rollback.shared_source)
     }
 
+    /// Puts the first message of draft `card` back in its composer, as
+    /// [`Runtime::unqueue`] does. The draft is saved again without a mode only
+    /// its start named; a shared one goes back to what its pane still holds.
+    pub(super) fn unqueue_draft(&mut self, card: CardId) -> Option<chat::Session> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            return None;
+        };
+        let named = runtime
+            .queued
+            .as_ref()
+            .filter(|queued| queued.unnamed_arguments.is_some() && queued.shared_source.is_none())
+            .map(|queued| queued.draft.clone());
+        let draft = runtime.unqueue()?;
+        // Another window may have changed the saved draft since.
+        if named.is_some_and(|named| {
+            matches!(self.card_state(card).map(|state| &state.kind),
+                Some(CardKind::Chat(saved)) if *saved == named)
+        }) {
+            self.replace_chat_conversation(card, draft.clone());
+        }
+        Some(draft)
+    }
+
     /// Takes back a first message its conversation does not have yet.
     ///
     /// A start still under way is abandoned, which retires whatever it
@@ -2536,7 +2569,9 @@ impl Cagents {
                 .device_draft_recipe
                 .as_ref()
                 .map(|_| queued.draft.clone());
-            let draft = runtime.unqueue().expect("cancel has a queued draft");
+            let draft = self
+                .unqueue_draft(target.card)
+                .expect("cancel has a queued draft");
             self.chat_ui.admission_holds.remove(&target.card);
             if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.remove(&target.card)
                 && attempt.reopening_admission.is_none()

@@ -8759,6 +8759,14 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
     drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
         target, attempt, result,
     ))));
+    // Codex on the backup is told the mode the draft showed.
+    assert_eq!(
+        recipe_permission_mode(
+            &chat_runtime(&app, card).session.launch.recipe,
+            Provider::Codex
+        ),
+        PermissionPreview::Known(Some("readOnly".into()))
+    );
     let start = chat_runtime_attempt(&app, card);
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot {
@@ -8782,6 +8790,11 @@ fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_bac
             .error
             .as_deref()
             .is_some_and(|error| error.contains("different permissions"))
+    );
+    assert_eq!(
+        recipe_permission_mode(&runtime.session.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig,
+        "the draft comes back with no mode chosen"
     );
 }
 

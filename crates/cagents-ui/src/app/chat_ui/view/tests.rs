@@ -10303,6 +10303,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         model: None,
         expected_permission: None,
         device_draft_recipe: None,
+        unnamed_arguments: None,
         draft: runtime.session.clone(),
         shared_source: None,
         chosen: (None, None),

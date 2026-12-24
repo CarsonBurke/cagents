@@ -2510,6 +2510,11 @@ impl Runtime {
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
             queued.draft.launch.recipe = recipe;
+        } else if let Some(arguments) = queued.unnamed_arguments.take() {
+            queued.draft.launch.recipe.arguments = arguments;
+            if self.session.id == queued.draft.id {
+                self.session.launch.recipe = queued.draft.launch.recipe.clone();
+            }
         }
         // The effort the start put in the launch is the draft's to change.
         if queued.draft.launch.provider == Provider::Claude
