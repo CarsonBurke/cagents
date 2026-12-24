@@ -589,6 +589,24 @@ impl State {
             .filter(move |worktree| !shown.contains(&worktree.path.as_path()))
     }
 
+    /// What the conversation worked on, as the page of the automation run
+    /// it was says it, or `None` while that is not read.
+    ///
+    /// Its rows keep the daemon's order, strongest relation first, for the
+    /// reader wants what the run made before what it touched.
+    pub(super) fn run_work(&self) -> Option<crate::automation_ui::RunWork> {
+        let list = self.list.as_deref().filter(|list| !unread(list))?;
+        let items = self
+            .listed_work()
+            .iter()
+            .filter_map(|work| run_work_item(list, self.held_at, work))
+            .collect();
+        Some(crate::automation_ui::RunWork {
+            items,
+            note: coverage_note(&list.transcript),
+        })
+    }
+
     /// How many rows the Work section lists: every pull request the
     /// conversation worked on and every edited worktree none of them shows.
     pub(crate) fn work_count(&self) -> usize {
@@ -606,6 +624,81 @@ impl State {
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
         self.work_count > 0
+    }
+}
+
+/// `work` as a run's page says it. A branch that was only checked out is
+/// nothing the run did.
+fn run_work_item(
+    list: &ConversationPullRequests,
+    now: u64,
+    work: &Work<'_>,
+) -> Option<crate::automation_ui::WorkItem> {
+    use crate::{automation_ui::WorkItem, sidebar::WorktreePullRequestState, work::Relation};
+    match *work {
+        Work::PullRequest { row, worktree } => {
+            let did = match row.relation {
+                Relation::Created => "Opened",
+                Relation::Pushed => "Pushed to",
+                Relation::Edited => "Edited files for",
+                Relation::Updated => "Updated",
+                Relation::Reviewed => "Reviewed or commented on",
+                Relation::CheckedOut | Relation::Mentioned => return None,
+            };
+            let number = number_label(Some(list), row);
+            let last_state = row
+                .pull_request
+                .as_ref()
+                .map(WorktreePullRequestState::from_work);
+            let holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
+            let state = holds.shown(last_state);
+            let mut facts = vec![
+                format!("{did} {number}"),
+                match state {
+                    Some(state) => state.label().to_owned(),
+                    None if last_state.is_some() => holds.lapsed_words(last_state),
+                    None => "Not read from GitHub yet".to_owned(),
+                },
+            ];
+            // Checks that no recent read confirms are not passed off as
+            // current, and none listed is not said to have passed.
+            facts.extend(
+                crate::ui_controls::ChecksSummary::of(row.checks.iter().map(|check| check.state))
+                    .filter(|_| lists_checks(row, now))
+                    .map(|checks| checks.name()),
+            );
+            facts.extend(
+                head_marks(row, worktree)
+                    .into_iter()
+                    .map(|mark| mark.label().to_owned()),
+            );
+            facts.extend(worktree.and_then(uncommitted));
+            Some(WorkItem::PullRequest {
+                title: row
+                    .pull_request
+                    .as_ref()
+                    .map_or(number, |pull_request| pull_request.title.clone()),
+                state,
+                facts: facts.join(" · "),
+                url: row.url(),
+            })
+        }
+        Work::Worktree(worktree) => {
+            let left = uncommitted(worktree).unwrap_or_else(|| {
+                match worktree.changed_paths {
+                    Some(_) => "Nothing uncommitted",
+                    None => "Changes not read yet",
+                }
+                .to_owned()
+            });
+            Some(WorkItem::Worktree {
+                branch: worktree_branch(worktree),
+                facts: format!(
+                    "Edited files here · {left} · {}",
+                    crate::ui_controls::display_path(&worktree.path)
+                ),
+            })
+        }
     }
 }
 

@@ -966,12 +966,20 @@ impl Registry {
             }
             _ => false,
         };
+        // The rest of the account stands without it.
+        let prompt = run.as_ref().and_then(|run| {
+            self.agent_request(run.id)
+                .inspect_err(|error| tracing::warn!(%error, "a run's prompt could not be read"))
+                .ok()
+                .map(|request| request.prompt)
+        });
         Ok(crate::automations::RunDetail {
             definition,
             firing,
             agent,
             run,
             chat_detached,
+            prompt,
         })
     }
 

@@ -284,6 +284,8 @@ pub struct State {
     /// The conversation of each chat pane whose inspector has been shown,
     /// while the pane stays in the workspace.
     conversations: HashMap<CardId, conversation::State>,
+    /// The chat of the run open in Automations, whose page lists its work.
+    run: conversation::State,
     /// What was chosen in each conversation's inspector, whichever pane
     /// chose it.
     choices: conversation::Choices,
@@ -311,6 +313,7 @@ impl State {
     pub(super) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
         self.conversations
             .values_mut()
+            .chain([&mut self.run])
             .filter_map(|state| state.hold_pull_requests(now))
             .min()
     }
@@ -386,6 +389,7 @@ impl Cagents {
             .values_mut()
             .filter_map(|state| state.show_pull_requests(seen))
             .collect();
+        self.pull_request_inspector.run.show_pull_requests(seen);
         for runtime in self.cards.values_mut() {
             match runtime {
                 CardRuntime::Chat(runtime) if relisted.contains(&runtime.session.id) => {
@@ -440,6 +444,9 @@ impl Cagents {
                 for state in self.pull_request_inspector.conversations.values_mut() {
                     state.update(watch.clone(), &self.pull_request_observations);
                 }
+                self.pull_request_inspector
+                    .run
+                    .update(watch.clone(), &self.pull_request_observations);
                 // The conversation's chat labels its links from the same list
                 // rather than watching it a second time.
                 let mut remembered = Task::none();
@@ -922,11 +929,35 @@ impl Cagents {
         })
     }
 
-    /// The mounted inspectors' conversations' pull requests and edited
-    /// worktrees, pushed by the daemon. A closed inspector watches nothing,
-    /// and two panes showing one conversation share its watch.
+    /// The chat of the run whose page is in view.
+    fn viewed_run_chat(&self) -> Option<TerminalId> {
+        self.automation_ui
+            .run_chat()
+            .filter(|_| self.automations_visible())
+    }
+
+    /// Has the open run's page list its chat's work as it is now known, held
+    /// to what its reads still vouch for.
+    pub(super) fn show_run_work(&mut self) {
+        // A page out of view keeps what it listed.
+        if let Some(chat) = self.viewed_run_chat() {
+            let run = &mut self.pull_request_inspector.run;
+            run.retarget(Some(chat));
+            self.automation_ui.set_run_work(run.run_work());
+        } else if self.automation_ui.run_chat().is_none() {
+            self.pull_request_inspector.run.retarget(None);
+        }
+    }
+
+    /// The pull requests and edited worktrees of the mounted inspectors'
+    /// conversations and of the open run's, pushed by the daemon. A closed
+    /// inspector watches nothing, and two panes showing one conversation
+    /// share its watch.
     pub(super) fn conversation_pull_request_subscription(&self) -> Subscription<Message> {
-        let mut conversations: Vec<TerminalId> = self.watched_conversations().collect();
+        let mut conversations: Vec<TerminalId> = self
+            .watched_conversations()
+            .chain(self.viewed_run_chat())
+            .collect();
         conversations.sort_unstable();
         conversations.dedup();
         Subscription::batch(conversations.into_iter().map(conversation::subscription))

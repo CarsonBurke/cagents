@@ -14,6 +14,7 @@
 
 use super::{
     super::{
+        agent_execution,
         delivery::{DeliveryQueue, Outbound},
         state::{ClientId, SharedHost},
     },
@@ -1302,7 +1303,9 @@ impl Handle {
         conversation: TerminalId,
         delivery: Weak<DeliveryQueue>,
     ) -> Result<(u64, ConversationPullRequests), ProtocolError> {
-        let proof = if host.chat_presentation().contains(conversation) {
+        let proof = if host.chat_presentation().contains(conversation)
+            || ended_run(host, conversation).is_some()
+        {
             host.proof_arc()
         } else {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -1721,7 +1724,7 @@ impl Handle {
         else {
             return;
         };
-        let Some((provider, ..)) = host.chat_presentation().locate_info(conversation) else {
+        let Some((provider, ..)) = locate_info(host, conversation) else {
             return;
         };
         let Some(touches) = self.store(|store| store.edits_on(provider, &id, &project)) else {
@@ -1837,7 +1840,10 @@ impl Handle {
     /// shows is not read that way: it takes what the board already knows of
     /// its project, if the board tracks it, and adds no forge poll.
     fn facts(&self, host: &SharedHost, conversation: TerminalId, read: bool) -> Option<Facts> {
-        let directory = host.chat_presentation().working_directory(conversation)?;
+        let directory = host
+            .chat_presentation()
+            .working_directory(conversation)
+            .or_else(|| Some(ended_run(host, conversation)?.recipe.working_directory))?;
         let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
         let resolved = self.trackable_projects(read, || {
             let projects = super::open_projects(host)?;
@@ -3275,6 +3281,38 @@ pub(super) fn search_backoff(missed: u32) -> Duration {
         .min(Duration::from_secs(120))
 }
 
+/// How the chat of an automation's run was launched, from what the automation
+/// saved of it: the daemon stops hosting the chat when the run ends. `None`
+/// for a provider whose transcript cagents records itself, whose record goes
+/// with the chat.
+fn ended_run(host: &SharedHost, conversation: TerminalId) -> Option<crate::chat::Launch> {
+    agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_chat(conversation)
+        })
+        .inspect_err(|error| tracing::debug!(%error, "an ended run's chat could not be read"))
+        .ok()?
+        .map(|session| session.launch)
+        .filter(|launch| !recorded_provider(launch.provider))
+}
+
+/// The conversation's provider, launch and ID there: from its chat while the
+/// daemon hosts it, else from the automation whose run it was.
+fn locate_info(
+    host: &SharedHost,
+    conversation: TerminalId,
+) -> Option<(Provider, crate::model::LaunchRecipe, Option<String>)> {
+    host.chat_presentation()
+        .locate_info(conversation)
+        .or_else(|| {
+            let launch = ended_run(host, conversation)?;
+            Some((launch.provider, launch.recipe, launch.session_id))
+        })
+}
+
 /// Finds the conversation's transcript when its provider ID is new. A
 /// Codex search runs only while `search_due`.
 fn locate(
@@ -3283,8 +3321,7 @@ fn locate(
     known: Option<&str>,
     search_due: bool,
 ) -> Location {
-    let Some((provider, recipe, session_id)) = host.chat_presentation().locate_info(conversation)
-    else {
+    let Some((provider, recipe, session_id)) = locate_info(host, conversation) else {
         return Location::Unchanged;
     };
     // cagents is the client of these providers, so its own record of the

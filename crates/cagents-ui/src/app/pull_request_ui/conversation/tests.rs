@@ -1767,3 +1767,88 @@ fn expired_checks_are_no_longer_listed_and_the_name_says_the_lapse_once() {
         parts.label_tip
     );
 }
+
+/// A run's page says what its chat did with each pull request, how it stands
+/// and what isn't in it, and leaves out what it only looked up.
+#[test]
+fn a_runs_work_says_what_it_did_and_what_is_left() {
+    use crate::{automation_ui::WorkItem, sidebar::WorktreePullRequestState};
+    let mut state = State::default();
+    let conversation = TerminalId::new();
+    state.retarget(Some(conversation));
+    assert_eq!(state.run_work(), None, "unread is not the same as none");
+
+    let mut opened = row(1, Relation::Created);
+    opened.checks = vec![
+        check("build", CheckState::Failed),
+        check("lint", CheckState::Passed),
+    ];
+    let mut unread = row(4, Relation::Pushed);
+    unread.pull_request = None;
+    let mut unscanned = worktree("/unscanned", None);
+    unscanned.changed_paths = None;
+    let mut clean = worktree("/clean", None);
+    clean.changed_paths = Some(0);
+    show(
+        &mut state,
+        with_worktrees(
+            conversation,
+            1,
+            vec![
+                opened,
+                row(2, Relation::CheckedOut),
+                row(3, Relation::Mentioned),
+                unread,
+            ],
+            vec![worktree("/first", Some(1)), unscanned, clean],
+        ),
+    );
+    let work = state.run_work().unwrap();
+    assert_eq!(work.note, None);
+    let said: Vec<_> = work
+        .items
+        .iter()
+        .map(|item| match item {
+            WorkItem::PullRequest {
+                title,
+                state,
+                facts,
+                ..
+            } => (title.as_str(), *state, facts.as_str()),
+            WorkItem::Worktree { branch, facts } => (branch.as_str(), None, facts.as_str()),
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (
+                "Change 1",
+                Some(WorktreePullRequestState::Open),
+                "Opened #1 · Open · Checks: 1 failing, 1 passed · 1 uncommitted change",
+            ),
+            ("#4", None, "Pushed to #4 · Not read from GitHub yet"),
+            (
+                "unscanned",
+                None,
+                "Edited files here · Changes not read yet · /unscanned",
+            ),
+            (
+                "clean",
+                None,
+                "Edited files here · Nothing uncommitted · /clean",
+            ),
+        ]
+    );
+
+    // A read too old to vouch for them drops the state and its checks.
+    state.hold_pull_requests(crate::ui_controls::OPEN_HOLDS_FOR_MS + 1);
+    let work = state.run_work().unwrap();
+    let WorkItem::PullRequest { state, facts, .. } = &work.items[0] else {
+        panic!("the pull request comes first");
+    };
+    assert_eq!(*state, None);
+    assert!(
+        facts.contains("confirmed since") && !facts.contains("Checks"),
+        "{facts}"
+    );
+}

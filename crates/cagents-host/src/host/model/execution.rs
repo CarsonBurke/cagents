@@ -1498,6 +1498,32 @@ impl Registry {
         agent_for_session_in(&self.db, id)
     }
 
+    /// The chat saved of an automation's agent, live or ended, by its
+    /// session. A run's chat leaves the daemon when the run ends; what it did
+    /// stays readable from where its provider keeps it.
+    pub(in crate::host) fn automation_chat(
+        &self,
+        id: TerminalId,
+    ) -> Result<Option<crate::chat::Session>, String> {
+        let agent: Option<Agent> = self
+            .db
+            .prepare_cached("SELECT record FROM agents WHERE session_id=?1")
+            .and_then(|mut query| {
+                query
+                    .query_row([id.to_string()], |row| row.get::<_, String>(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .map(|record| decode(&record))
+            .transpose()?;
+        Ok(agent
+            .filter(|agent| matches!(agent.origin, Origin::Automation { .. }))
+            .and_then(|agent| match agent.session {
+                Some(HostedSession::Chat(session)) if session.id == id => Some(session),
+                _ => None,
+            }))
+    }
+
     /// An ended automation can leave an in-memory reader briefly after its
     /// pane is withdrawn. It is still history even without a live binding.
     pub(in crate::host) fn archived_automation_session(
