@@ -93,8 +93,9 @@ impl ApprovalLine {
             serde_json::Value::Bool(flag) => (flag.to_string(), false),
             _ => return None,
         };
-        // Spaces around the value go to the call but not into the line.
-        let whole = telling && value.trim() == value;
+        // Spaces around the value go to the call but not into the line, and a
+        // name that has to be quoted is one to read before answering.
+        let whole = telling && value.trim() == value && !super::readable::misleads(key);
         (!secret(key) && !value.trim().is_empty()).then(|| Self {
             tool: tool.to_owned(),
             target: ApprovalTarget::Argument(value),

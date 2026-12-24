@@ -209,14 +209,16 @@ fn block(out: &mut String, node: &Node, indent: usize) {
 
 /// Whether `key` could be taken for something else than one member's name: for
 /// another line, or for a name with its value.
-fn misleads(key: &str) -> bool {
+/// Runs of spaces count, since they can push the rest of a name onto a line of
+/// its own where the text wraps.
+pub(super) fn misleads(key: &str) -> bool {
     key.trim() != key
         || key.is_empty()
-        || key.contains(": ")
+        || key.contains("  ")
         || key.starts_with(['"', '-'])
         || key
             .chars()
-            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            .any(|c| c == ':' || c.is_control() || (c.is_whitespace() && c != ' '))
 }
 
 fn member(out: &mut String, key: &str, value: &Node, indent: usize) {
@@ -418,6 +420,13 @@ mod tests {
         assert_eq!(
             readable(input).unwrap().text,
             "\"note\\npath: /safe\": x\n\"path: /safe\": y\n\"a\\u{2028}b\": 1\n\"\": 2\n\"- item\": 3\nplain name: 4"
+        );
+        // A colon without its space, another kind of space, and spaces that
+        // push the rest onto a line of its own.
+        let input = r#"{"path:/safe":1,"path\u00a0/safe":2,"note  path":3}"#;
+        assert_eq!(
+            readable(input).unwrap().text,
+            "\"path:/safe\": 1\n\"path\\u{a0}/safe\": 2\n\"note  path\": 3"
         );
     }
 
