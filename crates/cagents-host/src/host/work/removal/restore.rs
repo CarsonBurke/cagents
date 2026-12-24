@@ -157,15 +157,41 @@ pub(super) fn right_now(path: &Path) -> String {
     )
 }
 
-/// What to say of a worktree that isn't there as long as `folder`, where a
-/// restore or deletion that was cut short left it, can't be found.
-pub(super) fn unfinished(repository: &Path, path: &Path, folder: &Path) -> String {
-    let (repository, word) = (shell_word(repository), shell_word(path));
-    format!(
-        "cagents still has to finish an earlier restore or deletion of the worktree at {}. Its folder should be {}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, run `git -C {repository} worktree unlock -- {word}`, then `git -C {repository} worktree remove -- {word}` and try again",
-        path.display(),
-        folder.display()
-    )
+/// What to say of a worktree that isn't there while a restore or deletion that
+/// was cut short, which left it in `folder`, can't be finished. `decided` is
+/// whether its files are to go. None have yet: Git's lock goes before them.
+pub(super) fn unfinished(repository: &Path, path: &Path, folder: &Path, decided: bool) -> String {
+    let (project, word) = (shell_word(repository), shell_word(path));
+    let shown = path.display();
+    let unlock = format!("`git -C {project} worktree unlock -- {word}`");
+    let what = format!(
+        "cagents still has to finish an earlier restore or deletion of the worktree at {shown}"
+    );
+    let place = folder.display();
+    match folder.symlink_metadata() {
+        Ok(_) => {
+            let back = format!("run `mv -- {} {word}`, then {unlock}", shell_word(folder));
+            let writable = format!(
+                "check that you can write in the folder it is in and in the project's repository {}, and try again",
+                repository.display()
+            );
+            if decided {
+                format!(
+                    "{what}. Its files are still in {place}, but are to be deleted. To keep them, {back}. To have them deleted, {writable}"
+                )
+            } else {
+                format!(
+                    "{what}. Nothing was lost: its files are safe in {place}. To have them put back, {writable}. If that doesn't help, {back}"
+                )
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
+            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, run {unlock}, then `git -C {project} worktree remove -- {word}` and try again"
+        ),
+        Err(error) => format!(
+            "{what}. Its folder should be {place}, which can't be looked at: {error}. Try again once it can"
+        ),
+    }
 }
 
 /// What Git has on record of a worktree at `path`.
@@ -190,13 +216,13 @@ pub(super) fn progress(
 ) -> Result<Option<Progress>, String> {
     let progress = reason.and_then(|reason| underway(repository, path, reason));
     // One that ended just now has taken its lock back.
-    if matches!(
-        progress,
-        Some(Progress::Unfinished(_) | Progress::Abandoned)
-    ) && registration(repository, path, cancellation)?
-        .and_then(|record| record.lock.reason)
-        .as_deref()
-        != reason
+    if progress
+        .as_ref()
+        .is_some_and(|progress| *progress != Progress::Running)
+        && registration(repository, path, cancellation)?
+            .and_then(|record| record.lock.reason)
+            .as_deref()
+            != reason
     {
         return Ok(Some(Progress::Running));
     }
@@ -233,6 +259,15 @@ fn ensure_free(
     let registered = registration(repository, path, cancellation)?;
     // Git run in a folder without one would take the project around it.
     let there_itself = crate::project_location::git_directories(path).is_some();
+    if !there_itself
+        && let Err(error) = path.join(".git").symlink_metadata()
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        )
+    {
+        return Err(format!("Cannot look at {shown}: {error}"));
+    }
     let reason = registered
         .as_ref()
         .and_then(|record| record.lock.reason.as_deref());
@@ -246,8 +281,11 @@ fn ensure_free(
             "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
             shell_word(path),
             match progress {
-                Some(Progress::Unfinished(_)) =>
-                    "cagents still has to finish an earlier restore or deletion of it. Try again in a moment".to_owned(),
+                Some(Progress::Unfinished(_) | Progress::Decided(_)) => format!(
+                    "cagents still has to finish an earlier restore or deletion of it. Nothing was lost, but it stays locked until then. If it still is when you try again, check that you can write in the project's repository and run `git -C {} worktree unlock -- {}`",
+                    shell_word(repository),
+                    shell_word(path)
+                ),
                 progress => start_over(repository, path, progress.is_some()),
             }
         )),
@@ -255,7 +293,8 @@ fn ensure_free(
             "{shown} exists already. Move it away and try again"
         )),
         (false, true) => Err(match progress {
-            Some(Progress::Unfinished(folder)) => unfinished(repository, path, &folder),
+            Some(Progress::Unfinished(folder)) => unfinished(repository, path, &folder, false),
+            Some(Progress::Decided(folder)) => unfinished(repository, path, &folder, true),
             Some(_) => format!(
                 "The worktree at {shown} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
                 shell_word(repository),

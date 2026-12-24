@@ -91,7 +91,7 @@ fn locate(
             if reason.is_some_and(|reason| {
                 matches!(
                     underway(repository, path, reason),
-                    Some(Progress::Unfinished(_))
+                    Some(Progress::Unfinished(_) | Progress::Decided(_))
                 )
             }) {
                 recover_now(repository);
@@ -101,7 +101,10 @@ fn locate(
                     Some(Progress::Running) => restore::right_now(path),
                     // Unlocked, it could no longer be put back.
                     Some(Progress::Unfinished(folder)) => {
-                        restore::unfinished(repository, path, &folder)
+                        restore::unfinished(repository, path, &folder, false)
+                    }
+                    Some(Progress::Decided(folder)) => {
+                        restore::unfinished(repository, path, &folder, true)
                     }
                     Some(Progress::Abandoned) | None => {
                         "This worktree is locked. Unlock it with git worktree unlock first.".into()

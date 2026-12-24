@@ -340,8 +340,50 @@ fn a_worktree_that_is_back_but_not_finished_names_a_next_step() {
     std::fs::write(records.join(id), "damaged").unwrap();
     let error = fixture.restore(&snapshot).unwrap_err();
     assert!(error.contains("is a worktree already"), "{error}");
-    assert!(error.ends_with("Try again in a moment"), "{error}");
-    assert!(!error.contains("worktree unlock"), "{error}");
+    // Trying again can't mend the record, but this ends it.
+    assert!(error.contains("Nothing was lost"), "{error}");
+    assert!(error.contains("worktree unlock"), "{error}");
+    git(&["worktree", "unlock", "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(!error.contains("still has to finish"), "{error}");
+}
+
+#[test]
+fn a_folder_that_cannot_go_back_is_said_to_be_safe() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4b";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    let records = fixture.repository.join(".git/cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+    let aside = fixture.worktree.with_file_name(hidden);
+    std::fs::rename(&fixture.worktree, &aside).unwrap();
+    for (record, said) in [
+        ("damaged", "its files are safe in"),
+        ("damaged\ndelete\n", "are to be deleted"),
+    ] {
+        std::fs::write(records.join(id), record).unwrap();
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains(said), "{error}");
+        let back = format!(
+            "`mv -- '{}' '{}'`",
+            aside.display(),
+            fixture.worktree.display()
+        );
+        assert!(error.contains(&back), "{error}");
+        assert!(error.contains("worktree unlock"), "{error}");
+        assert!(!error.contains("If you deleted"), "{error}");
+        assert!(aside.join("kept").exists());
+    }
+    std::fs::rename(&aside, &fixture.worktree).unwrap();
+    git(&["worktree", "unlock", "../feature tree"]);
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    assert!(!error.contains("still has to finish"), "{error}");
 }
 
 #[test]

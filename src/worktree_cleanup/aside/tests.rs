@@ -717,3 +717,81 @@ fn a_file_system_without_a_call_is_told_from_one_that_fails() {
         assert!(synced(Err(io::Error::from_raw_os_error(code))).is_err());
     }
 }
+
+#[test]
+fn a_folder_is_only_where_it_was_seen() {
+    use Whereabouts::{Kept, Moved, Unknown};
+    let looks = [Some(true), Some(false), None];
+    let told = looks.map(|at_place| looks.map(|at_hidden| whereabouts(at_place, at_hidden)));
+    assert_eq!(
+        told,
+        [
+            [Unknown, Kept, Unknown],
+            [Moved, Unknown, Unknown],
+            [Unknown, Unknown, Unknown],
+        ]
+    );
+}
+
+#[test]
+fn a_folder_that_may_have_been_taken_away_keeps_its_record() {
+    isolated!("a_folder_that_may_have_been_taken_away_keeps_its_record");
+    let mut fixture = Fixture::new();
+    let disk = fixture.disk();
+    fixture.git(&["worktree", "move", "linked", "disk/linked"]);
+    fixture.worktree = disk.join("linked");
+    let allow = |mode| fs::set_permissions(&disk, fs::Permissions::from_mode(mode)).unwrap();
+    let mark = fixture.common.join("worktrees/linked/locked");
+    let mut id = None;
+    fixture.interrupted(|removal| {
+        id = Some(removal.id);
+        // Neither the rename nor a look at either place gets through.
+        allow(0);
+        let error = removal.set_aside().unwrap_err();
+        assert!(error.contains("It isn't certain"), "{error}");
+        assert!(error.contains(removal.aside().to_str().unwrap()), "{error}");
+        assert!(removal.keep && mark.exists());
+    });
+    let id = id.unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert!(mark.exists() && records(&fixture.common).join(id.to_string()).exists());
+    allow(0o700);
+    resume(&fixture.common, id).unwrap();
+    fixture.assert_whole();
+}
+
+#[test]
+fn a_lock_that_cannot_be_read_is_not_taken_for_none() {
+    isolated!("a_lock_that_cannot_be_read_is_not_taken_for_none");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    let id = removal.id;
+    drop(removal);
+    let mark = fixture.common.join("worktrees/made/locked");
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0)).unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert!(made.exists() && records(&fixture.common).join(id.to_string()).exists());
+    fs::set_permissions(&mark, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture.recover();
+    assert!(!made.exists() && !mark.exists());
+}
+
+#[test]
+fn a_decided_removal_is_told_from_one_that_is_undone() {
+    isolated!("a_decided_removal_is_told_from_one_that_is_undone");
+    let fixture = Fixture::new();
+    let mut reason = String::new();
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        removal.decide().unwrap();
+        reason = removal.reason();
+    });
+    assert_eq!(
+        underway(&fixture.repository, &fixture.worktree, &reason),
+        Some(Progress::Decided(aside))
+    );
+    fixture.recover();
+    fixture.assert_gone();
+}
