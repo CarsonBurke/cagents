@@ -1309,6 +1309,7 @@ impl Cagents {
                 .map_or(design::NAVIGATION_DEFAULT_WIDTH, f32::from),
             file_panel_collapsed: view.file_panel_collapsed,
             read: None,
+            attended: false,
         }
     }
 
@@ -1404,10 +1405,15 @@ impl Cagents {
         open: pull_request_review::Action,
     ) -> Task<Message> {
         let resume = pull_request_review::Action::ResumeReview(number);
-        Task::batch([
+        let tasks = Task::batch([
             self.apply_pull_request_review(card, open),
             self.apply_pull_request_review(card, resume),
-        ])
+        ]);
+        // The window put it back, not the person.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.attended = false;
+        }
+        tasks
     }
 
     /// Every restored pull request card still waiting on this project.

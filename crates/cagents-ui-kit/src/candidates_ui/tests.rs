@@ -1286,13 +1286,21 @@ fn read_looks(state: &mut State, candidates: Vec<Candidate>, looks: Looks) {
     state.update(Action::Listed(ticket, Ok(Some(listed))));
 }
 
+/// What the look at a row of `item` is kept under.
+fn named(item: &Item) -> ItemRef {
+    match &item.pull_request {
+        Some(shown) => ItemRef::of_pull_request(shown.url.clone(), &shown.head_ref_name),
+        None => ItemRef::of(item),
+    }
+}
+
 /// Each of these as last looked at an hour and a half ago, at this commit.
 fn looked_at(items: &[Item], commit: &str) -> Looks {
     let look = Look {
         at_unix_ms: NOW - 90 * 60 * 1000,
         head: Some(commit.repeat(40)),
     };
-    let look = |item| (ItemRef::of(item), Some(look.clone()));
+    let look = |item| (named(item), Some(look.clone()));
     items.iter().map(look).collect()
 }
 
@@ -1310,7 +1318,7 @@ fn work_is_unread_until_opened_and_again_once_it_changes() {
     let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
     assert!(unread(&state).is_empty(), "nothing says what was opened");
 
-    let never = items.iter().map(|item| (ItemRef::of(item), None)).collect();
+    let never = items.iter().map(|item| (named(item), None)).collect();
     read_looks(&mut state, Vec::new(), never);
     assert_eq!(unread(&state), ["First", "Second"]);
 
@@ -1327,7 +1335,7 @@ fn work_is_unread_until_opened_and_again_once_it_changes() {
     let [(seen, look)] = &read.items[..] else {
         panic!("{read:?}");
     };
-    assert_eq!(*seen, ItemRef::of(&items[0]));
+    assert_eq!(*seen, named(&items[0]));
     assert_eq!(look.head, Some("a".repeat(40)));
     let effects = state.update(Action::Click(CardRef::of(&items[1])));
     assert!(
@@ -1353,6 +1361,26 @@ fn work_is_unread_until_opened_and_again_once_it_changes() {
     items[1].pull_request.as_mut().unwrap().head_oid = "b".repeat(40);
     show_items(&mut state, &items);
     assert_eq!(unread(&state), ["Second"]);
+}
+
+#[test]
+fn a_look_at_a_branch_is_none_at_the_pull_request_opened_from_it() {
+    let mut items = vec![branch("atlas", "a", "First", 1)];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    read_looks(&mut state, Vec::new(), looked_at(&items, "a"));
+    assert!(unread(&state).is_empty());
+
+    let seen = ItemRef::of(&items[0]);
+    let mut shown = pull_request(48, "First");
+    shown.head_oid = "a".repeat(40);
+    items[0].pull_request = Some(shown);
+    show_items(&mut state, &items);
+    let asked = state.items();
+    assert_eq!(asked, [named(&items[0])]);
+    assert_ne!(asked[0], seen);
+    let looks = asked.into_iter().map(|item| (item, None)).collect();
+    read_looks(&mut state, Vec::new(), looks);
+    assert_eq!(unread(&state), ["First"]);
 }
 
 #[test]
@@ -1384,7 +1412,7 @@ fn a_pull_request_seen_since_the_board_read_it_is_read() {
         at_unix_ms: NOW - 1,
         head: Some("b".repeat(40)),
     };
-    let looks = HashMap::from([(ItemRef::of(&items[0]), Some(newer))]);
+    let looks = HashMap::from([(named(&items[0]), Some(newer))]);
     read_looks(&mut state, Vec::new(), looks);
     assert!(unread(&state).is_empty());
 
@@ -1423,7 +1451,7 @@ fn work_opened_while_its_looks_are_unknown_is_still_recorded() {
 #[test]
 fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
     let items = vec![branch("atlas", "a", "First", 1)];
-    let never = || HashMap::from([(ItemRef::of(&items[0]), None)]);
+    let never = || HashMap::from([(named(&items[0]), None)]);
     let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
     read_looks(&mut state, Vec::new(), never());
     state.update(Action::SelectAll);
@@ -1461,7 +1489,7 @@ fn a_branch_with_nothing_to_open_stays_unread() {
     left.worktree = None;
     let items = vec![left];
     let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
-    let never = items.iter().map(|item| (ItemRef::of(item), None)).collect();
+    let never = items.iter().map(|item| (named(item), None)).collect();
     read_looks(&mut state, Vec::new(), never);
     let effects = state.update(Action::Click(CardRef::of(&items[0])));
     assert!(
@@ -1485,7 +1513,7 @@ fn a_selection_is_marked_as_read() {
     scanned.projects[0].scanned_at_unix_ms = Some(SCANNED);
     let mut state = viewing(scanned, vec![fresh.clone()]);
     let mut looks = looked_at(&items, "a");
-    looks.insert(ItemRef::of(&items[1]), None);
+    looks.insert(named(&items[1]), None);
     read_looks(&mut state, vec![fresh.clone()], looks);
     state.update(Action::SelectAll);
     let effects = state.update(Action::ReadSelected);
@@ -1496,7 +1524,7 @@ fn a_selection_is_marked_as_read() {
         at_unix_ms: SCANNED,
         head: Some("a".repeat(40)),
     };
-    assert_eq!(read.items, [(ItemRef::of(&items[1]), look)]);
+    assert_eq!(read.items, [(named(&items[1]), look)]);
     assert_eq!(read.filed, [(fresh.id, fresh.updated_ms)]);
     assert!(unread(&state).is_empty());
     assert!(state.update(Action::ReadSelected).is_empty());

@@ -316,6 +316,7 @@ impl Cagents {
             // keep the last time is told once more.
             pane.read = None;
         }
+        pane.attended |= attends(&action);
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
         let observed_reads = pane.review.take_observed_reads();
         // A panel opened to go from the description to a file, or back, has
@@ -661,6 +662,36 @@ impl Cagents {
     }
 }
 
+/// Whether the person is looking at the pull request as they do this, unlike
+/// a read that comes back or a refresh.
+fn attends(action: &pull_request_review::Action) -> bool {
+    use pull_request_review::Action;
+    if let Action::Fenced { action, .. } | Action::BrowserFenced { action, .. } = action {
+        return attends(action);
+    }
+    if action.is_completion() {
+        return false;
+    }
+    matches!(
+        action,
+        Action::Select(_)
+            | Action::Open(_)
+            | Action::OpenNumber(_)
+            | Action::ShowDescription(_)
+            | Action::ReviewChanges(_)
+            | Action::Description(_)
+            | Action::SelectFile(_)
+            | Action::NextFile
+            | Action::PreviousFile
+            | Action::NextUnviewed
+            | Action::NextChange
+            | Action::PreviousChange
+            | Action::ToggleViewed(_)
+            | Action::SetDirectoryViewed { .. }
+            | Action::ToggleViewedAndAdvance
+    )
+}
+
 /// The picture a pull request's description shows, from the commit in the
 /// repository `checkout` is in. Called off the UI thread.
 pub(super) fn read_picture(
@@ -865,6 +896,36 @@ mod tests {
             let selected = pane(&app, card).review.selected();
             assert_eq!(selected.map(|path| path.display()).as_deref(), file);
         }
+    }
+
+    /// What a refresh brings under a pane left open is read once the person
+    /// does something there.
+    #[test]
+    fn a_pull_request_is_read_when_the_person_looks_at_it() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        app.settings.candidates_enabled = true;
+        app.refresh_ui.focused = true;
+        let card = open_review(&mut app);
+        let act = |app: &mut Cagents, action| {
+            drop(app.apply_pull_request_review(card, action));
+            let read = pane(app, card).read.as_ref();
+            read.map(|(_, commit)| commit.clone())
+        };
+        let commit = |letter: &str| Some(letter.repeat(40));
+        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
+
+        let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
+        let mut pushed = review::loaded(files.into(), Vec::new());
+        pushed.pull_request = review::pull_request(7);
+        pushed.range.number = 7;
+        pushed.range.head = crate::repository::Oid::parse("d".repeat(40)).unwrap();
+        pushed.context.head_oid = "d".repeat(40);
+        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        review::finish_load(&mut open.review, pushed);
+        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
+        assert_eq!(act(&mut app, Action::NextFile), commit("d"));
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for

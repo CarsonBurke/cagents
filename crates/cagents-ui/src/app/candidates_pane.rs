@@ -465,7 +465,8 @@ impl Cagents {
     /// Has the daemon remember the commit a pull request pane shows, once for
     /// each, so that the list no longer has it as unread. One loaded out of
     /// sight, or while the person is in another window, counts at the first
-    /// read once it is before them.
+    /// read once it is before them. A commit pushed while the pane stays open
+    /// counts only once they do something there: they may be elsewhere.
     pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
         if !self.candidates_enabled()
             || !self.refresh_ui.focused
@@ -476,9 +477,14 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        if !pane.attended {
+            return Task::none();
+        }
         let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
             return Task::none();
         };
+        // What a read already on its way brings is part of the same look.
+        pane.attended = pane.review.review_is_refreshing();
         let now = (pull_request.url.to_string(), commit.to_owned());
         if pane.read.as_ref() == Some(&now) {
             return Task::none();

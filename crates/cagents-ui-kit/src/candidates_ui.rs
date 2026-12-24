@@ -251,6 +251,16 @@ impl Listed {
     }
 }
 
+/// What a row's last look is kept under. A pull request's is named by itself:
+/// a look at the worktree it came from didn't show its page.
+fn look_name(row: &Row, item: &crate::work::Item) -> ItemRef {
+    let mut name = ItemRef::of(item);
+    if row.pull_request && name.pull_request.is_some() {
+        name.project = PathBuf::new();
+    }
+    name
+}
+
 /// The commit that opening a row shows: the one pushed to its open pull
 /// request, or else the one its branch is at.
 fn shown_commit<'a>(row: &Row, item: &'a crate::work::Item) -> Option<&'a str> {
@@ -713,7 +723,7 @@ impl State {
     pub fn items(&self) -> Vec<ItemRef> {
         self.rows
             .iter()
-            .filter_map(|row| Some(ItemRef::of(self.item(row)?)))
+            .filter_map(|row| Some(look_name(row, self.item(row)?)))
             .collect()
     }
 
@@ -723,7 +733,7 @@ impl State {
         let mut unread = HashSet::new();
         let mut unasked = false;
         for row in &self.rows {
-            let item = self.item(row).map(|item| (item, ItemRef::of(item)));
+            let item = self.item(row).map(|item| (item, look_name(row, item)));
             if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
                 unasked |= !looks.contains_key(item);
             }
@@ -806,7 +816,7 @@ impl State {
             at_unix_ms: read_at.unwrap_or(self.now_ms),
             head: shown_commit(row, item).map(str::to_owned),
         };
-        (ItemRef::of(item), look)
+        (look_name(row, item), look)
     }
 
     /// Takes the daemon's account of the person's looks, or keeps the last
@@ -1927,8 +1937,8 @@ impl State {
     }
 
     /// Opens a row's work, leaving the keyboard on the row. A pull request's
-    /// page says itself what it showed, once it has, and a branch without a
-    /// checkout or anything filed has nothing to show.
+    /// page and that of filed work say themselves what they showed, once they
+    /// have, and a branch without a checkout has nothing to show.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
@@ -1938,7 +1948,7 @@ impl State {
             .iter()
             .find(|row| row.card == card && !row.pull_request)
             .and_then(|row| Some((row, self.item(row)?)))
-            .filter(|(row, item)| item.worktree.is_some() || self.filed_page(row).is_some())
+            .filter(|(row, item)| item.worktree.is_some() && self.filed_page(row).is_none())
             .map(|(row, item)| {
                 let (name, mut look) = self.as_listed(row, item);
                 // It opens as it is now, not as it was listed.
