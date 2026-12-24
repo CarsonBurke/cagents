@@ -22,7 +22,7 @@ mod agents_done;
 mod holders;
 mod send_back;
 pub(super) use agents_done::Telling;
-pub(super) use holders::{Conversation, Position, Span, Touch, Worked};
+pub(super) use holders::{Conversation, Position, Source, Span, Touch, Worked};
 pub(super) use send_back::{CONFLICT, Sending, Told};
 
 // The next migration must use version 3. Version 2 identifies the old forge activity layout.

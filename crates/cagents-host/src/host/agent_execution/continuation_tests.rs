@@ -270,6 +270,16 @@ impl Limited {
         let courier = self.continuations();
         eventually("the move ending", || {
             self.scan();
+            // A run is held before the turn that ran out settles, and until
+            // then a pass finds no stop to follow.
+            let waits = with_registry(&self.host, |registry| registry.limit_waits()).unwrap();
+            if held_runs(&self.host)
+                .unwrap()
+                .values()
+                .any(|held| !waits.iter().any(|wait| wait.run == Some(held.run)))
+            {
+                return false;
+            }
             {
                 let state = courier.continuations().state();
                 if state.moving.is_some()
@@ -1977,12 +1987,18 @@ fn a_move_never_admitted_reopens_nothing() {
     chat.hold(true);
     chat.run_out();
     let id = chat.chat.id;
-    let source = chat.session(id);
     let original = chat.handle(id);
-    let snapshot = original.snapshot(None).unwrap();
     let courier = chat.continuations();
-    // The turn settles after its failure is known.
-    eventually("the turn settling", || original.finished_at().is_some());
+    // Its failure is known before the turn settles and confirms the
+    // conversation. A move begun on what was read until then is refused before
+    // it comes to wait.
+    eventually("the turn settling", || {
+        original.finished_at().is_some()
+            && original.takes_courier()
+            && original.confirmed_session_id().is_some()
+    });
+    let source = chat.session(id);
+    let snapshot = original.snapshot(None).unwrap();
     let turn = Turn::of(&chat.host, id).unwrap();
     courier.continuations().state().moving = Some(Moving {
         source: id,
@@ -2033,8 +2049,11 @@ fn a_move_never_admitted_reopens_nothing() {
     let host = Arc::clone(&chat.host);
     let closing = original.clone();
     let generation = snapshot.generation;
+    let staged = std::rc::Rc::new(std::cell::Cell::new(false));
+    let staging = std::rc::Rc::clone(&staged);
     REACHED.set(Some(Box::new(move |step| {
         assert_eq!(step, Reached::Staging, "it goes no further");
+        staging.set(true);
         assert!(wrote(&host, id));
         closing
             .close_if_idle_for_resume(generation, Default::default())
@@ -2045,6 +2064,11 @@ fn a_move_never_admitted_reopens_nothing() {
         .recover(&source, &original, replacement, &Kept::of(&snapshot))
         .expect_err("the person came first");
     REACHED.set(None);
+    assert!(
+        staged.get(),
+        "refused before it waited: {:?}",
+        outcome.after
+    );
     assert!(outcome.successor.is_none());
     assert_eq!(chat.running(), []);
     courier.continuations().state().moving = None;

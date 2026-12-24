@@ -500,16 +500,14 @@ impl TerminalHandle {
     }
 
     /// The resume hint of the agent this worker sees here, or once that has
-    /// left, of the last conversation it was seen in. `None` until the worker
-    /// sees one.
-    pub fn last_agent_hint(&self) -> Option<String> {
+    /// left, of the last conversation it was seen in.
+    pub fn last_agent_hint(&self) -> LastAgentHint {
         self.inner
             .published
             .last_agent
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .hint(self.is_completed())
-            .map(str::to_owned)
     }
 
     /// Track the current committed terminal request and retain its exit

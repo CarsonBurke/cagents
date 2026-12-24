@@ -137,9 +137,9 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
-    pull_request_links, quotes, reader_source, reasoning, retained, revised, row_owners,
-    syntax_fences, table_layout, tool_title, unloaded, virtualized,
+    edit_card, find, fold, hover, layout, markdown, markdown_source, math, picture_grid,
+    prose_document, pull_request_links, quotes, reader_source, reasoning, retained, revised,
+    row_owners, syntax_fences, table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
