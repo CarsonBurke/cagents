@@ -959,6 +959,42 @@ impl Session {
             })
     }
 
+    /// Interrupts `agent`: what still waits for an answer, and what became of
+    /// its queue, which an older daemon doesn't say.
+    fn interrupt(
+        &mut self,
+        agent: AgentId,
+        including_subagents: bool,
+    ) -> Result<
+        (
+            Vec<cagents::chat::Request>,
+            Option<cagents::agent_execution::Interrupted>,
+        ),
+        AppError,
+    > {
+        let authority = self.context.authority.clone();
+        let interrupted = self
+            .client()?
+            .interrupt_agent(authority, agent, including_subagents)
+            .map_err(protocol_error)?;
+        if interrupted.is_none() {
+            let requests = requests_reply(self.call(Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents,
+                },
+            })?)?;
+            return Ok((requests, None));
+        }
+        // The interrupt is done, so failing to read what is left to answer,
+        // as of a provider that is gone, is no failure of it.
+        let requests = self
+            .call(Operation::Requests(agent))
+            .and_then(requests_reply)
+            .unwrap_or_default();
+        Ok((requests, interrupted))
+    }
+
     /// Waits for the targets. An agent's wait also ends when a message arrives
     /// for it. The user's shell has `cagents inbox` and is never busy.
     fn wait(
@@ -1664,24 +1700,32 @@ pub(super) fn execute_with_context(
             including_subagents,
         } => {
             let agent = session.agent(&agent)?;
-            let requests = requests_reply(session.call(Operation::Control {
-                agent,
-                command: Control::Interrupt {
-                    including_subagents,
-                },
-            })?)?;
+            let (requests, interrupted) = session.interrupt(agent, including_subagents)?;
+            let mut human = format!(
+                "Interrupted agent {}{}",
+                session.handles(&[agent.to_string()]).name(agent),
+                if including_subagents {
+                    " including its background subagents"
+                } else {
+                    ""
+                }
+            );
+            let mut data = json!({"agent": agent, "requests": requests, "including_subagents": including_subagents});
+            if let Some(interrupted) = interrupted {
+                let runs: Vec<_> = interrupted
+                    .withdrawn
+                    .iter()
+                    .chain(&interrupted.next)
+                    .map(ToString::to_string)
+                    .collect();
+                human.push_str(&interrupted_queue(&interrupted, session.handles(&runs)));
+                data["withdrawn"] = json!(interrupted.withdrawn);
+                data["next"] = json!(interrupted.next);
+            }
             Ok(CommandOutput {
                 command: "agent.interrupt",
-                data: json!({"agent": agent, "requests": requests, "including_subagents": including_subagents}),
-                human: format!(
-                    "Interrupted agent {}{}",
-                    session.handles(&[agent.to_string()]).name(agent),
-                    if including_subagents {
-                        " including its background subagents"
-                    } else {
-                        ""
-                    }
-                ),
+                data,
+                human,
             })
         }
         AgentCommand::Close {
@@ -1709,6 +1753,37 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// What an interrupt did to the runs waiting behind the one it stopped, said
+/// after it; nothing when none waited.
+fn interrupted_queue(
+    interrupted: &cagents::agent_execution::Interrupted,
+    handles: Handles,
+) -> String {
+    let mut said = String::new();
+    match interrupted.withdrawn.as_slice() {
+        [] => {}
+        [run] => said.push_str(&format!(
+            "\nWithdrew your waiting prompt, never sent: run {}",
+            handles.name(run)
+        )),
+        runs => said.push_str(&format!(
+            "\nWithdrew your {} waiting prompts, never sent: runs {}",
+            runs.len(),
+            runs.iter()
+                .map(|run| handles.name(run))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+    if let Some(next) = interrupted.next {
+        said.push_str(&format!(
+            "\nA message that was waiting runs next: run {}",
+            handles.name(next)
+        ));
+    }
+    said
 }
 
 /// What an agent's settings are now, and when they apply.
@@ -1991,8 +2066,15 @@ fn limit_message(
 /// retry could still start the work.
 fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     // A limit's refusal is definite: nothing was accepted to retry. A run
-    // that ended has spent its key: retrying reports the same end.
-    if is_limited_refusal(&error) || ended_run(&error) || error.kind == "limit_reached" {
+    // that ended has spent its key: retrying reports the same end. One that
+    // stopped nothing still waits to go.
+    if is_limited_refusal(&error)
+        || ended_run(&error)
+        || error
+            .message
+            .ends_with(cagents::agent_execution::WAITS_NEXT)
+        || error.kind == "limit_reached"
+    {
         return error;
     }
     error.message = format!(

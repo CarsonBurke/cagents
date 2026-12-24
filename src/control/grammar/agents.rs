@@ -94,8 +94,10 @@ pub enum AgentCommand {
         prompt: PromptArgs,
         #[command(flatten)]
         settings: SettingsArgs,
-        /// Interrupt the current turn so this prompt runs when it stops;
-        /// prompts already waiting still run first.
+        /// Interrupt the current turn so this prompt runs when it stops,
+        /// ahead of prompts and messages already waiting, which keep their
+        /// order behind it. It fails, saying so, when nothing could be
+        /// stopped; the prompt then still goes first.
         #[arg(long)]
         interrupt: bool,
         /// After inspecting the conversation, acknowledge the uncertain outcome
@@ -163,6 +165,11 @@ pub enum AgentCommand {
         fields: Vec<String>,
     },
     /// Interrupt an owned agent's active run.
+    #[command(
+        after_help = "It also withdraws, unsent, the prompts you left waiting for the \
+        agent, and names them. Messages from others stay and run next. To stop the agent \
+        and tell it something else, use `agent send --interrupt`."
+    )]
     Interrupt {
         #[arg(help = "Agent handle, ID, or unique ID prefix")]
         agent: String,

@@ -205,6 +205,7 @@ fn dispatch(
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)

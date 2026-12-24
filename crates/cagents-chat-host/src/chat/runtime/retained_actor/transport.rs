@@ -212,7 +212,9 @@ enum InputPayload {
     /// Stops the parent turn with this [`CloseObservation::turn_generation`],
     /// and nothing once another began. Only a helper that publishes
     /// [`Resident::stops_one_turn`] is sent it.
-    InterruptTurn { generation: u64 },
+    InterruptTurn {
+        generation: u64,
+    },
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),

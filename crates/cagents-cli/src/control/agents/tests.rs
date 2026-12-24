@@ -1631,6 +1631,49 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
 }
 
 #[test]
+fn an_interrupt_says_what_it_withdrew_and_what_runs_next() {
+    use cagents::{agent_execution::Interrupted, model::RunId};
+    let said = |withdrawn: &[RunId], next| {
+        interrupted_queue(
+            &Interrupted {
+                withdrawn: withdrawn.to_vec(),
+                next,
+            },
+            Handles::default(),
+        )
+    };
+    let [one, two, message] = [RunId::new(), RunId::new(), RunId::new()];
+    let name = |run| Handles::default().name(run);
+    assert_eq!(said(&[], None), "");
+    assert_eq!(
+        said(&[one], Some(message)),
+        format!(
+            "\nWithdrew your waiting prompt, never sent: run {}\nA message that was waiting runs next: run {}",
+            name(one),
+            name(message)
+        )
+    );
+    assert_eq!(
+        said(&[one, two], None),
+        format!(
+            "\nWithdrew your 2 waiting prompts, never sent: runs {}, {}",
+            name(one),
+            name(two)
+        )
+    );
+}
+
+#[test]
+fn an_interrupting_prompt_that_stopped_nothing_is_not_to_be_retried() {
+    let message = format!(
+        "Nothing was stopped: the reason. Run 1a2b {}",
+        cagents::agent_execution::WAITS_NEXT
+    );
+    let error = with_retry_key(AppError::new("daemon", message.clone()), "k1");
+    assert_eq!(error.message, message);
+}
+
+#[test]
 fn only_a_retry_that_can_still_start_the_work_names_its_key() {
     use cagents::agent_execution::{ENDED, NOT_SENT, OUTCOME_UNKNOWN};
     let lost = with_retry_key(AppError::new("daemon", "The connection closed"), "k1");

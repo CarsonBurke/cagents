@@ -99,7 +99,7 @@ pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.
-pub(crate) const PERSON_QUEUED: &str =
+pub const PERSON_QUEUED: &str =
     "a message the person queued goes next, and stopping now could stop that instead";
 
 /// What a failed call says when the model named a tool its harness doesn't

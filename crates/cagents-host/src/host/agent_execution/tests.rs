@@ -10227,6 +10227,147 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     drop(courier);
 }
 
+/// The agent reads a prompt that interrupts it first, then what waited, in
+/// its order.
+#[test]
+fn an_interrupting_prompt_is_what_the_agent_reads_next() {
+    if isolated("an_interrupting_prompt_is_what_the_agent_reads_next").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let waiting = queue_in_order(&host, &request, agent, &[2, 3, 4]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (next, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(agent),
+            prompt: "QUEUE_ORDER_9".into(),
+            idempotency_key: "correction".into(),
+            ..request
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        start,
+        Start::Queued {
+            behind: Some(first.run.id)
+        }
+    );
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    for run in waiting.into_iter().chain([next.run.id]) {
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+    }
+    assert_eq!(provider_order(root), [9, 2, 3, 4]);
+    drop(courier);
+}
+
+/// A prompt that interrupts a turn no run started stops that turn, and says
+/// so where it can't, keeping its run.
+#[test]
+fn an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not() {
+    if isolated("an_interrupting_prompt_stops_a_turn_no_run_started_or_says_it_did_not").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    resume_provider_turn(root, &handle);
+    let prompt = |key: &str| {
+        super::prompt(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(first.agent),
+                prompt: format!("Go another way, {key}"),
+                idempotency_key: key.into(),
+                ..request.clone()
+            },
+            true,
+        )
+    };
+    let (next, start) = prompt("stops").unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+
+    // What the person queued goes first, and stopping now could reach it.
+    handle
+        .command(Command::Prompt {
+            text: "And then".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    let error = prompt("refused").unwrap_err().to_string();
+    let queue = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .unfinished_agent_runs(first.agent)
+        .unwrap();
+    assert_eq!(queue.len(), 2, "{queue:?}");
+    assert_eq!(queue[1].id, next.run.id);
+    assert_eq!(
+        error,
+        format!(
+            "Nothing was stopped: {}. Run {} {}",
+            chat::protocol::PERSON_QUEUED,
+            queue[0].id,
+            crate::agent_execution::WAITS_NEXT
+        )
+    );
+
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the interrupt",
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("interrupts")).unwrap(),
+        "interrupt\n"
+    );
+}
+
+#[test]
+fn an_interrupt_names_what_it_withdrew_and_what_runs_next() {
+    if isolated("an_interrupt_names_what_it_withdrew_and_what_runs_next").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2, 3, 4]);
+    let interrupted = super::interrupt(&host, &Authority::default(), agent, false).unwrap();
+    assert_eq!(
+        interrupted,
+        Interrupted {
+            withdrawn: vec![queued[0], queued[2]],
+            next: Some(queued[1]),
+        }
+    );
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    for run in [queued[1], queued[3]] {
+        assert_eq!(settled(&host, run).state, State::Succeeded);
+    }
+    assert_eq!(provider_order(root), [2, 4]);
+    drop(courier);
+}
+
 #[test]
 fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
     if isolated("a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running").is_some()

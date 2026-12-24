@@ -225,6 +225,41 @@ pub(super) fn settings(
     reply::<AgentSettings>(frame, proof, applied, Vec::new())
 }
 
+pub(super) fn interrupt(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let InterruptAgent {
+        authority,
+        agent,
+        including_subagents,
+    } = payload::<InterruptAgent>(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as the baseline interrupt is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::Control {
+                agent,
+                command: crate::agent_execution::Control::Interrupt {
+                    including_subagents,
+                },
+            },
+        },
+    )?;
+    let interrupted =
+        crate::host::agent_execution::interrupt(host, &authority, agent, including_subagents)
+            .map_err(|message| {
+                ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+            })?;
+    reply::<InterruptAgent>(frame, proof, interrupted, Vec::new())
+}
+
 pub(super) fn list_sessions(
     host: &SharedHost,
     client_id: ClientId,

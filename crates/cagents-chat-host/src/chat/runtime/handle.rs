@@ -706,9 +706,9 @@ impl Handle {
     /// can be a later turn.
     pub fn interactive_turn(&self) -> Option<InteractiveTurn> {
         let generation = match &self.0 {
-            Owner::Local(local) => super::active_parent_turn(
-                &local.0.state.lock().unwrap_or_else(|p| p.into_inner()),
-            )?,
+            Owner::Local(local) => {
+                super::active_parent_turn(&local.0.state.lock().unwrap_or_else(|p| p.into_inner()))?
+            }
             Owner::Remote(remote) => {
                 let state = remote.state();
                 if !state.stops_one_turn || state.parent_turn != Some(true) {
