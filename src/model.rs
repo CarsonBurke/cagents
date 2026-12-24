@@ -1649,6 +1649,20 @@ pub enum ProjectKind {
     Folder,
 }
 
+impl ProjectKind {
+    /// The kind of an open project once it is opened again as `kind`. A folder
+    /// becomes a Git project in place, unless the `.git` inside it is a project
+    /// of its own; a Git project never goes back, whatever a client that has
+    /// not heard of the change says.
+    pub fn opened_again(self, kind: Self, own_git_open: bool) -> Self {
+        if kind == Self::Git && !own_git_open {
+            Self::Git
+        } else {
+            self
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeState {
     pub id: WorktreeId,

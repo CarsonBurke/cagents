@@ -2657,7 +2657,12 @@ impl Cagents {
             .map_err(|error| error.to_string())
             .and_then(|reply| reply.map_err(|error| error.to_string()));
             let result = reply.and_then(|reply| match reply {
-                Reply::ProjectNavigation(navigation) => Ok(navigation.repository),
+                Reply::ProjectNavigation(navigation) => navigation
+                    .worktrees
+                    .into_iter()
+                    .next()
+                    .map(|row| row.path)
+                    .ok_or_else(|| "Unexpected device response".into()),
                 _ => Err("Unexpected device response".into()),
             });
             Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))

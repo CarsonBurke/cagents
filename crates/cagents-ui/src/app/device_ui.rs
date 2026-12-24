@@ -1075,8 +1075,10 @@ impl Cagents {
             }
             return Task::none();
         }
-        let navigation = match result.and_then(|navigation| {
-            if navigation.repository == project.repository {
+        let mut navigation = match result.and_then(|navigation| {
+            if navigation.repository == project.repository
+                || navigation.is_of_checkout(&project.repository)
+            {
                 Ok(navigation)
             } else {
                 Err(ReadFailure::Failed(
@@ -1143,6 +1145,19 @@ impl Cagents {
                 return Task::none();
             }
         };
+        let own_git = navigation.is_of_checkout(&project.repository);
+        let becomes_git = own_git
+            && project.kind == ProjectKind::Folder
+            && self
+                .workspace_model
+                .project(&navigation.repository)
+                .is_none();
+        if becomes_git {
+            project.kind = ProjectKind::Git;
+        } else if project.kind == ProjectKind::Folder {
+            // Its repository is open as a project of its own, which lists them.
+            navigation.worktrees.truncate(1);
+        }
         project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
         // An unresolved read must leave a previously learned name in place.
         let name = navigation
@@ -1159,7 +1174,10 @@ impl Cagents {
             // Git had no checkout location to report. Keep its place in
             // device_primary so a linked row cannot take over as main.
             .filter(|row| {
-                project.kind == ProjectKind::Folder || row.bare || row.path != project.repository
+                project.kind == ProjectKind::Folder
+                    || own_git
+                    || row.bare
+                    || row.path != project.repository
             })
             .map(|record| WorktreeRecord {
                 id: crate::repository::stable_worktree_id(&record.path),
@@ -1197,8 +1215,10 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
-        if let Some(name) = name {
-            project.set_name(name);
+        if name.is_some() || becomes_git {
+            if let Some(name) = name {
+                project.set_name(name);
+            }
             if let Some(session) = &self.session {
                 session.save_project(ProjectState {
                     id: project_id,
@@ -1213,7 +1233,7 @@ impl Cagents {
             if !shared.closed_projects.contains(&project.repository)
                 && shared
                     .project(&project.repository)
-                    .is_none_or(|held| held.name != project.name)
+                    .is_none_or(|held| held.name != project.name || held.kind != project.kind)
             {
                 self.publish_loaded_workspace_project(project_id);
             }
@@ -2962,6 +2982,14 @@ impl Cagents {
                         };
                     }
                     Ok(Reply::Project { path, key, kind }) => {
+                        // The project may be open under its checkout's path. A
+                        // folder there becomes a Git project once it is read.
+                        let standing = crate::project_location::main_checkout_of(&key)
+                            .filter(|_| self.workspace_model.project(&key).is_none())
+                            .and_then(|folder| self.workspace_model.project(folder))
+                            .filter(|open| open.kind == ProjectKind::Git || open.repository == path)
+                            .map(|open| (open.repository.clone(), open.kind));
+                        let (key, kind) = standing.unwrap_or((key, kind));
                         // A name learned from the device's checkout listing
                         // outlives the metadata folder's name the key yields.
                         let fallback = crate::workspace_model::repository_display_name(

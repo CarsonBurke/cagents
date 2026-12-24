@@ -1240,6 +1240,9 @@ impl Cagents {
             tasks.push(self.reload_source_control(&key));
         }
         tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
+        if regained_focus {
+            tasks.push(self.look_for_new_repositories());
+        }
         let projects = &self.sidebar_model.projects;
         self.refresh_ui
             .schedule
@@ -1334,19 +1337,11 @@ impl Cagents {
         }
         // The picker can use an alias for a project registered as a Folder.
         // Resolve its path once, in the loader, before consulting these rows.
-        let known = kind.is_none().then(|| {
-            self.sidebar_model
-                .projects
-                .iter()
-                .map(|project| (Some(project.id), project.repository.clone(), project.kind))
-                .chain(
-                    self.workspace_model
-                        .projects
-                        .iter()
-                        .map(|project| (None, project.repository.clone(), project.kind)),
-                )
-                .collect::<Vec<_>>()
-        });
+        let mut known = self.known_projects();
+        if let (Some(key), Some(kind)) = (self.project_ui.resolved_picks.get(&project_id), kind) {
+            known.push((key.clone(), kind));
+        }
+        let kind = kind.or_else(|| self.sidebar_model.project(project_id).map(|row| row.kind));
         let shared = self
             .shared_project_recovery
             .reserve_read(project_id)
@@ -1357,19 +1352,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let read_cancel = cancellation.clone();
             let read = move || {
-                load_project(
-                    &path,
-                    Some(project_id),
-                    read_cancel,
-                    read_github,
-                    kind,
-                    |canonical| {
-                        known?.into_iter().find_map(|(id, repository, kind)| {
-                            (id == Some(project_id) || repository.as_path() == canonical)
-                                .then_some(kind)
-                        })
-                    },
-                )
+                load_known_project(&path, project_id, read_cancel, read_github, kind, &known)
             };
             let result = if let Some((path, request)) = shared {
                 request.run(path, kind, cancellation, read).await

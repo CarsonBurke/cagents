@@ -828,7 +828,7 @@ impl Handle {
                 .closed_diffs
                 .entry(candidate.id)
                 .or_insert_with(|| ClosedDiff {
-                    project: candidate.project.clone(),
+                    project: crate::project_location::common_directory(&candidate.project),
                     tips: metadata.tips.clone(),
                 });
         }
@@ -980,15 +980,15 @@ impl Handle {
     fn channel(&self, host: &SharedHost, candidate: &Candidate) -> Result<ChannelId, String> {
         let registry = agent_execution::registry(host)?;
         let reservation = self.store().candidate(candidate.id)?.channel;
-        let (project_open, usable) = {
+        let (open, usable) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             let usable = match reservation {
                 Some(id) => !registry.channel_was_deleted(id)?,
                 None => false,
             };
-            (registry.project_is_open(&candidate.project)?, usable)
+            (registry.project_of_repository(&candidate.project)?, usable)
         };
-        if !project_open && !candidate.project.is_dir() {
+        if open.is_none() && !candidate.project.is_dir() {
             return Err("The candidate's Git project is gone".into());
         }
         let channel = reservation
@@ -1002,7 +1002,7 @@ impl Handle {
         // This RPC returns candidate metadata, so every workspace watcher,
         // including the caller, needs the corresponding model edges.
         let edit = |edit| workspace::edit_delta(host, 0, edit).map_err(|error| error.message);
-        if !project_open {
+        if open.is_none() {
             let name = candidate
                 .project
                 .parent()
@@ -1023,7 +1023,7 @@ impl Handle {
         if existing.is_none() {
             edit(ModelEdit::CreateChannel {
                 id: channel,
-                repository: candidate.project.clone(),
+                repository: open.unwrap_or_else(|| candidate.project.clone()),
                 title: candidate.title.clone(),
                 title_source: ChannelTitleSource::Manual,
                 checkout: Some(candidate.worktree.clone()),
@@ -1066,7 +1066,15 @@ impl Drop for RefreshProbe<'_> {
 
 fn pull_request_worktrees(host: &SharedHost, project: Option<&Path>) -> Vec<PullRequestWorktree> {
     host.services().work().map_or_else(Vec::new, |work| {
-        work.candidate_pull_request_worktrees(project)
+        // The store knows a project by its common Git directory.
+        work.candidate_pull_request_worktrees()
+            .into_iter()
+            .map(|(key, worktree, branch)| {
+                let common = crate::project_location::common_directory(&key);
+                (common, worktree, branch)
+            })
+            .filter(|(common, ..)| project.is_none_or(|project| project == common))
+            .collect()
     })
 }
 
@@ -1209,27 +1217,31 @@ fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
 }
 
 fn project_locations(host: &SharedHost, candidates: &mut [Candidate]) {
-    // The durable mapping doubles as the reservation. Expose it once
-    // workspace creation commits, even after a crash during handoff.
-    if candidates
-        .iter()
-        .any(|candidate| candidate.channel.is_some())
-        && let Ok(registry) = agent_execution::registry(host)
-    {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        for candidate in candidates.iter_mut() {
-            if let Some(id) = candidate.channel
-                && matches!(registry.channel(id), Ok(None))
-            {
-                candidate.channel = None;
-            }
-        }
-    }
     let mut worktrees = HashMap::new();
-    for candidate in candidates {
+    for candidate in candidates.iter_mut() {
         candidate.worktree_gone = *worktrees
             .entry((candidate.project.clone(), candidate.worktree.clone()))
             .or_insert_with(|| !git::worktree_exists(&candidate.project, &candidate.worktree));
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(registry) = agent_execution::registry(host) else {
+        return;
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for candidate in candidates {
+        // The durable mapping doubles as the reservation. Expose it once
+        // workspace creation commits, even after a crash during handoff.
+        if let Some(id) = candidate.channel
+            && matches!(registry.channel(id), Ok(None))
+        {
+            candidate.channel = None;
+        }
+        // Clients know the project by the key it is open under.
+        if let Ok(Some(open)) = registry.project_of_repository(&candidate.project) {
+            candidate.project = open;
+        }
     }
 }
 

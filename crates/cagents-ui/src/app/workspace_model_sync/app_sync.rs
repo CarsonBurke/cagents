@@ -3125,6 +3125,25 @@ impl Cagents {
                     Some(shared.kind),
                 ));
             }
+            if shared.kind == ProjectKind::Git
+                && let Some(row) = self
+                    .sidebar_model
+                    .projects
+                    .iter_mut()
+                    .find(|row| row.id == project_id && row.kind == ProjectKind::Folder)
+                && row.unreachable.is_none()
+                && !self.refresh_ui.projects.contains_key(&project_id)
+            {
+                if crate::device::is_remote() {
+                    row.kind = ProjectKind::Git;
+                }
+                return Adoption::Opening(self.project_load_task(
+                    shared.repository.clone(),
+                    Some(project_id),
+                    false,
+                    Some(ProjectKind::Git),
+                ));
+            }
             if let Some(name) = self
                 .sidebar_model
                 .project(project_id)

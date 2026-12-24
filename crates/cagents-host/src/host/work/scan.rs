@@ -773,7 +773,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         let empty = BTreeSet::new();
         let refresh = git_watch::Project::refresh_plan(
             id,
-            repository.to_path_buf(),
+            crate::project_location::common_directory(repository),
             &checkouts,
             unavailable,
             cancellation,

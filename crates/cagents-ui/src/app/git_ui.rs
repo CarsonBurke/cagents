@@ -788,6 +788,10 @@ pub enum Action {
         result: Result<RemoteRead, String>,
     },
     Changed,
+    /// A `.git` appeared in an open folder.
+    GitAppeared,
+    /// The open folders that have become a repository's main checkout.
+    RepositoriesFound(Vec<(ProjectId, PathBuf)>),
     Read {
         project: ProjectId,
         generation: u64,
@@ -1106,6 +1110,8 @@ impl Cagents {
 
     pub(super) fn update_git(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::GitAppeared => return self.look_for_new_repositories(),
+            Action::RepositoriesFound(found) => return self.read_new_repositories(found),
             Action::Remote {
                 project,
                 generation,

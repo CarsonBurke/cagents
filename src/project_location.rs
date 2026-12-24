@@ -10,7 +10,9 @@ use crate::{git_requirement, model::ProjectKind};
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
-pub use cagents_repository::project_location::{GitDirectories, git_directories};
+pub use cagents_repository::project_location::{
+    GitDirectories, common_directory, git_directories, own_git_directory,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ProjectLocation {
@@ -18,20 +20,95 @@ pub struct ProjectLocation {
     pub kind: ProjectKind,
 }
 
-/// Preserve an already-open folder identity before interpreting new Git
-/// metadata. Otherwise checkouts and linked worktrees resolve to one Git key.
+/// The kind of the open project kept under a path, if one is.
+pub type OpenProjects<'a> = &'a dyn Fn(&Path) -> Option<ProjectKind>;
+
+impl ProjectLocation {
+    /// The open project kept under exactly `folder`. One opened as a folder
+    /// that has since become a repository's main checkout is a Git project
+    /// under the key it has, unless that repository is open on its own.
+    pub fn recorded(folder: PathBuf, kind: ProjectKind, open: OpenProjects) -> Self {
+        let kind = if kind == ProjectKind::Folder
+            && open(&folder.join(".git")).is_none()
+            && is_main_checkout(&folder)
+        {
+            ProjectKind::Git
+        } else {
+            kind
+        };
+        Self { key: folder, kind }
+    }
+
+    /// The project once kept under `folder` and closed, whose folder has become
+    /// a repository's main checkout. It reopens under the key it had, with what
+    /// is still recorded for it, unless the repository has been its own project.
+    pub fn reopened(
+        folder: PathBuf,
+        open: OpenProjects,
+        closed: &dyn Fn(&Path) -> bool,
+    ) -> Option<Self> {
+        (closed(&folder) && !closed(&folder.join(".git")))
+            .then(|| Self::recorded(folder, ProjectKind::Folder, open))
+            .filter(|location| location.kind == ProjectKind::Git)
+    }
+
+    /// This discovered location, or the open project that already stands for
+    /// its repository under its main checkout's path.
+    pub fn among(self, open: OpenProjects) -> Self {
+        let Some(folder) = (self.kind == ProjectKind::Git && open(&self.key).is_none())
+            .then(|| main_checkout_of(&self.key))
+            .flatten()
+        else {
+            return self;
+        };
+        match open(folder) {
+            Some(kind) => match Self::recorded(folder.to_path_buf(), kind, open) {
+                recorded if recorded.kind == ProjectKind::Git => recorded,
+                _ => self,
+            },
+            None => self,
+        }
+    }
+}
+
+/// The folder whose own `.git` the common Git directory `common` is.
+pub fn main_checkout_of(common: &Path) -> Option<&Path> {
+    common
+        .file_name()
+        .filter(|name| *name == ".git")
+        .and_then(|_| common.parent())
+}
+
+/// Whether Git itself takes `folder` for the main checkout of the repository
+/// in its own `.git`. Starts no Git process where there is no such directory.
+pub fn is_main_checkout(folder: &Path) -> bool {
+    own_git_directory(folder).is_some_and(|common| {
+        primary_git_checkout(folder, &common, &Default::default()).as_deref() == Some(folder)
+    })
+}
+
+/// Preserve an already-open project's key before interpreting Git metadata.
+/// Otherwise checkouts and linked worktrees resolve to one Git key.
 pub fn resolve(
     path: &Path,
     model: Option<&crate::workspace_model::WorkspaceModel>,
 ) -> Result<ProjectLocation, String> {
     let from = fs::canonicalize(path).map_err(|error| error.to_string())?;
-    if let Some(project) = model.and_then(|model| model.project(&from)) {
-        return Ok(ProjectLocation {
-            key: from,
-            kind: project.kind,
-        });
+    let open = |path: &Path| {
+        model
+            .and_then(|model| model.project(path))
+            .map(|project| project.kind)
+    };
+    if let Some(kind) = open(&from) {
+        return Ok(ProjectLocation::recorded(from, kind, &open));
     }
-    discover(&from)
+    let closed = |path: &Path| {
+        model.is_some_and(|model| model.closed_projects.iter().any(|closed| closed == path))
+    };
+    if let Some(location) = ProjectLocation::reopened(from.clone(), &open, &closed) {
+        return Ok(location);
+    }
+    discover(&from).map(|location| location.among(&open))
 }
 
 /// Resolve the existing part of an absolute path through the filesystem,
@@ -320,11 +397,12 @@ pub fn place_among(path: &Path, projects: &[crate::workspace_model::ModelProject
     placed(&directory, &|candidate: &Path| {
         projects
             .iter()
-            .any(|project| project.repository == candidate)
+            .find(|project| project.repository == candidate)
+            .map(|project| project.kind)
     })
 }
 
-fn placed(directory: &Path, opened: &dyn Fn(&Path) -> bool) -> Placement {
+fn placed(directory: &Path, opened: OpenProjects) -> Placement {
     let checkout = checkout(directory);
     // An open folder keeps its own identity, as in `resolve`, and the nearest
     // open project wins over an enclosing one: a folder inside the checkout,
@@ -332,7 +410,7 @@ fn placed(directory: &Path, opened: &dyn Fn(&Path) -> bool) -> Placement {
     let Some((worktree, common)) = checkout else {
         let project = directory
             .ancestors()
-            .find(|ancestor| opened(ancestor))
+            .find(|ancestor| opened(ancestor).is_some())
             .map(Path::to_path_buf);
         return Placement {
             worktree: None,
@@ -342,9 +420,14 @@ fn placed(directory: &Path, opened: &dyn Fn(&Path) -> bool) -> Placement {
     let project = directory
         .ancestors()
         .take_while(|ancestor| ancestor.starts_with(&worktree))
-        .find(|ancestor| opened(ancestor))
+        .find(|ancestor| opened(ancestor).is_some())
         .map(Path::to_path_buf)
-        .or_else(|| opened(&common).then_some(common))
+        .or_else(|| {
+            main_checkout_of(&common)
+                .filter(|folder| opened(folder) == Some(ProjectKind::Git))
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| opened(&common).is_some().then_some(common))
         // A submodule or a clone nested in an open repository is not opened
         // itself; it belongs to the project of the checkout around it, which
         // is nearer than any folder enclosing that checkout.
@@ -378,8 +461,9 @@ pub fn primary_git_checkout(
     use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
     use std::os::unix::ffi::OsStrExt;
 
+    let common = common_directory(repository);
     let is_primary = |directories: &GitDirectories| {
-        directories.private == repository && directories.common == repository
+        directories.private == common && directories.common == common
     };
     let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
     for variable in GIT_REPOSITORY_ENVIRONMENT {

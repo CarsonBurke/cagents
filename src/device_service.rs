@@ -461,6 +461,12 @@ pub struct Navigation {
     pub worktrees: Vec<NavigationWorktree>,
 }
 impl Navigation {
+    /// Whether this answers for the project kept under `folder` with the
+    /// repository in that folder's own `.git`.
+    pub fn is_of_checkout(&self, folder: &std::path::Path) -> bool {
+        crate::project_location::main_checkout_of(&self.repository) == Some(folder)
+    }
+
     /// A primary checkout that differs from the location implied by the key.
     /// The first row can stand for unresolved metadata, or a bare repository.
     pub fn separate_primary_checkout(&self) -> Option<&std::path::Path> {
@@ -846,7 +852,11 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     use crate::repository::RepositoryService;
     let directory = std::fs::canonicalize(directory).map_err(|error| error.to_string())?;
-    if kind == crate::model::ProjectKind::Folder {
+    // A folder that has become a repository's main checkout is read as one.
+    // The answer names the `.git` inside it, which tells the client so.
+    if kind == crate::model::ProjectKind::Folder
+        && !crate::project_location::is_main_checkout(&directory)
+    {
         if !directory.is_dir() {
             return Err("Project directory is unavailable".into());
         }
@@ -1023,7 +1033,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             created = Some(
@@ -1041,7 +1051,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             let actual = service
                 .common_dir(&root, &CancellationToken::new())
                 .map_err(|error| error.to_string())?;
-            if actual != repository {
+            if actual != crate::project_location::common_directory(&repository) {
                 return Err("The checkout no longer belongs to the selected repository.".into());
             }
             let command = recreate_worktree_command(command, &service, &repository, &path, branch)?;

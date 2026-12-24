@@ -2206,7 +2206,11 @@ fn claims_worktree(repository: &Path, checkout: &Path) -> bool {
                 let gitdir = text.lines().next()?.strip_prefix("gitdir: ")?.trim_end();
                 crate::project_location::canonicalize_with_missing_tail(&checkout.join(gitdir)).ok()
             })
-            .is_some_and(|gitdir| gitdir.starts_with(repository.join("worktrees")))
+            .is_some_and(|gitdir| {
+                gitdir.starts_with(
+                    crate::project_location::common_directory(repository).join("worktrees"),
+                )
+            })
 }
 
 /// Inspect model edits in fixtures without coupling their assertions to local

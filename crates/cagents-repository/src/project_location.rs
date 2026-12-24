@@ -47,6 +47,23 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     Some(GitDirectories { private, common })
 }
 
+/// The `.git` directly inside `folder`, when that is the whole of its
+/// repository's metadata: not a linked worktree's, a submodule's, a separate
+/// Git directory's or an enclosing repository's.
+pub fn own_git_directory(folder: &Path) -> Option<PathBuf> {
+    let own = folder.join(".git");
+    git_directories(folder)
+        .is_some_and(|directories| directories.private == own && directories.common == own)
+        .then_some(own)
+}
+
+/// The common Git directory of the project kept under `key`. That is the key
+/// itself, or the `.git` inside it when the project was opened as a folder
+/// before Git was set up there: such a project keeps the key it had.
+pub fn common_directory(key: &Path) -> PathBuf {
+    own_git_directory(key).unwrap_or_else(|| key.to_path_buf())
+}
+
 fn git_marker_text(path: &Path) -> io::Result<String> {
     use std::os::unix::fs::OpenOptionsExt;
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
+use crate::project_location::ProjectLocation;
 use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
@@ -94,6 +95,70 @@ pub(super) fn finish_repository_load_failure(
     } else {
         SidebarDataState::Ready
     };
+}
+
+/// The kind of the project known under `path`: Git once anything says so, as
+/// a Git project never becomes a folder again.
+pub(super) fn known_kind(known: &[(PathBuf, ProjectKind)], path: &Path) -> Option<ProjectKind> {
+    known
+        .iter()
+        .filter(|(repository, _)| repository == path)
+        .map(|(_, kind)| *kind)
+        .min_by_key(|kind| *kind != ProjectKind::Git)
+}
+
+/// Reads a project among those `known`, so that one opened as a folder becomes
+/// a Git project under the key it has once Git is set up in it.
+pub(super) fn load_known_project(
+    path: &Path,
+    project_id: ProjectId,
+    cancellation: CancellationToken,
+    read_github: bool,
+    kind: Option<ProjectKind>,
+    known: &[(PathBuf, ProjectKind)],
+) -> Result<LoadedRepository, String> {
+    let open = |path: &Path| known_kind(known, path);
+    let load = |kind| {
+        load_project(
+            path,
+            Some(project_id),
+            cancellation.clone(),
+            read_github,
+            kind,
+            |_| None,
+        )
+    };
+    let directory = path.canonicalize().ok();
+    let kind = [kind, directory.as_deref().and_then(open)]
+        .into_iter()
+        .flatten()
+        .min_by_key(|kind| *kind != ProjectKind::Git);
+    if kind == Some(ProjectKind::Folder)
+        && let Some(directory) = directory
+        && let ProjectLocation {
+            key,
+            kind: ProjectKind::Git,
+        } = ProjectLocation::recorded(directory, ProjectKind::Folder, &open)
+    {
+        return match load(Some(ProjectKind::Git)) {
+            Ok(mut loaded) => {
+                loaded.project.repository = key;
+                Ok(loaded)
+            }
+            // The folder is still readable as what it was.
+            Err(error) => {
+                tracing::debug!(%error, "a folder's new repository could not be read");
+                load(Some(ProjectKind::Folder))
+            }
+        };
+    }
+    let mut loaded = load(kind)?;
+    let location = ProjectLocation {
+        key: loaded.project.repository,
+        kind: loaded.project.kind,
+    };
+    loaded.project.repository = location.among(&open).key;
+    Ok(loaded)
 }
 
 pub(super) fn load_project(

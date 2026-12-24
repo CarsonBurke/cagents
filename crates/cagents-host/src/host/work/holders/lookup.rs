@@ -72,7 +72,8 @@ impl Handle {
         known: &Known,
         pull_requests: &[&PullRequest],
     ) -> Result<Vec<Option<Lineage>>, String> {
-        let Some(project) = project.to_str() else {
+        let common = crate::project_location::common_directory(project);
+        let Some(project) = common.to_str() else {
             return Ok(vec![None; pull_requests.len()]);
         };
         let names = pull_requests
@@ -285,7 +286,7 @@ impl Card {
             .find(|listed| Some(listed.number) == number)
             .and_then(|listed| listed.head_repository_key());
         let names = Names::of(
-            item.project.to_str()?,
+            crate::project_location::common_directory(&item.project).to_str()?,
             known,
             number,
             item.branch.as_deref(),

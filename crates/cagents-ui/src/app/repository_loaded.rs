@@ -1,6 +1,7 @@
 //! Applying a project's loaded repository, worktrees and GitHub state to the
 //! sidebar, the open cards and the refresh bookkeeping.
 use super::*;
+use crate::project_location::ProjectLocation;
 use std::ops::ControlFlow;
 
 /// The selected checkout and the exact identity it was resolved against.
@@ -91,18 +92,14 @@ impl Cagents {
         }
         let closed = self.project_close_observations();
         self.project_ui.resolving_picks.insert(project_id, closed);
-        let known = self
-            .sidebar_model
-            .projects
+        let known = self.known_projects();
+        let closed_keys = self
+            .project_ui
+            .closed
             .iter()
-            .map(|project| (project.repository.clone(), project.kind))
-            .chain(
-                self.workspace_model
-                    .projects
-                    .iter()
-                    .map(|project| (project.repository.clone(), project.kind)),
-            )
-            .collect::<Vec<_>>();
+            .chain(&self.workspace_model.closed_projects)
+            .cloned()
+            .collect::<HashSet<_>>();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let checkout = path.canonicalize().map_err(|error| {
@@ -110,21 +107,23 @@ impl Cagents {
                     let summary = project_path_error(&path, kind, error);
                     repository_load::RepositoryLoadError::with_cause(summary, cause)
                 })?;
-                let kind = kind.or_else(|| {
-                    known
-                        .into_iter()
-                        .find_map(|(repository, kind)| (repository == checkout).then_some(kind))
-                });
+                let open = |path: &Path| repository_load::known_kind(&known, path);
+                let kind = kind.or_else(|| open(&checkout));
+                let reopened = || {
+                    ProjectLocation::reopened(checkout.clone(), &open, &|path| {
+                        closed_keys.contains(path)
+                    })
+                };
                 let location = if kind == Some(ProjectKind::Folder) {
-                    crate::project_location::ProjectLocation {
-                        key: checkout.clone(),
-                        kind: ProjectKind::Folder,
-                    }
+                    ProjectLocation::recorded(checkout.clone(), ProjectKind::Folder, &open)
+                } else if let Some(location) = reopened() {
+                    location
                 } else {
-                    let location =
-                        crate::project_location::discover_checkout(&checkout).map_err(|error| {
+                    let location = crate::project_location::discover_checkout(&checkout)
+                        .map_err(|error| {
                             repository_load::discover_checkout_error(&checkout, error)
-                        })?;
+                        })?
+                        .among(&open);
                     if kind == Some(ProjectKind::Git) && location.kind != ProjectKind::Git {
                         return Err(repository_load::RepositoryLoadError::plain(format!(
                             "{} is no longer a Git checkout",
@@ -444,6 +443,12 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(record, status.as_ref()));
                     }
                     let existing_id = existing.id;
+                    // The project was open as a folder; its own row reads the
+                    // repository it has become.
+                    let becomes_git = (existing.kind == ProjectKind::Folder
+                        && loaded.project.kind == ProjectKind::Git
+                        && existing.repository == loaded.project.repository)
+                        .then(|| existing.repository.clone());
                     if let Some(repository) = shared_repository {
                         self.shared_project_recovery.remember_alias(
                             repository.clone(),
@@ -474,6 +479,15 @@ impl Cagents {
                             self.project_ui.reopening.insert(existing_id, repository);
                         }
                         self.publish_loaded_workspace_project(existing_id);
+                    }
+                    if let Some(repository) = becomes_git {
+                        let read = self.begin_repository_load(
+                            repository,
+                            existing_id,
+                            false,
+                            Some(ProjectKind::Git),
+                        );
+                        task = Task::batch([task, read]);
                     }
                     // What the project adds, such as its new worktree
                     // rows and the selection moving to one, is

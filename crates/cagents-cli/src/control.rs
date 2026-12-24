@@ -3828,11 +3828,13 @@ fn resolve_project_at(
     model: Option<&WorkspaceModel>,
 ) -> Result<cagents::project_location::ProjectLocation, AppError> {
     if cagents::device::is_remote() {
-        if let Some(project) = model.and_then(|model| model.project(from)) {
-            return Ok(cagents::project_location::ProjectLocation {
-                key: from.to_path_buf(),
-                kind: project.kind,
-            });
+        let open = |path: &Path| {
+            model
+                .and_then(|model| model.project(path))
+                .map(|project| project.kind)
+        };
+        if let Some(kind) = open(from) {
+            return Ok(open_device_project(from, kind, &open));
         }
         return match cagents::device_service::request(
             cagents::device_service::Operation::Discover {
@@ -3840,7 +3842,11 @@ fn resolve_project_at(
             },
         ) {
             Ok(cagents::device_service::Reply::Project { key, kind, .. }) => {
-                Ok(cagents::project_location::ProjectLocation { key, kind })
+                let standing = cagents::project_location::main_checkout_of(&key)
+                    .filter(|_| open(&key).is_none())
+                    .and_then(|folder| Some(open_device_project(folder, open(folder)?, &open)))
+                    .filter(|location| location.kind == cagents::model::ProjectKind::Git);
+                Ok(standing.unwrap_or(cagents::project_location::ProjectLocation { key, kind }))
             }
             Ok(_) => Err(AppError::new(
                 "repository",
@@ -3851,6 +3857,36 @@ fn resolve_project_at(
     }
     cagents::project_location::resolve(from, model)
         .map_err(|error| AppError::new("repository", error))
+}
+
+/// [`cagents::project_location::ProjectLocation::recorded`] for a folder only
+/// the device can read.
+fn open_device_project(
+    folder: &Path,
+    kind: cagents::model::ProjectKind,
+    open: cagents::project_location::OpenProjects,
+) -> cagents::project_location::ProjectLocation {
+    use cagents::{
+        device_service::{Operation, Reply},
+        model::ProjectKind,
+    };
+    let has_become_git = kind == ProjectKind::Folder
+        && open(&folder.join(".git")).is_none()
+        && matches!(
+            cagents::device_service::request(Operation::ProjectNavigation {
+                repository: folder.to_path_buf(),
+                kind,
+            }),
+            Ok(Reply::ProjectNavigation(navigation)) if navigation.is_of_checkout(folder)
+        );
+    cagents::project_location::ProjectLocation {
+        key: folder.to_path_buf(),
+        kind: if has_become_git {
+            ProjectKind::Git
+        } else {
+            kind
+        },
+    }
 }
 
 fn descriptor_line(terminal: &TerminalDescriptor) -> String {

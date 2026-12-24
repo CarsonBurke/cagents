@@ -1857,7 +1857,10 @@ impl Handle {
             if read && tracked.read(watching) {
                 self.0.forge.notify();
             }
-            Some(ProjectFacts::of(project.repository, tracked))
+            Some(ProjectFacts::of(
+                crate::project_location::common_directory(&project.repository),
+                tracked,
+            ))
         });
         Some(Facts {
             directory,

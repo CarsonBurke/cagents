@@ -1317,15 +1317,11 @@ impl Handle {
 
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
-    pub(super) fn candidate_pull_request_worktrees(
-        &self,
-        project: Option<&Path>,
-    ) -> Vec<(PathBuf, PathBuf, String)> {
+    pub(super) fn candidate_pull_request_worktrees(&self) -> Vec<(PathBuf, PathBuf, String)> {
         let projects: Vec<_> = self
             .shared()
             .projects
             .iter()
-            .filter(|(repository, _)| project.is_none_or(|key| *repository == key))
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),

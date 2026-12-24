@@ -196,7 +196,7 @@ impl Handle {
                 .and_then(|item| item.branch.clone())
                 .or_else(|| described.branch.clone()),
         };
-        let names = project
+        let names = crate::project_location::common_directory(project)
             .to_str()
             .map(|project| {
                 Names::of(
