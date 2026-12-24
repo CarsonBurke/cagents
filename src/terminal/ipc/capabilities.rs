@@ -83,6 +83,9 @@ pub enum Capability {
     PresentNotices,
     ShowDeviceNotices,
     AttendedSide,
+    WorktreeCreation,
+    WatchFiles,
+    SearchFiles,
 }
 
 impl Capability {
@@ -157,6 +160,9 @@ impl Capability {
         Self::PresentNotices,
         Self::ShowDeviceNotices,
         Self::AttendedSide,
+        Self::WorktreeCreation,
+        Self::WatchFiles,
+        Self::SearchFiles,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -233,6 +239,9 @@ impl Capability {
             Self::PresentNotices => "notifications.presenter.v1",
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
         }
     }
 

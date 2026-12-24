@@ -9,21 +9,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cosmic::iced::advanced::graphics::text::cosmic_text::LineIter;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{
-    editor_search::{self, FindOptions},
     fs_safety::{self, ResolveError, Root},
     process::CancellationToken,
+    settings::EditorFindOptions as FindOptions,
 };
+use serde::{Deserialize, Serialize};
 
 const MAX_DEPTH: usize = 32;
 const MAX_IGNORE_BYTES: usize = 128 * 1024;
 const MAX_IGNORE_LINES: usize = 4096;
 const SNIPPET_BYTES: usize = 256;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Options {
     pub find: FindOptions,
     pub include_ignored: bool,
@@ -41,7 +41,7 @@ pub struct Match {
     pub snippet_start: usize,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
     /// At least one match was omitted by the count, byte or per-file limit.
     pub truncated: bool,
@@ -73,6 +73,110 @@ pub fn search(
     publish: impl FnMut(Match) -> ControlFlow<()>,
 ) -> Result<Outcome, String> {
     search_with_limits(root, query, options, cancellation, publish, Limits::DEFAULT)
+}
+
+/// What a search found, for showing at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contents {
+    /// In path order.
+    pub files: Vec<FileMatches>,
+    pub summary: Summary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMatches {
+    /// Relative to the searched folder.
+    pub path: PathBuf,
+    /// In line order.
+    pub matches: Vec<LineMatch>,
+}
+
+/// A [`Match`] in a file that is named beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineMatch {
+    pub line: usize,
+    pub range: Range<usize>,
+    pub snippet: String,
+    pub snippet_start: usize,
+}
+
+/// [`search`]es to the end and groups what it finds by file.
+pub fn collect(
+    root: &Path,
+    query: &str,
+    options: Options,
+    cancellation: &CancellationToken,
+) -> Result<Contents, String> {
+    // The folder may be a person's own link to where it really is.
+    let root = root
+        .canonicalize()
+        .map_err(|error| format!("Could not search {}: {error}", root.display()))?;
+    let mut files: Vec<FileMatches> = Vec::new();
+    let mut unnameable = 0;
+    let outcome = search(&root, query, options, cancellation, |found| {
+        let Match {
+            path,
+            line,
+            range,
+            snippet,
+            snippet_start,
+        } = found;
+        // A device's answer is text, and so is every name it can carry.
+        if path.to_str().is_none() {
+            unnameable += 1;
+            return ControlFlow::Continue(());
+        }
+        let found = LineMatch {
+            line,
+            range,
+            snippet,
+            snippet_start,
+        };
+        // A file's matches come one after another.
+        match files.last_mut() {
+            Some(file) if file.path == path => file.matches.push(found),
+            _ => files.push(FileMatches {
+                path,
+                matches: vec![found],
+            }),
+        }
+        ControlFlow::Continue(())
+    })?;
+    let Outcome::Complete(mut summary) = outcome else {
+        return Err(super::CANCELLED.into());
+    };
+    summary.skipped += unnameable;
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(Contents { files, summary })
+}
+
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// What `query`, a regular expression, matches in the editor and in searches.
+pub fn pattern(query: &str, options: FindOptions) -> Result<regex::Regex, String> {
+    let expression = if options.whole_word {
+        format!(r"\b{{start-half}}(?:{query})\b{{end-half}}")
+    } else {
+        query.to_owned()
+    };
+    regex::RegexBuilder::new(&expression)
+        .case_insensitive(!options.case_sensitive)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| {
+            let message = error.to_string();
+            let line = message
+                .lines()
+                .last()
+                .unwrap_or("Invalid regular expression")
+                .trim();
+            line.strip_prefix("error: ")
+                .unwrap_or(line)
+                .chars()
+                .take(240)
+                .collect()
+        })
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +217,7 @@ fn search_with_limits(
         escaped = regex::escape(query);
         &escaped
     };
-    let pattern = editor_search::pattern(expression, options.find)?;
+    let pattern = pattern(expression, options.find)?;
     let directory = Root::open(root)
         .map_err(|error| format!("Could not search {}: {error}", root.display()))?;
     let mut search = Search {
@@ -266,11 +370,10 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
 
     fn scan(&mut self, path: &Path, text: &str) {
         let mut file_matches = 0;
-        for (line, (line_range, _)) in LineIter::new(text).enumerate() {
+        for (line, text) in lines(text).enumerate() {
             if self.stopped() {
                 return;
             }
-            let text = &text[line_range];
             for matched in self.pattern.find_iter(text) {
                 if self.cancellation.is_cancelled() {
                     return;
@@ -305,6 +408,25 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             }
         }
     }
+}
+
+/// The lines of `text` as the editor numbers them. Two different line ending
+/// characters in a row end one line.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = Some(text);
+    std::iter::from_fn(move || {
+        let text = rest?;
+        let Some(end) = text.find(['\r', '\n']) else {
+            rest = None;
+            return Some(text);
+        };
+        let bytes = text.as_bytes();
+        let paired = bytes
+            .get(end + 1)
+            .is_some_and(|next| matches!(next, b'\r' | b'\n') && *next != bytes[end]);
+        rest = Some(&text[end + 1 + usize::from(paired)..]);
+        Some(&text[..end])
+    })
 }
 
 struct IgnoreRules {
