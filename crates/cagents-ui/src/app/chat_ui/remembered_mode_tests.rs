@@ -8,7 +8,11 @@ fn choose_mode(app: &mut Cagents, card: CardId, mode: &str) {
     let target = chat_runtime(app, card).target;
     drop(app.update(Message::ChatUi(Action::PermissionPicker(target, true))));
     assert!(chat_runtime(app, card).permission_picker);
-    drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        mode.into(),
+        true,
+    ))));
 }
 
 /// Presses the `+` menu's plan row, which enters plan mode or leaves it.
@@ -149,6 +153,85 @@ fn a_mode_a_running_conversation_takes_starts_new_drafts() {
     );
 }
 
+/// Presses "Allow edits" beside `card`'s mode, which has to be there.
+fn allow_edits(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    assert!(runtime.offers_edits());
+    let action = Action::PermissionMode(runtime.target, EDITING_MODE.into(), true);
+    drop(app.update(Message::ChatUi(action)));
+}
+
+/// "Allow edits" is a choice like the menu's: a draft takes it at once, and a
+/// running chat's counts once Codex takes it.
+#[test]
+fn allowing_edits_is_remembered_once_the_chat_takes_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let live = live_codex(&mut app, "refused-edits", "readOnly");
+    allow_edits(&mut app, live);
+    assert!(!chat_runtime(&app, live).offers_edits(), "it is on its way");
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    settle(&mut app, live, Err("not allowed by requirements".into()));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+    allow_edits(&mut app, live);
+    settle(&mut app, live, Ok(()));
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some(EDITING_MODE)
+    );
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let draft = draft_chat_for_provider(&mut app, Provider::Codex);
+    choose_mode(&mut app, draft, "readOnly");
+    allow_edits(&mut app, draft);
+    assert_eq!(draft_mode(&app, draft), both(EDITING_MODE));
+    assert!(!chat_runtime(&app, draft).offers_edits());
+    assert_eq!(
+        app.settings.chat_permission_mode(Provider::Codex),
+        Some(EDITING_MODE)
+    );
+}
+
+/// A press that reaches a chat mid-turn sends nothing, then or later.
+#[test]
+fn allowing_edits_during_a_turn_changes_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_codex(&mut app, "busy-edits", "readOnly");
+    let target = chat_runtime(&app, card).target;
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
+    allow_edits(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer_note(),
+        Some(runtime.permission_change_turn_refusal().as_str())
+    );
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.mode_to_remember, None);
+    assert_eq!(runtime.chosen_permission_mode(), Some("readOnly"));
+    assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
+}
+
+/// Someone who made "Read only" the default isn't asked to leave it, and
+/// leaving it in one chat changes no default.
+#[test]
+fn allowing_edits_leaves_a_made_default_alone() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_codex(&mut app, "default-edits", "readOnly");
+    assert!(!app.read_only_is_default(chat_runtime(&app, card)));
+    app.settings
+        .set_chat_permission_mode(Provider::Codex, "readOnly");
+    assert!(
+        !app.read_only_is_default(chat_runtime(&app, card)),
+        "used last is no default"
+    );
+    set_defaults(&mut app, |_| {});
+    assert!(app.read_only_is_default(chat_runtime(&app, card)));
+
+    let defaults = app.new_chat_defaults();
+    allow_edits(&mut app, card);
+    settle(&mut app, card, Ok(()));
+    assert_eq!(app.new_chat_defaults(), defaults);
+}
+
 /// A Codex thread may run in an approval and sandbox pair that isn't one of
 /// the modes a draft starts in. Choosing it is not where new conversations
 /// start, so the mode chosen before stays.
@@ -208,6 +291,7 @@ fn plan_mode_and_leaving_it_are_not_remembered() {
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "readOnly".into(),
+        false,
     ))));
     settle(&mut app, live, Ok(()));
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);

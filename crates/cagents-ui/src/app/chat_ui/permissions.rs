@@ -374,7 +374,7 @@ impl Runtime {
                 .selected(current)
                 .on_press_maybe(
                     (enabled && !waits_for_turn)
-                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                        .then(|| action(Action::PermissionMode(target, mode.clone(), true))),
                 )
                 .into()
             });

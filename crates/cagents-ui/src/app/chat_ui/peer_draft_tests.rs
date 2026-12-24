@@ -2322,6 +2322,7 @@ fn a_permission_change_keeps_a_model_another_window_chose_meanwhile() {
     drop(peer.app.update(Message::ChatUi(Action::PermissionMode(
         target,
         PLAN_MODE.into(),
+        false,
     ))));
     let (operation, _, change) = peer.app.shared_views.pending.last().unwrap().clone();
     let Change::Update { before, pane } = &change else {
@@ -2411,6 +2412,7 @@ fn local_return_reports_peer_settings_changes_and_keeps_the_draft() {
     drop(peer.app.update(Message::ChatUi(Action::PermissionMode(
         reader,
         PLAN_MODE.into(),
+        false,
     ))));
     assert_eq!(draft_runtime(&peer.app, card).session, peer.draft);
     assert_eq!(

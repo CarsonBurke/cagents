@@ -688,7 +688,10 @@ pub enum Action {
     AttachmentOpened(Target, uuid::Uuid, images::Loaded),
     Model(Target, String),
     Reasoning(Target, String, Option<String>),
-    PermissionMode(Target, String),
+    /// Changes the permission mode. New chats of the agent start in it too,
+    /// unless a default was made, where the last field is `true`: the person
+    /// chose it as a mode, not to enter or leave plan mode.
+    PermissionMode(Target, String, bool),
     PermissionRetry(Target, String),
     PermissionDismiss(Target, String),
     PermissionPage(Target, permissions::Page),
@@ -1535,7 +1538,7 @@ impl Action {
             | Self::SendQueuedNow(target)
             | Self::Model(target, _)
             | Self::Reasoning(target, _, _)
-            | Self::PermissionMode(target, _)
+            | Self::PermissionMode(target, ..)
             | Self::PermissionRetry(target, _)
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
@@ -1613,7 +1616,7 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::Model(target, _)
             | Self::Reasoning(target, ..)
-            | Self::PermissionMode(target, _) => Some(*target),
+            | Self::PermissionMode(target, ..) => Some(*target),
             _ => None,
         }
     }

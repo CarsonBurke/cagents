@@ -3708,6 +3708,9 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime
+                    .read_only_is_default
+                    .set(self.read_only_is_default(runtime));
                 runtime.left_unfinished(self.left_unfinished(&runtime.session));
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,

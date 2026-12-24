@@ -220,6 +220,12 @@ pub fn is_codex_pair(mode: &str) -> bool {
     codex_pair(mode).is_some()
 }
 
+/// Whether a Codex chat in `mode`, whenever it asks, can only read files
+/// unless a change is approved.
+pub fn codex_reads_only(mode: &str) -> bool {
+    mode == "readOnly" || mode.ends_with("/read-only")
+}
+
 /// The name and description of a Codex approval and sandbox pair, such as
 /// `never/workspace-write`, which a thread or an agent's launch can run in
 /// beside the draft's named modes: the sandbox, then when Codex asks.

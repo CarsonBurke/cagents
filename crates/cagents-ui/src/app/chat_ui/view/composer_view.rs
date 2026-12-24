@@ -1124,9 +1124,50 @@ impl Runtime {
                         "Choose permissions",
                     ),
                 ));
+                // A narrower pane has no room for it beside the mode, whose
+                // menu offers the same.
+                if fit == FooterFit::Wide && self.offers_edits() {
+                    controls.push(self.allow_edits());
+                }
             }
         }
         (context, controls)
+    }
+
+    /// Lets a read-only Codex chat edit files in one press, as choosing
+    /// "Workspace write" in the menu beside it does. It says why when the
+    /// chat can't change now.
+    pub(super) fn allow_edits(&self) -> Element<'_, Message> {
+        let refusal = if !self.composer_available(false) {
+            Some(permissions::UNAVAILABLE.to_owned())
+        } else if self.permission_change_waits_for_turn() {
+            Some(self.permission_change_turn_refusal())
+        } else {
+            None
+        };
+        let enabled = refusal.is_none();
+        let tip = refusal.unwrap_or_else(|| {
+            format!(
+                "Switch to {}: allow changes inside the chat's folder",
+                chat::permission_mode::label(Provider::Codex, EDITING_MODE)
+            )
+        });
+        let button = widget::button::custom(
+            design::caption("Allow edits").wrapping(iced::widget::text::Wrapping::None),
+        )
+        .name("Allow edits")
+        .description(tip.clone())
+        .id(card_control_id(self.target.card, ALLOW_EDITS_CONTROL))
+        .class(crate::ui_controls::control_style(false, None))
+        .padding(CONTROL_PADDING)
+        .on_press_maybe(enabled.then(|| {
+            action(Action::PermissionMode(
+                self.target,
+                EDITING_MODE.to_owned(),
+                true,
+            ))
+        }));
+        crate::interaction::tooltip_above(button, tip)
     }
 
     /// A draft can explicitly pin its account. Started conversations display

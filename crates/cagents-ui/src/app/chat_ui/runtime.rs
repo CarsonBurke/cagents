@@ -2019,6 +2019,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            read_only_is_default: Default::default(),
             cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
@@ -2929,7 +2930,8 @@ impl Runtime {
         match row {
             ComposerRow::Attach => Action::Attach(target),
             ComposerRow::Plan => {
-                Action::PermissionMode(target, self.plan_toggle().unwrap_or(PLAN_MODE).to_owned())
+                let mode = self.plan_toggle().unwrap_or(PLAN_MODE).to_owned();
+                Action::PermissionMode(target, mode, false)
             }
             ComposerRow::Steering => {
                 let wait = self.snapshot.interrupt_mode.as_deref() == Some("wait");
@@ -3220,6 +3222,25 @@ impl Runtime {
         } else {
             format!("Your first message is still being sent. Change {what} after it.")
         })
+    }
+
+    /// Whether the composer offers to let this Codex chat edit files in one
+    /// press: it is known to be read-only, and nobody made that the default.
+    pub(super) fn offers_edits(&self) -> bool {
+        self.session.launch.provider == Provider::Codex
+            && !self.read_only_is_default.get()
+            && self.snapshot.read_only_reason.is_none()
+            && self.draft_permission.pending.is_none()
+            && self.draft_permission.checking_start.is_none()
+            && self
+                .chosen_permission_mode()
+                .is_some_and(chat::permission_mode::codex_reads_only)
+            && self
+                .snapshot
+                .capabilities
+                .permission_modes
+                .iter()
+                .any(|mode| mode == EDITING_MODE)
     }
 
     pub(in crate::app) fn permission_change_waits_for_turn(&self) -> bool {

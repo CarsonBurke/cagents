@@ -4329,6 +4329,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the person made "Read only" the default for new Codex chats,
+    /// when the pane was last drawn.
+    read_only_is_default: std::cell::Cell<bool>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
@@ -4848,6 +4851,10 @@ pub(super) fn matching_accounts<'a>(
 }
 pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
+/// The button beside a read-only Codex chat's mode that lets it edit files.
+const ALLOW_EDITS_CONTROL: &str = "chat-allow-edits";
+/// The Codex mode that button changes to.
+const EDITING_MODE: &str = "workspaceWrite";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.

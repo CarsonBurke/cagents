@@ -74,11 +74,15 @@ impl Cagents {
             | Action::DraftModel(target, _, _)
             | Action::Model(target, _)
             | Action::Reasoning(target, _, _)
-            | Action::PermissionMode(target, _) => {
+            | Action::PermissionMode(target, ..) => {
+                // The composer's own button is gone once it is pressed.
+                let button = matches!(&action, Action::PermissionMode(_, _, true));
                 self.cards.get(&target.card).and_then(|card| match card {
                     CardRuntime::Chat(runtime)
                         if runtime.target == *target
-                            && (runtime.picker_keyboard || runtime.model_picker.is_some()) =>
+                            && (runtime.picker_keyboard
+                                || runtime.model_picker.is_some()
+                                || button && !runtime.permission_picker) =>
                     {
                         Some(*target)
                     }
@@ -4366,15 +4370,13 @@ impl Cagents {
                 };
                 return Task::batch([sent, refocus]);
             }
-            Action::PermissionMode(target, mode) => {
+            Action::PermissionMode(target, mode, remember) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 // Closed whether or not the choice is taken, so a refusal's
-                // note shows. Only the mode menu chooses where new
-                // conversations start: the `+` menu's plan row enters plan
-                // mode or returns to the mode it replaced, no new choice.
-                let chosen = std::mem::take(&mut runtime.permission_picker);
+                // note shows.
+                runtime.permission_picker = false;
                 runtime.composer_actions = false;
                 if !runtime
                     .snapshot
@@ -4440,7 +4442,7 @@ impl Cagents {
                     runtime.draft_mode_chosen = true;
                     let session = runtime.session.clone();
                     self.replace_chat_conversation(target.card, session);
-                    let remember = if chosen {
+                    let remember = if remember {
                         self.remember_chat_permission_mode(provider, &mode)
                     } else {
                         Task::none()
@@ -4452,15 +4454,12 @@ impl Cagents {
                 if runtime.can_send_after_idle_resume() {
                     return self.wake_parked_chat(
                         target,
-                        IdleResumeAction::PermissionMode {
-                            mode,
-                            remember: chosen,
-                        },
+                        IdleResumeAction::PermissionMode { mode, remember },
                     );
                 }
                 // A running conversation's choice is remembered once it takes
                 // it, as a mode its account refuses is no place to start.
-                runtime.mode_to_remember = chosen.then(|| mode.clone());
+                runtime.mode_to_remember = remember.then(|| mode.clone());
                 return self.chat_send(target, Command::SetPermissionMode { mode }, false);
             }
             Action::Field(target, request, field, value) => {
