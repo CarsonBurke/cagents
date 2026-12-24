@@ -2031,7 +2031,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   lines the new version doesn't have. **Copy without removed lines** appears
   when a selection has both. **Open in editor** goes to the line in the file.
   An entry that can't be used says why beneath its name.
-- **Ask an agent** puts the selected lines, and where they
+- **Ask about these lines** puts the selected lines, and where they
   are, in the message box of the chat you used last among the panes beside the
   diff that work in the same folder. With no such chat it opens a new one. They
   stand folded above what you write, each quote as one chip: press it to see the

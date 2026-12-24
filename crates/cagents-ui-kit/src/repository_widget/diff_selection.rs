@@ -406,7 +406,7 @@ impl RepositoryRuntime {
         let groups = vec![
             copies,
             vec![
-                ("Ask an agent", DiffTextCommand::AskAgent, nothing),
+                ("Ask about these lines", DiffTextCommand::AskAgent, nothing),
                 ("Open in editor", DiffTextCommand::OpenInEditor, editor),
             ],
             vec![
