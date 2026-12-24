@@ -212,3 +212,39 @@ fn the_report_says_what_came_back_and_what_did_not() {
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
 }
+
+/// Ignored files are in no snapshot, so the result names those that didn't
+/// come back, and stays until it is read.
+#[test]
+fn a_restored_worktree_says_which_ignored_files_are_still_gone() {
+    let without = |label: &str, ignored: &str| {
+        let mut deleted = deleted(label);
+        deleted.saved.ignored = Some(ignored.into());
+        deleted
+    };
+    let one = report(&[(without("a", ".env and node_modules/"), Ok(restored(None)))]);
+    assert_eq!(
+        one.message,
+        "Restored a with the unsaved work, but not its ignored files: .env and node_modules/."
+    );
+    assert_eq!(one.details, None);
+    assert!(one.kept);
+
+    let two = report(&[
+        (without("a", ".env"), Ok(restored(None))),
+        (deleted("b"), Ok(restored(None))),
+    ]);
+    assert_eq!(
+        two.message,
+        "Restored 2 worktrees with the unsaved work, but not their ignored files."
+    );
+    assert_eq!(
+        two.details.as_deref(),
+        Some("a: its ignored files didn't come back: .env.")
+    );
+
+    // Nothing was left out, so nothing is said of it.
+    let whole = report(&[(deleted("a"), Ok(restored(None)))]);
+    assert_eq!(whole.message, "Restored a with the unsaved work.");
+    assert!(!whole.kept);
+}

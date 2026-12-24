@@ -242,6 +242,9 @@ pub(super) enum BranchOutcome {
 pub(super) struct Saved {
     /// Commits no branch holds, which the snapshot's first parent keeps.
     commits: bool,
+    /// The ignored files that went with the folder, by name, which no snapshot
+    /// keeps; `None` when there were none.
+    pub(super) ignored: Option<String>,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
 }
@@ -255,6 +258,7 @@ impl Saved {
         let files = inspection.staged + inspection.modified + inspection.untracked > 0;
         (files || unreachable).then_some(Self {
             commits: unreachable,
+            ignored: left_out(inspection),
             refname,
         })
     }
@@ -665,6 +669,30 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
     }
     (!notable.is_empty())
         .then(|| format!("Ignored files will be lost: {}.", named(&notable, unlisted)))
+}
+
+/// The names of all ignored files, those a person may have made first, since
+/// tools make the others again.
+fn left_out(inspection: &crate::worktree_content::Inspection) -> Option<String> {
+    let total = inspection.ignored_total as usize;
+    if total == 0 {
+        return None;
+    }
+    let disposable = crate::repository::default_disposable_ignored_directories();
+    let (mut names, _) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
+    for entry in &inspection.ignored {
+        if !names.contains(&entry.path.as_str()) {
+            names.push(&entry.path);
+        }
+    }
+    Some(named(
+        &names,
+        total.saturating_sub(inspection.ignored.len()),
+    ))
 }
 
 fn short_ref(name: &str) -> &str {

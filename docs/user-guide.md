@@ -1413,6 +1413,9 @@ setting off.
 
 ### Restore what a removal kept
 
+When deleting a worktree in the app saved unsaved work, the notice that says so
+offers **Restore**. The result names the ignored files that didn't come back.
+
 `cagents work restore SNAPSHOT` makes the removed worktree again at the same
 path, with its staged, changed and new files; `cagents work snapshots` lists the
 names. It is on its branch again, which is made anew if it went too. If the branch

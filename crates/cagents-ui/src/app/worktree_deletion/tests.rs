@@ -570,6 +570,35 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
     )));
 }
 
+/// A restored worktree lacks them, so their names are kept with the snapshot's:
+/// first those a tool doesn't make again.
+#[test]
+fn what_was_saved_remembers_the_ignored_files_it_lacks() {
+    let ignored = |entries: &[(&str, bool)], total| {
+        let review = unsaved(|inspection| {
+            inspection.modified = 1;
+            inspection.ignored = entries
+                .iter()
+                .map(|(path, directory)| IgnoredEntry {
+                    path: (*path).into(),
+                    directory: *directory,
+                })
+                .collect();
+            inspection.ignored_total = total;
+        });
+        Saved::from_review(&review, None).unwrap().ignored
+    };
+    assert_eq!(ignored(&[], 0), None);
+    assert_eq!(
+        ignored(&[("node_modules/", true), (".env", false)], 2).as_deref(),
+        Some(".env and node_modules/")
+    );
+    assert_eq!(
+        ignored(&[(".env", false)], 5).as_deref(),
+        Some(".env and 4 more")
+    );
+}
+
 /// Whether the notice is still there however long nobody dismisses it.
 fn stays(notice: TransientNotice) -> bool {
     let mut log = NoticeLog::default();
