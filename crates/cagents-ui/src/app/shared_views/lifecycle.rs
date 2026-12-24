@@ -1809,7 +1809,8 @@ impl Cagents {
         self.automation_for_card(card).is_some()
     }
 
-    pub(super) fn automation_for_card(&self, card: CardId) -> Option<uuid::Uuid> {
+    /// The automation whose run `card` shows.
+    pub(in crate::app) fn automation_for_card(&self, card: CardId) -> Option<uuid::Uuid> {
         let agent = self
             .workspace_model
             .agents

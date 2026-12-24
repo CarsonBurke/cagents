@@ -183,19 +183,6 @@ impl Cagents {
             })
     }
 
-    /// The automation whose run `card` shows.
-    fn automation_of_pane(&self, card: CardId) -> Option<uuid::Uuid> {
-        self.workspace_model
-            .agents
-            .iter()
-            .find(|agent| agent.id.as_uuid() == card.as_uuid())
-            .or_else(|| self.withdrawn_automation_agent(card))
-            .and_then(|agent| match agent.origin {
-                Origin::Automation { id } => Some(id),
-                _ => None,
-            })
-    }
-
     pub(super) fn automation_history_matches(
         &self,
         card: CardId,
@@ -317,7 +304,7 @@ impl Cagents {
             return None;
         }
         let read_of = if reads {
-            self.automation_of_pane(card)
+            self.automation_for_card(card)
         } else {
             None
         };
