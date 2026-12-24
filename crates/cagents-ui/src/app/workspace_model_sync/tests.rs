@@ -5349,6 +5349,100 @@ fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
     }
 }
 
+/// Answers a request about the pane of a background run that waits: its
+/// automation keeps the conversation.
+fn keep_background_run(app: &mut Cagents, card: CardId) {
+    let mut opened = app
+        .shared_views
+        .automation_interaction
+        .reply(card, app.workspace_model.identity)
+        .expect("reading the pane asks who keeps its conversation");
+    opened.kept = true;
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+}
+
+fn automation_chat_target(app: &Cagents, card: CardId) -> super::super::chat_ui::Target {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("expected the automation chat to attach");
+    };
+    runtime.target
+}
+
+#[test]
+fn a_background_run_stays_while_it_is_read_and_goes_once_left() {
+    for closed_agent in [false, true] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        drop(app.update(Message::FocusCard(pane.id)));
+        keep_background_run(&mut app, pane.id);
+        assert!(
+            !app.shared_views.automation_interaction.protects(pane.id),
+            "reading the run does not make it the person's"
+        );
+        assert!(!app.automation_pane_needs_open(pane.id));
+
+        // The run ends: a fresh one's agent leaves the list with its pane, a
+        // reused one's stays for the next run.
+        let published = intercept_publishes(&mut app);
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.clear();
+        if closed_agent {
+            model.agents.clear();
+        }
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        drop(app.reconcile_shared_views());
+        assert!(app.workspace.card(pane.id).is_some());
+        assert!(app.cards.contains_key(&pane.id));
+        assert!(
+            drain(&published).iter().all(|edit| !matches!(
+                edit,
+                ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+            )),
+            "a pane held only for its reader is not shared again"
+        );
+
+        drop(app.navigate_to_channel(elsewhere));
+        assert!(app.workspace.card(pane.id).is_none());
+        drop(app.update(Message::AutomationPaneLeft));
+        assert!(app.card_state(pane.id).is_none());
+        assert!(!app.cards.contains_key(&pane.id));
+    }
+}
+
+#[test]
+fn answering_a_background_run_leaves_it_and_typing_claims_it() {
+    use super::super::chat_ui::Action;
+
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    drop(app.update(Message::FocusCard(pane.id)));
+    // What is done before the daemon says who keeps the conversation counts
+    // the same.
+    let target = automation_chat_target(&app, pane.id);
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    keep_background_run(&mut app, pane.id);
+    let claim = |app: &Cagents| {
+        app.shared_views
+            .automation_interaction
+            .reply(pane.id, model.identity)
+    };
+    assert!(claim(&app).is_none());
+    drop(app.handle_chat_ui(Action::CloseDenialNote(target, "request".into())));
+    assert!(claim(&app).is_none(), "an answer claims nothing");
+
+    let draft = "Something else";
+    drop(app.handle_chat_ui(Action::Composer(
+        target,
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(Arc::new(
+            draft.into(),
+        ))),
+    )));
+    let opened = claim(&app).expect("a message of their own claims the conversation");
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+    assert!(app.shared_views.automation_interaction.protects(pane.id));
+    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+}
+
 #[test]
 fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
     use crate::workspace_model::views::{Scope, View};

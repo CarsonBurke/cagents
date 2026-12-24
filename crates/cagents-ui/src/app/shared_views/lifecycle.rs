@@ -1453,7 +1453,7 @@ impl Cagents {
     }
 
     pub(super) fn keeps_interacting_automation_pane(&self, id: CardId, view: &View) -> bool {
-        self.shared_views.automation_interaction.protects(id) && !self.pane_retired(id, view)
+        self.holds_automation_pane(id) && !self.pane_retired(id, view)
     }
 
     /// A cached automatic pane does not get to seed itself into a view after
@@ -1489,7 +1489,7 @@ impl Cagents {
     }
 
     pub(super) fn can_withdraw_automation_pane(&self, id: CardId, scope: &Scope) -> bool {
-        !self.shared_views.automation_interaction.protects(id)
+        !self.holds_automation_pane(id)
             && self.shared_views.attached.contains(&id)
             && !self.shared_views.quarantined.contains(&id)
             && !self.reopen_pending(id)

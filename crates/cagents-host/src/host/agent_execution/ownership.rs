@@ -96,6 +96,16 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             false,
         ));
     }
+    // A background run is shown because it asked something, so answering it is
+    // what the person was asked for. The conversation stays the automation's,
+    // whose next run goes on with it, until they send a message of their own.
+    let claims = claims
+        && !(answers_request(&request)
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_shown_while_waiting(&agent)
+                .map_err(unavailable)?);
     // A conversation this daemon restarted may not have taken its agent over
     // when it started, as when the earlier process was not yet known to have
     // ended. Adoption proves that again under the agent's gate, so a window
@@ -192,6 +202,14 @@ fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {
             | Command::ShowSchedule(_)
             | Command::RunScheduled { .. }
     ) && !stops_for_update(host, command)
+}
+
+fn answers_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::ChatCommand { command, .. } | ClientRequest::ChatDeliver { command, .. }
+            if command.answered_request().is_some()
+    )
 }
 
 fn answers_sandbox_request(command: &Command) -> bool {

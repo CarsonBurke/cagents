@@ -1385,6 +1385,24 @@ impl Action {
         }
     }
 
+    /// Whether this only reads the conversation or answers what it asks, of
+    /// the actions [`Self::mutation_target`] names. A background run's chat
+    /// stays its automation's through them.
+    pub(in crate::app) fn reads_or_answers(&self) -> bool {
+        matches!(
+            self,
+            Self::Answer(..)
+                | Self::RefuseRequest(..)
+                | Self::Field(..)
+                | Self::Choice(..)
+                | Self::DenialNote(..)
+                | Self::CloseDenialNote(..)
+                | Self::Scrolled(..)
+                | Self::RetryEarlierHistory(..)
+                | Self::ToggleQueue(..)
+        )
+    }
+
     pub(in crate::app) fn mutation_target(&self) -> Option<Target> {
         match self {
             Self::Composer(target, action) if action.is_edit() => Some(*target),

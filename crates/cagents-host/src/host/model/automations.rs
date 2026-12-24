@@ -665,6 +665,15 @@ impl Registry {
         Ok(pane)
     }
 
+    /// Whether `agent`'s conversation is in the workspace only because its
+    /// background run waited for the person, and is still the automation's.
+    pub(in crate::host) fn automation_shown_while_waiting(
+        &self,
+        agent: &crate::agent_execution::Agent,
+    ) -> Result<bool, String> {
+        shown_while_waiting(&self.db, agent)
+    }
+
     pub(in crate::host) fn automation_chat_detached(
         &self,
         agent: crate::model::AgentId,
