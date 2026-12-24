@@ -15381,6 +15381,8 @@ fn hidden_whitespace_withholds_one_change_and_not_the_file() {
 fn toggling_whitespace_forgets_places_in_the_old_rows() {
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
+    // The reader has moved from where the comparison opened.
+    runtime.pending_diff_anchor = None;
     let place = DiffViewportAnchor {
         first_change: false,
         row: Some(diff_layout::Anchor::Row {

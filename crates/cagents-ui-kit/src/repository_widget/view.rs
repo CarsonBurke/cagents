@@ -4135,7 +4135,7 @@ pub(super) fn diff_fold_row<'a>(
         );
     }
     if split {
-        label.push(muted(format!("· {hidden} with whitespace hidden")).into());
+        label.push(muted(format!("· {hidden} with whitespace changes hidden")).into());
     }
     let expand_all = crate::interaction::tooltip(
         widget::button::custom(
