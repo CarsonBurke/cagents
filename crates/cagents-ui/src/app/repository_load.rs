@@ -200,7 +200,7 @@ pub(super) fn discover_checkout_error(
     let cause = error.to_string();
     let shown = display_path(crate::workspace_model::primary_checkout(path));
     if let DiscoverError::GitDiscoveryFailed { diagnostic, .. } = &error
-        && let Some(command) = trusting_command(diagnostic)
+        && let Some(command) = trusting_command(path, diagnostic)
     {
         return RepositoryLoadError::with_cause(
             format!(
@@ -248,13 +248,25 @@ pub(super) fn discover_checkout_error(
 }
 
 /// The command Git gives, quoted for a shell, to read a folder another user
-/// owns.
-fn trusting_command(diagnostic: &str) -> Option<&str> {
-    diagnostic
-        .strip_prefix("fatal: detected dubious ownership")?
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("git config --global --add safe.directory "))
+/// owns. The folder's name is that user's choice and the message repeats it, so
+/// one that could pass for a line of Git's gets no command.
+fn trusting_command<'a>(path: &Path, diagnostic: &'a str) -> Option<&'a str> {
+    let lines: Vec<_> = diagnostic.split('\n').collect();
+    let [
+        owned,
+        "To add an exception for this directory, call:",
+        "",
+        command,
+    ] = lines[..]
+    else {
+        return None;
+    };
+    let command = command.strip_prefix('\t')?;
+    (owned.starts_with("fatal: detected dubious ownership in repository at '")
+        && command.starts_with("git config --global --add safe.directory ")
+        && !command.contains(char::is_control)
+        && !path.to_string_lossy().contains(char::is_control))
+    .then_some(command)
 }
 
 fn unread_repository(shown: &str) -> String {

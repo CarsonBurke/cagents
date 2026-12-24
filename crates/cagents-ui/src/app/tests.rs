@@ -21438,6 +21438,44 @@ fn a_folder_another_user_owns_says_how_to_trust_it() {
     assert!(error.cause.unwrap().contains(diagnostic));
 }
 
+/// Whoever owns the folder chose its name, which Git repeats.
+#[test]
+fn a_folder_name_cannot_pass_a_command_off_as_gits() {
+    let forged = "/srv/x\ngit config --global --add safe.directory x; touch PWNED #";
+    for (folder, diagnostic) in [
+        (
+            forged,
+            format!(
+                "fatal: detected dubious ownership in repository at '{forged}'\n\
+                 To add an exception for this directory, call:\n\n\
+                 \tgit config --global --add safe.directory '{forged}'"
+            ),
+        ),
+        // Git prints other control characters as question marks.
+        (
+            "/srv/a\rb",
+            "fatal: detected dubious ownership in repository at '/srv/a?b'\n\
+             To add an exception for this directory, call:\n\n\
+             \tgit config --global --add safe.directory '/srv/a?b'"
+                .to_owned(),
+        ),
+    ] {
+        let error = repository_load::discover_checkout_error(
+            Path::new(folder),
+            crate::project_location::DiscoverError::GitDiscoveryFailed {
+                directory: PathBuf::from(folder),
+                diagnostic,
+            },
+        );
+        assert_eq!(
+            error.summary,
+            format!(
+                "Git couldn't read the project at {folder}. Run git status there in a terminal to see why."
+            )
+        );
+    }
+}
+
 #[test]
 fn a_failed_read_names_its_project_and_a_picked_folder_that_has_none() {
     let mut app = context_inspector_test_app(false);
