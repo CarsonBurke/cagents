@@ -367,6 +367,7 @@ pub(super) mod tests {
             crate::daemon_health::State::Unresponsive {
                 since: std::time::SystemTime::UNIX_EPOCH,
                 timeout: Duration::from_secs(5),
+                disk: false,
             },
         )));
         drop(app.update(Message::DaemonHealth(

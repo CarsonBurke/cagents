@@ -191,7 +191,7 @@ by hand instead**:
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
    Compare the two before trusting it. A later change of key is refused until
-   you forget the old one in Settings. For a paired computer, pair again from
+   you forget the old one under **Address and key** in its settings. For a paired computer, pair again from
    the computer instead.
 
 The phone and the computer must reach each other: on the same network, or
