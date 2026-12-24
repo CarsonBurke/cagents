@@ -137,6 +137,7 @@ fn header_controls(
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -169,6 +170,7 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -226,6 +228,7 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &shortcuts,
         };
@@ -652,6 +655,7 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
@@ -797,6 +801,7 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -906,6 +911,7 @@ fn a_folder_projects_root_is_a_row_that_opens_it() {
         editors: &[],
         device: None,
         current: Some((key.project_id, key.worktree_id)),
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -974,6 +980,7 @@ fn a_folder_projects_row_opens_its_own_actions() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
