@@ -145,7 +145,7 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
     home.record(&other, COMPLETE);
 
     let refused = |id, handle: &TerminalHandle, says: &str| {
-        let refusal = end_codex(&host, id).unwrap_err();
+        let refusal = end_codex(&host, id, false).unwrap_err();
         assert!(refusal.message.contains(says), "{}", refusal.message);
         assert!(refusal.retryable);
         assert!(!handle.is_completed(), "a refusal leaves Codex running");
@@ -160,7 +160,7 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
     let (id, handle) = home.run(&host, &[&thread]);
     refused(id, &handle, "Codex is working");
     home.record(&thread, COMPLETE);
-    let hint = end_codex(&host, id).unwrap();
+    let hint = end_codex(&host, id, false).unwrap();
     assert!(handle.is_completed());
     let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
     assert_eq!(recipe.arguments, ["resume", &thread]);
@@ -169,7 +169,20 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
         Some(hint),
         "the ended terminal still names its conversation"
     );
-    assert!(end_codex(&host, id).is_err(), "it ends once");
+    assert!(end_codex(&host, id, false).is_err(), "it ends once");
+
+    // The person can agree to end its turn, which makes nothing else fine.
+    home.record(&thread, STARTED);
+    let (id, handle) = home.run(&host, &[&thread, &other]);
+    let refusal = end_codex(&host, id, true).unwrap_err();
+    assert!(refusal.message.contains("more than one conversation"));
+    assert!(!handle.is_completed());
+    let (id, handle) = home.run(&host, &[&thread]);
+    refused(id, &handle, "Codex is working");
+    let hint = end_codex(&host, id, true).unwrap();
+    assert!(handle.is_completed());
+    let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
+    assert_eq!(recipe.arguments, ["resume", &thread]);
 
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
@@ -202,7 +215,7 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
         ),
     ] {
         let (id, handle) = home.run_with(&host, &[&thread], arguments, environment);
-        let refusal = end_codex(&host, id).unwrap_err();
+        let refusal = end_codex(&host, id, false).unwrap_err();
         assert!(refusal.message.contains(named), "{}", refusal.message);
         assert!(!refusal.message.contains("password"));
         assert!(!refusal.retryable);
@@ -212,7 +225,7 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     // A key of the shell's own, which nothing but Codex has.
     home.export("export CODEX_API_KEY=from-shell");
     let (id, handle) = home.run(&host, &[&thread]);
-    let refusal = end_codex(&host, id).unwrap_err();
+    let refusal = end_codex(&host, id, false).unwrap_err();
     assert_eq!(refusal.message, SHELL);
     assert!(!handle.is_completed(), "a refusal leaves Codex running");
     // The one from login is the daemon's too, and so its chat's.
@@ -231,11 +244,11 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
             .any(|entry| entry == b"CODEX_API_KEY=from-login")
     );
     let capacity = std::mem::replace(&mut host.lock().unwrap().native_chat_capacity, 0);
-    let refusal = end_codex(&host, id).unwrap_err();
+    let refusal = end_codex(&host, id, false).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::ChatCapacity);
     assert!(!handle.is_completed());
     host.lock().unwrap().native_chat_capacity = capacity;
-    end_codex(&host, id).unwrap();
+    end_codex(&host, id, false).unwrap();
     assert!(handle.is_completed());
 
     crate::host::finish_chat_shutdown(&host).unwrap();

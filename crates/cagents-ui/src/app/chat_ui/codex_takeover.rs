@@ -21,11 +21,13 @@ impl State {
 
 impl Cagents {
     /// Has the daemon end the Codex in `card`'s terminal, for its conversation
-    /// to go on in chat.
+    /// to go on in chat. It refuses while Codex works, unless the person
+    /// agreed that its turn ends.
     pub(super) fn end_codex_for_chat(
         &mut self,
         card: CardId,
         terminal: TerminalId,
+        end_turn: bool,
     ) -> Task<Message> {
         // Its conversation couldn't open while another does, and Codex would
         // have ended for nothing.
@@ -36,9 +38,10 @@ impl Cagents {
         self.chat_ui.ending_codex.insert(card, terminal);
         let endpoint = self.card_endpoint(card);
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || end_codex(endpoint, terminal))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string().into()));
+            let result =
+                tokio::task::spawn_blocking(move || end_codex(endpoint, terminal, end_turn))
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string().into()));
             Message::ChatUi(Action::CodexEnded(card, terminal, result))
         })
     }
@@ -86,7 +89,11 @@ impl Cagents {
     }
 }
 
-fn end_codex(endpoint: PaneEndpoint, terminal: TerminalId) -> Result<String, chat::StartFailure> {
+fn end_codex(
+    endpoint: PaneEndpoint,
+    terminal: TerminalId,
+    end_turn: bool,
+) -> Result<String, chat::StartFailure> {
     let blocked = |message: &str| chat::StartFailure {
         message: message.into(),
         recovery: chat::Recovery::Blocked,
@@ -95,7 +102,7 @@ fn end_codex(endpoint: PaneEndpoint, terminal: TerminalId) -> Result<String, cha
         .existing_socket_path()
         .map_err(|error| failure(ControlError::Connect(error)))?;
     let reply = ControlClient::connect(&socket)
-        .and_then(|mut client| client.end_codex_for_chat(terminal))
+        .and_then(|mut client| client.end_codex_for_chat(terminal, end_turn))
         .map_err(failure)?
         // The daemon is older than this window.
         .ok_or_else(|| blocked(CODEX_TERMINAL_KEEPS_CONVERSATION))?;

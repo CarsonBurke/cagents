@@ -301,10 +301,11 @@ impl ControlClient {
     pub fn end_codex_for_chat(
         &mut self,
         terminal: crate::model::TerminalId,
+        end_turn: bool,
     ) -> Result<Option<crate::terminal_ipc::named::EndCodexForChatReply>, ControlError> {
         // Its processes are inspected, frozen and stopped, each in bounds.
         self.request_named_until(
-            crate::terminal_ipc::named::EndCodexForChat { terminal },
+            crate::terminal_ipc::named::EndCodexForChat { terminal, end_turn },
             Instant::now() + END_CODEX_TIMEOUT,
         )
     }

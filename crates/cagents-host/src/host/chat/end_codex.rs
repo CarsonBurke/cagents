@@ -44,10 +44,12 @@ const SHELL: &str = "This Codex's shell has other settings than its chat would, 
 const NOT_CODEX: &str = "Codex isn't running in the foreground of this terminal.";
 
 /// Ends the Codex of `terminal` and answers with what resumes its
-/// conversation. A refusal leaves it running.
+/// conversation. A refusal leaves it running, as one that works is unless
+/// `end_turn`.
 pub(in crate::host) fn end_codex(
     host: &SharedHost,
     terminal: TerminalId,
+    end_turn: bool,
 ) -> Result<String, ProtocolError> {
     let (handle, explicit) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -64,7 +66,7 @@ pub(in crate::host) fn end_codex(
             record.session.launch.environment.clone(),
         )
     };
-    let seen = Conversation::of(&handle, &explicit)?;
+    let seen = Conversation::of(&handle, &explicit, end_turn)?;
     seen.require_startable(host)?;
     // Freeze exactly its processes before the last look at what they do.
     // Dropping the guard on any refusal lets them go on.
@@ -76,7 +78,7 @@ pub(in crate::host) fn end_codex(
             "This terminal also runs something else. Finish that first, then switch.",
         ));
     }
-    if Conversation::of(&handle, &explicit)? != seen {
+    if Conversation::of(&handle, &explicit, end_turn)? != seen {
         return Err(retryable_unavailable(
             "This terminal's conversation changed while it was read. Switch again.",
         ));
@@ -91,7 +93,7 @@ pub(in crate::host) fn end_codex(
     Ok(seen.hint)
 }
 
-/// The conversation an idle Codex holds, and the launch that resumes it.
+/// The conversation Codex holds, and the launch that resumes it.
 #[derive(PartialEq, Eq)]
 struct Conversation {
     process: AgentProcess,
@@ -101,9 +103,11 @@ struct Conversation {
 
 impl Conversation {
     /// `explicit` is what the terminal's own launch set in its environment.
+    /// Codex has to be idle unless its turn may end.
     fn of(
         handle: &TerminalHandle,
         explicit: &BTreeMap<String, String>,
+        end_turn: bool,
     ) -> Result<Self, ProtocolError> {
         let observation = handle
             .observe_conversation()
@@ -144,7 +148,11 @@ impl Conversation {
         }
         match crate::agent::observe::codex_activity(&process) {
             Some(ActivityState::Idle) => {}
-            Some(ActivityState::Working) => return Err(retryable_unavailable(WORKING)),
+            Some(state) if state.is_unfinished() => {
+                if !end_turn {
+                    return Err(retryable_unavailable(WORKING));
+                }
+            }
             _ => {
                 return Err(retryable_unavailable(
                     "cagents can't tell whether Codex has finished. Quit it, then open the chat from Resume chat.",

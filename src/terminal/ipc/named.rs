@@ -285,13 +285,15 @@ impl Operation for ChatContinueOn {
 /// Ends the Codex that a person runs by hand in `terminal`, so that its
 /// conversation can go on in chat. The rest of the terminal ends with it. Codex run that
 /// way keeps its conversation in its own process, which chat can't join. The
-/// daemon refuses, and leaves it running, while it works or where it can't
-/// tell which one conversation it holds.
+/// daemon refuses, and leaves it running, where it can't tell which one
+/// conversation it holds, or while it works, unless `end_turn` says that the
+/// person agreed to end its turn.
 ///
 /// The answer comes once it ended, with what resumes the conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndCodexForChat {
     pub terminal: TerminalId,
+    pub end_turn: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2517,6 +2519,7 @@ mod tests {
         let feature = EndCodexForChat::CAPABILITY;
         let asked = EndCodexForChat {
             terminal: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            end_turn: true,
         };
         let ended = EndCodexForChatReply {
             resume_hint: "hint".into(),

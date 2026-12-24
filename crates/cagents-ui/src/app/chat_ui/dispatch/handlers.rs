@@ -122,12 +122,15 @@ impl Cagents {
                     ));
                     return self.insert_chat_card(fresh, Some(card), draft_from);
                 }
+                if !confirmed && let Some(asked) = self.ask_before_chat_switch(card) {
+                    return asked;
+                }
                 if source.is_some()
                     && session.launch.provider == Provider::Codex
                     && !codex_cli_view(terminal, &session)
                 {
                     let terminal = terminal.id;
-                    return self.end_codex_for_chat(card, terminal);
+                    return self.end_codex_for_chat(card, terminal, confirmed);
                 }
                 // The daemon reattaches its exact managed thread automatically.
                 // Unmanaged terminals are never matched by directory or recency.

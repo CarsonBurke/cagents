@@ -2799,9 +2799,9 @@ across native and CLI views automatically.
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
   the CLI stops, and the chat goes on in the chat view. Returning to
   the terminal interrupts active work and stops the native writer before
-  resuming the CLI, preserving the confirmed Claude permission mode. Every chat whose
-  work would stop asks first, whether a turn is running, waiting for your answer,
-  or has left something running in the background. Unsent drafts,
+  resuming the CLI, preserving the confirmed Claude permission mode. Every switch,
+  either way, that would stop work asks first, whether a turn is running, waiting
+  for your answer, or has left something running in the background. Unsent drafts,
   attachments, and pending commands block the return so they are not lost.
   This is a handoff, not a simultaneous live view: only one side runs at a
   time, and available history depends on the provider. The original launch
@@ -2825,10 +2825,10 @@ across native and CLI views automatically.
   agent run in one, is such a CLI view. Codex started any other way in a
   terminal, such as by typing `codex` in a shell, keeps its chat
   inside its own process, so switching ends that terminal and the chat goes on
-  in the chat view. It is refused, and Codex keeps running, while Codex
-  works, before its first message, while the terminal runs something else, or
-  when Codex was given its own sandbox, approval, profile or configuration
-  options, or credentials or a proxy its chat wouldn't have. Commands Codex left
+  in the chat view. It is refused, and Codex keeps running, before its first
+  message, while the terminal runs something else, or when Codex was given its own
+  sandbox, approval, profile or configuration options, or credentials or a proxy
+  its chat wouldn't have. Commands Codex left
   running in the background end with it, and so does text you typed but didn't
   send. A Codex started without approvals asks for them in chat, and
   you choose again there the permissions or model you chose inside Codex. cagents

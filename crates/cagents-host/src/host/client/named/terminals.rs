@@ -68,7 +68,7 @@ pub(super) fn end_codex_for_chat(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    let EndCodexForChat { terminal } = payload(frame)?;
+    let EndCodexForChat { terminal, end_turn } = payload(frame)?;
     let gate = control_gate(host);
     let _shared = gate.shared();
     // A daemon that is stopping still closes terminals, but starts no chat.
@@ -85,7 +85,7 @@ pub(super) fn end_codex_for_chat(
             terminal_id: terminal,
         },
     )?;
-    let resume_hint = crate::host::chat::end_codex(host, terminal)?;
+    let resume_hint = crate::host::chat::end_codex(host, terminal, end_turn)?;
     reply::<EndCodexForChat>(
         frame,
         proof,

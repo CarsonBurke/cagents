@@ -45136,6 +45136,56 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
     assert!(colours(&app).is_some());
 }
 
+/// Switching an agent's terminal to chat stops the agent, so one that works,
+/// waits or left something running asks first. An idle one, and a view of a
+/// Codex thread the daemon serves, switch at once.
+#[test]
+fn switching_a_working_terminal_to_chat_asks_before_ending_its_turn() {
+    use crate::agent::ActivityState;
+    let working = |arguments: &[&str], state| {
+        let (mut app, card) = live_codex_app(arguments);
+        app.sidebar_state
+            .set_card_activity(card, crate::agent::Activity::new(Provider::Codex, state));
+        (app, card)
+    };
+    for state in [
+        ActivityState::Working,
+        ActivityState::Approval,
+        ActivityState::LeftRunning,
+    ] {
+        let (mut app, card) = working(&["resume", KNOWN_THREAD], state);
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        assert!(app.chat_close_dialog_visible(), "{state:?}");
+        drop(app.chat_close_dialog());
+        assert!(!app.codex_ending_for_chat(card), "{state:?}");
+        drop(app.update(Message::CancelChatClose));
+        assert!(!app.chat_close_dialog_visible());
+        assert!(!app.codex_ending_for_chat(card), "it stays in its terminal");
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!app.chat_close_dialog_visible());
+        assert!(app.codex_ending_for_chat(card), "{state:?}");
+    }
+
+    let (mut idle, card) = working(&["resume", KNOWN_THREAD], ActivityState::Idle);
+    drop(idle.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!idle.chat_close_dialog_visible());
+    assert!(idle.codex_ending_for_chat(card));
+
+    let (mut view, card) = working(
+        &["resume", KNOWN_THREAD, "--remote", "unix://"],
+        ActivityState::Working,
+    );
+    drop(view.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!view.chat_close_dialog_visible());
+    assert!(!view.codex_ending_for_chat(card));
+    assert!(
+        view.chat_switch_blocker(card)
+            .unwrap()
+            .contains("Connecting")
+    );
+}
+
 /// Switching a chat to its terminal ends its turn, so one that is working
 /// asks first. An idle chat, and a Codex thread, which goes on in its
 /// terminal, switch at once.
