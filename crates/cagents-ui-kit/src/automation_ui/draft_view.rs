@@ -259,7 +259,7 @@ use crate::launch_form::section as form_section;
 
 /// What the prompt of an automation on the steward queue still lacks to say
 /// which item it works on, or how far to take it.
-fn steward_lack(prompt: &str) -> Option<&'static str> {
+pub(super) fn steward_lack(prompt: &str) -> Option<&'static str> {
     let has = |name: &str| prompt.contains(name);
     if !["{worktree}", "{branch}", "{pull_request}"]
         .into_iter()
