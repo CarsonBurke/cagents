@@ -237,6 +237,10 @@ data class Link(
     val publish: Boolean,
     /** Whether the computer could but this phone's pairing doesn't allow it. */
     val publishWithheld: Boolean,
+    /** Whether the person can merge pull requests here. */
+    val merge: Boolean,
+    /** Whether the computer could but doesn't allow this phone to. */
+    val mergeWithheld: Boolean,
     /** Whether the computer finds the conversations its providers keep. */
     val history: Boolean,
     /** Whether the computer tells what its accounts have left, to a phone that may start work. */
@@ -259,6 +263,8 @@ data class Link(
         remote.supports(Feature.Work),
         remote.supports(Feature.Publish),
         remote.withholds(Feature.Publish),
+        remote.supports(Feature.Merge),
+        remote.withholds(Feature.Merge),
         remote.supports(Feature.History) && remote.projects != null,
         remote.supports(Feature.Usage),
         remote.supports(Feature.AccountDefault) && remote.supports(Feature.StartWork),

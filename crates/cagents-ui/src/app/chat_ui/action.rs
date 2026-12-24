@@ -129,7 +129,7 @@ pub enum Action {
     DispatchQueued(Target),
     /// Whether saved history shows restored prompts sent; none when the
     /// device couldn't say.
-    RestoredPromptHistory(Target, uuid::Uuid, bool),
+    RestoredPromptHistory(Target, uuid::Uuid, crate::update::held_prompt_history::Look),
     /// Takes back a draft's first message before its conversation has it,
     /// so the draft can be edited or moved again.
     CancelQueued(Target),
@@ -286,6 +286,9 @@ pub enum Action {
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
+    /// The Stop with this ID was for a turn that had ended, so the agent's
+    /// next one runs on.
+    StopCameLate(Target, u64),
     ProviderParkedBeforeSend(Target, u64),
     /// The daemon's answers about messages whose outcome was never confirmed.
     UnconfirmedBecame(Target, Vec<(chat::DeliveryKey, chat::sent::Became)>),
@@ -341,6 +344,14 @@ pub enum Action {
     /// walk starts again from it.
     SearchFocused(Target),
     ToggleFailure(Target, String),
+    /// Continues a chat its account stopped on the account the person chose.
+    ContinueOn(Target, crate::account::AccountId),
+    ContinuedOn(
+        CardId,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+    ),
+    /// Opens or closes the list of accounts such a chat can continue on.
+    ToggleContinueOn(Target),
     CopyFailure(Target, String),
     FailureCopied(
         Target,
@@ -995,6 +1006,7 @@ impl Action {
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
+            Self::StopCameLate(..) => "StopCameLate",
             Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
             Self::UnconfirmedBecame(..) => "UnconfirmedBecame",
             Self::AskDeliveringAgain(..) => "AskDeliveringAgain",
@@ -1017,6 +1029,9 @@ impl Action {
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
             Self::ToggleFailure(..) => "ToggleFailure",
+            Self::ContinueOn(..) => "ContinueOn",
+            Self::ContinuedOn(..) => "ContinuedOn",
+            Self::ToggleContinueOn(..) => "ToggleContinueOn",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
             Self::Unfold(..) => "Unfold",
@@ -1255,6 +1270,7 @@ impl Action {
                 | Self::UpdateRecoveryReady
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
+                | Self::StopCameLate(..)
                 | Self::ProviderParkedBeforeSend(..)
                 | Self::UnconfirmedBecame(..)
                 | Self::AskDeliveringAgain(..)
@@ -1397,6 +1413,7 @@ impl Action {
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
+            | Self::ContinueOn(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)

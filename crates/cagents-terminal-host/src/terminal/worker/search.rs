@@ -129,6 +129,10 @@ impl Matcher {
     }
 }
 
+pub(super) fn unavailable() -> String {
+    "The selected terminal output is no longer available".to_owned()
+}
+
 pub(super) fn selected_text(
     terminal: &ghostty_vt::Terminal<'_>,
     range: SearchMatch,
@@ -149,7 +153,7 @@ pub(super) fn selected_text(
         || range.start_column >= columns
         || range.end_column > columns
     {
-        return Err("The selected terminal output is no longer available".into());
+        return Err(unavailable());
     }
     let point = |row, x| terminal.grid_ref(Point::Screen(PointCoordinate { x, y: row as u32 }));
     let selection = Selection::new(

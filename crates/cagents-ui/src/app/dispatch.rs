@@ -213,6 +213,9 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
+            if command_answers_save_refusal(&message) {
+                self.report_command_awaits_save();
+            }
             return ControlFlow::Break(Task::none());
         }
         if self.navigation_completion_blocked() && completion_navigates(&message) {
@@ -666,8 +669,13 @@ impl Cagents {
                 let task = self.repository_loaded(open_cards, project_id, generation, result);
                 self.remember_worktree_branches(project_id);
                 // A strip whose project's rows were still loading waits for them.
-                self.adopt_strip_cards();
-                handled!(task)
+                let followed = self.adopt_strip_cards_and_follow();
+                match task {
+                    std::ops::ControlFlow::Break(task) => {
+                        return Task::batch([task, followed]);
+                    }
+                    std::ops::ControlFlow::Continue(task) => Task::batch([task, followed]),
+                }
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
             Message::InitialWorktreeProtection { request, read } => {
@@ -2886,6 +2894,9 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
+            Message::AgentAsked { card, ask, workers } => {
+                self.put_in_agents_chat(card, *ask, &workers)
+            }
             Message::ReviewFilePanelToggle { card, collapsed } => {
                 if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
                     pane.file_panel_collapsed = Some(collapsed);
@@ -2995,7 +3006,7 @@ impl Cagents {
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
             Message::AgentsUi(action) => self.update_agents_ui(action),
-            Message::DecisionInbox(action) => self.update_decision_inbox(action),
+            Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
                 if !self.git_watch_changed() && !self.update_tail_may_close_or_commit() {

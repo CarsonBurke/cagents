@@ -4,6 +4,7 @@ mod automation_removal;
 mod browser_panes;
 mod file_opens;
 mod full_access;
+mod late_stop;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -203,6 +204,12 @@ done
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
+# Keeps the history a test gives each new conversation, where Claude does.
+if [ -e "$HOME/../new-history" ]; then
+  history="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^[:alnum:]]/-/g')"
+  mkdir -p "$history"
+  [ -e "$history/$session.jsonl" ] || cp "$HOME/../new-history" "$history/$session.jsonl"
+fi
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
@@ -396,6 +403,17 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
+      # Refuses the turn as a provider does for a sign-in that ended, or
+      # a model with no capacity.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+        name=${refusal%% *}
+        case "$frame" in
+          *"$name"*) ;;
+          *) continue ;;
+        esac
+        printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "${refusal#* }" "$session"
+        continue 2
+      done
       case "$frame" in
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
@@ -447,6 +465,21 @@ while IFS= read -r frame; do
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       case "$frame" in
+        # Adds to the transcript once the turn is over, starting no other.
+        *TRAILING_OUTPUT*)
+          (
+            attempts=0
+            while [ ! -e "$HOME/../trailing-output" ]; do
+              attempts=$((attempts + 1))
+              [ "$attempts" -lt 1000 ] || exit 1
+              sleep 0.01
+            done
+            for part in 1 2 3 4; do
+              printf '{"type":"system","subtype":"local_command_output","uuid":"trailing-%s","content":"Trailing output"}\n' "$part"
+              sleep 0.1
+            done
+          ) &
+          ;;
         *SELF_RESUMED_TURN*)
           attempts=0
           while [ ! -e "$HOME/../resume-turn" ]; do
@@ -1891,6 +1924,12 @@ fn exercise_automation_takeover(deferred: bool) {
             .unwrap();
         assert_eq!(next.agent.id, accepted.agent.id);
         dispatch_accepted(&host, next.clone()).unwrap();
+        let why = taken_back(&host, &next.run);
+        assert!(why.contains("automatic dispatch was cancelled"), "{why}");
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        // Its scheduler tries it again, which ends it now that the takeover
+        // is recorded.
+        dispatch_accepted(&host, next.clone()).unwrap();
         let refused = settled(&host, next.run.id);
         assert_eq!(refused.state, State::Failed);
         assert!(
@@ -1901,7 +1940,6 @@ fn exercise_automation_takeover(deferred: bool) {
                 .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
             "{refused:?}"
         );
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),
@@ -1999,16 +2037,12 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         })
         .unwrap();
     dispatch_accepted(&host, next.clone()).unwrap();
+    let why = taken_back(&host, &next.run);
+    assert!(why.contains("removed"), "{why}");
+    // As its scheduler does once it has tried often enough.
+    give_up_unsent(&host, &next.run, why).unwrap();
     let refused = settled(&host, next.run.id);
     assert_eq!(refused.state, State::Failed);
-    assert!(
-        refused
-            .result
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("removed")
-    );
     assert_eq!(
         std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
         "prompt\n"
@@ -2018,6 +2052,27 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         Reconciliation::Closed,
         "removal never blocks exact cleanup"
     );
+}
+
+/// Why the run of an automation that was dispatched went back to its scheduler,
+/// with nothing sent.
+fn taken_back(host: &SharedHost, run: &Run) -> String {
+    let mut why = None;
+    eventually(
+        || {
+            let registry = registry(host).unwrap();
+            let registry = registry.lock().unwrap();
+            why = registry
+                .active_automation_firings()
+                .unwrap()
+                .into_iter()
+                .find(|firing| firing.run == Some(run.id))
+                .and_then(|firing| firing.retry_cause().map(str::to_owned));
+            why.is_some()
+        },
+        "the run was not taken back",
+    );
+    why.unwrap()
 }
 
 fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {
@@ -3142,6 +3197,54 @@ fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
     assert_eq!(owner_run_session(&kept), Some(session));
     assert_eq!(kept, follow_up_key(Some(session), false, long));
     assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
+}
+
+#[test]
+fn a_new_agents_first_message_goes_with_the_files_it_was_accepted_with() {
+    if isolated("a_new_agents_first_message_goes_with_the_files_it_was_accepted_with").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let file = root.join("attached-notes.txt");
+    std::fs::write(&file, "THE_ATTACHED_WORDS").unwrap();
+    let start = |request: &Submit, attachments: &[chat::Attachment]| {
+        spawn(
+            &host,
+            &Authority::default(),
+            request,
+            attachments,
+            request.destination.launch().unwrap(),
+            Unnamed::Provider,
+            |refresh| {
+                refresh
+                    .run(&host)
+                    .map_err(|error| crate::agent_execution::AcceptanceError::from(error.message))
+            },
+        )
+    };
+    // Only a chat takes them, and only by an absolute path.
+    let mut terminal = request.clone();
+    let Destination::New(spec) = &mut terminal.destination else {
+        unreachable!()
+    };
+    spec.surface = Surface::Terminal;
+    let attached = [chat::Attachment::file(&file)];
+    assert!(start(&terminal, &attached).is_err());
+    assert!(start(&request, &[chat::Attachment::file("notes.txt")]).is_err());
+
+    let Ok(started) = start(&request, &attached) else {
+        panic!("the start is accepted");
+    };
+    let result = settled(&host, started.accepted.run.id);
+    assert_eq!(result.state, State::Succeeded, "{result:?}");
+    let frames = std::fs::read_to_string(root.join("user-frames")).unwrap();
+    assert!(frames.contains("Read the owned fixture"), "{frames}");
+    assert!(
+        frames.contains("THE_ATTACHED_WORDS") || frames.contains("attached-notes.txt"),
+        "{frames}"
+    );
 }
 
 #[test]
@@ -7646,6 +7749,26 @@ fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     // The fixture has no usage reading to date the reset by.
     assert_eq!(limit.resets_at, None);
     assert_eq!(member.state_label(), Some("limited"));
+    // A phone's listing, which reads no accounts, tells a limit from a failure too.
+    let Reply::Context(context) = process(
+        &host,
+        Authority::default(),
+        Operation::Context {
+            scope: crate::agent_execution::directory::Scope::All,
+            standing: false,
+        },
+    )
+    .unwrap() else {
+        panic!("context reply");
+    };
+    let plain = context
+        .sessions
+        .sessions
+        .iter()
+        .find(|member| member.session.id == session)
+        .expect("the limited session is listed");
+    assert_eq!(plain.limit.as_ref(), Some(limit));
+    assert_eq!(plain.account, None);
     // The read older CLIs make keeps its layout and reports no limit.
     let Reply::Directory(directory) = process(
         &host,

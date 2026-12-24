@@ -1,5 +1,5 @@
 use super::{HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT, ProjectId, SidebarAction, SidebarFilter};
-use crate::interaction::{PinnedHeaders, RowMark};
+use crate::interaction::{PinnedHeaders, RowMark, over_tooltip_control};
 use cosmic::iced::advanced::Renderer as _;
 #[cfg(target_os = "linux")]
 use cosmic::iced::event::{PlatformSpecific, wayland};
@@ -1200,8 +1200,8 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             } else {
                 cursor
             };
-            // Over one of the actions the pointer is off the row beneath, or
-            // both would show a tooltip. Presses still reach the row, which
+            // Over one of the actions, available or not, the pointer is off
+            // the row beneath, or both would show a tooltip. Presses still reach the row, which
             // a control that is unavailable leaves them to.
             let cursor = if over_action && index == 0 {
                 mouse::Cursor::Unavailable
@@ -1222,10 +1222,11 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     Event::Mouse(mouse::Event::CursorMoved { .. })
                         | Event::Window(window::Event::RedrawRequested(_))
                 )
-                && child
+                && (child
                     .as_widget()
                     .mouse_interaction(tree, layout, cursor, viewport, renderer)
-                    != mouse::Interaction::None;
+                    != mouse::Interaction::None
+                    || over_tooltip_control(child, tree, layout, cursor, renderer));
         }
         if !routine {
             let focused = tree.state.downcast_ref::<State>().focused;

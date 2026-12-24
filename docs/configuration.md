@@ -180,6 +180,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `ui_scale` | float | `1.0` | `0.8` through `1.5`. Multiplies display scaling |
 | `terminal_line_height` | float | `1.286` | `1.0` through `2.0`, relative to the font size |
 | `terminal_scroll_speed` | float | `1.0` | `0.25` through `4.0`. Multiplies wheel and trackpad scrolling. Mouse wheel events sent to applications that track the mouse are not scaled |
+| `terminal_scroll_on_input` | boolean | `true` | Typing in a terminal scrolled into its history returns it to the prompt |
+| `terminal_clipboard_write` | boolean | `true` | A program in the focused terminal may put text on the clipboard with OSC 52, up to 1 MiB at a time. No program can read or clear it |
 | `terminal_padding` | float | `8.0` | `0.0` through `24.0` logical pixels |
 | `terminal_scroll_size` | integer | `2` | `1` through `10` lines per mouse-wheel notch. Trackpad scrolling stays proportional |
 | `terminal_cursor_style` | string | `"beam"` | `"application"` uses the cursor shape the program requests. `"block"`, `"beam"`, and `"underline"` override that request |

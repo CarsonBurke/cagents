@@ -1414,6 +1414,18 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .keywords("terminal_scroll_speed"),
                     toggle(
+                        SettingsField::TerminalScrollOnInput,
+                        "When you’ve scrolled up.",
+                        draft.terminal_scroll_on_input,
+                    )
+                    .keywords("scroll to bottom on keystroke typing terminal_scroll_on_input"),
+                    toggle(
+                        SettingsField::TerminalClipboardWrite,
+                        "Only the focused terminal can. Programs can never read the clipboard.",
+                        draft.terminal_clipboard_write,
+                    )
+                    .keywords("osc 52 tmux vim yank copy ssh terminal_clipboard_write"),
+                    toggle(
                         SettingsField::ConfirmMultilinePaste,
                         "Only where each line would run as it arrives.",
                         draft.confirm_multiline_paste,

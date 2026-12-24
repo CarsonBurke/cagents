@@ -24,6 +24,7 @@ fn scroll_only_deltas_survive_the_wire_without_replacing_grid_rows() {
             alternate_screen: false,
             mouse_tracking: true,
             bracketed_paste: false,
+            pruned: 0,
         },
         ..base.clone()
     };

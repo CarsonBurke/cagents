@@ -15,6 +15,7 @@ mod input_queue;
 mod joins;
 mod last_agent;
 mod manager_environment;
+mod pruned_rows;
 mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
@@ -26,6 +27,7 @@ mod visual;
 #[cfg(any(test, feature = "test-support"))]
 pub use close_processes::fail_next_census_for_test;
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
+pub use last_agent::LastAgentHint;
 use pty_reader::Reader;
 pub use viewport::ViewportAnchor;
 use viewport::{ViewportAnchors, ViewportPosition};
@@ -35,12 +37,12 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::CStr,
     fs::File,
-    io::{BufWriter, Write},
+    io::Write,
     os::{fd::AsRawFd, unix::fs::FileExt},
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -54,7 +56,7 @@ use ghostty_vt::{
     key::{self, Encoder as KeyEncoder},
     mouse::{self, Encoder as MouseEncoder},
     style::{PaletteIndex, RgbColor},
-    terminal::{ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
+    terminal::{Clipboard, ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
@@ -69,9 +71,10 @@ use crate::{
 };
 
 use super::{
-    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent, TerminalKey,
-    TerminalSendError, TerminalSize, TerminalTheme, TerminalWake, service_init::ServiceInit,
+    KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
+    MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
+    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
+    TerminalWake, service_init::ServiceInit,
 };
 use visual::VisualResources;
 
@@ -91,6 +94,10 @@ pub enum TerminalStartError {
 }
 
 const PTY_READ_SIZE: usize = 16 * 1024;
+/// The most text a program may put on the clipboard at once. It is refused
+/// more, since cutting a copy short would lose the rest unseen.
+const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;
@@ -468,17 +475,12 @@ enum WorkerEvent {
 }
 
 #[derive(Debug)]
-enum TranscriptMessage {
-    Bytes(Vec<u8>),
-    Shutdown,
-}
-
-#[derive(Debug)]
 enum Effect {
     PtyWrite(Vec<u8>),
     Bell,
     Title(String),
     WorkingDirectoryChanged,
+    ClipboardWrite(crate::terminal::ProgramClipboard, String),
 }
 
 /// Collapse parser metadata before it can allocate one effect per escape or
@@ -549,6 +551,38 @@ impl Bell {
         self.pending.then(|| {
             self.next.map_or(Duration::ZERO, |next| {
                 next.saturating_duration_since(std::time::Instant::now())
+            })
+        })
+    }
+}
+
+/// What programs copied, on its way to the clipboard. Only what a clipboard
+/// ends up holding matters, so a program that copies faster than
+/// `PROGRAM_CLIPBOARD_INTERVAL` has the copies in between left out.
+#[derive(Default)]
+struct ProgramCopies {
+    pending: Vec<(ProgramClipboard, String)>,
+    next: Option<Instant>,
+}
+
+impl ProgramCopies {
+    fn push(&mut self, clipboard: ProgramClipboard, text: String) {
+        self.pending.retain(|(waiting, _)| *waiting != clipboard);
+        self.pending.push((clipboard, text));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Vec<(ProgramClipboard, String)> {
+        if self.pending.is_empty() || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.next = Some(now + PROGRAM_CLIPBOARD_INTERVAL);
+        std::mem::take(&mut self.pending)
+    }
+
+    fn release_after(&self) -> Option<Duration> {
+        (!self.pending.is_empty()).then(|| {
+            self.next.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
             })
         })
     }
@@ -1754,6 +1788,8 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
+    /// The agent `resume_hint` was observed for.
+    resume_hint_process: Option<crate::model::agent_recovery::AgentProcessIdentity>,
     conversation_reports: Option<conversation_reports::Reports>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,
@@ -1792,12 +1828,14 @@ struct Worker {
     mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,
     bell: Bell,
+    program_copies: ProgramCopies,
     visual: Option<VisualResources>,
     visibility: Visibility,
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
     viewport_anchors: ViewportAnchors,
+    pruned_rows: pruned_rows::PrunedRows,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
@@ -1877,7 +1915,6 @@ impl Drop for FreshWorkerStartup<'_> {
 
 struct TranscriptOptions {
     path: PathBuf,
-    capacity: usize,
     max_bytes: u64,
 }
 
@@ -1887,8 +1924,7 @@ impl TranscriptOptions {
         terminal: TerminalId,
         published: &PublishedState,
     ) -> Result<TranscriptWriter, String> {
-        let mut writer =
-            TranscriptWriter::start(self.path, terminal, self.capacity, self.max_bytes)?;
+        let mut writer = TranscriptWriter::start(self.path, terminal, self.max_bytes)?;
         if let Some(location) = writer.location.take() {
             let _ = published.transcript_location.set(location);
         }
@@ -2638,11 +2674,21 @@ fn pty_size(size: TerminalSize) -> PtySize {
 
 struct TranscriptWriter {
     location: Option<crate::transcript_location::ValidatedTranscript>,
-    sender: Sender<TranscriptMessage>,
-    /// Published by the writer once the size cap is reached, so the worker can
-    /// stop handing over batches the writer would only drop.
-    capped: Arc<AtomicBool>,
+    pending: Arc<Mutex<PendingTranscript>>,
+    /// Holds a wake for as long as there is something the writer has not taken.
+    wake: Sender<()>,
     worker: JoinHandle<()>,
+}
+
+/// Output the writer has yet to take. The transcript's own cap bounds it, so
+/// output is recorded however long the disk takes, and in how many pieces it
+/// came makes no difference.
+struct PendingTranscript {
+    bytes: Vec<u8>,
+    /// What the transcript still takes before its cap.
+    room: u64,
+    /// Output has crossed the cap, and none after it is recorded.
+    capped: bool,
 }
 
 // A resumed terminal can have a different ID but append to the same inode.
@@ -2652,13 +2698,8 @@ const TRANSCRIPT_CAPPED: &[u8] = b"1";
 const TRANSCRIPT_MARKER_LEN: usize = TRANSCRIPT_TRUNCATED_MARKER.len();
 
 impl TranscriptWriter {
-    fn start(
-        path: PathBuf,
-        terminal: TerminalId,
-        capacity: usize,
-        max_bytes: u64,
-    ) -> Result<Self, String> {
-        Self::start_with_cap_save(path, terminal, capacity, max_bytes, |file| {
+    fn start(path: PathBuf, terminal: TerminalId, max_bytes: u64) -> Result<Self, String> {
+        Self::start_with_cap_save(path, terminal, max_bytes, |file| {
             save_transcript_cap_attribute(file, TRANSCRIPT_CAPPED)
         })
     }
@@ -2666,7 +2707,6 @@ impl TranscriptWriter {
     fn start_with_cap_save(
         path: PathBuf,
         terminal: TerminalId,
-        capacity: usize,
         max_bytes: u64,
         save_cap: impl Fn(&File) -> std::io::Result<()> + Send + 'static,
     ) -> Result<Self, String> {
@@ -2679,89 +2719,95 @@ impl TranscriptWriter {
         let location = crate::transcript_location::capture(terminal, &path, &file);
         let (written, capped, tail) = transcript_write_position(&file, max_bytes)
             .map_err(|error| format!("inspect transcript {}: {error}", path.display()))?;
-        let (sender, receiver) = crossbeam_channel::bounded(capacity);
-        let capped_flag = Arc::new(AtomicBool::new(capped));
-        let published_cap = Arc::clone(&capped_flag);
+        let pending = Arc::new(Mutex::new(PendingTranscript {
+            bytes: Vec::new(),
+            room: max_bytes.saturating_sub(written),
+            capped,
+        }));
+        let (wake, woken) = crossbeam_channel::bounded(1);
+        let given = Arc::clone(&pending);
         let worker = thread::Builder::new()
             .name("terminal-transcript-writer".into())
             .spawn(move || {
-                let mut writer = BufWriter::new(&*file);
+                let mut writer = &*file;
                 let mut written = written;
                 let mut capped = capped;
                 let mut tail = tail;
-                while let Ok(message) = receiver.recv() {
-                    match message {
-                        TranscriptMessage::Bytes(bytes) => {
-                            if capped {
-                                continue;
-                            }
-                            let Some(next) = written
-                                .checked_add(bytes.len() as u64)
-                                .filter(|&next| next <= max_bytes)
-                            else {
-                                capped = true;
-                                published_cap.store(true, Ordering::Relaxed);
-                                if let Err(error) = finish_transcript_cap(&mut writer, &save_cap) {
-                                    tracing::warn!(%error, "could not persist terminal transcript truncation");
-                                }
-                                continue;
-                            };
-                            advance_transcript_tail(&mut tail, &bytes);
-                            if writer.write_all(&bytes).is_err() {
-                                break;
-                            }
-                            if tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER {
-                                // Never record an offset ahead of the file:
-                                // after a short write, a later cap might end there.
-                                if writer.flush().is_err() {
-                                    break;
-                                }
-                                log_transcript_attribute_failure(file.sync_data().and_then(|()| {
-                                    save_transcript_cap_attribute(&file, &next.to_le_bytes())
-                                }));
-                            }
-                            written = next;
+                // Ends once the terminal has let go and its last output is
+                // written.
+                while woken.recv().is_ok() {
+                    // Never held during a write, which would stall the PTY.
+                    let (bytes, crossed) = {
+                        let mut pending = given.lock().unwrap_or_else(|p| p.into_inner());
+                        (std::mem::take(&mut pending.bytes), pending.capped)
+                    };
+                    if !bytes.is_empty() {
+                        advance_transcript_tail(&mut tail, &bytes);
+                        if writer.write_all(&bytes).is_err() {
+                            break;
                         }
-                        TranscriptMessage::Shutdown => break,
+                        written += bytes.len() as u64;
+                        if tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER {
+                            log_transcript_attribute_failure(file.sync_data().and_then(|()| {
+                                save_transcript_cap_attribute(&file, &written.to_le_bytes())
+                            }));
+                        }
                     }
-                    // A killed host never reaches the final flush, and its
-                    // transcript is what a person has left. A busy channel
-                    // still coalesces, and this thread is off the PTY path.
-                    if receiver.is_empty() && writer.flush().is_err() {
-                        break;
+                    if crossed && !capped {
+                        capped = true;
+                        if let Err(error) = finish_transcript_cap(writer, &save_cap) {
+                            tracing::warn!(%error, "could not persist terminal transcript truncation");
+                        }
                     }
                 }
-                let _ = writer.flush();
             })
             .map_err(|error| format!("start transcript writer: {error}"))?;
         Ok(Self {
             location,
-            sender,
-            capped: capped_flag,
+            pending,
+            wake,
             worker,
         })
     }
 
-    /// Whether handing over a batch can still record anything. Racy by
-    /// design and deliberately cheap: a full channel or a capped file means
-    /// the batch is dropped, and dropping it here costs nothing at all.
+    /// Whether a batch can still be recorded. After the cap none is.
     fn accepts(&self) -> bool {
-        !self.sender.is_full() && !self.capped.load(Ordering::Relaxed)
+        !self.pending().capped
     }
 
-    /// Best-effort and never blocking: output bursts faster than the disk
-    /// writer are dropped instead of stalling PTY processing. Only a dead
-    /// writer thread reports an error.
+    /// Hands output over without waiting for the disk. Only a dead writer
+    /// thread reports an error.
     fn send(&self, bytes: Vec<u8>) -> Result<(), ()> {
-        match self.sender.try_send(TranscriptMessage::Bytes(bytes)) {
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-            Err(TrySendError::Disconnected(_)) => Err(()),
+        {
+            let mut pending = self.pending();
+            if pending.capped {
+                return Ok(());
+            }
+            match pending.room.checked_sub(bytes.len() as u64) {
+                Some(room) => {
+                    pending.room = room;
+                    if pending.bytes.is_empty() {
+                        pending.bytes = bytes;
+                    } else {
+                        pending.bytes.extend_from_slice(&bytes);
+                    }
+                }
+                None => pending.capped = true,
+            }
+        }
+        match self.wake.try_send(()) {
+            // The wake already waiting covers this output too.
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err(()),
         }
     }
 
+    fn pending(&self) -> MutexGuard<'_, PendingTranscript> {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn finish(self) {
-        let _ = self.sender.send(TranscriptMessage::Shutdown);
-        drop(self.sender);
+        drop(self.wake);
         let _ = self.worker.join();
     }
 }
@@ -2810,15 +2856,13 @@ fn advance_transcript_tail(tail: &mut [u8; TRANSCRIPT_MARKER_LEN], bytes: &[u8])
 }
 
 fn finish_transcript_cap(
-    writer: &mut BufWriter<&File>,
+    mut file: &File,
     save_cap: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    writer.flush()?;
-    let file = *writer.get_ref();
     // A failed attribute update leaves at most a proof about an earlier
     // offset. The appended marker still establishes the cap on reopen.
     log_transcript_attribute_failure(save_cap(file));
-    let marker = writer.get_mut().write_all(TRANSCRIPT_TRUNCATED_MARKER);
+    let marker = file.write_all(TRANSCRIPT_TRUNCATED_MARKER);
     let sync = file.sync_all();
     marker.and(sync)
 }
@@ -2873,6 +2917,23 @@ fn encode_mouse_input(
     Ok(encoded)
 }
 
+/// The main keyboard's key that types what this keypad key does. The keypad's
+/// movement keys keep their modifiers as they are.
+fn main_key(keypad: KeypadKey) -> Option<TerminalKey> {
+    Some(match keypad {
+        KeypadKey::Enter => TerminalKey::Enter,
+        KeypadKey::Digit(digit) => TerminalKey::Character(char::from_digit(u32::from(digit), 10)?),
+        KeypadKey::Decimal => TerminalKey::Character('.'),
+        KeypadKey::Separator => TerminalKey::Character(','),
+        KeypadKey::Divide => TerminalKey::Character('/'),
+        KeypadKey::Multiply => TerminalKey::Character('*'),
+        KeypadKey::Subtract => TerminalKey::Character('-'),
+        KeypadKey::Add => TerminalKey::Character('+'),
+        KeypadKey::Equal => TerminalKey::Character('='),
+        _ => return None,
+    })
+}
+
 fn encode_key_input(
     terminal: &Terminal<'_>,
     encoder: &mut KeyEncoder,
@@ -2886,16 +2947,30 @@ fn encode_key_input(
     })?;
     // Legacy encodings have no repeat event type, so a repeated event must be
     // encoded as another press. Keep Repeat only when the child asked for it.
-    let report_events = terminal
-        .kitty_keyboard_flags()?
-        .contains(key::KittyKeyFlags::REPORT_EVENTS);
+    let kitty = terminal.kitty_keyboard_flags()?;
+    let report_events = kitty.contains(key::KittyKeyFlags::REPORT_EVENTS);
+    // The legacy encoding of the keys the keypad shares with the main keyboard
+    // drops their modifiers: Shift+Enter there would submit where the main one
+    // starts a line, and Alt+1 type a 1. Only the kitty protocol and the
+    // application keypad tell the two apart.
+    let application_keypad =
+        terminal.mode(Mode::KEYPAD_KEYS)? && !terminal.mode(Mode::NUMLOCK_KEYPAD)?;
+    let main = match input.key {
+        TerminalKey::Keypad(keypad) if kitty.is_empty() && !application_keypad => main_key(keypad),
+        _ => None,
+    };
+    let key = main.unwrap_or(input.key);
+    let unshifted_codepoint = match main {
+        Some(TerminalKey::Character(typed)) => Some(typed),
+        _ => input.unshifted_codepoint,
+    };
     let mut event = key::Event::new()?;
     event
         .set_action(map_key_action(input.action, report_events))
-        .set_key(map_key(input.key))
+        .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
         .set_utf8(input.text);
-    if let Some(codepoint) = input.unshifted_codepoint {
+    if let Some(codepoint) = unshifted_codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
@@ -3074,6 +3149,51 @@ fn map_key(input: TerminalKey) -> key::Key {
             24 => key::Key::F24,
             25 => key::Key::F25,
             _ => key::Key::Unidentified,
+        },
+        TerminalKey::Keypad(key) => match key {
+            KeypadKey::Digit(0) => key::Key::Numpad0,
+            KeypadKey::Digit(1) => key::Key::Numpad1,
+            KeypadKey::Digit(2) => key::Key::Numpad2,
+            KeypadKey::Digit(3) => key::Key::Numpad3,
+            KeypadKey::Digit(4) => key::Key::Numpad4,
+            KeypadKey::Digit(5) => key::Key::Numpad5,
+            KeypadKey::Digit(6) => key::Key::Numpad6,
+            KeypadKey::Digit(7) => key::Key::Numpad7,
+            KeypadKey::Digit(8) => key::Key::Numpad8,
+            KeypadKey::Digit(9) => key::Key::Numpad9,
+            KeypadKey::Digit(_) => key::Key::Unidentified,
+            KeypadKey::Decimal => key::Key::NumpadDecimal,
+            KeypadKey::Separator => key::Key::NumpadSeparator,
+            KeypadKey::Divide => key::Key::NumpadDivide,
+            KeypadKey::Multiply => key::Key::NumpadMultiply,
+            KeypadKey::Subtract => key::Key::NumpadSubtract,
+            KeypadKey::Add => key::Key::NumpadAdd,
+            KeypadKey::Equal => key::Key::NumpadEqual,
+            KeypadKey::Enter => key::Key::NumpadEnter,
+            KeypadKey::Insert => key::Key::NumpadInsert,
+            KeypadKey::Delete => key::Key::NumpadDelete,
+            KeypadKey::Home => key::Key::NumpadHome,
+            KeypadKey::End => key::Key::NumpadEnd,
+            KeypadKey::PageUp => key::Key::NumpadPageUp,
+            KeypadKey::PageDown => key::Key::NumpadPageDown,
+            KeypadKey::ArrowUp => key::Key::NumpadUp,
+            KeypadKey::ArrowDown => key::Key::NumpadDown,
+            KeypadKey::ArrowLeft => key::Key::NumpadLeft,
+            KeypadKey::ArrowRight => key::Key::NumpadRight,
+            KeypadKey::Begin => key::Key::NumpadBegin,
+        },
+        TerminalKey::Modifier(key) => match key {
+            ModifierKey::ShiftLeft => key::Key::ShiftLeft,
+            ModifierKey::ShiftRight => key::Key::ShiftRight,
+            ModifierKey::ControlLeft => key::Key::ControlLeft,
+            ModifierKey::ControlRight => key::Key::ControlRight,
+            ModifierKey::AltLeft => key::Key::AltLeft,
+            ModifierKey::AltRight => key::Key::AltRight,
+            ModifierKey::SuperLeft => key::Key::MetaLeft,
+            ModifierKey::SuperRight => key::Key::MetaRight,
+            ModifierKey::CapsLock => key::Key::CapsLock,
+            ModifierKey::NumLock => key::Key::NumLock,
+            ModifierKey::ScrollLock => key::Key::ScrollLock,
         },
     }
 }

@@ -17,6 +17,7 @@ fn scrollbar_requires_history_and_drag_clamps_to_real_offsets() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     assert!(
         TerminalScrollbar::new(
@@ -149,6 +150,69 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
     assert_eq!(press.unshifted_codepoint, Some('c'));
 }
 
+/// Num Lock is a modifier to the toolkit, so a keypad key's unmodified name is
+/// always its movement: 1 is End, and typed one (#1151).
+#[test]
+fn a_keypad_key_is_what_num_lock_makes_it() {
+    use keyboard::key::{Code, Named, Physical};
+    let character = |text: &str| keyboard::Key::Character(text.into());
+    let named = keyboard::Key::Named;
+    let press = |key: keyboard::Key, modified: keyboard::Key, code, text| {
+        key_press(
+            &key,
+            &modified,
+            Physical::Code(code),
+            keyboard::Modifiers::empty(),
+            text,
+            false,
+        )
+    };
+
+    let one = press(named(Named::End), character("1"), Code::Numpad1, Some("1"));
+    assert_eq!(one.key, TerminalKey::Keypad(KeypadKey::Digit(1)));
+    assert_eq!(one.text.as_deref(), Some("1"));
+    let end = press(named(Named::End), named(Named::End), Code::Numpad1, None);
+    assert_eq!(end.key, TerminalKey::Keypad(KeypadKey::End));
+    let begin = press(
+        keyboard::Key::Unidentified,
+        keyboard::Key::Unidentified,
+        Code::Numpad5,
+        None,
+    );
+    assert_eq!(begin.key, TerminalKey::Keypad(KeypadKey::Begin));
+    // A German keypad types a comma, not the full stop its place suggests.
+    let comma = press(
+        named(Named::Delete),
+        character(","),
+        Code::NumpadDecimal,
+        Some(","),
+    );
+    assert_eq!(comma.key, TerminalKey::Keypad(KeypadKey::Separator));
+    // The main keyboard's own keys stay themselves.
+    let end = press(named(Named::End), named(Named::End), Code::End, None);
+    assert_eq!(end.key, TerminalKey::End);
+
+    let right = press(
+        named(Named::Control),
+        named(Named::Control),
+        Code::ControlRight,
+        None,
+    );
+    assert_eq!(right.key, TerminalKey::Modifier(ModifierKey::ControlRight));
+    assert!(!produces_input(&right));
+    // Caps Lock made a Control is a Control.
+    let remapped = press(
+        named(Named::Control),
+        named(Named::Control),
+        Code::CapsLock,
+        None,
+    );
+    assert_eq!(
+        remapped.key,
+        TerminalKey::Modifier(ModifierKey::ControlLeft)
+    );
+}
+
 #[test]
 fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     let key = |text: &str| keyboard::Key::Character(text.into());
@@ -171,6 +235,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     // see one key go down and another come up.
     let release = key_release(
         &key("с"),
+        &key("с"),
         physical(keyboard::key::Code::KeyC),
         keyboard::Modifiers::CTRL,
     );
@@ -180,25 +245,41 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
     assert_eq!(release.text, None);
     // Punctuation positions too: Ctrl+Ъ is Ctrl+] and Ctrl+Ж is Ctrl+;.
     assert_eq!(
-        map_iced_key(&key("ъ"), physical(keyboard::key::Code::BracketRight)),
+        map_iced_key(
+            &key("ъ"),
+            &key("ъ"),
+            physical(keyboard::key::Code::BracketRight)
+        ),
         TerminalKey::Character(']')
     );
     assert_eq!(
-        map_iced_key(&key("ж"), physical(keyboard::key::Code::Semicolon)),
+        map_iced_key(
+            &key("ж"),
+            &key("ж"),
+            physical(keyboard::key::Code::Semicolon)
+        ),
         TerminalKey::Character(';')
     );
     // A Latin layout's key is its own, wherever it sits.
     assert_eq!(
-        map_iced_key(&key("q"), physical(keyboard::key::Code::KeyA)),
+        map_iced_key(&key("q"), &key("q"), physical(keyboard::key::Code::KeyA)),
         TerminalKey::Character('q')
     );
     assert_eq!(
-        map_iced_key(&key("ü"), physical(keyboard::key::Code::BracketLeft)),
+        map_iced_key(
+            &key("ü"),
+            &key("ü"),
+            physical(keyboard::key::Code::BracketLeft)
+        ),
         TerminalKey::Character('ü')
     );
     // A non-Latin key with no US key in its place stays itself.
     assert_eq!(
-        map_iced_key(&key("ё"), physical(keyboard::key::Code::IntlBackslash)),
+        map_iced_key(
+            &key("ё"),
+            &key("ё"),
+            physical(keyboard::key::Code::IntlBackslash)
+        ),
         TerminalKey::Character('ё')
     );
 
@@ -614,6 +695,7 @@ fn scrollbar_gutter_never_overlaps_drawn_or_addressable_cells() {
                 alternate_screen: false,
                 mouse_tracking: false,
                 bracketed_paste: false,
+                pruned: 0,
             };
             let bar = TerminalScrollbar::new(bounds, scroll).unwrap();
             assert!(geometry.content_bounds.x + geometry.content_bounds.width <= bar.track.x);
@@ -658,6 +740,7 @@ fn scrollbar_tiny_viewport_keeps_thumb_and_drag_inside_track() {
         alternate_screen: false,
         mouse_tracking: false,
         bracketed_paste: false,
+        pruned: 0,
     };
     for width in [1.0, 4.0, 14.0] {
         let bounds = Rectangle {
@@ -2290,6 +2373,22 @@ fn copying_cursor_addressed_output_preserves_unwritten_spaces() {
 }
 
 #[test]
+fn a_selection_keeps_what_is_left_of_it_as_the_history_drops_rows() {
+    let selection = |anchor, head| Selection {
+        anchor,
+        head,
+        mode: SelectionMode::Character,
+    };
+    let dragged_up = selection(at(9, 3), at(6, 4));
+    assert_eq!(dragged_up.among_kept(6), Some(dragged_up));
+    assert_eq!(
+        dragged_up.among_kept(8),
+        Some(selection(at(9, 3), at(8, 0)))
+    );
+    assert_eq!(dragged_up.among_kept(10), None);
+}
+
+#[test]
 fn blank_terminal_rows_and_right_padding_do_not_start_selection() {
     let rows = vec![
         row("  prompt   "),
@@ -2594,6 +2693,7 @@ const SCROLLBACK: ScrollSnapshot = ScrollSnapshot {
     alternate_screen: false,
     mouse_tracking: false,
     bracketed_paste: false,
+    pruned: 0,
 };
 
 #[test]

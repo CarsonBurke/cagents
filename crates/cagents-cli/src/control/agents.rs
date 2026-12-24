@@ -158,7 +158,8 @@ trait ResultTail {
 
 impl ResultTail for ShowArgs {
     /// The end of a result, as much as was asked for, with a line saying how
-    /// much was left out.
+    /// much was left out. Pictures in what was left out are still named, or
+    /// whoever started the agent wouldn't know there is something to show.
     fn result(self, text: &str) -> String {
         let text = text.trim_end();
         let lines: Vec<&str> = text.lines().collect();
@@ -166,12 +167,40 @@ impl ResultTail for ShowArgs {
             return text.to_owned();
         }
         let hidden = lines.len() - self.tail;
-        format!(
-            "… {hidden} earlier line{} (--full for all)\n{}",
+        let (earlier, shown) = lines.split_at(hidden);
+        let mut pictures: Vec<&str> = earlier
+            .iter()
+            .rev()
+            .copied()
+            .filter(|line| names_picture(line))
+            .take(MAX_EARLIER_PICTURES)
+            .collect();
+        pictures.reverse();
+        let mut text = format!(
+            "… {hidden} earlier line{} (--full for all)",
             if hidden == 1 { "" } else { "s" },
-            lines[hidden..].join("\n")
-        )
+        );
+        if !pictures.is_empty() {
+            text.push_str(", with these pictures:\n");
+            text.push_str(&pictures.join("\n"));
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&shown.join("\n"));
+        text
     }
+}
+
+/// How many lines with pictures are named of those a result's end leaves out.
+const MAX_EARLIER_PICTURES: usize = 8;
+
+/// Whether `line` shows a picture in Markdown, as `![After](/a/after.png)`.
+/// A long line is prose or carries the picture's own bytes.
+fn names_picture(line: &str) -> bool {
+    line.len() <= 1024
+        && line
+            .split_once("![")
+            .is_some_and(|(_, rest)| rest.contains("]("))
 }
 
 /// Refuses a working directory that the open project `containing` it, if

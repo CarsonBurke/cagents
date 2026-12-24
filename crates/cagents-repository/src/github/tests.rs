@@ -1453,6 +1453,36 @@ fn submitting_picks_the_mutation_the_pending_state_needs() {
 }
 
 #[test]
+fn a_comment_is_posted_on_the_pull_request_itself() {
+    let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
+        br#"{"data":{"addComment":{"clientMutationId":null}}}"#,
+    )]));
+    let service = GitHubService::new("gh", fake.clone());
+    let token = CancellationToken::new();
+    assert!(
+        service
+            .add_comment(&repository(), "PR_1", " \n", &token)
+            .is_err(),
+        "a blank one is never sent"
+    );
+    assert!(matches!(
+        service.add_comment(&repository(), "PR_1", "@file reads well", &token),
+        Ok(ReviewMutationOutcome::Applied(()))
+    ));
+    let commands = fake.commands.lock().unwrap();
+    assert_eq!(commands.len(), 1);
+    let arguments = argument_strings(&commands[0]);
+    assert!(arguments.iter().any(|a| a.contains("addComment(input:{")));
+    assert!(arguments.contains(&"pull=PR_1".to_owned()));
+    let body = arguments.iter().position(|a| a == "body=@file reads well");
+    assert_eq!(
+        arguments[body.unwrap() - 1],
+        "-f",
+        "gh reads no file for it"
+    );
+}
+
+#[test]
 fn viewed_and_resolved_toggles_name_the_matching_mutation() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![
         success(br#"{"data":{"markFileAsViewed":{"clientMutationId":null}}}"#),
@@ -1494,4 +1524,31 @@ fn viewed_and_resolved_toggles_name_the_matching_mutation() {
     assert!(mutation(2).contains("resolveReviewThread"));
     assert!(mutation(3).contains("unresolveReviewThread"));
     assert!(argument_strings(&commands[0]).contains(&"path=src/lib.rs".to_owned()));
+}
+
+#[test]
+fn a_checkout_says_whether_the_pull_requests_branch_still_exists() {
+    for (head_ref, deleted) in [("null", true), (r#"{"name":"feature"}"#, false)] {
+        let response = format!(
+            r#"{{"data":{{"repository":{{"viewerPermission":"WRITE","pullRequest":{{"headRefName":"feature","headRefOid":"{}","maintainerCanModify":false,"headRef":{head_ref},"headRepository":{{"name":"repo","url":"https://github.com/owner/repo","sshUrl":"git@github.com:owner/repo.git","viewerPermission":"WRITE","owner":{{"login":"owner"}}}}}}}}}}}}"#,
+            "a".repeat(40)
+        );
+        let executor = Arc::new(FakeExecutor::with_outputs(vec![success(
+            response.as_bytes(),
+        )]));
+        let head = GitHubService::new("gh", executor.clone())
+            .checkout_head(
+                &PullRequestKey::new(repository(), 7).unwrap(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(head.branch_deleted, deleted);
+        assert_eq!(head.branch, "feature");
+        assert!(
+            executor.commands.lock().unwrap()[0]
+                .arguments
+                .iter()
+                .any(|argument| argument.to_string_lossy().contains("headRef{name}"))
+        );
+    }
 }

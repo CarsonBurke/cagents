@@ -3,6 +3,7 @@
 //! The selection names rows of the model, so scrolling, folding and unfolding
 //! leave it alone, and it is held with the texts it was made in: one made in
 //! another comparison never shows in this one.
+use super::diff_menu::{copy_entries, text_menu, text_without_removed};
 use super::diff_quote::Lines;
 use super::*;
 use crate::diff_view::{DiffLineText, InlineDiffRow, SplitDiffRow};
@@ -82,8 +83,9 @@ pub(super) fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
 
 /// Where the lines of `selection`, made in `from`, are in `to`, a later
 /// comparison of the same file. A line keeps its place when it is among those
-/// that begin or end both texts alike; when either end's own line is not, the
-/// selection has nothing to stand on and is dropped.
+/// that begin or end both texts alike. Between edits above and below it, the
+/// selected lines are followed by what they say; when they aren't there any
+/// more, or can't be told from others, the selection is dropped.
 fn carried(
     from: &DiffModel,
     to: &DiffModel,
@@ -91,13 +93,14 @@ fn carried(
     selection: Selection,
 ) -> Option<Selection> {
     let (before, after) = (from.row_count(mode), to.row_count(mode));
-    let same = |old: usize, new: usize| match mode {
+    let same_line = |a: &DiffModel, row_a: usize, b: &DiffModel, row_b: usize| match mode {
         DiffMode::Inline => {
-            let (old, new) = (&from.inline_rows[old], &to.inline_rows[new]);
-            old.kind == new.kind && source(from, &old.text) == source(to, &new.text)
+            let (row_a, row_b) = (&a.inline_rows[row_a], &b.inline_rows[row_b]);
+            row_a.kind == row_b.kind && source(a, &row_a.text) == source(b, &row_b.text)
         }
-        DiffMode::Split => line(from, selection.side, old) == line(to, selection.side, new),
+        DiffMode::Split => line(a, selection.side, row_a) == line(b, selection.side, row_b),
     };
+    let same = |old: usize, new: usize| same_line(from, old, to, new);
     let shared = before.min(after);
     let head = (0..shared).take_while(|row| same(*row, *row)).count();
     let tail = (0..shared - head)
@@ -115,9 +118,44 @@ fn carried(
             None
         }
     };
+    if let (Some(anchor), Some(head)) = (moved(selection.anchor), moved(selection.head)) {
+        return Some(Selection {
+            anchor,
+            head,
+            ..selection
+        });
+    }
+    let (start, end) = selection.ends();
+    let (old, new) = (head..before - tail, head..after - tail);
+    if !old.contains(&start.row) {
+        return None;
+    }
+    // Of lines that say the same, it is the one with as many before it, as
+    // long as none came or went.
+    let earlier = (old.start..start.row)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let later = (start.row + 1..old.end)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let alike: Vec<usize> = new
+        .filter(|row| same_line(from, start.row, to, *row))
+        .collect();
+    if alike.len() != earlier + 1 + later {
+        return None;
+    }
+    let first = alike[earlier];
+    let rows = end.row - start.row;
+    if first + rows >= after || !(1..=rows).all(|row| same(start.row + row, first + row)) {
+        return None;
+    }
+    let followed = |at: At| At {
+        row: first + at.row - start.row,
+        ..at
+    };
     Some(Selection {
-        anchor: moved(selection.anchor)?,
-        head: moved(selection.head)?,
+        anchor: followed(selection.anchor),
+        head: followed(selection.head),
         ..selection
     })
 }
@@ -213,15 +251,12 @@ impl RepositoryRuntime {
             selection.map(|selection| Held::new(model, mode, selection));
     }
 
-    /// The whole lines the selection takes, and the side it is on. A line
-    /// whose first character isn't reached is left out.
+    /// The whole lines the selection takes, and the side it is on.
     fn selected_diff_lines(&self) -> Option<(Lines<'_>, Side)> {
         let model = self.diff_model()?;
         let selection = self.selection()?;
-        let (start, end) = selection.ends();
-        let past = usize::from(end.byte > 0 || end.row == start.row);
         Some((
-            Lines::new(model, self.diff_mode, start.row..end.row + past),
+            Lines::new(model, self.diff_mode, selection.rows()),
             selection.side,
         ))
     }
@@ -257,40 +292,15 @@ impl RepositoryRuntime {
         lines.quote(old.as_deref().unwrap_or(&path), &path, side, &comparison)
     }
 
-    /// The selected rows, when some are removed lines and some aren't.
-    fn rows_with_and_without_removed(&self) -> Option<(&DiffModel, &[InlineDiffRow], At, At)> {
-        let model = self.diff_model()?;
-        let selection = self
-            .selection()
-            .filter(|selection| selection.side == UNIFIED)?;
-        let (start, end) = selection.ends();
-        let rows = model.inline_rows.get(start.row..=end.row)?;
-        let has = |removed: bool| {
-            rows.iter()
-                .any(|row| (row.kind == DiffRowKind::Deletion) == removed)
-        };
-        (has(true) && has(false)).then_some((model, rows, start, end))
-    }
-
     /// The selected text without its removed lines, when it has both kinds.
     fn text_without_removed(&self) -> Option<String> {
-        let (model, rows, start, end) = self.rows_with_and_without_removed()?;
-        let kept: Vec<&str> = rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.kind != DiffRowKind::Deletion)
-            .filter_map(|(index, row)| {
-                let text = source(model, &row.text);
-                let from = if index == 0 { start.byte } else { 0 };
-                let to = if index + 1 == rows.len() {
-                    end.byte
-                } else {
-                    text.len()
-                };
-                text.get(from.min(text.len())..to.min(text.len()))
-            })
-            .collect();
-        Some(kept.join("\n"))
+        let rows = &self.diff_model()?.inline_rows;
+        self.selection()
+            .filter(|selection| selection.side == UNIFIED)?;
+        text_without_removed(self, |row| {
+            rows.get(row)
+                .is_some_and(|row| row.kind == DiffRowKind::Deletion)
+        })
     }
 
     /// The line of the file to open the editor at, where the pane has one.
@@ -379,37 +389,21 @@ impl RepositoryRuntime {
 
     /// The comparison's menu, for the lines selected as it opens.
     pub(super) fn diff_text_menu(&self, card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
-        use widget::menu::{Item, KeyBind, key_bind::Modifier};
         let lines = self.selected_diff_lines();
         let nothing = lines.is_none().then_some("Nothing is selected");
         let changes = lines.is_some_and(|(lines, _)| lines.has_change());
-        // Each entry with why it can't be used, if it can't, in groups.
-        let mut copies = vec![("Copy", DiffTextCommand::Copy, nothing)];
-        if self.rows_with_and_without_removed().is_some() {
-            copies.push((
-                "Copy without removed lines",
-                DiffTextCommand::CopyWithoutRemoved,
-                None,
-            ));
-        }
-        copies.extend([
-            (
-                "Copy as patch",
-                DiffTextCommand::CopyPatch,
-                nothing.or((!changes).then_some("No changed line is selected")),
-            ),
-            (
-                "Copy line reference",
-                DiffTextCommand::CopyReference,
-                nothing,
-            ),
-        ]);
+        let copies = copy_entries(
+            self.text_without_removed().is_some(),
+            nothing,
+            nothing.or((!changes).then_some("No changed line is selected")),
+            nothing,
+        );
         let editor = nothing.or_else(|| {
             self.editor_line()
                 .is_none()
                 .then(|| self.editor_line_refusal())
         });
-        let groups = [
+        let groups = vec![
             copies,
             vec![
                 ("Ask an agent", DiffTextCommand::AskAgent, nothing),
@@ -420,40 +414,10 @@ impl RepositoryRuntime {
                 ("Find", DiffTextCommand::Find, None),
             ],
         ];
-        let mut items = Vec::new();
-        let mut refused = Vec::new();
-        for group in groups {
-            if !items.is_empty() {
-                items.push(Item::Divider);
-            }
-            for (label, command, refusal) in group {
-                let command = DiffTextMenuCommand(card, command);
-                items.push(match refusal {
-                    None => Item::Button(label, None, command),
-                    Some(refusal) => {
-                        refused.push((items.len(), label, refusal));
-                        Item::ButtonDisabled(label, None, command)
-                    }
-                });
-            }
-        }
-        let chord = |key: &str| KeyBind {
-            modifiers: vec![Modifier::Ctrl],
-            key: iced::keyboard::Key::Character(key.into()),
-        };
-        let keys = HashMap::from([
-            (chord("c"), DiffTextMenuCommand(card, DiffTextCommand::Copy)),
-            (
-                chord("a"),
-                DiffTextMenuCommand(card, DiffTextCommand::SelectAll),
-            ),
-            (chord("f"), DiffTextMenuCommand(card, DiffTextCommand::Find)),
-        ]);
-        let mut trees = widget::menu::items(&keys, items);
-        for (index, label, refusal) in refused {
-            trees[index] = refused_entry(label, refusal);
-        }
-        trees
+        text_menu(groups, &|command| RepositoryAction::DiffText {
+            card,
+            command,
+        })
     }
 
     /// Puts the caret on the change the reader stepped to, for the keys that
@@ -480,27 +444,6 @@ impl RepositoryRuntime {
     pub(super) fn reveal_diff_caret(&self) {
         self.diff_text.borrow_mut().reveal = true;
     }
-}
-
-/// A greyed menu entry with the reason it can't be used beneath its name.
-fn refused_entry(
-    label: &'static str,
-    refusal: &'static str,
-) -> widget::menu::Tree<RepositoryAction> {
-    widget::menu::Tree::from(Element::from(
-        widget::menu::menu_button(vec![
-            // The room the menu's own entries leave for an icon.
-            widget::space::horizontal()
-                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
-                .into(),
-            widget::column::with_children([
-                widget::text(label).into(),
-                crate::design::caption(refusal).into(),
-            ])
-            .into(),
-        ])
-        .height(Length::Fixed(48.0)),
-    ))
 }
 
 /// The columns of code in a diff `width` wide.
@@ -608,20 +551,6 @@ impl Document for RepositoryRuntime {
 
     fn take_reveal(&self) -> bool {
         std::mem::take(&mut self.diff_text.borrow_mut().reveal)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DiffTextMenuCommand(CardId, DiffTextCommand);
-
-impl widget::menu::Action for DiffTextMenuCommand {
-    type Message = RepositoryAction;
-
-    fn message(&self) -> RepositoryAction {
-        RepositoryAction::DiffText {
-            card: self.0,
-            command: self.1,
-        }
     }
 }
 

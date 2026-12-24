@@ -84,6 +84,22 @@ impl Tasks {
     }
 }
 
+/// Something an agent left running that ended, and that the agent has not
+/// heard of from its provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct End {
+    /// Names this end within its conversation, and no other.
+    pub id: String,
+    /// Whether it is a subagent, rather than a shell command.
+    pub subagent: bool,
+    /// The command line or the subagent's name, as the provider gave it.
+    /// Empty when it gave none.
+    pub label: String,
+    pub failed: bool,
+    /// When it ended, in Unix milliseconds.
+    pub at: u64,
+}
+
 /// What an agent whose state is [`ActivityState::Background`],
 /// [`ActivityState::LeftRunning`] or [`ActivityState::Scheduled`] left going.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

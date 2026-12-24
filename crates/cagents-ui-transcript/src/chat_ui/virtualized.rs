@@ -186,13 +186,31 @@ impl LogicalRanges {
             chunk,
         }
     }
-    /// Whether both name the same ranges of the same prepared outline.
+    /// These ranges and then `next`'s, for a row that draws several blocks.
+    pub fn and(self, next: Self) -> Self {
+        if next.range.is_empty() {
+            return self;
+        }
+        if self.range.is_empty() {
+            return next;
+        }
+        let both: std::sync::Arc<[_]> = self.iter().chain(next.iter()).collect();
+        let range = 0..both.len();
+        Self::shared(both, range, false)
+    }
+    /// Whether both name the same ranges, which those of the same prepared
+    /// outline show without reading them.
     fn same(&self, other: &Self) -> bool {
-        let source = match (&self.source, &other.source) {
-            (Some(left), Some(right)) => std::sync::Arc::ptr_eq(left, right),
+        if self.chunk != other.chunk {
+            return false;
+        }
+        match (&self.source, &other.source) {
+            (Some(left), Some(right)) => {
+                (self.range == other.range && std::sync::Arc::ptr_eq(left, right))
+                    || left[self.range.clone()] == right[other.range.clone()]
+            }
             (left, right) => left.is_none() && right.is_none(),
-        };
-        source && self.range == other.range && self.chunk == other.chunk
+        }
     }
     pub fn iter(&self) -> impl Iterator<Item = LogicalRange> + '_ {
         self.source.as_deref().unwrap_or(&[])[self.range.clone()]

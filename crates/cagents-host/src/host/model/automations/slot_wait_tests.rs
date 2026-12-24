@@ -98,7 +98,7 @@ fn a_firing_refused_for_the_agent_limit_waits_and_starts_once_a_slot_frees() {
     let claim = slot_wait_claim(&mut registry, automation.id, 200);
     assert!(claim.created && claim.accepted.is_none());
     let waiting = claim.firing;
-    assert!(waiting.awaits_agent_slot());
+    assert!(waiting.awaits_start());
     assert_eq!(waiting.state, FiringState::Accepted);
     assert_eq!((waiting.agent, waiting.run), (None, None));
     assert_eq!(waiting.finished_ms, None);
@@ -251,7 +251,7 @@ fn a_firing_waiting_for_a_slot_owns_its_automation_but_no_precheck_slot() {
             .is_none()
     );
     let waiting = registry.automation_firing(claim.firing.id).unwrap();
-    assert!(waiting.awaits_agent_slot());
+    assert!(waiting.awaits_start());
     assert_eq!(
         registry.automation(automation.id).unwrap().active_firing,
         Some(waiting.id)
@@ -358,7 +358,7 @@ fn disabling_an_automation_skips_its_firing_waiting_for_a_slot() {
     assert_eq!(
         skipped.diagnostic.as_deref(),
         Some(
-            "The automation was paused or resumed, or its project was closed, while this run waited for an agent slot"
+            "The automation was paused or resumed, or its project was closed, while this run waited to start"
         )
     );
     assert_eq!(
@@ -406,7 +406,7 @@ fn a_scheduled_firing_waiting_for_a_slot_keeps_its_schedule_and_skips_what_overl
     };
 
     let waiting = claim(&first, &second, 200).firing;
-    assert!(waiting.awaits_agent_slot());
+    assert!(waiting.awaits_start());
     // The occurrence that passes while it waits is recorded as overlapping.
     let overlap = claim(&second, &third, 400).firing;
     assert_eq!(overlap.state, FiringState::Skipped);
@@ -472,10 +472,11 @@ fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
         Some(crate::automations::SkipReason::Overlap)
     );
     // Any other automation waits.
-    assert!(
+    assert_eq!(
         slot_wait_claim(&mut registry, scheduled.id, 220)
             .firing
-            .awaits_agent_slot()
+            .waits_for(),
+        Some(crate::automations::AWAITING_AGENT_SLOT)
     );
 }
 
