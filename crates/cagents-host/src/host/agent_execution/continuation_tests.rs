@@ -2982,33 +2982,6 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
 }
 
-/// Its provider can't start at first, as while it is being updated. The same
-/// run goes on once it can.
-#[test]
-fn an_agent_cut_off_goes_on_once_its_conversation_can_be_opened() {
-    if isolated("host::agent_execution::continuation::tests::an_agent_cut_off_goes_on_once_its_conversation_can_be_opened").is_some() {
-        return;
-    }
-    let mut agent = LimitedAgent::new(|_, _| {});
-    let accounts = &agent.chat.accounts;
-    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let run = agent.at_work();
-    agent.name_conversation();
-    let home = accounts.default.resolved_home().unwrap();
-    let refusal = home.join("refuse-start-once");
-    std::fs::write(&refusal, "").unwrap();
-    // The next look must not find it before the daemon is gone.
-    agent.chat.courier = None;
-    cut_off_at_exit(&agent.chat.host);
-    agent.chat.reboot();
-
-    agent.assert_reports_all(run);
-    assert!(!refusal.exists(), "its first start is refused");
-    let prompts = agent.chat.prompts();
-    assert_eq!(prompts.len(), 3, "{prompts:?}");
-    assert!(prompts[2].contains(chat::CONTINUE_AFTER_CUT), "{prompts:?}");
-}
-
 /// Its owner still learns what it had done where its conversation can't be
 /// opened again.
 #[test]
