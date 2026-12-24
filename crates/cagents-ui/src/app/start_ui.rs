@@ -8,11 +8,10 @@
 //! uses. Nothing here writes saved browser, pane or project state.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use super::account_ui::Readiness;
 use super::*;
-use crate::account::{Account, AccountId};
+use crate::account::{Account, AccountId, install};
 use crate::agent::Provider;
 use crate::ui_controls::{FadeText, button};
 
@@ -24,10 +23,6 @@ pub(super) const LATEST: usize = 3;
 const PROJECTS: usize = 5;
 /// The column of agents' names, so their states line up.
 const NAME_WIDTH: f32 = 128.0;
-/// How often an agent the person is being told how to install is looked for
-/// again. It asks their shell where it looks for commands, so not oftener.
-const INSTALL_TICK: Duration = Duration::from_secs(10);
-
 /// What the empty workspace is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
@@ -50,8 +45,6 @@ pub(super) struct State {
     projects_read: bool,
     /// Whether the page listed the agents when the last update ended.
     lists_agents: bool,
-    /// The agent whose install command is shown.
-    installing: Option<Provider>,
     signing_in: Option<SigningIn>,
     /// The folder a conversation is to open in once an agent is ready.
     waiting_in: Option<PathBuf>,
@@ -91,13 +84,8 @@ pub enum Action {
     /// Asks an agent again, or looks for the agents again where no account
     /// is known.
     CheckAgain(Option<AccountId>),
-    /// Shows or hides how to install an agent.
-    HowToInstall(Provider),
-    CopyInstallCommand(Provider),
     /// The agents came into view.
     AgentsShown,
-    /// Time to see whether the agent being installed is there.
-    LookForInstalled,
     /// An agent became ready in a project that waited for one.
     AgentReady,
     /// Every agent turned out to need installing or signing in to, after a
@@ -107,13 +95,7 @@ pub enum Action {
 
 impl Action {
     pub(super) fn is_from_reader(&self) -> bool {
-        matches!(
-            self,
-            Self::SignIn(_)
-                | Self::CheckAgain(_)
-                | Self::HowToInstall(_)
-                | Self::CopyInstallCommand(_)
-        )
+        matches!(self, Self::SignIn(_) | Self::CheckAgain(_))
     }
 }
 
@@ -205,17 +187,6 @@ impl Cagents {
             .any(|provider| self.account_ui.readiness(provider).is_ready())
     }
 
-    pub(super) fn start_subscription(&self) -> Subscription<Message> {
-        if self.start_ui.installing.is_some()
-            && self.start_page_lists_agents()
-            && self.refresh_ui.watching()
-        {
-            iced::time::every(INSTALL_TICK).map(|_| Message::Start(Action::LookForInstalled))
-        } else {
-            Subscription::none()
-        }
-    }
-
     pub(super) fn update_start(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::SignIn(account) => {
@@ -232,24 +203,10 @@ impl Cagents {
                     None => self.locate_accounts(),
                 }
             }
-            Action::HowToInstall(provider) => {
-                self.start_ui.installing =
-                    (self.start_ui.installing != Some(provider)).then_some(provider);
-                Task::none()
-            }
-            Action::CopyInstallCommand(provider) => {
-                chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success(
-                    Raised::Asked,
-                    "Copied the install command",
-                ));
-                iced::clipboard::write(account_ui::install_command(provider).to_owned())
-            }
             Action::AgentsShown => {
                 self.account_ui.look_again();
                 self.accounts_pane_shown_again()
             }
-            Action::LookForInstalled => self.watch_for_installed(),
             Action::AgentReady => {
                 if self.start_page() == Some(Page::Scoped) {
                     self.ensure_default_pane()
@@ -301,11 +258,6 @@ impl Cagents {
         self.start_ui.lists_agents = lists_agents;
         // The page has the button that opens a first folder.
         self.sidebar_model.beside_start_page = matches!(page, Some(Page::First | Page::Device));
-        if let Some(installing) = self.start_ui.installing
-            && (!lists_agents || self.account_ui.cli_installed(installing) == Some(true))
-        {
-            self.start_ui.installing = None;
-        }
         // Until the accounts are read, a conversation's own is not known.
         let conversations = self.account_ui.registry_ready
             && matches!(page, Some(Page::First | Page::Device | Page::Choose));
@@ -351,8 +303,11 @@ impl Cagents {
     /// and nothing else was opened there instead.
     fn follow_agent_wait(&mut self, page: Option<Page>) -> Option<Task<Message>> {
         if page != Some(Page::Scoped) {
-            // A sign-in started here is still part of the wait.
-            if self.start_ui.signing_in.is_none() && self.start_ui.waiting_in.is_some() {
+            // A sign-in started here is still part of the wait, as an install is.
+            if self.start_ui.signing_in.is_none()
+                && !self.an_install_is_part_of_the_wait()
+                && self.start_ui.waiting_in.is_some()
+            {
                 self.start_ui.waiting_in = None;
             }
             return None;
@@ -697,7 +652,7 @@ impl Cagents {
         readiness: Readiness,
         lead: bool,
     ) -> Element<'_, Message> {
-        let name = agent_name(provider);
+        let name = install::name(provider);
         let state = crate::ui_controls::fade_text(readiness.label())
             .width(Length::Fill)
             .class(cosmic::theme::Text::Custom(match readiness {
@@ -723,17 +678,12 @@ impl Cagents {
                 .into(),
             state,
         ];
-        let open = self.start_ui.installing == Some(provider) && readiness == Readiness::Missing;
-        row.extend(self.agent_remedy(provider, readiness, lead, open));
+        row.extend(self.agent_remedy(provider, readiness, lead));
         let row = widget::row::with_children(row)
             .spacing(space::S)
             .align_y(Alignment::Center)
             .height(design::HEADER_HEIGHT);
-        let mut lines: Vec<Element<'_, Message>> = vec![row.into()];
-        if open {
-            lines.push(install_help(provider, lead));
-        }
-        widget::container(widget::column::with_children(lines))
+        widget::container(row)
             .padding([0.0, space::M])
             .width(Length::Fill)
             .into()
@@ -745,37 +695,42 @@ impl Cagents {
         provider: Provider,
         readiness: Readiness,
         lead: bool,
-        open: bool,
     ) -> Option<Element<'_, Message>> {
-        let name = agent_name(provider);
+        let name = install::name(provider);
         let account = || self.account_ui.sign_in_account(provider);
         let button = |label: &'static str| {
-            if lead && !open {
+            if lead {
                 button::primary(label)
             } else {
                 button::secondary(label)
             }
         };
-        Some(match readiness {
-            Readiness::Ready
-            | Readiness::OutOfUsage
-            | Readiness::Checking
-            | Readiness::SelfManaged => return None,
-            Readiness::SignedOut { .. }
-            | Readiness::Unreported
-            | Readiness::Unconfirmed { signed_in_at: None } => {
-                let account = account()?;
-                let running = self.signing_in(&account);
+        let sign_in = || -> Option<Element<'_, Message>> {
+            let account = account()?;
+            let running = self.signing_in(&account);
+            Some(
                 button("Sign in")
                     .instead("Signing in…", running)
                     .name(format!("Sign in to {name}"))
                     .disabled_reason("Finish the sign-in that's open first")
                     .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
-                    .into()
+                    .into(),
+            )
+        };
+        Some(match readiness {
+            Readiness::Ready
+            | Readiness::OutOfUsage
+            | Readiness::Checking
+            | Readiness::SelfManaged
+            | Readiness::Unreported => return None,
+            Readiness::SignedOut { .. } => sign_in()?,
+            // One whose first check failed may be signed out. Codex may also
+            // be working on a stored API key, which its sign-in deletes as it
+            // starts.
+            Readiness::Unconfirmed { signed_in_at: None } if provider != Provider::Codex => {
+                sign_in()?
             }
-            Readiness::Unconfirmed {
-                signed_in_at: Some(_),
-            } => {
+            Readiness::Unconfirmed { .. } => {
                 let account = account();
                 let ready = account
                     .as_ref()
@@ -792,15 +747,25 @@ impl Cagents {
                 .name(format!("Look for {name} again"))
                 .on_press(Message::Start(Action::CheckAgain(None)))
                 .into(),
-            Readiness::Missing => button("How to install")
-                .instead("Hide", open)
-                .name(if open {
-                    format!("Hide how to install {name}")
+            Readiness::Missing => {
+                let installing = self.account_ui.installing(provider);
+                let button = button("Install")
+                    .instead("Installing…", installing)
+                    .name(if installing {
+                        format!("Installing {name}, show its tab")
+                    } else {
+                        format!("Install {name}")
+                    })
+                    .on_press(Message::AccountUi(account_ui::Action::Install(provider)));
+                if installing {
+                    crate::interaction::tooltip(button, "Show its tab")
                 } else {
-                    format!("How to install {name}")
-                })
-                .on_press(Message::Start(Action::HowToInstall(provider)))
-                .into(),
+                    crate::interaction::tooltip(
+                        button,
+                        format!("Runs {}", install::command(provider)),
+                    )
+                }
+            }
         })
     }
 
@@ -848,15 +813,6 @@ impl Cagents {
                 .into()
         };
         Some(section(title.clone(), None, body))
-    }
-}
-
-/// An agent by the name its maker gives it.
-fn agent_name(provider: Provider) -> &'static str {
-    match provider {
-        // Accounts calls it by its command.
-        Provider::Omp => "Oh My Pi",
-        provider => crate::account::probe::cli_name(provider),
     }
 }
 
@@ -923,60 +879,6 @@ fn list(rows: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .padding(design::BORDER_WIDTH)
         .width(Length::Fill)
         .into()
-}
-
-/// The command that installs an agent, for the person to run themselves.
-fn install_help<'a>(provider: Provider, lead: bool) -> Element<'a, Message> {
-    let name = agent_name(provider);
-    let copy = if lead {
-        button::primary("Copy")
-    } else {
-        button::secondary("Copy")
-    };
-    let command = widget::container(
-        widget::row::with_children(vec![
-            design::body(account_ui::install_command(provider))
-                .font(iced::Font::MONOSPACE)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .into(),
-            copy.icon(Icon::Copy)
-                .name(format!("Copy the command that installs {name}"))
-                .on_press(Message::Start(Action::CopyInstallCommand(provider)))
-                .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center),
-    )
-    .padding([space::S, space::S, space::S, space::M])
-    .class(design::surface(
-        Some(design::raised),
-        [design::RADIUS_S; 4],
-        true,
-    ))
-    .width(Length::Fill);
-    let place = crate::device::selected()
-        .map_or_else(|| "this computer".to_owned(), |device| device.name.clone());
-    widget::column::with_children(vec![
-        command.into(),
-        widget::row::with_children(vec![
-            design::caption(format!(
-                "Run it in a terminal on {place}. This row updates by itself once {name} is installed."
-            ))
-            .width(Length::Fill)
-            .into(),
-            button::quiet("Read more")
-                .name(format!("Read more about installing {name}"))
-                .on_press(Message::AccountUi(account_ui::Action::Install(provider)))
-                .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .into(),
-    ])
-    .spacing(space::S)
-    .padding([0.0, 0.0, space::M, 0.0])
-    .into()
 }
 
 #[cfg(test)]

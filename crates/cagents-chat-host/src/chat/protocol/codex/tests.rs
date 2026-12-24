@@ -1466,6 +1466,33 @@ fn codex_paginated_resume_reads_the_first_meaningful_prompt_from_exact_rollout()
     )));
 }
 
+/// Answers go back by question id, and the card names a control by it.
+#[test]
+fn questions_that_share_an_id_are_refused_without_ending_the_chat() {
+    let question = json!({"id":"scope","header":"Scope","question":"Which?","options":[]});
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(json!({"id":9,"method":"item/tool/requestUserInput",
+            "params":{"threadId":"thread-exact","turnId":"turn","itemId":"question",
+                "questions":[question.clone(), question]}}))
+        .unwrap();
+    assert_eq!(step.writes.len(), 1);
+    assert_eq!(step.writes[0]["id"], 9);
+    assert_eq!(step.writes[0]["error"]["code"], -32602);
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+    assert!(adapter.requests.is_empty());
+}
+
 #[test]
 fn notification_questions_use_real_codex_prompts_and_same_id_revisions() {
     let question = |id: u64, text: &str| {
@@ -10753,10 +10780,19 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
     );
     assert!(result.writes.is_empty());
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    for response in [
-        json!({"account":null,"requiresOpenaiAuth":true}),
-        json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
-        json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+    for (response, reason) in [
+        (
+            json!({"account":null,"requiresOpenaiAuth":true}),
+            "still unavailable",
+        ),
+        (
+            json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
+            "different",
+        ),
+        (
+            json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+            "Start a new chat",
+        ),
     ] {
         let request = adapter
             .command(Command::ResumeAfterLogin {
@@ -10768,7 +10804,9 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
             .receive(json!({"id":request.writes[0]["id"],"result":response}))
             .unwrap();
         assert!(
-            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured,..}] if captured == failure)
+            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured, detail}] if captured == failure && detail.contains(reason)),
+            "{:?}",
+            result.events
         );
         assert!(result.writes.is_empty());
     }
@@ -11019,22 +11057,22 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
-            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
-            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
             "Always allow registry.npmjs.org",
-            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("deny"),
             "Always deny registry.npmjs.org",
-            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         // Nothing the wording would leave out goes unsaid.
         (
@@ -12446,7 +12484,20 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     ] {
         assert!(quick(request).is_empty(), "{}", request.description);
     }
-    assert_eq!(summary(&other_directory).summary, "Run: rm -rf build");
+    assert_eq!(
+        summary(&other_directory).summary,
+        "Run: rm -rf build (in /work/other)"
+    );
+    // Writing anywhere is what this asks, whatever the reason shows.
+    assert_eq!(
+        summary(&file_change).summary,
+        "Write anywhere in / (asks for more)"
+    );
+    assert!(
+        summary(&permissions)
+            .summary
+            .starts_with("Additional permissions: ")
+    );
     // A fence in the reason changes nothing: the line is the command Codex
     // runs, which is all the request asks.
     assert_eq!(

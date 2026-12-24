@@ -126,6 +126,11 @@ impl Party {
         }
     }
 
+    /// Whether this is the person, at a CLI outside every cagents session.
+    pub fn is_user(&self) -> bool {
+        self.lineage.is_none() && self.session.is_none() && !self.is_cagents()
+    }
+
     pub fn is_cagents(&self) -> bool {
         self.lineage.is_none() && self.session.is_none() && self.title.as_deref() == Some(CAGENTS)
     }

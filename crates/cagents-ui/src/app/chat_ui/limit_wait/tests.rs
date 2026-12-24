@@ -197,6 +197,89 @@ fn a_press_is_answered_before_an_older_question() {
     assert_eq!(buttons, ["Try now", "Don’t continue"]);
 }
 
+/// A chat with one message queued, whose stopped turn the person had finished.
+fn queued_behind_start(app: &mut Cagents) -> Target {
+    let card = live_chat(app, Some("stopped"));
+    let target = chat_runtime(app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .hold_followup("next task".into());
+    drop(app.change_limit_wait(target, LimitWaitChange::Start));
+    drop(app.dispatch_queued(target));
+    assert!(
+        chat_runtime(app, card).commands.is_idle(),
+        "Start goes first"
+    );
+    target
+}
+
+fn queue_sent(app: &Cagents, target: Target) -> bool {
+    let sending = chat_runtime(app, target.card).commands.in_flight();
+    sending.is_some_and(|sending| {
+        sending
+            .sent
+            .as_deref()
+            .is_some_and(|text| text.trim() == "next task")
+    })
+}
+
+/// Start puts the stopped turn ahead of what is queued here, also where the
+/// conversation gets another process and pane for it.
+#[test]
+fn the_queue_follows_the_turn_the_person_had_finished() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = queued_behind_start(&mut app);
+    let handle = chat_runtime(&app, target.card).handle().unwrap().clone();
+
+    // The conversation is in another process, which has begun nothing yet
+    // and counts its turns anew.
+    let start = app.chat_ui.start_first.get_mut(&target.card).unwrap();
+    start.chat = TerminalId::new();
+    start.turn += 7;
+    drop(app.dispatch_queued(target));
+    assert!(chat_runtime(&app, target.card).commands.is_idle());
+
+    super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    drop(app.dispatch_queued(target));
+    assert!(!queue_sent(&app, target), "it waits for that turn's end");
+    super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+    });
+    drop(app.dispatch_queued(target));
+    assert!(queue_sent(&app, target));
+}
+
+/// The queue isn't kept for a turn that never begins, nor for one that came
+/// and went unseen.
+#[test]
+fn the_queue_goes_without_the_turn_the_person_had_finished() {
+    let ways: [fn(&mut Cagents, Target); 3] = [
+        |app, target| answer(app, target, Err("This chat is going on already.".into())),
+        |app, target| {
+            let start = app.chat_ui.start_first.get_mut(&target.card).unwrap();
+            start.until = Instant::now();
+            drop(app.dispatch_queued(target));
+        },
+        |app, target| {
+            let handle = chat_runtime(app, target.card).handle().unwrap().clone();
+            super::super::tests::publish(app, target, &handle, |snapshot| {
+                snapshot.turn_generation += 1;
+            });
+            drop(app.dispatch_queued(target));
+        },
+    ];
+    for goes in ways {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = queued_behind_start(&mut app);
+        goes(&mut app, target);
+        assert!(queue_sent(&app, target));
+        assert!(app.chat_ui.start_first.is_empty());
+    }
+}
+
 const REPORT: &str = "You've hit your weekly limit · resets Dec 2, 3:30pm (UTC)";
 
 fn said_item(id: &str, role: chat::Role, text: &str) -> Arc<chat::Item> {

@@ -3676,7 +3676,7 @@ fn resetting_unchanged_notification_preferences_sends_nothing() {
     assert_eq!(app.settings, AppSettings::default());
 }
 
-/// A palette or font family change drops comparisons styled the old
+/// A palette, font family or whitespace change drops comparisons built the old
 /// way; whichever settings path makes it must request them again, or
 /// the diff on screen reads "Nothing to compare".
 #[test]
@@ -3684,6 +3684,7 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
     let fields = [
         (SettingsField::EditorSyntaxTheme, "mocha"),
         (SettingsField::EditorFontFamily, "DejaVu Serif"),
+        (SettingsField::DiffIgnoreWhitespace, "true"),
     ];
     for (field, value) in fields {
         let mut app = context_inspector_test_app(false);
@@ -3700,6 +3701,37 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
         drop(app.apply_setting_input(field, value.into()));
         let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
+    }
+}
+
+/// A diff's own button is the setting: it is kept, and every open diff
+/// follows it.
+#[test]
+fn ignoring_whitespace_in_one_diff_is_remembered_for_them_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let cards = [CardId::new(), CardId::new()];
+    for card in cards {
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+    }
+    let saves = app.settings_persistence.save_generation;
+    drop(app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: cards[0],
+            ignore: true,
+        },
+    )));
+    assert!(app.settings.diff_ignore_whitespace);
+    assert!(app.settings_persistence.save_generation > saves);
+    for card in cards {
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.diff_ignore_whitespace());
+        assert!(runtime.requests_shown_diff());
     }
 }
 
@@ -5661,6 +5693,12 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
     };
     let feature = PathBuf::from("/srv/demo-feature");
 
+    // A read of the repository can list the worktree before it is announced.
+    let (mut app, _) = app_with(RepositoryRuntime::dirty_fixture);
+    drop(app.update(created(&feature)));
+    drop(app.update(created(&feature)));
+    assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+
     // Under a dialog the open waits, and the window stays where it is.
     let (mut app, card) = app_with(RepositoryRuntime::dirty_fixture);
     let workspace_before = app.active_workspace.clone();
@@ -5747,11 +5785,13 @@ fn pull_request_test_dialog() -> PullRequestDialog {
         worktree: None,
         base: "release".into(),
         head: "topic/authored-change".into(),
+        branch: "topic/authored-change".into(),
         title: "Keep the authored title".into(),
         body: "A carefully authored description.\n\nWith details for reviewers.".into(),
         draft: true,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     }
 }
 
@@ -5886,6 +5926,99 @@ fn pull_request_local_rejection_preserves_authored_draft() {
     let _ = app.update(Message::SubmitPullRequest);
 
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&dialog));
+}
+
+/// What a person wrote for a pull request is saved as they write it, comes
+/// back when they create one from the same branch, and goes once it exists.
+#[test]
+fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
+    fn open(app: &mut Cagents, dialog: &PullRequestDialog) -> PullRequestDialog {
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            draft: false,
+            ..dialog.clone()
+        }));
+        app.dialogs.pull_request.clone().unwrap()
+    }
+    let blank = PullRequestDialog {
+        body: "Why.\n\nHow.".into(),
+        ..pull_request_test_dialog()
+    };
+    let mut app = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut app, &blank);
+    open(&mut app, &blank);
+    assert!(app.unsent_text().is_empty(), "nothing is written yet");
+    app.navigation_save = None;
+    drop(app.update(Message::PullRequestTitleChanged("Fix startup".into())));
+    assert!(app.navigation_save.is_some(), "typing alone saves it");
+    drop(app.update(Message::PullRequestBodyChanged(
+        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+            std::sync::Arc::new(blank.body.0.text()),
+        )),
+    )));
+    let saved = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(saved.pull_requests.len(), 1);
+
+    // After a crash, or a dismissed dialog, for that branch only.
+    drop(app.update(Message::CancelDialog));
+    let mut restarted = context_inspector_test_app(false);
+    authorize_pull_request_test(&mut restarted, &blank);
+    restarted.restore_unsent_text(saved.clone());
+    assert_eq!(restarted.unsent_text(), saved);
+    for app in [&mut app, &mut restarted] {
+        let other = PullRequestDialog {
+            branch: "other".into(),
+            ..blank.clone()
+        };
+        assert_eq!(open(app, &other).title, "");
+        let back = open(app, &blank);
+        assert_eq!(back.title, "Fix startup");
+        assert_eq!(back.body, blank.body);
+        assert_eq!(back.retry_confirmation, None);
+    }
+
+    // Cut off while GitHub is asked, it may exist: it asks before a second.
+    let dialog = app.dialogs.pull_request.clone().unwrap();
+    drop(app.update(Message::SubmitPullRequest));
+    let sent = app.durable.unsent_text.clone();
+    assert!(sent.pull_requests[0].sent, "saved before gh runs");
+    restarted.restore_unsent_text(sent);
+    assert_eq!(open(&mut restarted, &blank).retry_confirmation, Some(false));
+
+    // Refused, it is only text again; created, it is gone.
+    let refused = Err(PullRequestNotSent::Refused("rate limited".into()));
+    drop(app.update(pull_request_completion(&app, &dialog, refused)));
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    let created = || {
+        Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(blank.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        })
+    };
+    // Changed in a dialog opened again meanwhile, it stays, and no longer asks.
+    drop(app.update(Message::SubmitPullRequest));
+    assert_eq!(open(&mut app, &blank).retry_confirmation, Some(false));
+    drop(app.update(Message::PullRequestTitleChanged("Follow up".into())));
+    drop(app.update(pull_request_completion(&app, &dialog, created())));
+    let changed = app.dialogs.pull_request.clone().unwrap();
+    assert_eq!(changed.title, "Follow up");
+    assert_eq!(changed.retry_confirmation, None);
+    assert!(!app.unsent_text().pull_requests[0].sent);
+    // Opened again and left as it was sent, it goes with its dialog.
+    drop(app.update(Message::SubmitPullRequest));
+    open(&mut app, &blank);
+    drop(app.update(pull_request_completion(&app, &changed, created())));
+    assert!(app.dialogs.pull_request.is_none());
+    assert!(app.persistent_workspace().unsent_text.is_empty());
+
+    // Cleared by hand, nothing is kept either.
+    open(&mut app, &blank);
+    drop(app.update(Message::PullRequestTitleChanged("Again".into())));
+    drop(app.update(Message::PullRequestTitleChanged(String::new())));
+    assert!(app.unsent_text().is_empty());
 }
 
 #[test]
@@ -6520,6 +6653,43 @@ impl AppFrames {
     }
 }
 
+/// The palette, a rename and a dialog each open over a control outside the
+/// panes and give the keyboard back to it, not to the pane in front.
+#[test]
+fn what_opened_over_a_control_gives_the_keyboard_back_to_it() {
+    use keyboard::key::Named;
+
+    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+    let focus = |id: &widget::Id| -> Task<Message> {
+        iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+    };
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, focus(&toolbar));
+    assert_eq!(frames.focused, Some(toolbar.clone()));
+
+    let open = app.update(Message::Palette(palette_ui::Action::Open));
+    frames.settle(&mut app, open);
+    assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.palette.is_open());
+    assert_eq!(frames.focused, Some(toolbar.clone()), "the palette");
+
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+    frames.settle(&mut app, open);
+    assert_ne!(frames.focused, Some(toolbar.clone()));
+    frames.press(&mut app, Named::Escape);
+    assert_eq!(frames.focused, Some(toolbar.clone()), "a rename");
+
+    app.resume_ui.open = true;
+    frames.settle(&mut app, focus(&resume_ui::focus_id()));
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.resume_ui.open);
+    assert_eq!(frames.focused, Some(toolbar), "a dialog");
+}
+
 #[test]
 fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
     for result in pull_request_failures() {
@@ -6562,6 +6732,7 @@ fn pull_request_unknown_outcome_keeps_edits_but_requires_reconciliation() {
     ));
     let _ = app.update(Message::SubmitPullRequest);
     expected.body = revised_body.into();
+    expected.edited = true;
     assert_eq!(app.dialogs.pull_request.as_ref(), Some(&expected));
 
     let _ = app.update(Message::PullRequestRetryConfirmed(true));
@@ -7831,11 +8002,13 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
         worktree: None,
         base: "main".into(),
         head: "topic".into(),
+        branch: "topic".into(),
         title: String::new(),
         body: String::new().into(),
         draft: false,
         retry_confirmation: None,
         candidate: None,
+        edited: false,
     });
     assert_eq!(
         app.nested_modal_focus_target().unwrap().to_string(),
@@ -10310,6 +10483,18 @@ pub(super) fn terminal_card_state() -> CardState {
             },
         }),
     }
+}
+
+/// An older version could save a title with nothing to read in it.
+#[test]
+fn a_pane_with_an_unreadable_saved_title_can_be_duplicated() {
+    let mut app = context_inspector_test_app(true);
+    let source = app.durable.cards[0].id;
+    app.card_state_mut(source).unwrap().title = "\u{7}".into();
+    let _unpolled = app.clone_focused_pane();
+    let cloned = app.workspace.focused().unwrap();
+    assert_ne!(cloned, source);
+    assert_eq!(app.workspace.cards()[1].accessible_name, "Pane");
 }
 
 #[test]
@@ -15696,6 +15881,70 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
     }
 }
 
+/// Closing a pane hands the keyboard to the next one, or to the toolbar while
+/// that one is out of view. A field chosen before the close has landed keeps
+/// what is typed into it; going to a pane afterwards still moves the keyboard.
+#[test]
+fn a_close_leaves_the_keyboard_where_it_was_put_meanwhile() {
+    use crate::workspace::FocusTarget;
+    for (width, in_view) in [(320.0, true), (1920.0, false)] {
+        for (search, navigate) in [(false, false), (true, false), (true, true)] {
+            let mut app = context_inspector_test_app(false);
+            app.sidebar_model.projects.push(restored_sidebar_project(
+                ProjectId::new(),
+                "Fixture",
+                Path::new("/fixture"),
+            ));
+            let mut settings = terminal_card_state();
+            settings.kind = CardKind::Settings;
+            let (closing, next) = (settings.id, terminal_card_state());
+            let survivor = next.id;
+            install_workspace(&mut app, [settings, next], Some(closing));
+            app.cards.insert(closing, CardRuntime::Settings);
+            app.cards.insert(survivor, CardRuntime::Loading);
+            for card in [closing, survivor] {
+                let _ = app
+                    .workspace
+                    .set_card_width(card, crate::workspace::CardWidth::Fixed(width));
+            }
+            let update = app.workspace.resize_viewport(640.0);
+            drop(app.apply_viewport(update, false, DurableChange::None));
+
+            let request = app.request_card_removal(closing);
+            assert_eq!(
+                app.workspace.pending_close().unwrap().target,
+                if in_view {
+                    FocusTarget::Card(survivor)
+                } else {
+                    FocusTarget::WorkspaceToolbar
+                }
+            );
+            let choice = if search {
+                app.update(Message::FocusProjectSearch)
+            } else {
+                Task::none()
+            };
+            let commit = app.update(Message::CommitClose(closing));
+            assert_eq!(app.workspace.focused(), Some(survivor));
+            let navigation = if navigate {
+                app.focus_workspace_card(survivor)
+            } else {
+                Task::none()
+            };
+            let expected = if search && !navigate {
+                sidebar::search_focus_id()
+            } else {
+                app.card_keyboard_focus(survivor)
+            };
+            assert_eq!(
+                focused(&app, request.chain(choice).chain(commit).chain(navigation)),
+                Some(expected),
+                "in view: {in_view}, search: {search}, navigate: {navigate}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unmounted_pane_focus_query_does_not_blur_its_tab() {
     let mut app = context_inspector_test_app(false);
@@ -19425,6 +19674,77 @@ fn staging_shortcut_works_on_a_non_latin_layout() {
         app.source_control_mutations[&worktree.canonical_path].kind,
         MutationKind::Stage
     );
+}
+
+#[test]
+fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
+    let sibling = Path::new("/repo/fix-sidebar");
+    let staged = |act: &dyn Fn(CardId, &RepositoryRuntime) -> RepositoryAction, worktree: &Path| {
+        let mut app = context_inspector_test_app(true);
+        let shown = install_panel(&mut app);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.descriptor.worktree = worktree.to_path_buf();
+        drop(runtime.working_diff_task(card));
+        let action = act(card, &runtime);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        assert!(app.source_control_is_bound(&shown));
+        drop(app.update(Message::Repository(action)));
+        assert!(
+            !app.source_control_mutations
+                .contains_key(&shown.canonical_path)
+        );
+        (
+            app.source_control_mutations
+                .get(worktree)
+                .map(|mutation| mutation.kind),
+            app.status.is_some(),
+        )
+    };
+    let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
+        card,
+        hunk: runtime.shown_hunk(0).unwrap(),
+        stage: true,
+    };
+    let file = |card, _: &RepositoryRuntime| RepositoryAction::StageSelected { card, stage: true };
+    assert_eq!(staged(&hunk, sibling), (Some(MutationKind::Stage), false));
+    assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
+    // No open project lists this one, and the press is answered.
+    assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn undo_in_a_diff_brings_back_the_change_reverted_there() {
+    let mut app = context_inspector_test_app(true);
+    install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    drop(runtime.working_diff_task(card));
+    let hunk = runtime.shown_hunk(0).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let text = |app: &Cagents| match &app.cards[&card] {
+        CardRuntime::Repository(runtime) => runtime.editor_text().unwrap(),
+        _ => panic!("the diff's pane"),
+    };
+    drop(
+        app.update(Message::Repository(RepositoryAction::RevertHunk {
+            card,
+            hunk,
+        })),
+    );
+    assert_eq!(text(&app), "removed\nkept\n");
+    let undo = || {
+        KeyPress::character("z")
+            .code(keyboard::key::Code::KeyZ)
+            .modifiers(keyboard::Modifiers::COMMAND)
+    };
+    // A field that took the chord keeps it.
+    drop(app.update(undo().message(true)));
+    assert_eq!(text(&app), "removed\nkept\n");
+    drop(app.update(undo().message(false)));
+    assert_eq!(text(&app), "added\nkept\n");
 }
 
 #[test]

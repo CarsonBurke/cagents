@@ -4684,6 +4684,7 @@ mod tests {
     fn a_turn_stopped_elsewhere_leaves_what_the_window_holds_to_the_reader() {
         for next in [None, Some("Now this")] {
             let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+            assert!(chat_runtime(&app, card).holds_messages());
             end_turn(&mut app, card, chat::TURN_INTERRUPTED);
             publish(&mut app, card, |snapshot| {
                 snapshot.detail = "Ready".into();
@@ -4693,6 +4694,10 @@ mod tests {
             assert_eq!(runtime.followups.len(), 1);
             assert_eq!(runtime.queue_title(1), "Queued · 1 · waiting for you");
             assert!(runtime.can_send_now());
+            assert!(
+                !runtime.holds_messages(),
+                "the daemon waits for nothing that stays here"
+            );
             let sent = match next {
                 None => {
                     drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));

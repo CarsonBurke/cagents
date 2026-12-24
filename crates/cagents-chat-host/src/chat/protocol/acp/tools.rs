@@ -212,6 +212,10 @@ impl Calls {
         }
         if let Some(name) = update["name"].as_str() {
             call.name = name.to_owned();
+        } else if call.name.is_empty() && call.title == "Run ask_question" {
+            // Such a title is all that says which tool it is until the name
+            // comes, and it says nothing to a reader.
+            call.name = "ask_question".to_owned();
         }
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
@@ -478,7 +482,9 @@ impl Calls {
             return subject;
         };
         let input = body.input_value();
-        let command = (call.kind == "execute")
+        // An input that is only a command runs it, whatever kind of call the
+        // agent says it is.
+        let command = (call.kind == "execute" || only_command(&input))
             .then(|| asked_command(&input))
             .flatten();
         let mut said = Vec::new();
@@ -487,7 +493,9 @@ impl Calls {
             && command.as_ref().map(|(line, _)| line.as_str()) != Some(call.title.trim_matches('`'))
         {
             said.push(call.title.as_str());
-        } else if command.is_none() {
+        }
+        // A tool that isn't a shell may do anything with a command.
+        if !call.name.is_empty() && (command.is_none() || !chat::runs_commands(&call.name)) {
             subject.detail("Tool", call.name.as_str());
         }
         if let Some(output) = body.output.as_deref().map(str::trim)
@@ -517,9 +525,11 @@ impl Calls {
             ));
         }
         let mut rest = input.clone();
-        if let (Some((_, keys)), Some(rest)) = (&command, rest.as_object_mut()) {
-            for key in *keys {
-                rest.remove(*key);
+        if let Some((_, keys)) = &command {
+            match rest.as_object_mut() {
+                Some(rest) => rest.retain(|key, _| !keys.contains(&key.as_str())),
+                // The input is the command itself.
+                None => rest = Value::Null,
             }
         }
         if let Some(diffs) = &body.diffs {
@@ -563,7 +573,10 @@ impl Calls {
                 })
                 .and_then(|key| rest.as_object_mut()?.remove(key))
                 .and_then(|folder| folder.as_str().map(str::to_owned));
-            subject.detail("Folder", folder.as_deref().unwrap_or("Not stated"));
+            subject.detail(
+                chat::subject::FOLDER,
+                folder.as_deref().unwrap_or("Not stated"),
+            );
             subject.detail(
                 "Also names",
                 other_places(&body.locations, |place| {
@@ -712,7 +725,7 @@ impl Call {
     }
 
     fn is_question(&self) -> bool {
-        self.name == "ask_question" || self.title == "Run ask_question"
+        self.name == "ask_question"
     }
 
     fn content(&self, body: &CallBody) -> ItemContent {
@@ -947,20 +960,38 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .or_else(|| command_line(input))
 }
 
-/// The command in `command`, a line or a list of words, with the words of
-/// `args` after it, and which of the two the line states. A word a shell
-/// would read as more than itself is quoted. `None` when either holds
-/// something other than words: a command shown without part of it would look
-/// like another one.
+/// Whether an input holds a command and nothing else.
+fn only_command(input: &Value) -> bool {
+    input.as_object().is_some_and(|input| {
+        input.len() == 1
+            && input
+                .keys()
+                .all(|key| matches!(key.as_str(), "command" | "cmd" | "CommandLine"))
+    })
+}
+
+/// The command in `command` or `cmd`, a line or a list of words, with the
+/// words of `args` after it, and which arguments the line states; or the
+/// input itself when it is a line or a list of words. A word a shell would
+/// read as more than itself is quoted. `None` when any holds something other
+/// than words: a command shown without part of it would look like another
+/// one.
 fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
-    const WORDS: &[&str] = &["command", "args"];
+    const COMMAND: &[&str] = &["command", "args"];
+    const CMD: &[&str] = &["cmd", "args"];
+    const NONE: &[&str] = &[];
     fn words(argv: &[Value]) -> Option<String> {
         argv.iter()
             .map(|word| word.as_str().map(crate::pull_request_signals::shell_quote))
             .collect::<Option<Vec<_>>>()
             .map(|words| words.join(" "))
     }
-    let mut line = match &input["command"] {
+    let (command, keys) = match input {
+        Value::Object(input) if input.contains_key("command") => (&input["command"], COMMAND),
+        Value::Object(input) => (input.get("cmd")?, CMD),
+        input => (input, NONE),
+    };
+    let mut line = match command {
         Value::String(command) => command.clone(),
         Value::Array(argv) => words(argv)?,
         _ => return None,
@@ -978,7 +1009,7 @@ fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
         line.push(' ');
         line.push_str(&arguments);
     }
-    Some((line, WORDS))
+    Some((line, keys))
 }
 
 /// A call's arguments as lines to read, or nothing when it has none.

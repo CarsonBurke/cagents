@@ -193,7 +193,7 @@ impl State {
     /// mark too, but tells of the reader and not of the agent.
     pub const fn of_standing(standing: Standing) -> Option<Self> {
         match standing {
-            Standing::Working => Some(Self::Working),
+            Standing::Working | Standing::Stopping => Some(Self::Working),
             Standing::Approval => Some(Self::Approval),
             Standing::Plan => Some(Self::Plan),
             Standing::Question => Some(Self::Question),

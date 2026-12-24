@@ -116,6 +116,13 @@ impl Cagents {
             action,
             Action::ImageSaved(..) | Action::AttachmentsPrepared(..) | Action::DropPrepared(..)
         );
+        let answers = matches!(
+            action,
+            Action::Field(..)
+                | Action::Choice(..)
+                | Action::DenialNote(..)
+                | Action::CloseDenialNote(..)
+        );
         let recovery_target = match &action {
             Action::CommandFinished(target, ..)
             | Action::StopCameLate(target, _)
@@ -218,6 +225,11 @@ impl Cagents {
                 Task::batch([task, save])
             }
             _ => task,
+        };
+        let task = if answers {
+            Task::batch([task, self.save_unsent_text_soon()])
+        } else {
+            task
         };
         let task = match reattach_answer {
             Some((target, refused, current)) => Task::batch([
@@ -1527,7 +1539,7 @@ impl Cagents {
                     .is_some_and(|blocked| blocked.source == source)
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
                 {
-                    let text = runtime.unsent_text();
+                    let text = runtime.unsent_drafts_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
                         self.status =
@@ -1578,7 +1590,7 @@ impl Cagents {
                 if !action.is_edit()
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer.perform(action);
+                    runtime.composer_action(action);
                 }
             }
             Action::Composer(target, action) => {
@@ -1658,7 +1670,8 @@ impl Cagents {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+                    runtime.replace_draft(text_editor::Content::with_text(&text));
+                    runtime.adopt_recalled_prompt();
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -1727,6 +1740,11 @@ impl Cagents {
                     return Task::none();
                 };
                 runtime.drop_waiting_message_note();
+                // From its row, where a second press would send it again. Up
+                // in the composer names no message.
+                if entry.is_some() {
+                    runtime.rest_composer_keys();
+                }
                 let Some(entry) = entry.or_else(|| runtime.newest_take_back()) else {
                     // Up while the latest is already coming back: its row
                     // says it is leaving, and it lands in the composer.
@@ -1867,6 +1885,9 @@ impl Cagents {
                         return Task::none();
                     };
                     runtime.drop_waiting_message_note();
+                    // The keyboard goes from its row to the composer, where a
+                    // second press would send what is written.
+                    runtime.rest_composer_keys();
                     if runtime.followup_sending(id) {
                         runtime.note_while(
                             composer_note::Cause::Sending(id),
@@ -1887,6 +1908,7 @@ impl Cagents {
                         return Task::none();
                     };
                     runtime.drop_waiting_message_note();
+                    runtime.rest_composer_keys();
                     // One already leaving says so on its own row.
                     if runtime.is_recalling(&id) {
                         return Task::none();
@@ -2045,7 +2067,8 @@ impl Cagents {
                         draft.push_str("\n\n");
                     }
                     draft.push_str(&retry);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&draft));
+                    runtime.replace_draft(text_editor::Content::with_text(&draft));
+                    runtime.adopt_recalled_prompt();
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
@@ -2359,6 +2382,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                runtime.rest_composer_keys();
                 if !runtime.can_send_now() {
                     // The control was drawn before the queue or the chat
                     // changed beneath it.
@@ -2387,6 +2411,7 @@ impl Cagents {
                     // What the provider holds has waited longer: the turn it
                     // starts sends these when it ends.
                     if !runtime.snapshot.send_now_askable() {
+                        self.chat_ui.start_first.remove(&target.card);
                         let sent = self.dispatch_queued(target);
                         return Task::batch([sent, self.follow_sent_message(target)]);
                     }
@@ -3925,7 +3950,16 @@ impl Cagents {
                 }
             }
             Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
-            Action::ContinuedOn(card, result) => self.chat_continued_on(card, result),
+            Action::ContinuedOn(card, result) => {
+                let goes_on = matches!(
+                    result,
+                    Ok(crate::terminal_ipc::named::ChatContinueOnReply::Continued)
+                );
+                self.chat_continued_on(card, result);
+                if !goes_on {
+                    return self.start_was_refused(card);
+                }
+            }
             Action::ToggleContinueOn(target) => self.toggle_continue_on(target),
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
@@ -4612,6 +4646,11 @@ impl Cagents {
                 }
             }
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::LinkCardClosed(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.rest_all_keys();
+                }
+            }
             Action::RequestKeyIgnored => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {

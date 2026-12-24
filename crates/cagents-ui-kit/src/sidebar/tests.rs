@@ -1931,6 +1931,25 @@ fn compact_search_mounts_matching_rows_without_open_panes_or_attention() {
 }
 
 #[test]
+fn a_worktree_two_projects_list_has_a_row_in_each() {
+    let worktree = WorktreeId::from_uuid(Uuid::from_u128(3));
+    assert_ne!(
+        selection_row_focus_id(SelectionRow::Worktree(project_id(1), worktree)),
+        selection_row_focus_id(SelectionRow::Worktree(project_id(2), worktree)),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_files_whose_names_read_alike_keep_their_own_controls() {
+    let key = |bytes: &[u8]| {
+        source_control_model::path_key(&crate::repository::RepoPath::from_bytes(bytes).unwrap())
+    };
+    assert_ne!(key(b"caf\xe8.txt"), key(b"caf\xe9.txt"));
+    assert_eq!(key("café.txt".as_bytes()), "café.txt");
+}
+
+#[test]
 fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths() {
     let mut entry = project();
     entry.worktrees = vec![
@@ -3840,6 +3859,7 @@ fn left_fact(words: &str, detail: Option<&str>) -> crate::chat::unfinished::Fact
         unfinished: true,
         at_ms: None,
         detail: detail.map(str::to_owned),
+        restarted_at_ms: None,
         pull_request: None,
     }
 }
@@ -4992,14 +5012,26 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
         away,
     );
 
+    // An operation that moves no focus, such as one that scrolls a chat,
+    // leaves the row's controls alone once it is known they have none.
+    let mut operate = |tree: &mut Tree, target| {
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(target),
+        );
+    };
+    let elsewhere = || cosmic::widget::Id::new("composer");
+    operate(&mut tree, elsewhere());
+    let before = walks();
+    operate(&mut tree, elsewhere());
+    assert_eq!(walks(), before, "an operation elsewhere walked an idle row");
+
     // Focus moved in by an operation, as keyboard navigation moves it, keeps
     // the row's keys with the pointer away and after a rebuild.
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
-    );
+    operate(&mut tree, selection_row_focus_id(row));
+    assert!(walks() > before, "the row found the focus moved into it");
     element.as_widget_mut().diff(&mut tree);
     assert_eq!(
         dispatch(&mut element, &mut tree, delete(), away),
@@ -5641,6 +5673,35 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
             state.border_radius,
             theme.cosmic().corner_radii.radius_s.into()
         );
+    }
+}
+
+/// A header that pins sits flush with the top of its scroll area, whose clip
+/// takes whatever is drawn outside it.
+#[test]
+fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
+    let theme = cosmic::Theme::dark();
+    for style in [
+        row_button_style::<false, false, PINNING_FILL>(false),
+        pinning_row_style(false),
+        pinning_row_style(true),
+    ] {
+        let theme::Button::Custom {
+            active,
+            hovered,
+            pressed,
+            ..
+        } = style
+        else {
+            unreachable!();
+        };
+        for state in [active, hovered, pressed] {
+            assert_eq!(state(false, &theme).border_width, 0.0);
+            let focused = state(true, &theme);
+            assert_eq!(focused.outline_width, 0.0);
+            assert!(focused.border_width > 0.0);
+            assert_eq!(focused.border_color, design::accent_color(&theme));
+        }
     }
 }
 
@@ -6500,7 +6561,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         let delete = collect
             .controls
             .iter()
-            .find(|(id, _)| *id == worktree.chrome.delete_id)
+            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
             .expect("the row mounts its delete button")
             .1;
         // The fill behind the button: the narrowest box that ends with the
@@ -10455,29 +10516,10 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
             }),
             "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
         );
-        let dragged = row_interaction::capture_headers(row_interaction::HeaderPass::Drag, || {
-            drop(ui.dnd_rectangles(0, &renderer));
-        });
-        assert!(
-            dragged
-                .iter()
-                .any(|drag| (f64::from(drag.y) - header.y0).abs() < 0.01
-                    && (f64::from(drag.height) - (header.y1 - header.y0)).abs() < 0.01),
-            "actual drag-destination header must retain the viewport before AX refresh: {dragged:?} {header:?}"
-        );
-        let after_drag = ui.a11y_nodes(cosmic::iced::mouse::Cursor::Unavailable);
-        let drag_header = after_drag
-            .root()
-            .iter()
-            .chain(after_drag.children())
-            .find(|node| node.node().label() == Some(header_label.as_ref()))
-            .unwrap()
-            .node()
-            .bounds()
-            .unwrap();
         assert_eq!(
-            drag_header, header,
-            "drag-destination traversal preserves the viewport origin"
+            ui.dnd_rectangles(0, &renderer).as_ref().len(),
+            1,
+            "only the composer takes drops; the list has no target"
         );
         if !focus {
             ui = ui.relayout(Size::new(240.0, 280.0), &mut renderer);
@@ -19588,7 +19630,7 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
         );
         assert!(says("No tracked changes"), "{texts:?}");
         assert!(
-            !says("Working tree clean") && !says("No changes"),
+            !says("Nothing to commit") && !says("No changes"),
             "{texts:?}"
         );
     }
