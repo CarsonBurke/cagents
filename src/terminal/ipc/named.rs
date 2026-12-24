@@ -66,6 +66,71 @@ impl Operation for AccountModels {
     type Reply = String;
 }
 
+/// Checks one of the device's accounts, as
+/// [`crate::device_service::Operation::AccountProbe`] does, for a window that
+/// says what it knows of a sign-in. The device finds the account in its own
+/// registry, so the check reads its system login as its own windows do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCheck {
+    pub id: crate::account::AccountId,
+    /// The window's last known home, or `None` when the daemon resolves
+    /// System.
+    pub home: Option<std::path::PathBuf>,
+    pub force: bool,
+    pub sign_in: SignIn,
+}
+
+/// What the window asking for a check knows of a sign-in to the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignIn {
+    /// Nothing: a disagreement about who is signed in stands.
+    Unknown,
+    /// The login may have changed, so what is cached of its plan is not its.
+    Possible,
+    /// A sign-in that cagents ran for the account has just finished, which
+    /// also settles whose login it is.
+    Finished,
+}
+
+/// As JSON, so what a check found can gain fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountCheckReply(#[serde(with = "automation_reply_json")] pub AccountChecked);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountChecked {
+    pub outcome: crate::account::observations::Outcome,
+    /// What a check that failed had learned by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned: Option<Box<crate::account::observations::Learned>>,
+}
+
+impl AccountChecked {
+    pub fn new(outcome: crate::account::observations::Outcome) -> Self {
+        use crate::account::observations::Outcome;
+        let learned = match &outcome {
+            Outcome::Failed(failure) => failure.learned.clone(),
+            Outcome::Answered { .. } | Outcome::Busy => None,
+        };
+        Self { outcome, learned }
+    }
+
+    pub fn into_outcome(self) -> crate::account::observations::Outcome {
+        use crate::account::observations::{Failure, Outcome};
+        match self.outcome {
+            Outcome::Failed(Failure { message, .. }) => Outcome::Failed(Failure {
+                message,
+                learned: self.learned,
+            }),
+            outcome => outcome,
+        }
+    }
+}
+
+impl Operation for AccountCheck {
+    const CAPABILITY: Capability = Capability::AccountCheck;
+    type Reply = AccountCheckReply;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -258,6 +323,12 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
     type Reply = crate::work::ClearingPlan;
+}
+
+/// Makes a removed worktree again from the snapshot its removal kept.
+impl Operation for crate::work::Restore {
+    const CAPABILITY: Capability = Capability::WorktreeRestore;
+    type Reply = crate::work::Restored;
 }
 
 /// Recheck one reviewed conversation immediately before an update stops work.
@@ -657,6 +728,32 @@ impl Operation for InterruptAgent {
     type Reply = crate::agent_execution::Interrupted;
 }
 
+/// Reads what each open agent whose status `authority` may read lost when it
+/// was cut off or crashed, in a line, until it works again or the person
+/// settles it. An agent's last run may have succeeded with a command still
+/// running, so its run alone doesn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLost {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Only the agents that lost something. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLostReply(#[serde(with = "automation_reply_json")] pub Vec<AgentLost>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLost {
+    pub agent: crate::model::AgentId,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Operation for AgentsLost {
+    const CAPABILITY: Capability = Capability::AgentsLost;
+    type Reply = AgentsLostReply;
+}
+
 /// Starts a new agent as `Submit` does, on the defaults the person set for
 /// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
 /// names no model, reasoning effort or permission mode, and says what stood
@@ -911,6 +1008,28 @@ pub struct UsageReportReply(#[serde(with = "automation_reply_json")] pub crate::
 impl Operation for UsageReport {
     const CAPABILITY: Capability = Capability::UsageReport;
     type Reply = UsageReportReply;
+}
+
+/// Reads account usage as [`crate::agent_execution::Operation::AccountInfo`]
+/// does. That reply's positional fields can't say why a usage reset can't be
+/// used; this one is JSON, which carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReport {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub query: crate::account::info::Query,
+    /// Whether archived accounts are read too, each marked as one.
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReportReply(
+    #[serde(with = "automation_reply_json")] pub crate::account::info::Report,
+);
+
+impl Operation for AccountReport {
+    const CAPABILITY: Capability = Capability::AccountReport;
+    type Reply = AccountReportReply;
 }
 
 /// A root Antigravity hook reports whether the lead has a turn in progress.
@@ -3260,6 +3379,116 @@ mod tests {
         exchange_matches_its_recording(322, &request, &reply);
     }
 
+    /// What a failed check learned crosses beside it, where the failure is
+    /// still the words an older version reads.
+    #[test]
+    fn a_failed_check_carries_what_it_learned() {
+        use crate::account::{
+            Identity,
+            observations::{Failure, Outcome},
+        };
+
+        let failure = Failure::after(
+            "Claude Code could not read usage just now",
+            Some(Identity {
+                email: Some("me@example.test".into()),
+                plan: Some("max".into()),
+                ..Default::default()
+            }),
+            None,
+        );
+        let outcome = Outcome::Failed(failure);
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({"Failed": "Claude Code could not read usage just now"})
+        );
+        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
+        assert_eq!(read.into_outcome(), outcome);
+    }
+
+    #[test]
+    fn account_check_frames_match_the_recording() {
+        let request = AccountCheck {
+            id: "claude/system".parse().unwrap(),
+            home: Some("/home/device/.claude".into()),
+            force: true,
+            sign_in: SignIn::Finished,
+        };
+        let reply = AccountCheckReply(AccountChecked::new(
+            crate::account::observations::Outcome::Busy,
+        ));
+        exchange_matches_its_recording(326, &request, &reply);
+    }
+
+    #[test]
+    fn account_report_frames_match_the_recording() {
+        use crate::account::{
+            UsageReset, UsageSource, UsageStatus,
+            info::{AccountInfo, Query, Report, UsageReading},
+            resets::{ResetKind, ResetRestriction, ResetScope},
+        };
+
+        let request = AccountReport {
+            authority: crate::agent_execution::Authority::default(),
+            query: Query {
+                provider: Some(crate::agent::Provider::Claude),
+                account: Some("claude/system".parse().unwrap()),
+                refresh: true,
+            },
+            archived: true,
+        };
+        let paused = UsageReset {
+            id: "weekly".into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count: 1,
+            expires_at: Some(1_900_000_000),
+            usable: false,
+            unused_limit_hold: None,
+            restriction: Some(ResetRestriction::Paused),
+            claude_usage: None,
+        };
+        let reply = AccountReportReply(Report {
+            sampled_at: 1_800_000_000_000,
+            caller: None,
+            accounts: vec![AccountInfo {
+                id: "claude/system".parse().unwrap(),
+                provider: crate::agent::Provider::Claude,
+                label: Some("Work".into()),
+                registered_identity: None,
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: true,
+                archived: false,
+                usage: Some(UsageReading {
+                    resets: vec![paused],
+                    windows: Vec::new(),
+                    credits: None,
+                    status: UsageStatus::Ok,
+                    ordinary_usage_allowed: None,
+                    observed_at: 1_799_999_990_000,
+                    source: UsageSource::Cache,
+                    plan: Some("max".into()),
+                    plan_display_name: None,
+                    rate_limit_tier: None,
+                    detail: None,
+                    resets_explained: false,
+                }),
+                remaining: Vec::new(),
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: Some(10_000),
+                stale: false,
+                detail: None,
+            }],
+            diagnostics: Vec::new(),
+        });
+        exchange_matches_its_recording(319, &request, &reply);
+    }
+
     /// Frames an exchange under protocol `version` and compares it with the
     /// recording named after its capability, which never changes once made.
     /// CAGENTS_RECORD_WIRE_FORMAT=1 makes it.
@@ -3707,6 +3936,31 @@ mod tests {
         };
         let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<Interrupted>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn agents_lost_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentsLost::CAPABILITY;
+        let request = AgentsLost {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentsLost>().unwrap(), request);
+        let reply = AgentsLostReply(vec![AgentLost {
+            agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
+            why: "cut off; 1 command was still running: Build".into(),
+            name: None,
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
         check_recorded_frames(feature, &framed, &response);
     }
 
@@ -5140,6 +5394,20 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn worktree_restore_frames_match_the_recording() {
+        let request = crate::work::Restore {
+            project: "/project".into(),
+            snapshot: "refs/cagents/snapshots/1-0123456789ab".into(),
+        };
+        let reply = crate::work::Restored {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            note: Some("moved".into()),
+        };
+        exchange_matches_its_recording(329, &request, &reply);
     }
 
     #[test]

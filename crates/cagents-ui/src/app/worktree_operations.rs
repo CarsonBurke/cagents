@@ -228,6 +228,10 @@ impl Cagents {
             ));
             return Task::none();
         };
+        let issue = draft
+            .as_ref()
+            .and_then(|draft| draft.found_issue())
+            .map(crate::worktree_creation::Issue::from);
         let token = CancellationToken::new();
         let (sender, receiver) = async_channel::bounded(8);
         let id = request.operation_id;
@@ -264,6 +268,7 @@ impl Cagents {
                 crate::worktree_creation::create_on_device(
                     &request,
                     consent,
+                    issue,
                     generation,
                     &token,
                     device::reporter(id, generation, sender),
@@ -272,14 +277,18 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                pull_request_review::checkout::create_with_progress(
+                let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,
                     consent.as_ref(),
                     generation,
                     &token,
                     &sender,
-                )
+                );
+                if let Some(issue) = &issue {
+                    crate::worktree_creation::link(&mut report, issue);
+                }
+                report
             })
             .await
             .map_err(|error| {

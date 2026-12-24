@@ -31,18 +31,6 @@ impl Drop for TestChild {
     }
 }
 
-// Keep private runtime paths and captured child output until the external
-// command owner has checked the whole family, on success as well as failure.
-struct EvidenceDirectory(Option<tempfile::TempDir>);
-
-impl Drop for EvidenceDirectory {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _retained = directory.keep();
-        }
-    }
-}
-
 fn private_runtime(test: &str) -> Option<PathBuf> {
     private_runtime_within(test, Duration::from_secs(30))
 }
@@ -67,7 +55,7 @@ fn private_runtime_within(test: &str, limit: Duration) -> Option<PathBuf> {
     // /tmp or /var/tmp checkout marker is neither removed nor bypassed.
     let directory = tempfile::Builder::new().prefix("rc-").tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let _evidence = EvidenceDirectory(Some(directory));
+    let _evidence = crate::test_fixture::KeptOnFailure::new(directory);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["home", "run", "data", "config", "cache", "tmp"] {
         fs::create_dir(root.join(name)).unwrap();

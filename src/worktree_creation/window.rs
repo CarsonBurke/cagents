@@ -215,11 +215,14 @@ pub fn device_operations(settled: bool) -> Result<Vec<Operation>, Unanswered> {
 pub fn create_on_device(
     request: &CreateWorktreeRequest,
     consent: Option<PrWorktreeCreationConsent>,
+    issue: Option<Issue>,
     generation: u64,
     cancel: &CancellationToken,
     progress: impl FnMut(WorktreeProgressStage),
 ) -> Result<WorktreeOperationReport, Unanswered> {
-    create_with(&mut ask, request, consent, generation, cancel, progress)
+    create_with(
+        &mut ask, request, consent, issue, generation, cancel, progress,
+    )
 }
 
 /// Follows a creation the selected device may be running to its end.
@@ -245,6 +248,7 @@ fn create_with(
     ask: &mut Ask<'_>,
     request: &CreateWorktreeRequest,
     consent: Option<PrWorktreeCreationConsent>,
+    issue: Option<Issue>,
     generation: u64,
     cancel: &CancellationToken,
     progress: impl FnMut(WorktreeProgressStage),
@@ -255,6 +259,7 @@ fn create_with(
         &Request::Start {
             request: Box::new(request.clone()),
             consent,
+            issue,
         },
         &CancellationToken::new(),
     ) {
@@ -404,6 +409,7 @@ mod tests {
             &mut |request, _| device.ask(request),
             &request,
             None,
+            None,
             1,
             &CancellationToken::new(),
             |stage| stages.push(stage),
@@ -450,6 +456,7 @@ mod tests {
             },
             &request,
             None,
+            None,
             1,
             &cancel,
             |_| {},
@@ -483,6 +490,7 @@ mod tests {
                 &mut |request, _| device.ask(request),
                 &request,
                 None,
+                None,
                 1,
                 &CancellationToken::new(),
                 |_| {},
@@ -501,6 +509,7 @@ mod tests {
         let refused = create_with(
             &mut |request, _| device.ask(request),
             &request,
+            None,
             None,
             1,
             &CancellationToken::new(),
@@ -530,6 +539,10 @@ mod tests {
         let start = Request::Start {
             request: Box::new(request.clone()),
             consent: None,
+            issue: Some(Issue {
+                id: "2b498c52-7dc7-4c76-ad59-dfc488c40111".into(),
+                identifier: "ENG-123".into(),
+            }),
         };
         assert_eq!(Request::decode(&start.encode().unwrap()), Ok(start));
         let reply = finished(&request, WorktreeOperationState::Created);

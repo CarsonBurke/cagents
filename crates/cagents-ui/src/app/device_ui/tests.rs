@@ -243,6 +243,40 @@ fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
     assert_eq!(after.focus, Some(focus));
 }
 
+/// A terminal's transcript folder opens with the keyboard on its transcript,
+/// one of many files named by ID.
+#[test]
+fn a_file_shown_in_its_folder_has_the_keyboard() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let folder = PathBuf::from("/remote/transcripts");
+    let listed = |app: &mut Cagents| {
+        let entry = |name: &str| crate::device_service::Entry {
+            name: name.into(),
+            directory: false,
+            symlink: false,
+        };
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                // Its own name for the folder can differ.
+                path: "/mnt/remote/transcripts".into(),
+                entries: vec![entry("a.log"), entry("b.log")],
+            }),
+        }));
+    };
+    drop(app.browse_device_file(folder.clone(), "b.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), Some(1));
+    assert!(app.device_ui.shown_file.is_none());
+
+    // One that is gone by then leaves the folder open.
+    app.device_ui.file_list.focused.set(None);
+    drop(app.browse_device_file(folder, "gone.log".into()));
+    listed(&mut app);
+    assert_eq!(app.device_ui.file_list.focused.get(), None);
+    assert!(app.device_ui.open);
+}
+
 fn publish_device_project_result(app: &mut Cagents, request: ModelRequest, effects: EditEffects) {
     let receipt = EditReceipt {
         identity: app.workspace_model.identity,
@@ -404,15 +438,23 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.device_ui.switching.is_none());
     assert!(!app.device_ui.busy());
     assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+    // The banner names what holds the switch, without a notice of its own.
+    assert_eq!(
+        app.device_switch_blocker(),
+        Some("Finish saving or resolve your editor changes.")
+    );
+    assert_eq!(app.notices.recent().count(), 0);
+
+    // Selecting the same device again consults the retained switch, and says
+    // why it can't finish.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
     assert!(
         app.notices
             .recent()
-            .any(|entry| entry.notice.message == "Opened fixture-device in a separate window")
+            .any(|entry| entry.notice.message == "This window can't switch devices yet")
     );
-
-    // Selecting the same device again consults the retained switch.
-    drop(app.update(Message::Device(Action::Device(0))));
-    assert!(!app.device_ui.busy());
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
     assert!(app.window_exit.exit.is_none());
     app.chrome_ui.close_popup(chrome_ui::Popup::Notices);
 
@@ -779,6 +821,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     let read = source_control_ui::source_control_read(
         key.clone(),
@@ -875,7 +918,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     }
     settle(&mut app);
 
-    // An external editor would open this computer's path.
+    // No editor here reaches the device.
     app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
@@ -1103,14 +1146,33 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     crate::device::select(Some("navigation-test")).unwrap();
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.update(Message::GitUi(git_ui::Action::Changed)));
+    let editor = sidebar::SidebarEditor {
+        id: "vscode".into(),
+        name: "VS Code".into(),
+        icon: "vscode".into(),
+    };
     drop(
         app.update(Message::ProjectUi(project_ui::Action::EditorsLoaded(Ok(
-            Vec::new(),
+            vec![crate::external_editor::Editor {
+                choice: editor.clone(),
+                executable: "/usr/bin/code".into(),
+            }],
         )))),
     );
+    assert_eq!(*app.sidebar_model.external_editors, [editor]);
+    drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
     assert!(
         app.status.is_none(),
         "Background local completions must not warn in a device window"
+    );
+    drop(
+        app.update(Message::ProjectUi(project_ui::Action::Finished(Err(
+            "code exited".into(),
+        )))),
+    );
+    assert_eq!(
+        app.status.take().unwrap().message,
+        "Couldn't open that app."
     );
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
@@ -2273,6 +2335,9 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         command(sidebar::ProjectCommand::CopyPath),
         command(sidebar::ProjectCommand::CopyBranch),
         command(sidebar::ProjectCommand::ResetSidebarOrder),
+        command(sidebar::ProjectCommand::Steward(
+            crate::candidates::steward::Mode::Soft,
+        )),
     ] {
         assert_eq!(sidebar_route(&action), None, "{action:?}");
     }
@@ -2395,26 +2460,18 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    for action in [
-        command(sidebar::ProjectCommand::OpenEditor("code".into())),
-        SidebarAction::OpenFileInEditor {
-            key,
-            path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
-            editor_id: "code".into(),
-        },
-    ] {
-        assert!(
-            matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
-            "{action:?}"
-        );
-    }
 }
 
 #[test]
 fn a_device_window_menu_offers_nothing_its_routing_refuses() {
     let project_id = ProjectId::new();
     for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd") {
+        let editors = [sidebar::SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "code".into(),
+        }];
+        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
             let action = SidebarAction::ProjectCommand {
                 project_id,
                 worktree_id,
@@ -6703,4 +6760,79 @@ fn a_save_says_it_is_saving_then_saved_until_the_next_edit() {
     let texts = shown(&app);
     assert!(says(&texts, "Unsaved changes"), "{texts:?}");
     assert!(!says(&texts, "Saved on device"), "{texts:?}");
+}
+
+/// A server a device's agent started prints `localhost`, which in the
+/// device's window means the device: its port opens here, on another where
+/// this computer uses that one. Other links open as they are.
+#[test]
+fn a_localhost_link_in_a_device_window_opens_the_devices_port() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_LOCALHOST";
+    const TEST: &str =
+        "app::device_ui::tests::a_localhost_link_in_a_device_window_opens_the_devices_port";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "links-test".into(),
+        host: "fixture.invalid".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("links-test")).unwrap();
+
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let opened = Arc::<std::sync::Mutex<Vec<Url>>>::default();
+    app.system_url_opener = file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let there = taken.local_addr().unwrap().port();
+    for link in [
+        "https://example.test/docs".to_owned(),
+        format!("http://localhost:{there}/app?tab=1"),
+    ] {
+        let task = app.open_link_in(
+            Url::parse(&link).unwrap(),
+            LinkOpenDestination::SystemDefault,
+        );
+        // Carrying the port lasts as long as the window, so only the opener's
+        // answer is waited for.
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        runtime.block_on(async {
+            use cosmic::iced::futures::StreamExt as _;
+            assert!(stream.next().await.is_some(), "{link}");
+        });
+    }
+    let opened = opened.lock().unwrap();
+    assert_eq!(opened[0].as_str(), "https://example.test/docs");
+    let here = opened[1].port().unwrap();
+    assert_ne!(here, there, "that port is this computer's own server");
+    assert_eq!(
+        opened[1].as_str(),
+        format!("http://localhost:{here}/app?tab=1")
+    );
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        format!("Port {there} on links-test opens as port {here} on this computer.")
+    );
 }

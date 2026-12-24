@@ -14,9 +14,7 @@ use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
 use types::*;
 pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
-pub(super) use types::{
-    EXTERNAL_EDITORS_ARE_LOCAL, MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route,
-};
+pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route};
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
@@ -155,6 +153,7 @@ pub(super) struct State {
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
+    pub(super) disk_notice: super::device_load_ui::DiskNotice,
     generation: u64,
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
@@ -167,6 +166,9 @@ pub(super) struct State {
     pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
+    /// A folder being opened to show where a file in it is, and that file,
+    /// whose row takes the keyboard once the folder is listed.
+    shown_file: Option<(PathBuf, String)>,
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
@@ -632,6 +634,7 @@ impl Default for State {
             ready_switch: None,
             load: Default::default(),
             load_watch: None,
+            disk_notice: Default::default(),
             generation: 0,
             pending: None,
             directory_read: None,
@@ -639,6 +642,7 @@ impl Default for State {
             viewed_entry: None,
             comparison: None,
             linked_file: None,
+            shown_file: None,
             linked_fragment: None,
             notice: None,
             devices: std::iter::once("local".to_owned())
@@ -1418,7 +1422,7 @@ impl Cagents {
         });
         let opened = self.open_device_worktrees(project_id, from);
         if let Some(source) = &mut self.device_ui.worktree_source {
-            source.branch.clone_from(&draft.branch);
+            draft.requested_branch().clone_into(&mut source.branch);
         }
         self.device_ui.notice = Some(notice);
         opened
@@ -1800,6 +1804,21 @@ impl Cagents {
         })
     }
 
+    /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
+    pub(super) fn browse_device_file(&mut self, folder: PathBuf, name: String) -> Task<Message> {
+        let task = self.browse_device_folder(folder.clone());
+        // Files stays as it is while it holds unsaved edits or is busy.
+        let pending = matches!(&self.device_ui.pending,
+            Some(Operation::List { path }) if *path == folder);
+        let queued = self
+            .device_ui
+            .directory_read
+            .as_ref()
+            .is_some_and(|read| read.queued_browse.as_ref() == Some(&folder));
+        self.device_ui.shown_file = (pending || queued).then_some((folder, name));
+        task
+    }
+
     /// Carries out a device window's [`SidebarRoute`] for a sidebar action.
     pub(super) fn route_device_sidebar_action(&mut self, route: SidebarRoute) -> Task<Message> {
         match route {
@@ -1904,17 +1923,23 @@ impl Cagents {
         ])
     }
 
+    /// Says why this window can't leave for another device yet, where the
+    /// person who just asked it to sees it.
+    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
+        self.status = Some(
+            TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
+                .with_details(reason),
+        );
+        self.report_status_notice();
+        self.open_chrome_popup(chrome_ui::Popup::Notices)
+    }
+
     fn finish_device_switch(&mut self) -> Task<Message> {
         let Some(opened) = &self.device_ui.ready_switch else {
             return Task::none();
         };
         if let Some(reason) = self.device_switch_blocker() {
-            self.status = Some(
-                TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
-                    .with_details(reason),
-            );
-            self.report_status_notice();
-            return self.open_chrome_popup(chrome_ui::Popup::Notices);
+            return self.refuse_device_switch(reason);
         }
         let slot = opened.slot.clone();
         let window = self.core.main_window_id();
@@ -2096,15 +2121,9 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if let Some(reason) = self.device_switch_blocker() {
+                        if self.device_switch_blocker().is_some() {
+                            // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
-                            self.status = Some(
-                                TransientNotice::warning(
-                                    Raised::Asked,
-                                    "This window is still open",
-                                )
-                                .with_details(reason),
-                            );
                             return self.return_to_switch_source(source_token);
                         }
                         return self.commit_application_exit(opened.placement());
@@ -2237,18 +2256,9 @@ impl Cagents {
                 }
                 match result {
                     Ok(Some(opened)) => {
-                        if let Some(reason) = self.device_switch_blocker() {
+                        if self.device_switch_blocker().is_some() {
+                            // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
-                            self.status = Some(
-                                TransientNotice::warning(
-                                    Raised::Asked,
-                                    format!(
-                                        "Opened {} in a separate window",
-                                        device_label(&device)
-                                    ),
-                                )
-                                .with_details(reason),
-                            );
                             return self.return_to_switch_source(source_token);
                         }
                         return self.commit_application_exit(opened.placement());
@@ -2292,14 +2302,7 @@ impl Cagents {
                     return Task::none();
                 }
                 if replace && let Some(reason) = self.device_switch_blocker() {
-                    self.status = Some(
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "This window can't switch devices yet",
-                        )
-                        .with_details(reason),
-                    );
-                    return Task::none();
+                    return self.refuse_device_switch(reason);
                 }
                 let source = (name
                     == crate::device::selected()
@@ -2527,6 +2530,7 @@ impl Cagents {
                     self.device_ui.busy = false;
                     self.device_ui.held_project_discovery = None;
                     self.device_ui.project_discovery = None;
+                    self.device_ui.shown_file = None;
                     // Nor does the file a link was opening.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2839,6 +2843,9 @@ impl Cagents {
                 if !matches!(result, Ok(Reply::Project { .. }))
                     && let Some(path) = queued_browse
                 {
+                    self.device_ui
+                        .shown_file
+                        .take_if(|(folder, _)| *folder != path);
                     // A file link belongs to the directory read this browse supersedes.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2875,6 +2882,7 @@ impl Cagents {
                 }
                 match result {
                     Err(error) => {
+                        self.device_ui.shown_file = None;
                         self.device_ui.linked_file = None;
                         self.device_ui.linked_fragment = None;
                         let creating = matches!(
@@ -2901,6 +2909,16 @@ impl Cagents {
                         }
                     }
                     Ok(Reply::Directory { path, entries }) => {
+                        let shown_file = self
+                            .device_ui
+                            .shown_file
+                            .take_if(|(folder, _)| {
+                                matches!(&pending, Some(Operation::List { path: asked })
+                                    if asked == folder)
+                            })
+                            // Someone typing another folder keeps the keyboard.
+                            .filter(|_| !read.path_edited)
+                            .map(|(_, name)| name);
                         if !read.path_edited {
                             self.device_ui.path = path.display().to_string();
                         }
@@ -2939,6 +2957,11 @@ impl Cagents {
                         }
                         if self.device_ui.panel != Panel::Files {
                             return self.update_device(Action::Panel(self.device_ui.panel));
+                        }
+                        if let Some(focus) =
+                            shown_file.and_then(|name| self.focus_listed_file(&name))
+                        {
+                            return focus;
                         }
                         return scroll_file_list(self.device_ui.file_list.scroll.current());
                     }
@@ -3031,6 +3054,14 @@ impl Cagents {
                             // Edits made while it was saving are unsaved.
                             _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
                         };
+                    }
+                    // It would wait behind the change that waits for space.
+                    Ok(Reply::Project { .. }) if self.shared_views.disk_full => {
+                        read.queued_browse = queued_browse;
+                        return self.device_project_pick_refused(
+                            read,
+                            crate::terminal_ipc::DISK_FULL.into(),
+                        );
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
@@ -3546,31 +3577,33 @@ impl Cagents {
         self.chat_ui.image_dialog = None;
         if let Some(entry) = self.device_ui.viewed_entry.take()
             && let Some(name) = entry.to_str()
-            && let Some(index) = self
-                .device_ui
-                .entries
-                .iter()
-                .position(|listed| listed.name == name)
+            && let Some(focus) = self.focus_listed_file(name)
         {
             self.device_ui.open = true;
-            let list = &mut self.device_ui.file_list;
-            list.focused.set(Some(index));
-            let offset = FILE_ROWS.reveal(
-                index,
-                list.viewport(),
-                self.device_ui.entries.len(),
-                list.scroll.current(),
-            );
-            list.scroll.scroll_to(offset);
-            // The image took the list out of the widget tree. Mount the row
-            // and restore its scroll position before returning focus to it.
-            return scroll_file_list(offset).chain(
+            return focus;
+        }
+        self.focus_after_dialog()
+    }
+
+    /// Scrolls the listed file `name` into view and gives it the keyboard.
+    /// `None` when it isn't listed.
+    fn focus_listed_file(&mut self, name: &str) -> Option<Task<Message>> {
+        let entries = &self.device_ui.entries;
+        let index = entries.iter().position(|listed| listed.name == name)?;
+        let count = entries.len();
+        let list = &mut self.device_ui.file_list;
+        list.focused.set(Some(index));
+        let offset = FILE_ROWS.reveal(index, list.viewport(), count, list.scroll.current());
+        list.scroll.scroll_to(offset);
+        // The list may just have entered the widget tree. Mount the row and
+        // restore its scroll position before giving it the keyboard.
+        Some(
+            scroll_file_list(offset).chain(
                 iced::widget::operation::focus(entry_id(name))
                     .chain(crate::interaction::reveal_start(entry_row_id(name)))
                     .map(cosmic::Action::App),
-            );
-        }
-        self.focus_after_dialog()
+            ),
+        )
     }
 
     /// Reads the device image at `path` to show over the window, chosen
@@ -3672,17 +3705,22 @@ impl Cagents {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
         let enabled = !self.device_ui.busy && !self.modal_is_open();
+        // What holds the switch, for as long as it does. A switch finishing
+        // is itself a device operation, which isn't the person's to resolve.
+        let blocker = if self.device_ui.busy {
+            Some("Wait for the device operation to finish.")
+        } else {
+            self.device_switch_blocker()
+        };
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
                 device_label(&opened.device)
             ))
             .into(),
-            design::body(
-                "Save or resolve your work here, then finish switching to close this window.",
-            )
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .into(),
+            design::body(blocker.unwrap_or("Finish switching to close this window."))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -3691,7 +3729,9 @@ impl Cagents {
                 .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
                 .into(),
             crate::ui_controls::button::primary("Finish switching")
-                .on_press_maybe(enabled.then_some(Message::Device(Action::FinishSwitch)))
+                .on_press_maybe(
+                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
+                )
                 .into(),
         ])
         .spacing(space::S)
@@ -3726,21 +3766,23 @@ impl Cagents {
                 let (icon, detail, relay_note, relay_tip) = if name == "local" {
                     (Icon::Display, None, None, None)
                 } else {
+                    // A device named after its host is not told so twice.
                     let host = self
                         .device_ui
-                        .device_hosts
-                        .get(name)
-                        .map_or("SSH device", String::as_str);
+                        .host(name)
+                        .or(Some("SSH device"))
+                        .filter(|host| *host != label);
                     let relay_state = self.device_ui.relay_statuses.get(name);
                     let relay_note = relay_state.map(relay_state_caption);
                     let relay_tip = relay_state.and_then(relay_state_detail);
                     // Place relay state before the SSH host so long hostnames
                     // fade on the right without clipping the live link state.
-                    let detail = match relay_note {
-                        Some(note) => format!("{note} · {host}"),
-                        None => host.to_owned(),
+                    let detail = match (relay_note, host) {
+                        (Some(note), Some(host)) => Some(format!("{note} · {host}")),
+                        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+                        (None, None) => None,
                     };
-                    (Icon::Server, Some(detail), relay_note, relay_tip)
+                    (Icon::Server, detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -4571,9 +4613,15 @@ impl Cagents {
         widget::container(
             widget::column::with_children(vec![
                 crate::file_icon::icon(&refused.name).size(32).into(),
-                crate::ui_controls::FadeText::heading(name.clone())
-                    .edge(crate::ui_controls::FadeEdge::for_file(&name))
-                    .into(),
+                crate::interaction::tooltip(
+                    crate::ui_controls::FadeText::heading(name.clone())
+                        .edge(crate::ui_controls::FadeEdge::for_file(&name)),
+                    self.device_ui
+                        .directory
+                        .join(&refused.name)
+                        .display()
+                        .to_string(),
+                ),
                 design::caption(reason).into(),
                 widget::container(open).padding([space::S, 0.0]).into(),
                 design::caption("Edits made there stay on this computer.").into(),

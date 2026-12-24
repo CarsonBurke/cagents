@@ -45,6 +45,19 @@ impl ControlClient {
         )
     }
 
+    /// Checks one of the device's accounts; see
+    /// [`crate::terminal_ipc::named::AccountCheck`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn account_check(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountCheck,
+    ) -> Result<Option<crate::terminal_ipc::named::AccountChecked>, ControlError> {
+        let deadline = Instant::now() + super::DEVICE_OPERATION_DEADLINE;
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -76,6 +89,15 @@ impl ControlClient {
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Makes a removed worktree again. `Ok(None)` from a daemon that predates
+    /// it.
+    pub fn restore_worktree(
+        &mut self,
+        request: crate::work::Restore,
+    ) -> Result<Option<crate::work::Restored>, ControlError> {
+        self.request_named_until(request, Instant::now() + crate::worktree_deletion::DEADLINE)
     }
 
     /// Reads the models each of `accounts` can choose from now; see
@@ -291,6 +313,23 @@ impl ControlClient {
             agent,
             including_subagents,
         })
+    }
+
+    /// What each open agent the caller may read lost when it stopped, answered by
+    /// `deadline`; see [`crate::terminal_ipc::named::AgentsLost`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn agents_lost(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        deadline: Instant,
+    ) -> Result<Option<Vec<crate::terminal_ipc::named::AgentLost>>, ControlError> {
+        use crate::terminal_ipc::named::AgentsLost;
+        if !self.supports(AgentsLost::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(AgentsLost { authority }, deadline)
+            .map(|reply| reply.map(|lost| lost.0))
     }
 
     /// Starts a new agent on the defaults the person set for new chats
@@ -528,6 +567,33 @@ impl ControlClient {
         let authority = self.device_authority(authority)?;
         let reply = self.request_named(UsageReport { authority, query })?;
         Ok(reply.map(|reply| reply.0))
+    }
+
+    /// Reads account usage with why each usage reset can't be used, archived
+    /// accounts included when `archived`.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn account_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::account::info::Query,
+        archived: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::account::info::Report>, ControlError> {
+        use crate::terminal_ipc::named::AccountReport;
+        if !self.supports(AccountReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let request = AccountReport {
+            authority,
+            query,
+            archived,
+        };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
     }
 
     /// `authority` as the selected device knows it: a hosted session's
@@ -916,6 +982,17 @@ mod tests {
         assert_eq!(
             client
                 .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .account_check(crate::terminal_ipc::named::AccountCheck {
+                    id: "claude/system".parse().unwrap(),
+                    home: None,
+                    force: true,
+                    sign_in: crate::terminal_ipc::named::SignIn::Finished,
+                })
                 .unwrap(),
             None
         );

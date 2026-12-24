@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.MAX_STAGED_BYTES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_FILES
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
+import dev.cagents.mobile.protocol.IntroducedComputer
 import dev.cagents.mobile.protocol.QuickAnswer
 import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.LimitWait
@@ -106,6 +107,8 @@ data class RemoteState(
     val connection: ConnectionState = ConnectionState.Offline,
     /** The last computer that answered, kept while reconnecting. */
     val welcome: Welcome? = null,
+    /** The person's other computers that let this phone in, as the computer last told. */
+    val computers: List<IntroducedComputer> = emptyList(),
     /** Null until the first list arrives. */
     val sessions: List<Session>? = null,
     /**
@@ -782,10 +785,11 @@ class RemoteController(
 
     /**
      * What a new agent in [project], or in its [worktree], can start on, and
-     * the project's worktrees. See docs/mobile-api.md#starting-work.
+     * the project's worktrees, with [fresh] once the models are current. See
+     * docs/mobile-api.md#starting-work.
      */
-    suspend fun workOptions(project: String, worktree: String? = null): WorkOptions =
-        answer(Call.ReadWorkOptions(project, worktree)).start ?: throw unexpected("what can start there")
+    suspend fun workOptions(project: String, worktree: String? = null, fresh: Boolean = false): WorkOptions =
+        answer(Call.ReadWorkOptions(project, worktree, fresh)).start ?: throw unexpected("what can start there")
 
     override suspend fun createWorktree(project: String, branch: String): String =
         answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")
@@ -1017,6 +1021,8 @@ class RemoteController(
                         "Check that cagents is running there, and the command in Settings.",
                 )
             onConnected()
+            // Before the connection is read, which may tell of more.
+            _state.update { it.copy(computers = welcome.computers) }
             // Drain a wake that arrived while connecting, so it doesn't skip a later backoff.
             wake.tryReceive()
             val syncQueue = Channel<Sync>(Channel.UNLIMITED).also { queue = it }
@@ -1422,6 +1428,7 @@ class RemoteController(
                     _state.update { it.copy(sessions = event.sessions, projects = event.projects) }
                 }
             is Event.Notifications -> _state.update { it.copy(notices = event.notices) }
+            is Event.Computers -> _state.update { it.copy(computers = event.computers) }
             is Event.WorkUpdated -> _state.update { it.copy(work = event.work, workFailure = null) }
             is Event.Conversation -> {
                 val update = event.update

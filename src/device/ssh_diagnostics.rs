@@ -71,13 +71,18 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
         .filter(|line| !line.is_empty())
         .rev();
     let mut line = lines.next()?;
+    let mut before_login = false;
     if starts(line, PROXIED_END) {
         // Each jump host on the way ends like this too.
         line = lines
             .find(|line| !starts(line, PROXIED_END) && !starts(line, PASSED_OVER))
             .unwrap_or(line);
-    } else if !OWN.iter().any(|own| line.contains(own)) {
+    } else if !OWN.iter().any(|own| line.contains(own)) && !ended_by_timeout(line) {
         return None;
+    } else if starts(line, &["Connection closed by", "Connection reset by"]) {
+        // SSH ends alike for a device that hung up on a login, and says that
+        // none had begun only on the line before.
+        before_login = lines.next().is_some_and(|line| starts(line, HELLO_FAILED));
     }
     // SSH ends alike for a key it never saw and one that differs, which call
     // for different care, and says which only further up.
@@ -96,7 +101,34 @@ pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
     while !reason.is_char_boundary(end) {
         end -= 1;
     }
-    Some(reason[..end].to_owned())
+    let suffix = if before_login { BEFORE_LOGIN } else { "" };
+    Some(format!("{}{suffix}", &reason[..end]))
+}
+
+/// How SSH names the greeting that comes before any login.
+const HELLO_FAILED: &[&str] = &["kex_exchange_identification", "ssh_exchange_identification"];
+const BEFORE_LOGIN: &str = " before signing in";
+
+/// Whether SSH's `message` says the device hung up before any login, as one
+/// can while it wakes. A hang-up alone doesn't: a device ends that way too
+/// after it took the key and refused the account.
+#[cfg(feature = "ui")]
+pub(super) fn hung_up_before_login(message: &str) -> bool {
+    HELLO_FAILED
+        .iter()
+        .chain(&[BEFORE_LOGIN, "banner exchange"])
+        .any(|sign| message.contains(sign))
+}
+
+/// How SSH ends, naming the address, when a device accepted the connection and
+/// then said nothing.
+fn ended_by_timeout(line: &str) -> bool {
+    line.split_once("Connection to ")
+        .and_then(|(_, rest)| rest.split_once(" port "))
+        .is_some_and(|(_, rest)| {
+            rest.trim_start_matches(|c: char| c.is_ascii_digit())
+                .starts_with(" timed out")
+        })
 }
 
 const HOST_KEY_REFUSED: &str = "Host key verification failed";
@@ -140,10 +172,21 @@ pub(super) fn network_failure(reason: &str) -> bool {
         "Operation timed out",
         "Connection refused",
         "No route to host",
+        // macOS, for a computer asleep on the same network.
+        "Host is down",
         "Network is unreachable",
+        "Network is down",
         "Could not resolve hostname",
     ];
-    NETWORK.iter().any(|network| reason.contains(network))
+    NETWORK.iter().any(|network| reason.contains(network)) || ended_by_timeout(reason)
+}
+
+/// Whether SSH, which wrote `stderr` as it failed, never got through to the
+/// device. Only the reason it ended for counts: a fallback it tried first may
+/// have failed for another.
+#[cfg(feature = "ui")]
+pub(super) fn never_answered(stderr: &str) -> bool {
+    ssh_reason(stderr).is_some_and(|reason| network_failure(&reason))
 }
 
 #[cfg(test)]
@@ -212,6 +255,27 @@ mod tests {
     }
 
     #[test]
+    fn a_hang_up_says_when_no_login_had_begun() {
+        for (stderr, reason) in [
+            (
+                "kex_exchange_identification: Connection closed by remote host\r\nConnection closed by 192.0.2.1 port 22\r\n",
+                "Connection closed by 192.0.2.1 port 22 before signing in",
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer\r\nConnection reset by 192.0.2.1 port 22\r\n",
+                "Connection reset by 192.0.2.1 port 22 before signing in",
+            ),
+            // The account may have been refused after its key was accepted.
+            (
+                "Connection closed by 192.0.2.1 port 22\r\n",
+                "Connection closed by 192.0.2.1 port 22",
+            ),
+        ] {
+            assert_eq!(ssh_reason(stderr).as_deref(), Some(reason));
+        }
+    }
+
+    #[test]
     fn what_ssh_would_have_asked_is_named_with_the_command_that_answers_it() {
         let remedy = |stderr: &str| ssh_remedy(&ssh_reason(stderr).unwrap(), "me@studio");
         let unknown = remedy(
@@ -255,6 +319,9 @@ mod tests {
             "connect to host studio port 22: Connection refused",
             "connect to host studio port 22: No route to host",
             "connect to host studio port 22: Network is unreachable",
+            "connect to host studio port 22: Host is down",
+            "connect to host studio port 22: Network is down",
+            "Connection to 192.0.2.1 port 22 timed out",
             "Could not resolve hostname studio: Name or service not known",
         ] {
             assert!(network_failure(reason), "{reason}");
@@ -266,6 +333,38 @@ mod tests {
             "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures",
         ] {
             assert!(!network_failure(reason), "{reason}");
+        }
+    }
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_look_and_a_failed_connection_agree_on_what_a_sleeping_device_says() {
+        use crate::device::{Reachability, may_be_asleep};
+        for (stderr, asleep) in [
+            (
+                "ssh: connect to host studio port 22: Host is down\r\n",
+                true,
+            ),
+            (
+                "Connection timed out during banner exchange\r\nConnection to 192.0.2.1 port 22 timed out\r\n",
+                true,
+            ),
+            ("me@studio: Permission denied (publickey).\r\n", false),
+            // The first way there failed, and the second refused the login.
+            (
+                "connect to host studio port 22: Connection refused\r\nme@studio: Permission denied (publickey).\r\n",
+                false,
+            ),
+        ] {
+            assert_eq!(never_answered(stderr), asleep, "{stderr}");
+            let reason = ssh_reason(stderr).unwrap();
+            assert_eq!(
+                may_be_asleep(
+                    Some(Reachability::Unreachable),
+                    &format!("studio can't be reached over SSH: {reason}. Try again.")
+                ),
+                asleep,
+                "{reason}"
+            );
         }
     }
 }

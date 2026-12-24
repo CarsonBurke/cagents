@@ -209,6 +209,139 @@ done
     daemon.join().unwrap();
 }
 
+/// A sign-in finished in a window of another computer settles whose login
+/// the device's is, even when it named the same one before. Any other check
+/// from there leaves the disagreement standing.
+#[test]
+fn only_a_finished_sign_in_settles_a_devices_login_conflict() {
+    use crate::{
+        account::{Account, AccountHome, probe},
+        agent::Provider,
+        control::{ControlClient, ControlError},
+        host::fixture_test,
+        process::CommandSpec,
+        terminal_ipc::named::{AccountCheck, SignIn},
+    };
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        thread,
+    };
+
+    const ROOT: &str = "CAGENTS_TEST_ACCOUNT_CHECK_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let directory = fixture_test::root("account-check-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::only_a_finished_sign_in_settles_a_devices_login_conflict"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .timeout(Duration::from_secs(30));
+        fixture_test::run(&command);
+        return;
+    };
+
+    let bin = root.join("bin");
+    let home = root.join("home/.claude");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join(".claude.json"), "{}").unwrap();
+    let program = bin.join("claude");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+if [ "$1" = auth ]; then
+    case "$CLAUDE_CONFIG_DIR" in
+        '') printf '%s\n' '{"loggedIn":true,"email":"me@example.test"}' ;;
+        *) printf '%s\n' '{"loggedIn":true,"email":"other@example.test"}' ;;
+    esac
+    exit 0
+fi
+while IFS= read -r line; do
+    case "$line" in
+        *'"cagents-usage-initialize"'*) printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"cagents-usage-initialize","response":{}}}' ;;
+        *'"cagents-usage"'*) printf '%s\n' '{"type":"control_response","response":{"subtype":"success","request_id":"cagents-usage","response":{"rate_limits_available":false}}}' ;;
+    esac
+done
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    probe::set_fixture_search_path(bin.into_os_string());
+
+    let host = fixture();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    // As the other computer's window names the device's own login.
+    let account = Account {
+        provider: Provider::Claude,
+        home: AccountHome::SystemAt { path: home.clone() },
+    };
+    let conflict = |outcome: probe::Outcome| match outcome {
+        probe::Outcome::Answered {
+            identity: Some(identity),
+            ..
+        } => {
+            assert_eq!(identity.email.as_deref(), Some("me@example.test"));
+            identity.disputed_by
+        }
+        outcome => panic!("the account was not read: {outcome:?}"),
+    };
+    let check = |client: &mut ControlClient, sign_in| {
+        client.account_check(AccountCheck {
+            id: account.id(),
+            home: Some(home.clone()),
+            force: true,
+            sign_in,
+        })
+    };
+    let other = Some("other@example.test".to_owned());
+
+    for sign_in in [SignIn::Unknown, SignIn::Possible] {
+        let checked = check(&mut client, sign_in).unwrap().unwrap();
+        assert_eq!(conflict(checked.into_outcome()), other, "{sign_in:?}");
+    }
+    // Nor does a window that can't say whether a sign-in finished settle it.
+    for operation in [
+        Operation::AccountProbe {
+            account: account.clone(),
+            force: true,
+        },
+        Operation::AccountProbeAfterLogin {
+            account: account.clone(),
+        },
+    ] {
+        let Reply::AccountProbe(value) = client.device_operation(operation).unwrap() else {
+            panic!("the device did not return account usage");
+        };
+        assert_eq!(conflict(serde_json::from_value(value).unwrap()), other);
+    }
+    for sign_in in [SignIn::Finished, SignIn::Unknown] {
+        let checked = check(&mut client, sign_in).unwrap().unwrap();
+        assert_eq!(conflict(checked.into_outcome()), None, "{sign_in:?}");
+    }
+
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(USER, Lineage(TerminalId::new()));
+    assert!(matches!(
+        check(&mut client, SignIn::Finished),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    drop(client);
+    daemon.join().unwrap();
+}
+
 #[test]
 fn routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting() {
     exercise_routing_usage(

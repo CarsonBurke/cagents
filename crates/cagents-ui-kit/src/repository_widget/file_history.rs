@@ -18,6 +18,7 @@ pub(super) struct DiskRevision {
 pub(super) struct FileHistory {
     pub history: History,
     pub reload_undo: Option<(u64, blake3::Hash)>,
+    pub recovered_edits: Option<super::RecoveredEdits>,
     pub line_layout: blake3::Hash,
 }
 
@@ -164,6 +165,7 @@ mod tests {
         FileHistory {
             history,
             reload_undo: None,
+            recovered_edits: None,
             line_layout: blake3::hash(b""),
         }
     }

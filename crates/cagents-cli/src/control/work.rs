@@ -160,6 +160,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
+        WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
         WorkCommand::Steward { command } => steward::execute(command, context),
@@ -684,10 +685,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(
-            &removed,
-            cagents::device::selected().map(|device| device.name.as_str()),
-        ),
+        human: removed_human(&removed),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -833,26 +831,16 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal on `device`, or this one when `None`, did. The snapshot is
-/// in that device's repository alone, so the receipt says where to restore it:
-/// the command would fail in another clone.
-fn removed_human(removed: &Removed, device: Option<&str>) -> String {
+/// What a removal did. The snapshot is in that device's repository alone, so
+/// the command to restore it names the device.
+fn removed_human(removed: &Removed) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
-        // Git restores into a worktree, not into the common directory that
-        // names the project.
-        let project = match removed.project.parent() {
-            Some(checkout) if removed.project.ends_with(".git") => checkout,
-            _ => &removed.project,
-        };
-        let device = device.map_or_else(String::new, |device| {
-            format!(" on {}", super::format::plain(device))
-        });
+        let refname = &snapshot.refname;
         lines.push(format!(
-            "Unsaved work is in {refname}; restore it with `git stash apply --index {refname}` \
-             in any worktree of {project}{device}",
-            refname = snapshot.refname,
-            project = project.display(),
+            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            super::format::program(),
+            refname.rsplit('/').next().unwrap_or(refname),
         ));
     }
     if let Some(branch) = &removed.deleted_branch {
@@ -1727,5 +1715,6 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod restore;
 #[cfg(test)]
 mod tests;

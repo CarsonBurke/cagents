@@ -311,7 +311,7 @@ fn change(
                     Outcome::Answered {
                         identity, snapshot, ..
                     } => (identity, snapshot),
-                    Outcome::Failed(error) => return Err(error.into()),
+                    Outcome::Failed(failure) => return Err(failure.message.into()),
                     Outcome::Busy => {
                         return Err(
                             "The provider is already verifying another account; try again".into(),
@@ -491,8 +491,12 @@ fn restore_reserved(
         Outcome::Answered {
             identity, snapshot, ..
         } => (identity, snapshot),
-        Outcome::Failed(error) => {
-            return Err(format!("{cli} could not confirm this account's sign-in: {error}").into());
+        Outcome::Failed(failure) => {
+            return Err(format!(
+                "{cli} could not confirm this account's sign-in: {}",
+                failure.message
+            )
+            .into());
         }
         Outcome::Busy => {
             return Err(

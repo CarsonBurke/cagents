@@ -774,6 +774,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::GoBack => Icon::ChevronLeft,
         Command::GoForward => Icon::ChevronRight,
         Command::GoToLine => Icon::Jump,
+        Command::SearchFiles => Icon::Search,
         command if command.assigned_slot().is_some() => Icon::Grid,
         Command::ToggleWorkspace => Icon::Grid,
         _ => Icon::Jump,
@@ -1610,6 +1611,21 @@ impl Cagents {
         {
             return Some((
                 self.update_palette(Action::SubmitInNewSlot),
+                Projection::Full,
+            ));
+        }
+        // On a saved command, it changes what the command would run on.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            modifiers,
+            ..
+        } = event
+            && *modifiers == keyboard::Modifiers::COMMAND
+            && let Some(id) = self.selected_saved_command()
+            && self.command_subject(id).is_some()
+        {
+            return Some((
+                self.update_command_run(command_run::Action::Ask(id)),
                 Projection::Full,
             ));
         }
@@ -2480,11 +2496,19 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
-        let context = self.command_context();
+        use crate::commands::Accepts;
+        let [anywhere, pull_request, issue] =
+            [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
+                .map(|accepts| self.command_context(accepts));
         entries.extend(self.commands.rows.iter().map(|command| {
+            let context = match command.accepts {
+                Accepts::Nothing => &anywhere,
+                Accepts::PullRequest => &pull_request,
+                Accepts::Issue => &issue,
+            };
             (
                 command.name.clone(),
-                command_run::detail(command, &context).into(),
+                command_run::detail(command, context).into(),
                 Message::Palette(Action::SavedCommand(command_run::Action::Choose(
                     command.id,
                 ))),
@@ -2610,6 +2634,7 @@ impl Cagents {
             Command::GoBack => self.can_travel(repository_widget::Travel::Back),
             Command::GoForward => self.can_travel(repository_widget::Travel::Forward),
             Command::GoToLine => self.line_count_in_front().is_some(),
+            Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
     }
@@ -2892,7 +2917,24 @@ impl Cagents {
             results_id(),
             "Results",
         );
-        let keys = if selected_is_saved_command {
+        let keys = if let Some(kind) = self
+            .selected_saved_command()
+            .and_then(|command| self.command_subject(command))
+        {
+            crate::interaction::key_hints([
+                (&["Up", "Down"][..], "choose"),
+                (&["Enter"][..], "run"),
+                (
+                    &[NEW_SLOT_CHORD][..],
+                    match kind {
+                        crate::commands::SubjectKind::PullRequest => "change PR",
+                        crate::commands::SubjectKind::Issue => "change issue",
+                    },
+                ),
+                (&["Shift+Enter"][..], "edit"),
+                (&["Escape"][..], "close"),
+            ])
+        } else if selected_is_saved_command {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),
@@ -3495,6 +3537,7 @@ impl Cagents {
             Command::GoBack => self.travel(repository_widget::Travel::Back),
             Command::GoForward => self.travel(repository_widget::Travel::Forward),
             Command::GoToLine => self.update_palette(Action::OpenGoToLine),
+            Command::SearchFiles => self.search_files(),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3
@@ -3549,7 +3592,9 @@ impl Cagents {
             | Command::ReviewPreviousFile
             | Command::ReviewNextUnviewed
             | Command::ReviewNextChange
-            | Command::ReviewPreviousChange => {
+            | Command::ReviewPreviousChange
+            | Command::ReviewNextPullRequest
+            | Command::ReviewPreviousPullRequest => {
                 let Some(card) = self.workspace.focused() else {
                     return Task::none();
                 };
@@ -3560,6 +3605,10 @@ impl Cagents {
                     return Task::none();
                 }
                 let action = match command {
+                    Command::ReviewNextPullRequest => return self.step_pull_request(card, true),
+                    Command::ReviewPreviousPullRequest => {
+                        return self.step_pull_request(card, false);
+                    }
                     Command::ReviewToggleViewed => {
                         pull_request_review::Action::ToggleViewedAndAdvance
                     }

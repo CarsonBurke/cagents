@@ -966,11 +966,12 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
 /// The text the device's editor reads `bytes` as, or why it can't edit them.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err(ReadRefusal::TooLarge.message().into());
-    }
+    // First, since no size would make it text.
     if bytes.contains(&0) {
         return Err(ReadRefusal::Binary.message().into());
+    }
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
@@ -1021,12 +1022,11 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
-    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
-        GitOperation::Status => command.args(["status", "--short", "--branch"]),
-        GitOperation::Worktrees => command.args(["worktree", "list"]),
+        GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
+        GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
             create_worktree_command(command, &name, &branch, None)?
         }
@@ -1081,7 +1081,12 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             ));
         }
         GitOperation::Diff { staged } => {
-            let command = command.args(["diff", "--no-ext-diff", "--no-textconv"]);
+            let command = git_read_command(&root)
+                .arg("diff")
+                .args(cagents_repository::git_read::PLAIN_DIFF)
+                // `diff.submodule` can ask for a submodule's own patch, which
+                // Git makes without the options above.
+                .arg("--submodule=short");
             if staged {
                 command.arg("--cached")
             } else {
@@ -1116,6 +1121,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             command.args(["commit", "-m"]).arg(message)
         }
     };
+    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
@@ -1313,9 +1319,8 @@ fn ref_format(
     root: &std::path::Path,
     args: &[&str],
 ) -> Result<bool, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut check = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut check = git_read_command(root)
         .args(["check-ref-format"])
         .args(args.iter().copied());
     check.timeout = command.timeout;
@@ -1333,9 +1338,8 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut find = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
         .arg(format!("refs/heads/{branch}"));
     find.timeout = command.timeout;
@@ -1380,6 +1384,14 @@ fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
         .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+/// [`git_command`] for one that only reads the repository.
+#[cfg(feature = "host")]
+fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_read(root, ["--no-pager", "-c", "color.ui=false"])
         .timeout(DEVICE_GIT_TIMEOUT)
 }
 
@@ -2028,6 +2040,54 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Checks `account` on the selected device. A daemon that predates saying
+/// whether a sign-in finished is told only that the login may have changed,
+/// and leaves a disagreement about whose login it is standing.
+#[cfg(feature = "ui")]
+pub fn check_account(
+    account: crate::account::Account,
+    force: bool,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<crate::account::probe::Outcome, String> {
+    use crate::{
+        account::AccountHome,
+        terminal_ipc::named::{AccountCheck, SignIn},
+    };
+
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    let checked = client
+        .account_check(AccountCheck {
+            id: account.id(),
+            home: match &account.home {
+                AccountHome::System => None,
+                _ => account.resolved_home(),
+            },
+            force,
+            sign_in,
+        })
+        .map_err(reader_message)?;
+    if let Some(checked) = checked {
+        return Ok(checked.into_outcome());
+    }
+    let operation = if sign_in == SignIn::Unknown {
+        Operation::AccountProbe { account, force }
+    } else {
+        Operation::AccountProbeAfterLogin { account }
+    };
+    match client.device_operation(operation).map_err(reader_message)? {
+        Reply::AccountProbe(value) => {
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        }
+        _ => Err("The device did not return account usage".into()),
+    }
+}
+
 /// Reads recorded account usage history from the selected device's daemon.
 /// Returns `Ok(None)` when the remote daemon does not advertise
 /// `AccountsHistory`.
@@ -2217,15 +2277,15 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
-/// Why a worktree review or deletion gave no answer.
+/// Why a worktree review, deletion or restore gave no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeDeletionError {
-    /// The daemon's own refusal, worded for the person deleting.
+    /// The daemon's own refusal, worded for the person who asked.
     Refused(String),
     /// The daemon could not be reached, so nothing was asked.
     Unreachable(String),
-    /// The answer was lost, so a deletion may have gone ahead.
+    /// The answer was lost, so what was asked may have gone ahead.
     Unanswered(String),
 }
 
@@ -2238,12 +2298,30 @@ pub fn request_worktree_deletion(
     editor_client()
         .map_err(WorktreeDeletionError::Unreachable)?
         .worktree_deletion(request)
-        .map_err(|error| match error {
-            crate::control::ControlError::Remote { message, .. } => {
-                WorktreeDeletionError::Refused(message)
-            }
-            error => WorktreeDeletionError::Unanswered(error.to_string()),
-        })
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
+#[cfg(feature = "ui")]
+impl WorktreeDeletionError {
+    /// For a daemon that was reached and asked.
+    fn after_asking(error: crate::control::ControlError) -> Self {
+        match error {
+            crate::control::ControlError::Remote { message, .. } => Self::Refused(message),
+            error => Self::Unanswered(error.to_string()),
+        }
+    }
+}
+
+/// Makes a removed worktree of the computer this window shows again. `None`
+/// from a daemon that can't.
+#[cfg(feature = "ui")]
+pub fn request_worktree_restore(
+    request: crate::work::Restore,
+) -> Result<Option<crate::work::Restored>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .restore_worktree(request)
+        .map_err(WorktreeDeletionError::after_asking)
 }
 
 /// Asks the selected device whether its worktree `name` under `root` can be
@@ -2796,6 +2874,15 @@ fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }
 
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
 /// A device's connection failure stays typed, so a caller can say which
 /// side to update or that the connection was lost. This computer's own
 /// daemon keeps its rebuild guidance.
@@ -3289,23 +3376,63 @@ fn registry_reply(registry: crate::account::registry::Registry) -> Result<Reply,
         .map(Reply::AccountRegistry)
         .map_err(|error| error.to_string())
 }
-/// Probe a home's usage. After a sign-in, a Claude home's cached profile
-/// metadata belongs to the previous login and is discarded first.
+/// `account` as this device's own windows name it. A window of another
+/// computer names the system login by the home it was told, which would hide
+/// that a second record of the login disagrees about who it is.
+#[cfg(feature = "host")]
+fn own_account(account: crate::account::Account) -> crate::account::Account {
+    let own = crate::account::Account::system(account.provider);
+    if account.is_system() && account.resolved_home() == own.resolved_home() {
+        own
+    } else {
+        account
+    }
+}
+
+/// Prepares the check of `account` after what is known of a sign-in to it. A
+/// Claude home's cached profile metadata belongs to the previous login and is
+/// discarded; only a finished sign-in settles whose login it is.
+#[cfg(feature = "host")]
+pub fn prepare_check(
+    account: &crate::account::Account,
+    cache: Option<&crate::account::cache::Cache>,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<(), String> {
+    use crate::terminal_ipc::named::SignIn;
+    if sign_in == SignIn::Unknown || account.provider != crate::agent::Provider::Claude {
+        return Ok(());
+    }
+    let Some((cache, key)) = cache.zip(account.cache_key()) else {
+        return Ok(());
+    };
+    cache
+        .invalidate_plan(&key)
+        .map_err(|error| error.to_string())?;
+    if sign_in == SignIn::Finished
+        && let Err(error) = crate::account::probe::record_sign_in(account, cache)
+    {
+        tracing::debug!(%error, "cannot record the finished sign-in");
+    }
+    Ok(())
+}
+
+/// Probe a home's usage for a window that can't say whether a sign-in
+/// finished.
 #[cfg(feature = "host")]
 fn probe_account(
     account: crate::account::Account,
     force: bool,
     login_changed: bool,
 ) -> Result<Reply, String> {
+    use crate::terminal_ipc::named::SignIn;
+    let account = own_account(account);
     let cache = crate::account::cache::Cache::installation();
-    if login_changed
-        && account.provider == crate::agent::Provider::Claude
-        && let (Some(cache), Some(key)) = (&cache, account.cache_key())
-    {
-        cache
-            .invalidate_plan(&key)
-            .map_err(|error| error.to_string())?;
-    }
+    let sign_in = if login_changed {
+        SignIn::Possible
+    } else {
+        SignIn::Unknown
+    };
+    prepare_check(&account, cache.as_ref(), sign_in)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

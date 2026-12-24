@@ -479,7 +479,7 @@ where
             accesskit::{Node, NodeId, Rect, Role},
         };
 
-        let bounds = layout.bounds();
+        let bounds = layout.bounds() - layout.virtual_offset();
         let Rectangle {
             x,
             y,

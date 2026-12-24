@@ -4,7 +4,7 @@ use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
-    model::{AgentId, ChannelId, RunId},
+    model::{AgentId, ChannelId},
 };
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
@@ -102,9 +102,10 @@ pub enum AgentCommand {
         #[arg(long)]
         interrupt: bool,
         /// After inspecting the chat, acknowledge the uncertain outcome
-        /// of this interrupted run and start a new run. Use the full run ID.
-        #[arg(long, value_name = "RUN_ID", conflicts_with = "interrupt")]
-        acknowledge_interrupted: Option<RunId>,
+        /// of its interrupted run and start a new run. Takes the run's ID, or
+        /// at least four characters of it, as `agent list` shows it.
+        #[arg(long, value_name = "RUN", conflicts_with = "interrupt", value_parser = parse_run_prefix)]
+        acknowledge_interrupted: Option<String>,
         #[command(flatten)]
         retry: RetryArgs,
         #[command(flatten)]
@@ -233,7 +234,7 @@ pub struct PromptArgs {
     /// The prompt, which may begin with `-`; a lone `-` reads standard input.
     #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
     pub text: Option<String>,
-    /// Read the prompt from this file.
+    /// Read the prompt from this file, or from standard input for `-`.
     #[arg(long, value_name = "FILE", conflicts_with = "text")]
     pub prompt_file: Option<PathBuf>,
     /// Legacy named prompt; prefer the positional prompt or --prompt-file.
@@ -306,6 +307,19 @@ pub struct ShowArgs {
     pub tail: usize,
 }
 
+/// A run ID, whole or shortened to at least four characters.
+fn parse_run_prefix(value: &str) -> Result<String, String> {
+    let prefix = value.to_ascii_lowercase();
+    let whole = "00000000-0000-0000-0000-000000000000";
+    let fits = prefix.len() >= 4
+        && prefix.len() <= whole.len()
+        && prefix.chars().zip(whole.chars()).all(|(given, place)| {
+            (place == '-') == (given == '-') && (given == '-' || given.is_ascii_hexdigit())
+        });
+    fits.then_some(prefix)
+        .ok_or_else(|| "give the run's ID, or at least four characters of it".into())
+}
+
 pub fn parse_provider(value: &str) -> Result<Provider, String> {
     Provider::ALL
         .into_iter()
@@ -315,11 +329,12 @@ pub fn parse_provider(value: &str) -> Result<Provider, String> {
 
 impl PromptArgs {
     /// Whether the prompt is read from standard input. The legacy
-    /// `--prompt -` is the literal text `-`, and `--prompt-file -` a file
-    /// called `-`, as the CLI opens it.
+    /// `--prompt -` is the literal text `-`.
     #[cfg(any(test, feature = "ui", feature = "test-support"))]
     pub fn reads_stdin(&self) -> bool {
-        self.flag.is_none() && self.text.as_deref().is_some_and(standard_input)
+        self.flag.is_none()
+            && (self.text.as_deref().is_some_and(standard_input)
+                || self.prompt_file.as_deref().is_some_and(standard_input))
     }
 }
 /// The fields `agent list --fields` selects from.
@@ -331,6 +346,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "account",
     "state",
     "run",
+    "stopped",
     "project",
     "directory",
     "channel",

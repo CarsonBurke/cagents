@@ -95,11 +95,28 @@ pub struct StateInUse {
     foreign_host: Option<String>,
     unreadable: bool,
     storage_unavailable: bool,
+    disk_full: bool,
 }
 
 impl StateInUse {
     pub(super) fn can_try_another_slot(&self) -> bool {
         !self.storage_unavailable
+    }
+
+    /// Whether another daemon or window has the data, rather than nobody
+    /// being able to say who does.
+    pub fn served_elsewhere(&self) -> bool {
+        !self.unreadable
+    }
+
+    /// As it is refused while process `pid` has the data.
+    #[cfg(feature = "ui")]
+    pub fn by_process(claimant: Claimant, pid: u32) -> Self {
+        Self {
+            pid: Some(pid),
+            unreadable: false,
+            ..unreadable(claimant)
+        }
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -117,6 +134,9 @@ impl std::fmt::Display for StateInUse {
             Claimant::Daemon | Claimant::Maintenance => "this cagents data",
             Claimant::Window => "this cagents window's saved layout",
         };
+        if self.disk_full {
+            return formatter.write_str(crate::terminal_ipc::DISK_FULL);
+        }
         if self.unreadable {
             return write!(
                 formatter,
@@ -399,7 +419,7 @@ pub(crate) fn claim_window_state_in(
 pub(super) fn prepare_claim_directory(path: &Path, claimant: Claimant) -> io::Result<()> {
     crate::secure_file::prepare_private_directory(path).map_err(|error| {
         tracing::debug!(directory = %path.display(), %error, "could not verify the saved-data claim directory");
-        storage_unavailable(claimant)
+        storage_unavailable(claimant, &error)
     })
 }
 
@@ -427,9 +447,14 @@ fn unreadable(claimant: Claimant) -> StateInUse {
     reason
 }
 
-fn storage_unavailable(claimant: Claimant) -> io::Error {
+fn storage_unavailable(claimant: Claimant, cause: &io::Error) -> io::Error {
     let mut reason = unreadable(claimant);
     reason.storage_unavailable = true;
+    // Nobody else has the data then: this claim couldn't be written.
+    reason.disk_full = matches!(
+        cause.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    );
     io::Error::other(reason)
 }
 
@@ -528,7 +553,7 @@ fn acquire(
     patience: Duration,
 ) -> io::Result<StateClaim> {
     acquire_with(path, &ours, claimant, patience, true, |file, _, _| {
-        write(file, &ours).map_err(|_| storage_unavailable(claimant))
+        write(file, &ours).map_err(|error| storage_unavailable(claimant, &error))
     })
 }
 
@@ -564,7 +589,7 @@ fn acquire_with(
                     }
                     Err(error) => {
                         tracing::debug!(claim = %path.display(), %error, "could not publish the saved-data claim");
-                        return Err(storage_unavailable(claimant));
+                        return Err(storage_unavailable(claimant, &error));
                     }
                 }
             }
@@ -674,6 +699,7 @@ fn refusal(claimant: Claimant, record: Option<&Record>, foreign: bool) -> StateI
         }),
         unreadable: false,
         storage_unavailable: false,
+        disk_full: false,
     }
 }
 
@@ -1116,6 +1142,20 @@ mod tests {
         ] {
             assert!(failure.to_string().contains("unreadable"), "{failure}");
         }
+    }
+
+    #[test]
+    fn a_claim_a_full_disk_refused_says_so_and_names_nobody() {
+        let full = io::Error::from_raw_os_error(libc::ENOSPC);
+        for claimant in [Claimant::Daemon, Claimant::Window] {
+            let refusal = refusal_of(Err(storage_unavailable(claimant, &full)));
+            assert_eq!(refusal.to_string(), crate::terminal_ipc::DISK_FULL);
+            assert!(!refusal.served_elsewhere() && !refusal.can_try_another_slot());
+            let other = io::Error::from(io::ErrorKind::PermissionDenied);
+            let refusal = refusal_of(Err(storage_unavailable(claimant, &other)));
+            assert!(refusal.to_string().contains("unreadable"), "{refusal}");
+        }
+        assert!(refusal(Claimant::Window, None, false).served_elsewhere());
     }
 
     #[test]

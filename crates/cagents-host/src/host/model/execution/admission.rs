@@ -16,7 +16,7 @@ use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
         MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Submitted,
-        Update,
+        Update, WAITS_FOR_SLOT,
         concurrency::{self, Holder, LimitReached, Limits},
     },
     chat,
@@ -36,6 +36,11 @@ pub(in crate::host) struct Selection<'a> {
     pub(in crate::host) directory: Option<DirectoryIdentity>,
     /// What the prompt carries; see [`Registry::agent_request_attachments`].
     pub(in crate::host) attachments: &'a [chat::Attachment],
+    /// Whether a follow-up for an existing agent waits for a slot when a
+    /// concurrency limit is reached, rather than being refused. A new agent
+    /// is refused either way, and so is an automation's run, which its
+    /// schedule starts.
+    pub(in crate::host) waits_for_slot: bool,
 }
 
 impl Registry {
@@ -90,7 +95,12 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let accepted = Self::submit_agent_in(&tx, origin, request, now_ms, limits)?;
+        let selection = Selection {
+            waits_for_slot: true,
+            ..Default::default()
+        };
+        let accepted =
+            Self::submit_agent_selected_in(&tx, origin, request, selection, None, now_ms, limits)?;
         if accepted.created {
             requeue_behind(&tx, accepted.agent.id, accepted.run.id)?;
         }
@@ -139,9 +149,17 @@ impl Registry {
         let selection = Selection {
             spec: selected,
             directory,
-            attachments: &[],
+            waits_for_slot: true,
+            ..Default::default()
         };
         let mut execution = execution.clone();
+        // Nobody chose this name, so one already in use is numbered rather
+        // than refused.
+        if let Some(name) = &mut execution.name {
+            *name = encode(origin)
+                .and_then(|origin| unused_name(&tx, &origin, name))
+                .map_err(command_runs::unavailable)?;
+        }
         // The caller's command key lives in command_run_receipts. An older
         // agent client's key can never consume the command's acceptance.
         execution.idempotency_key =
@@ -173,6 +191,7 @@ impl Registry {
         tx: &Transaction<'_>,
         origin: &Origin,
         request: &Submit,
+        waits_for_slot: bool,
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
@@ -180,7 +199,10 @@ impl Registry {
             tx,
             origin,
             request,
-            Selection::default(),
+            Selection {
+                waits_for_slot,
+                ..Default::default()
+            },
             None,
             now_ms,
             limits,
@@ -203,7 +225,7 @@ impl Registry {
         let origin_json = encode(origin)?;
         check_parent_depth(tx, origin)?;
 
-        let mut behind = false;
+        let mut ahead = None;
         let agent = match &request.destination {
             Destination::Existing(id) => {
                 let agent = validate_follow_up(tx, origin, *id, acknowledge_interrupted)?;
@@ -211,10 +233,10 @@ impl Registry {
                     fail_queued_after_interruption(tx, *id, now_ms)?;
                 }
                 // A follow-up behind unfinished work adds no concurrent work.
-                behind = active_run(tx, *id)?.is_some();
+                ahead = active_run(tx, *id)?;
                 // An automation's schedule decides when it runs; nothing waits
                 // in its queue.
-                if matches!(agent.origin, Origin::Automation { .. }) && behind {
+                if matches!(agent.origin, Origin::Automation { .. }) && ahead.is_some() {
                     return Err(
                         "The agent has unfinished work; wait for it before starting another run"
                             .into(),
@@ -313,14 +335,10 @@ impl Registry {
                         );
                     }
                 }
-                if let Some(name) = &request.name {
-                    let used: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1 AND json_extract(record, '$.name')=?2)",
-                        params![origin_json, name], |row| row.get(0),
-                    ).map_err(|error| error.to_string())?;
-                    if used {
-                        return Err(format!("You already have an open agent named {name}").into());
-                    }
+                if let Some(name) = &request.name
+                    && name_in_use(tx, &origin_json, name)?
+                {
+                    return Err(format!("You already have an open agent named {name}").into());
                 }
                 let repository = repository_key(&spec.target.repository)?;
                 let exists: bool = tx
@@ -386,14 +404,26 @@ impl Registry {
         // Last, so that a limit is reported only for a request that would be
         // accepted once a slot frees; the transaction's owner drops what the
         // request created so far. A continuation takes the slot already held
-        // by the interrupted run, and a queued run adds no slot.
-        if acknowledge_interrupted.is_none()
-            && !behind
-            && let Some(refusal) =
-                concurrency_refusal(tx, &origin_json, caller_run_limits(tx, origin, limits)?)?
-        {
-            return Err(AcceptanceError::LimitReached(refusal));
-        }
+        // by the interrupted run, and a queued run adds no slot. One queued
+        // behind a run that waits for a slot takes the agent's slot with it.
+        let waits_for_slot = match ahead {
+            Some(head) => run_waits_for_slot(tx, head)?,
+            None if acknowledge_interrupted.is_some() => false,
+            None => {
+                match concurrency_refusal(tx, &origin_json, caller_run_limits(tx, origin, limits)?)?
+                {
+                    None => false,
+                    Some(_)
+                        if selection.waits_for_slot
+                            && request.destination.launch().is_none()
+                            && !matches!(origin, Origin::Automation { .. }) =>
+                    {
+                        true
+                    }
+                    Some(refusal) => return Err(AcceptanceError::LimitReached(refusal)),
+                }
+            }
+        };
         let run = Run {
             id: RunId::new(),
             agent: agent.id,
@@ -403,7 +433,10 @@ impl Registry {
             started_ms: None,
             finished_ms: None,
             provider_key: None,
-            result: Default::default(),
+            result: ResultSummary {
+                diagnostic: waits_for_slot.then(|| WAITS_FOR_SLOT.into()),
+                ..Default::default()
+            },
         };
         tx.execute(
             "INSERT INTO agent_runs(id, agent, origin, idempotency_key, request, state, revision, record)
@@ -455,6 +488,53 @@ impl Registry {
             run,
             created: true,
         })
+    }
+
+    /// Whether `run`, the next one its agent is to be sent, has an agent
+    /// slot. One that waits for a slot takes a free one, for itself and what
+    /// waits behind it.
+    pub(crate) fn take_agent_slot(&mut self, run: RunId) -> Result<bool, String> {
+        let limits = self.concurrency();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !run_waits_for_slot(&tx, run)? {
+            return Ok(true);
+        }
+        let origin_json: String = tx
+            .query_row(
+                "SELECT origin FROM agent_runs WHERE id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        let limits = caller_run_limits(&tx, &decode(&origin_json)?, limits)?;
+        if concurrency_refusal(&tx, &origin_json, limits)?.is_some() {
+            return Ok(false);
+        }
+        tx.execute(
+            &format!(
+                "UPDATE agent_runs AS r SET record = json_set(record, '$.result.diagnostic', NULL)
+                 WHERE r.agent = (SELECT agent FROM agent_runs WHERE id = ?1)
+                   AND {}",
+                awaits_slot()
+            ),
+            [run.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Whether `run` waits, unsent, for a free agent slot.
+    pub(crate) fn agent_run_waits_for_slot(&self, run: RunId) -> Result<bool, String> {
+        run_waits_for_slot(&self.db, run)
     }
 
     /// Whether an unacknowledged interruption blocks further work.
@@ -579,14 +659,34 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
     Ok(())
 }
 
+/// An unsent run accepted while every slot was taken, and holding none. Its
+/// own record says so, in the words its owner reads, so a daemon that words
+/// it otherwise starts it as any queued run. Expects the run's table alias
+/// `r`.
+fn awaits_slot() -> String {
+    format!(
+        "r.state = 'accepted'
+         AND json_extract(r.record, '$.result.diagnostic') IS '{WAITS_FOR_SLOT}'"
+    )
+}
+
+pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, String> {
+    db.query_row(
+        &format!("SELECT {} FROM agent_runs r WHERE r.id = ?1", awaits_slot()),
+        [run.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// The refusal of a submission by `origin_json` that would exceed `limits`,
 /// naming the caller's own runs among those that hold the slots of the limit
 /// it reached and counting the rest: another caller's agents are not this
 /// caller's to wait on or close. A run holds
 /// one while it is its agent's head and unfinished, or while its interruption
 /// is unacknowledged and its agent is open. Runs queued behind a head wait
-/// for it and hold nothing, and neither does an automation's run that waits
-/// for its account, which may take days.
+/// for it and hold nothing. Neither does a head that waits for a slot, nor an
+/// automation's run that waits for its account, which may take days.
 fn concurrency_refusal(
     db: &Connection,
     origin_json: &str,
@@ -599,12 +699,14 @@ fn concurrency_refusal(
              WHERE (r.state IN ('accepted', 'running', 'waiting')
                     AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                    AND NOT ({awaits_slot})
                     AND NOT ({held} AND json_extract(a.origin, '$.Automation') IS NOT NULL)
                     AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
                         AND {UNACKNOWLEDGED_INTERRUPTION}))
                 OR ({UNACKNOWLEDGED_INTERRUPTION}
                     AND EXISTS(SELECT 1 FROM live_agents WHERE id=r.agent))
              ORDER BY r.rowid",
+            awaits_slot = awaits_slot(),
             held = limits::HELD,
         ))
         .map_err(|error| error.to_string())?;
@@ -989,6 +1091,28 @@ pub(in crate::host::model) fn rehome_automation_agent(
     )
     .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// Whether an open agent of `origin`'s goes by `name`.
+fn name_in_use(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1 AND json_extract(record, '$.name')=?2)",
+        params![origin, name],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// `name`, or the first of `name-2`, `name-3` and so on that no open agent of
+/// `origin`'s goes by.
+fn unused_name(tx: &Transaction<'_>, origin: &str, name: &str) -> Result<String, String> {
+    let mut candidate = name.to_owned();
+    let mut next = 2_u32;
+    while name_in_use(tx, origin, &candidate)? {
+        candidate = format!("{name}-{next}");
+        next += 1;
+    }
+    Ok(candidate)
 }
 
 fn place_new_agent(

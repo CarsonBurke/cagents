@@ -18,6 +18,8 @@ pub enum ProjectCommand {
     NewWorktree,
     RepositoryUrl,
     OpenEditor(String),
+    /// Queue the worktree's work for the automations that steward it.
+    Steward(crate::candidates::steward::Mode),
     Delete,
     Remove,
 }
@@ -93,7 +95,8 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         | ProjectCommand::RepositoryUrl
         | ProjectCommand::PullRequest => 2,
         ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
-        ProjectCommand::Delete | ProjectCommand::Remove => 4,
+        ProjectCommand::Steward(_) => 4,
+        ProjectCommand::Delete | ProjectCommand::Remove => 5,
     }
 }
 
@@ -111,19 +114,22 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::MoveUp => Icon::ChevronUp,
         ProjectCommand::MoveDown => Icon::ChevronDown,
         ProjectCommand::ResetSidebarOrder => Icon::History,
+        ProjectCommand::Steward(mode) => crate::steward_ui::mode_icon(*mode),
         ProjectCommand::Delete | ProjectCommand::Remove => Icon::Delete,
     }
 }
 
 /// What a window's project and checkout menus can offer beyond the row
-/// itself: this computer's external editors, and the device the window
-/// works on, if it isn't this computer.
+/// itself: the external editors that open its files, and the device the
+/// window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
+    /// The daemon keeps a steward queue to put a worktree's work on.
+    pub(super) steward: bool,
 }
 
 /// The commands a device window's menu offers for a project row
@@ -133,6 +139,7 @@ pub fn device_menu_commands(
     project_id: ProjectId,
     worktree_id: Option<WorktreeId>,
     device: &str,
+    editors: &[SidebarEditor],
 ) -> Vec<ProjectCommand> {
     [None, Some(2)]
         .into_iter()
@@ -143,9 +150,10 @@ pub fn device_menu_commands(
                 true,
                 true,
                 ProjectMenus {
-                    editors: &[],
+                    editors,
                     device: Some(device),
                     primary: false,
+                    steward: true,
                 },
                 selection_count,
             )
@@ -156,9 +164,8 @@ pub fn device_menu_commands(
 
 /// The commands a project or checkout row's menu lists, before grouping.
 /// A device window lists only what runs on the device, and says where: its
-/// files open in cagents' own browser, its GitHub commands use the device's
-/// gh, and this computer's editors are left out rather than offered as dead
-/// ends.
+/// files open in cagents' own browser, and its GitHub commands use the
+/// device's gh.
 pub(super) fn project_menu_commands(
     project_id: ProjectId,
     worktree_id: Option<WorktreeId>,
@@ -167,7 +174,6 @@ pub(super) fn project_menu_commands(
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
 ) -> Vec<(String, Option<icon::Handle>, ProjectCommand)> {
-    let local = menus.device.is_none();
     let mut commands = vec![
         (
             match menus.device {
@@ -203,6 +209,13 @@ pub(super) fn project_menu_commands(
                     ProjectCommand::PullRequest,
                 ));
             }
+            // The main checkout is where work lands, not work to take further.
+            if menus.steward && !menus.primary {
+                use crate::candidates::steward::Mode;
+                for mode in [Mode::Soft, Mode::Merge] {
+                    commands.push((mode.label().to_owned(), None, ProjectCommand::Steward(mode)));
+                }
+            }
         }
     } else {
         commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
@@ -213,11 +226,10 @@ pub(super) fn project_menu_commands(
             ProjectCommand::ResetSidebarOrder,
         ));
     }
-    // Editors run on this computer, so a device window has none to offer.
-    commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
+    commands.extend(menus.editors.iter().map(|editor| {
         (
-            editor.name.clone(),
-            Some(editor_icon(editor)),
+            editor.open_label(),
+            Some(crate::external_editor::icon(editor)),
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
@@ -296,7 +308,7 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
-    let primary = menus.primary;
+    let (primary, steward) = (menus.primary, menus.steward);
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -310,6 +322,7 @@ pub(super) fn context_controls_with_display<'a>(
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                steward,
             },
             selection_count,
         );
@@ -491,7 +504,7 @@ impl widget::menu::Action for FileContextCommand<'_> {
 }
 
 /// What a file row's menu can offer beyond copying its path: the host's
-/// willingness to mutate the working tree, this computer's external editors,
+/// willingness to mutate the working tree, the external editors that open it,
 /// and the device the window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FileMenus<'a> {
@@ -504,12 +517,7 @@ impl<'a> FileMenus<'a> {
     pub(super) fn of(model: &'a SidebarModel) -> Self {
         let device = model.device.as_deref();
         Self {
-            // Editors run on this computer, so a device's files have none.
-            editors: if device.is_some() {
-                &[]
-            } else {
-                &model.external_editors
-            },
+            editors: &model.external_editors,
             file_management: device.is_none()
                 && model.file_management
                 && matches!(model.data_state, SidebarDataState::Ready),
@@ -659,8 +667,8 @@ pub(super) fn file_context_controls<'a>(
     if !row.directory {
         entries.extend(editors.iter().map(|editor| {
             widget::menu::Item::Button(
-                editor.name.clone(),
-                Some(editor_icon(editor)),
+                editor.open_label(),
+                Some(crate::external_editor::icon(editor)),
                 FileContextCommand::Editor {
                     key,
                     path,
@@ -697,12 +705,4 @@ pub(super) fn file_context_controls<'a>(
             command,
         })
     })
-}
-
-fn editor_icon(editor: &SidebarEditor) -> icon::Handle {
-    if Path::new(&editor.icon).is_absolute() {
-        icon::from_path(PathBuf::from(&editor.icon))
-    } else {
-        icon::from_name(editor.icon.as_str()).handle()
-    }
 }

@@ -82,6 +82,9 @@ sealed interface Event {
     data class Sessions(val sessions: List<Session>, val projects: List<Project>? = null) : Event
     data class Notifications(val notices: List<Notice>) : Event
     data class WorkUpdated(val work: Work) : Event
+
+    /** [Welcome.computers] as they are now. */
+    data class Computers(val computers: List<IntroducedComputer>) : Event
     data class TerminalScreenUpdated(val screen: TerminalScreen) : Event
     data class TerminalWatchEnded(val ending: TerminalEnded) : Event
     data class Conversation(val update: ConversationUpdate) : Event
@@ -135,6 +138,7 @@ fun decodeServerLine(line: String): ServerLine {
 private fun decodeEvent(name: String?, data: JsonElement): Event = when (name) {
     "sessions" -> WireJson.decodeFromJsonElement<SessionList>(data).let { Event.Sessions(it.sessions, it.projects) }
     "notifications" -> Event.Notifications(WireJson.decodeFromJsonElement<NoticeList>(data).notices)
+    "computers" -> Event.Computers(WireJson.decodeFromJsonElement<IntroducedComputerList>(data).computers)
     "work" -> Event.WorkUpdated(WireJson.decodeFromJsonElement(data))
     "conversation" -> Event.Conversation(WireJson.decodeFromJsonElement(data))
     "terminal_screen" -> Event.TerminalScreenUpdated(WireJson.decodeFromJsonElement(data))
@@ -697,11 +701,15 @@ sealed class Call(val op: String) {
         }
     }
 
-    /** What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees. */
-    data class ReadWorkOptions(val project: String, val worktree: String? = null) : Call("work.options") {
+    /**
+     * What a new agent in [project], or in its worktree [worktree], can start on, and the project's worktrees.
+     * [fresh] has the computer first read again the models its list is old of, which can take most of a minute.
+     */
+    data class ReadWorkOptions(val project: String, val worktree: String? = null, val fresh: Boolean = false) : Call("work.options") {
         override fun params() = buildJsonObject {
             put("project", project)
             worktree?.let { put("worktree", it) }
+            if (fresh) put("fresh", true)
         }
     }
 

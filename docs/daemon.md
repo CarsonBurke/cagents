@@ -22,9 +22,11 @@ daemon's state, or an action's result for a few seconds, and how many hosted
 agents are working or waiting for you. Stopping a daemon that still hosts
 terminals or agent work asks for a counted confirmation first.
 
-On Linux the daemon starts with the `PATH` from your login shell, so
-terminals can find tools such as those in `~/.local/bin` even after a desktop
-or SSH launch with a shorter `PATH`. [Devices](devices.md) describes how
+The daemon starts with the `PATH` from your login shell, so terminals can
+find tools such as those in `~/.local/bin`, and Homebrew's `gh` on macOS, even
+after a desktop or SSH launch with a shorter `PATH`. A window opened from the
+Dock or Finder does the same, starting from what the shell told the window
+before it. [Devices](devices.md) describes how
 startup combines the two paths.
 
 Accounts and new native provider processes read login and interactive shell
@@ -112,7 +114,7 @@ resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
 `cagents resume`: it lists whatever is still stopped, and counts the chats only
 the app can resume (see
-[Resume a saved conversation](user-guide.md#resume-a-saved-conversation)).
+[Resume a saved chat](user-guide.md#resume-a-saved-chat)).
 
 Production builds share one daemon socket (`$XDG_RUNTIME_DIR/cagents/`) and
 one session store. IPC protocol changes
@@ -186,6 +188,7 @@ cagents daemon stop --confirm
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
+| `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
 | `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it |
@@ -198,7 +201,7 @@ cagents daemon stop --confirm
 | `channel move [PANE_OR_SESSION_OR_AGENT] (--to CHANNEL_ID \| --new TITLE [--project PATH])` | Move a live pane to a channel of any open project without restarting its session, into an existing channel or a new one titled `TITLE`, made in the project the pane is shown in or the one `--project` (also `--repository`) names. A chat or terminal no pane shows, such as one from `terminal spawn`, opens its pane there. The pane keeps working in its own checkout, and the reply says so when that is another project; a file or pull request view stays among its project's channels; accepts full pane/session IDs or an agent's full ID, unique ID prefix or unique name, and says where the pane now is. From a cagents terminal, leaving out the pane moves that terminal's own; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `sessions [--project PATH \| --all \| --channel [CHANNEL] [--all]]` (alias `ls`), `whoami` | List live chats and agents in terminals in this project or everyone in a channel, or identify the caller and its peers; see [Hosted agent execution](agent-execution.md#finding-other-sessions) |
 | `transcript SESSION [-n N] [--before CURSOR] [--tools] [--full]` (alias `history`) | Read one page of a chat from its provider's saved history; see [Reading your channel](agent-execution.md#reading-your-channel) |
-| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
+| `resume [SESSION... \| --channel [CHANNEL] \| --project PATH \| --all] [--list]` | Reopen chats whose agent stopped, as each pane's Resume does in the app, for example on a headless machine after a reboot; exits 4 when one could not resume, saying why. With nothing named, or `--list`, lists what can be resumed and why each stopped; see [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
 | `work [--project PATH \| --all] [--column COLUMN] [--limit N] [--fresh]`, `work show PR_OR_CARD`, `work pin ITEM COLUMN`, `work unpin ITEM` | Show the worktrees and branches in progress in this project, or every open project with `--all`, newest activity first; one pull request or card and [who holds it](user-guide.md#who-holds-a-card); or override a card's column; see [Work board](user-guide.md#work-board). Hosted sessions may read the board but not pin |
 | `send SESSION`, `ask`, `reply MESSAGE_ID`, `inbox` | Message another live agent, wait for its reply, answer a message, or read the messages left for you; see [Hosted agent execution](agent-execution.md#messages-between-sessions) |
 
@@ -218,6 +221,13 @@ cagents daemon stop --confirm
   `cagents daemon preflight` instead: `--confirm "$(cagents daemon preflight)"`.
   Either way the confirmation is bound to that daemon and inventory and is
   valid for 60 seconds; inventory changes require a new one.
+- `daemon restart` says how many chats and terminals close and asks first. It
+  finds the background service through its lock rather than its replies, so it
+  also works on one that hangs; the counts are then unknown, and it says so. The
+  service gets five seconds to exit before that same process is killed.
+  `--check` reports without changing anything, and names the service's `daemon`
+  for a script to pass to `--confirm`; if another has started since, nothing is
+  stopped.
 - After shutdown is accepted, `daemon stop` waits up to 30 seconds for that
   daemon process to exit, so `cagents daemon stop && cagents daemon start` can
   restart it after its listener and inventory lease drain. A timeout fails
@@ -784,6 +794,21 @@ cannot be replayed automatically. Transcripts remain available; recovery starts
 or adopts a proven replacement, not the old terminal process. Activity evidence
 never authorizes conversation recovery.
 
+### Git locks left by a crash
+
+A computer that loses power while Git writes leaves Git's lock file behind, such
+as `.git/index.lock` or `.git/config.lock`, and Git then refuses to commit, fetch
+or push with "File exists". On Linux, the daemon removes such a lock when it first
+reads a project, if the lock was made before the computer last started, is on a
+local disk, and no running process may hold it; if one does, it looks again later. The daemon's log names each one. If
+other computers use the repository over the network, one of them may still hold a
+lock that the daemon removes.
+The file that was being written keeps its last whole contents. cagents leaves any
+other lock alone: if no Git command is running in the repository, delete the file
+Git names. It also leaves `.git/objects/maintenance.lock`, which stops Git's
+automatic maintenance, because that maintenance deletes old commits that no branch
+holds.
+
 ## Debian packages
 
 Debian upgrades never send signals to daemons. The package records its protocol
@@ -815,7 +840,7 @@ Manual sidebar order is stored by the selected device daemon and shared across w
 
 ### Merged worktree notices
 
-Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The worktree, its catalog entry and its branch are always kept: an inventory cannot exclude files another program writes later, so only an explicitly confirmed **Delete worktree** removes it. The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
+Settings → Notifications → **Tell me when a merged worktree still has my files** is disabled by default. When enabled, sidebar PR refreshes look for GitHub worktrees whose exact branch and current commit were merged, one at a time, and show a notice naming what deleting each would discard, such as uncommitted changes or an ignored `.env`. The notice keeps the worktree, its catalog entry and its branch: an inventory cannot exclude files another program writes later, so a worktree goes only by a confirmed **Delete worktree**, by `cagents work rm`, or once a person has turned on [Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves). The daemon refuses automatic-removal requests from older clients. See [Merged worktree notices and ignored files](configuration.md#merged-worktree-notices-and-ignored-files).
 
 Directory protection covers both the pathname and a held directory identity. Moving an open checkout with `git worktree move` preserves its protection, and replacing its old pathname does not bypass the original path lease.
 

@@ -72,7 +72,11 @@ pub(super) fn answer(
     // upgrades take. A running creation refuses those itself.
     let creations = host.services().worktree_creations();
     let reply = match request {
-        Request::Start { request, consent } => {
+        Request::Start {
+            request,
+            consent,
+            issue,
+        } => {
             creations.open().map_err(refused)?;
             // Admitted again with its registration, so a shutdown admitted
             // meanwhile refuses it and a later one sees it running.
@@ -83,7 +87,9 @@ pub(super) fn answer(
             if request_abandoned(stream, true) {
                 return Err(refused("The window that asked for it is gone.".into()));
             }
-            creations.start(*request, consent).map(Reply::Progress)
+            creations
+                .start(*request, consent, issue)
+                .map(Reply::Progress)
         }
         Request::Follow { operation, seen } => abandonment::while_connected(stream, |cancel| {
             creations.follow(operation, seen, Instant::now() + FOLLOW, cancel)

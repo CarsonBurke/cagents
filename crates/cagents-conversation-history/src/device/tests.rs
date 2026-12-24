@@ -412,12 +412,16 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         serde_json::from_value(json!({"provider": Provider::Claude, "session": id, "turn": turn}))
             .unwrap()
     };
-    match ask(&Request::Advanced {
-        checks: vec![
-            (launch.clone(), point(&first)),
-            (launch.clone(), point(&sent)),
-        ],
-    }) {
+    let checks = vec![
+        (launch.clone(), point(&first)),
+        (launch.clone(), point(&sent)),
+    ];
+    assert_eq!(
+        super::advanced(&checks, Duration::ZERO),
+        [false, false],
+        "out of time, both stay on offer"
+    );
+    match ask(&Request::Advanced { checks }) {
         Ok(Reply::Advanced(answers)) => assert_eq!(answers, [true, false]),
         reply => panic!("unexpected reply {reply:?}"),
     }
@@ -471,6 +475,33 @@ fn a_device_reads_a_drafts_permission_mode_from_its_own_configuration() {
     )
     .unwrap();
     assert_eq!(ask_mode(&launch).as_deref(), Some("yolo"));
+}
+
+/// So does the model it runs on while nobody has chosen one.
+#[test]
+fn a_device_reads_a_drafts_model_from_its_own_settings() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut launch = claude(root.path(), &project, 0, "");
+    // Whatever the tests' own environment names.
+    launch
+        .recipe
+        .environment
+        .insert("ANTHROPIC_MODEL".into(), String::new());
+    let ask_model = || match ask(&Request::DraftModel {
+        launch: launch.clone(),
+    }) {
+        Ok(Reply::DraftModel(model)) => model,
+        reply => panic!("unexpected reply {reply:?}"),
+    };
+    assert_eq!(ask_model(), None);
+    std::fs::write(
+        root.path().join("claude/settings.json"),
+        r#"{"model":"haiku"}"#,
+    )
+    .unwrap();
+    assert_eq!(ask_model().as_deref(), Some("haiku"));
 }
 
 #[test]

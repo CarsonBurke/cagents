@@ -377,6 +377,29 @@ impl Cagents {
         )
     }
 
+    /// Whether nobody can say for now what `card`'s conversation is doing:
+    /// its connection was lost and the window is still trying to get it back,
+    /// or it was started before and the daemon that would know can't be
+    /// reached. Its agent may be at work all the same.
+    pub(in crate::app) fn chat_out_of_reach(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let reattach = &self.chat_ui.reattach;
+                runtime.disconnected
+                    && !runtime.latest_snapshot().exited
+                    && (reattach.pending(card)
+                        || (reattach.tracks(card) && self.daemon_out_of_reach()))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                self.daemon_out_of_reach()
+                    && self.card_state(card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// The daemon answers again after it could not be reached. Whatever a
     /// conversation gave up on while it was away is worth asking of the one
     /// that is back, with a new set of attempts, and nothing still has a
@@ -951,7 +974,8 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider,
+        answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
+        live_chat_for_provider, visible_text,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -1050,6 +1074,29 @@ mod tests {
         assert!(chat_runtime(&app, card).disconnected);
         assert!(!chat_runtime(&app, card).rejoin.follows());
         assert!(attempt(&app, card).is_none());
+    }
+
+    #[test]
+    fn a_chat_that_lost_its_connection_behind_its_terminal_reconnects_once_shown() {
+        let mut app = test_app();
+        for lost in [true, false] {
+            let card = live_chat(&mut app, Some("thread"));
+            let target = chat_runtime(&app, card).target;
+            let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+                panic!("chat runtime");
+            };
+            app.chat_ui.parked.insert(card, runtime);
+            if lost {
+                let wake = Wake::Disconnected("fixture".into());
+                drop(app.handle_chat_ui(Action::Wake(target, wake)));
+            }
+            assert!(!app.chat_ui.reattach.tracks(card));
+
+            drop(app.handle_chat_ui(Action::Switch(card)));
+            assert_eq!(chat_runtime(&app, card).disconnected, lost);
+            assert_eq!(app.chat_ui.reattach.waits(card), lost);
+            assert_eq!(chat_runtime(&app, card).rejoin.follows(), lost);
+        }
     }
 
     /// Refuses the attempt that is out, and checks the next waits `delay`.
@@ -1412,6 +1459,12 @@ mod tests {
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        assert!(runtime.says_reconnecting());
+        // Once an attempt the reader asked for failed, its card stands there
+        // and says only that, so the next attempt has to say it is under way.
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.connect = crate::app::chat_ui::saved_view::Connect::Failed;
+        assert!(!runtime.says_reconnecting());
     }
 
     /// The device came back without its daemon, as after a restart or an
@@ -2476,6 +2529,7 @@ mod tests {
         for card in [back, still_lost] {
             assert!(attempt(&app, card).is_some());
             returning(&app, card);
+            assert_says_once(&app, card, "Reconnecting to this chat.");
         }
 
         reconnect(&mut app, back);
@@ -2487,6 +2541,17 @@ mod tests {
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        let target = runtime.target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        assert!(attempt(&app, still_lost).is_some());
+        assert_says_once(&app, still_lost, "Reconnecting;");
+    }
+
+    /// The pane says `line` of its attempt, and not that it is connecting too.
+    fn assert_says_once(app: &Cagents, card: CardId, line: &str) {
+        let said = visible_text(app, card).join("\n");
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("Connecting to this chat"), "{said}");
     }
 
     /// A chat's own attempt can find the device unreachable before the

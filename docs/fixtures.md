@@ -395,6 +395,10 @@ WebP dimensions and update the origin if the pane moves.
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 
+At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
+accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
+each pane once first.
+
 Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
@@ -495,6 +499,8 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+`ssh -W localhost:PORT` reaches that port on the build host, so a link to
+`localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
@@ -793,9 +799,11 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder skips the portal, which refuses `file:`
-links, and reaches it directly; a program or another item that could run is
-only selected in the file manager instead. The recorder appends the link to
+fallback. A local item skips the portal, which refuses `file:` links: a folder
+reaches the recorder directly, and a document as the default application for
+its type, which the fixture's `config/mimeapps.list` sets for common types. A
+program, or a file that isn't a document the app recognizes, is only selected
+in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
@@ -1360,7 +1368,7 @@ If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 `fixture-signed-out` in an account home revokes its login: reads of the account
 say that it is signed out, and a turn fails with Codex's own words for it.
-Remove the file to sign it in again.
+`codex logout` writes it. Remove the file to sign the account in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
@@ -1596,6 +1604,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
 ### A refused pane close
@@ -1753,6 +1762,24 @@ scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/c
 version 3, which confirms the conversation the command names, and **Retry**
 runs the command again from the beginning, as it does for the same option
 without `--resume`.
+
+### A computer that lost power
+
+[`tests/fixtures/reboot-scene.sh`](../tests/fixtures/reboot-scene.sh) starts
+five offline Claude agents and a terminal, types a draft, kills everything the
+fixture's daemon runs at once, makes each record name an earlier boot as
+[above](#saved-claude-terminals-after-a-reboot), and opens the window again. It
+shoots the workspace before and after and each chat after, and writes what
+`cagents agent list`, `agent status` and `resume --list` say to
+`logs/power-SIDE.txt` in the task. Its header lists the agents. Run it from a
+steps file:
+
+```sh
+CAGENTS_EVIDENCE_TASK=$task "$tool/tests/fixtures/reboot-scene.sh"
+```
+
+`reboot-scene.sh crash` leaves the boot as it is, so only the background
+service and what it ran died.
 
 ### A saved terminal another pane resumed
 
@@ -2334,7 +2361,8 @@ wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
 can read which settings and prompts cagents sent. Muse starts signed in, with
 the fixture's `config/muse/auth.json`. While `acp/agy/signed-out` exists,
 `agy` answers every new or loaded session that sign-in is required, and the
-app's sign-in, `agy acp --login`, removes it:
+app's sign-in, `agy acp --login`, removes it and writes the sign-in file that
+**Resume chat** checks:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
@@ -2646,6 +2674,22 @@ Use `rewritten-shots` to check how the offer handles Claude rewriting saved
 prompts. The CI conversation continues before Claude rewrites its stopped
 prompt. The Settings conversation only rewrites an older prompt. The offer
 should include Settings and omit CI.
+
+## A disk that is full or doesn't answer
+
+`tests/fixtures/storage-scene.sh [full|stalled|opening]` replaces a native-evidence
+session's daemon with one whose disk is full, or whose writes wait, for the
+fixture's own directory only. It sends, spawns and renames from the CLI and the
+window, makes a channel, then gives the disk back and looks again. Without a
+word it does both of these. `opening` instead ends the window and its daemon,
+opens cagents while the disk is full, and presses Retry once there is room.
+What each command answered, and how long it took, is in the
+task's `logs/storage-*.txt`.
+
+The disk is `tests/fixtures/storage-fault.c`, preloaded into the daemon, and
+with `opening` into the window too:
+write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
+the session runs, and remove the file to give it back.
 
 ## A refused shared-view seed
 

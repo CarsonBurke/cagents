@@ -17,6 +17,11 @@ use crate::{
     worktree_creation::{self, Refusal},
 };
 
+mod branch_field;
+mod linear_issue;
+
+pub(super) use linear_issue::IssueAnswer;
+
 /// What the user typed, kept verbatim so a failed attempt never has to be
 /// typed again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -28,6 +33,8 @@ pub struct WorktreeDraft {
     /// The removed worktree this draft makes again, by its name, in the
     /// folder `destination` names.
     pub(super) recreates: Option<String>,
+    /// What Linear said about the issue `branch` names.
+    pub(super) issue: Option<linear_issue::IssueLookup>,
 }
 
 impl WorktreeDraft {
@@ -222,8 +229,18 @@ pub struct WorktreeDialog {
     setup: WorktreeSetupView,
     /// Stops reading the branches and comparing them.
     refs_probe: CancellationToken,
+    /// Stops asking Linear about the issue the Branch field named.
+    issue_probe: CancellationToken,
+    /// Whether reading the branches has ended, with them or without.
+    refs_settled: bool,
+    /// Create was pressed before it was known what the text names.
+    create_when_answered: bool,
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
+    /// The field typed in last.
+    edited: Option<WorktreeField>,
+    /// The branches it could mean.
+    suggested: Option<(WorktreeField, Vec<String>)>,
     /// How far local branches are ahead of and behind their remote copies,
     /// as each was asked about, `None` until Git says.
     pub(super) compared: HashMap<LocalCopy, Option<(u64, u64)>>,
@@ -261,7 +278,12 @@ impl WorktreeDialog {
             setup_probe: None,
             setup: WorktreeSetupView::Absent,
             refs_probe: CancellationToken::new(),
+            issue_probe: CancellationToken::new(),
+            refs_settled: false,
+            create_when_answered: false,
             refs: None,
+            edited: None,
+            suggested: None,
             compared: HashMap::new(),
             default_parent: None,
             submit_when_loaded: false,
@@ -293,6 +315,16 @@ impl WorktreeDialog {
         {
             return;
         }
+        let value = match field {
+            WorktreeField::Branch
+                if self.draft.branch.is_empty() && value.chars().nth(1).is_some() =>
+            {
+                branch_field::pasted_name(&value)
+            }
+            _ => value,
+        };
+        // What was asked for is being changed.
+        self.create_when_answered = false;
         *match field {
             WorktreeField::Branch => &mut self.draft.branch,
             WorktreeField::Base => &mut self.draft.base,
@@ -305,11 +337,14 @@ impl WorktreeDialog {
         {
             self.error = None;
         }
+        self.edited = Some(field);
+        self.suggest();
     }
 
     /// Starts from `base`, and shows the options that say so.
     pub fn use_base(&mut self, base: String) {
         self.edit(WorktreeField::Base, base);
+        self.settle_suggestions();
         self.advanced |= self.draft.uses_options();
     }
 
@@ -352,7 +387,7 @@ impl WorktreeDialog {
     /// What can be checked without Git: that there is a branch, and that it
     /// is one Git would accept.
     fn validate(&self) -> Result<(), WorktreeInputError> {
-        let branch = self.draft.branch.trim();
+        let branch = self.draft.requested_branch().trim();
         if branch.is_empty() {
             return Err(WorktreeInputError::at(
                 WorktreeField::Branch,
@@ -364,13 +399,14 @@ impl WorktreeDialog {
             .map_err(|error| WorktreeInputError::from_resolution(&error.into(), &self.draft))
     }
 
-    /// The branch a Linear issue URL stands for, shown before it is created.
+    /// The branch the input stands for where that isn't what was typed, as
+    /// for a Linear issue URL or a name with spaces, shown before it is
+    /// created.
     fn branch_preview(&self) -> Option<String> {
-        let branch = self.draft.branch.trim();
-        if !branch.contains("://") {
-            return None;
-        }
-        crate::repository::worktree_branch_input(branch).ok()
+        let typed = self.draft.branch.trim();
+        crate::repository::worktree_branch_input(typed)
+            .ok()
+            .filter(|branch| branch != typed)
     }
 
     /// What the request would create, where the branches here say. A pull
@@ -382,11 +418,11 @@ impl WorktreeDialog {
         }
         self.refs
             .as_ref()?
-            .outcome(&self.draft.branch, &self.draft.base)
+            .outcome(self.draft.requested_branch(), &self.draft.base)
     }
 
     fn can_submit(&self) -> bool {
-        !self.busy() && !self.draft.branch.trim().is_empty()
+        !self.busy() && !self.create_when_answered && !self.draft.branch.trim().is_empty()
     }
 
     /// Stops a resolution or background setup probe the user no longer wants.
@@ -398,6 +434,7 @@ impl WorktreeDialog {
             probe.cancel();
         }
         self.refs_probe.cancel();
+        self.issue_probe.cancel();
     }
 }
 
@@ -431,8 +468,10 @@ impl Cagents {
             dialog.repository.clone(),
             dialog.refs_probe.clone(),
         );
+        dialog.draft.forget_unanswered();
+        let issue = dialog.ask_linear();
         let project = self.load_worktree_project();
-        Task::batch([focus, project, refs])
+        Task::batch([focus, project, refs, issue])
     }
 
     pub(super) fn finish_worktree_refs_load(
@@ -448,14 +487,20 @@ impl Cagents {
         else {
             return Task::none();
         };
+        dialog.refs_settled = true;
         match result {
-            Ok(refs) => dialog.refs = Some(refs),
+            Ok(refs) => {
+                dialog.refs = Some(refs);
+                dialog.keep_existing_branch();
+                // What was typed while they were read.
+                dialog.suggest();
+            }
             // The request itself reads them again and reports what is wrong.
             Err(error) => {
                 tracing::debug!(%error, "the branches for a new worktree could not be read");
             }
         }
-        self.compare_worktree_base()
+        self.continue_worktree_dialog()
     }
 
     /// Asks Git how far the local branch the request starts at is from its
@@ -778,6 +823,10 @@ impl Cagents {
         if let Err(error) = dialog.validate() {
             return dialog.show_error(error);
         }
+        if dialog.waits() {
+            dialog.create_when_answered = true;
+            return Task::none();
+        }
         if remote && dialog.default_parent.is_none() {
             dialog.error = None;
             dialog.submit_when_loaded = true;
@@ -798,7 +847,7 @@ impl Cagents {
         let draft = dialog.draft.clone();
         let input = WorktreeInput {
             repository: dialog.repository.clone(),
-            input: draft.branch.clone(),
+            input: draft.requested_branch().to_owned(),
             base: draft.base.clone(),
             managed_directory,
             destination: draft.destination.clone(),
@@ -976,6 +1025,14 @@ impl Cagents {
 
         let branch_note = field_error(WorktreeField::Branch)
             .map(error_note)
+            .map(|error| match dialog.issue_note(editable) {
+                // The branch it is about came from the issue.
+                Some(issue) => widget::column::with_children(vec![error, issue])
+                    .spacing(space::XS)
+                    .into(),
+                None => error,
+            })
+            .or_else(|| dialog.issue_note(editable))
             .or_else(|| {
                 dialog
                     .branch_preview()
@@ -1033,6 +1090,9 @@ impl Cagents {
                 .on_press_maybe(editable.then_some(Message::ToggleWorktreeAdvanced))
                 .into(),
         ];
+        if let Some(suggestions) = dialog.suggestions(WorktreeField::Branch, editable) {
+            rows.insert(2, suggestions);
+        }
         if let Some(notice) = &dialog.checkout_notice {
             rows.insert(1, design::caption(notice).into());
         }
@@ -1047,6 +1107,7 @@ impl Cagents {
                 ),
                 field_error(WorktreeField::Base).map(error_note),
             ));
+            rows.extend(dialog.suggestions(WorktreeField::Base, editable));
             rows.push(field(
                 "Destination (optional)",
                 input(
@@ -1095,10 +1156,17 @@ impl Cagents {
                 .into(),
             );
         }
-        let status: Element<'_, Message> = if dialog.busy() {
+        let working = if dialog.busy() {
+            Some("Checking the branch and destination…")
+        } else {
+            dialog
+                .create_when_answered
+                .then_some("Looking up what this names…")
+        };
+        let status: Element<'_, Message> = if let Some(working) = working {
             widget::row::with_children(vec![
                 crate::ui_controls::activity_spinner(14.0, design::muted_icon_color),
-                design::caption("Checking the branch and destination…").into(),
+                design::caption(working).into(),
             ])
             .spacing(space::S)
             .align_y(Alignment::Center)
@@ -1118,7 +1186,7 @@ impl Cagents {
             } else {
                 "Create worktree"
             })
-            .instead("Creating…", dialog.busy())
+            .instead("Creating…", working.is_some())
             .id(widget::Id::new("dialog.worktree.create"))
             .on_press_maybe(dialog.can_submit().then_some(Message::SubmitWorktree))
             .into(),
@@ -2168,6 +2236,10 @@ mod tests {
         );
         dialog.edit(WorktreeField::Branch, "feature/one".into());
         assert_eq!(dialog.branch_preview(), None);
+        // Git refuses spaces, so a name typed as words is joined, and shown.
+        dialog.edit(WorktreeField::Branch, " my first  try ".into());
+        assert_eq!(dialog.validate().map_err(|error| error.message), Ok(()));
+        assert_eq!(dialog.branch_preview().as_deref(), Some("my-first-try"));
     }
 
     /// A local `main` two commits behind `origin/main` says so as the base

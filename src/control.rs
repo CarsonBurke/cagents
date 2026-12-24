@@ -104,7 +104,7 @@ const DEVICE_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a handshake with a device's daemon waits for its first answer,
 /// which crosses SSH and may start the daemon.
-pub(crate) const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REMOTE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The ordinary budget in force on this thread. A test that has to wait one
 /// out lowers it for its own threads with [`ordinary_budget::quick`]; nothing
 /// else can change it.
@@ -187,17 +187,15 @@ pub enum ControlError {
         expected: &'static str,
         actual: &'static str,
     },
-    /// A busy refusal reads as the daemon's own sentence, without the
-    /// rejected-with-a-code framing that makes it look like a fault: it is
-    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted. A
-    /// stopping daemon's refusal likewise says all there is.
-    #[error("{}", remote_display(*.code, .message, *.retryable))]
+    /// The daemon's own words. A request's code means nothing to a person, and
+    /// beside a wait-and-retry sentence it looks like a fault.
+    #[error("{}", remote_display(*.code, .message))]
     Remote {
         code: ProtocolErrorCode,
         message: String,
         retryable: bool,
     },
-    #[error("the daemon is dropping the connection ({code:?}): {message}")]
+    #[error("The background service closed the connection: {message}")]
     ConnectionRejected {
         code: ProtocolErrorCode,
         message: String,
@@ -272,19 +270,24 @@ pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
 
-pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -> String {
-    if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
+/// Whether the daemon wrote this refusal for the person to act on. Its other
+/// answers may pass on a store, file or parse error in that error's own words.
+pub fn written_for_a_person(code: ProtocolErrorCode, message: &str, retryable: bool) -> bool {
+    Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
         || code == ProtocolErrorCode::DaemonShutdownCommitted
         || is_daemon_stopping(code, message)
-    {
-        message.to_owned()
+        || crate::terminal_ipc::says_disk_is_full(message)
+}
+
+/// What the daemon said when it refused a request. The code it came with is
+/// for programs: the CLI's JSON details carry it.
+pub fn remote_display(code: ProtocolErrorCode, message: &str) -> String {
+    if message.trim().is_empty() {
+        format!("The background service refused the request without saying why ({code:?}).")
     } else {
-        format!(
-            "daemon rejected the request ({:?}): {message}",
-            code.legacy_code()
-        )
+        message.to_owned()
     }
 }
 
@@ -634,6 +637,10 @@ pub fn connect_control_socket(path: &Path, timeout: Duration) -> io::Result<Unix
 /// How long a window waits for the device to answer one device operation.
 pub const DEVICE_OPERATION_DEADLINE: Duration = Duration::from_secs(120);
 
+/// The same for archiving an account, which copies all of its saved chats and
+/// goes on once it has begun, whoever waits.
+const ACCOUNT_ARCHIVE_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
 /// What [`ControlClient::resident_terminals`] reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResidentTerminals {
@@ -724,7 +731,7 @@ impl ControlClient {
         read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 
-    pub(crate) fn protocol(&self) -> u16 {
+    pub fn protocol(&self) -> u16 {
         self.protocol
     }
 
@@ -3773,10 +3780,28 @@ impl ControlClient {
         &mut self,
         operation: crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, ControlError> {
+        use crate::account::remote::Operation as Account;
+        let patience = match &operation {
+            crate::device_service::Operation::AccountLifecycle {
+                operation: Account::Archive { .. },
+            } => ACCOUNT_ARCHIVE_DEADLINE,
+            _ => DEVICE_OPERATION_DEADLINE,
+        };
         self.device_operation_by(
             operation,
-            RequestDeadline::Request(Instant::now() + DEVICE_OPERATION_DEADLINE),
+            RequestDeadline::Request(Instant::now() + patience),
         )
+    }
+
+    /// [`Self::device_operation`] answered by `deadline`, or failed with a
+    /// timeout.
+    #[cfg(feature = "ui")]
+    pub(crate) fn device_operation_until(
+        &mut self,
+        operation: crate::device_service::Operation,
+        deadline: Instant,
+    ) -> Result<crate::device_service::Reply, ControlError> {
+        self.device_operation_by(operation, RequestDeadline::Request(deadline))
     }
 
     #[cfg(feature = "ui")]
@@ -4830,6 +4855,7 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
         return Err(format!("`{}` is not a directory", directory.display()));
     }
     let output = Command::new("git")
+        .args(cagents_repository::git_read::locating(directory))
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(directory)
         .stdin(Stdio::null())

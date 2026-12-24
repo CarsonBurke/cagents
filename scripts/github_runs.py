@@ -33,6 +33,7 @@ import sys
 import time
 
 WORKFLOWS = {
+    ".github/workflows/rust-compile.yml": "Rust compile",
     ".github/workflows/rust.yml": "Rust",
     ".github/workflows/script-contracts.yml": "Script contracts",
     ".github/workflows/script-contracts-more.yml": "Script contracts, more",
@@ -41,12 +42,14 @@ WORKFLOWS = {
 }
 TITLES = {path: f"Main GitHub sentinel: {name} failed" for path, name in WORKFLOWS.items()}
 QUIET_TITLE = "Main GitHub sentinel: no word on main"
-RUST = ".github/workflows/rust.yml"
+RUST, COMPILES = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
+# What a job of theirs is called before its lane.
+LANE_JOBS = {RUST: "Rust ", COMPILES: "Compile "}
 # Whose runs on main count when started by hand or by a release as well as by a
 # push: each builds and deploys main as it then is.
 DISPATCHED = {".github/workflows/pages.yml"}
 # The steps of its jobs that fail for the code, when no log says why.
-CODE_STEPS = {"Build and lint", "Test"}
+CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check the executable as it ships"}
 # The files a push may change without a Rust run, as its workflow has them.
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
@@ -141,7 +144,7 @@ def verdict_lines(verdict):
         if verdict["result"] == "none":
             return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
         found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
-                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] == "lint"]
+                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
         found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
                   for entry in verdict["failed_tests"]]
         named = {entry["target"] for entry in verdict["failed_tests"]}
@@ -242,7 +245,8 @@ def failed_jobs(repository, run, red):
     every = fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
     jobs = [job for job in every if job["conclusion"] in FAILED]
     passed = {job["name"] for job in every if job["conclusion"] == "success"}
-    lanes = [lane for lane in red if f"Rust {lane}" not in passed]
+    prefix = LANE_JOBS.get(run["path"], "Rust ")
+    lanes = [lane for lane in red if prefix + lane not in passed]
     if not jobs:
         return ["No job failed: GitHub could not start the run."], lanes
     said_of = []
@@ -258,7 +262,7 @@ def failed_jobs(repository, run, red):
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
                     and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
-                said_of[-1] = f"{job['name']}: failed only for warnings; its tests passed"
+                said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
         except Refused as error:
             if error.retry_at:
                 raise
@@ -266,8 +270,8 @@ def failed_jobs(repository, run, red):
         # Passed, where a test skipped what it is for or changed the source.
         if verdict and verdict.get("result") in ("failed", "passed"):
             lane = verdict.get("lane")
-        elif status != 200 and run["path"] == RUST and CODE_STEPS & set(steps):
-            lane = job["name"].removeprefix("Rust ")
+        elif status != 200 and run["path"] in LANE_JOBS and CODE_STEPS & set(steps):
+            lane = job["name"].removeprefix(prefix)
         said_of += [f"  {line}" for line in lines]
         if lane and lane not in lanes:
             lanes.append(lane)
@@ -364,10 +368,17 @@ def newest_judged(repository, runs, path):
                key=lambda run: run["run_number"], default=None)
 
 
+def later(run, said):
+    """Whether RUN came after the one that what is SAID of its workflow is from.
+    A run that goes again has not ended until it does, which makes an older one
+    the newest that has."""
+    return (run["run_number"], run["run_attempt"]) > (said.get("number", 0), said.get("attempt", 0))
+
+
 def unread(repository, runs, known):
     """The IDs of RUNS that KNOWN should come from and doesn't, as GitHub did not answer for them."""
-    newest = [(newest_judged(repository, runs, path), known.get(path, {}).get("number", 0)) for path in WORKFLOWS]
-    return {run["id"] for run, number in newest if run and run["run_number"] > number}
+    newest = [(newest_judged(repository, runs, path), known.get(path, {})) for path in WORKFLOWS]
+    return {run["id"] for run, said in newest if run and later(run, said)}
 
 
 def update(checkout, repository, runs, known, keep):
@@ -378,9 +389,7 @@ def update(checkout, repository, runs, known, keep):
         if not (newest := newest_judged(repository, runs, path)):
             continue
         before = known.get(path) or {}
-        # A run that goes again leaves the list until it ends, which makes an
-        # older one its newest.
-        if (newest["run_number"], newest["run_attempt"]) <= (before.get("number", 0), before.get("attempt", 0)):
+        if not later(newest, before):
             continue
         passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
                   and before.get("number", 0) < run["run_number"] < newest["run_number"]]

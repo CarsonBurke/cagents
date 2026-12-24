@@ -19,7 +19,7 @@ use crate::{
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
         WorktreeProgressStage, release_vanished_worktree_creations,
     },
-    worktree_creation::{MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
+    worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -177,6 +177,7 @@ impl Creations {
         self: &Arc<Self>,
         request: CreateWorktreeRequest,
         consent: Option<PrWorktreeCreationConsent>,
+        issue: Option<Issue>,
     ) -> Result<Progress, String> {
         let mut journal = lock(&self.journal);
         let store = self.opened(&mut journal)?;
@@ -219,7 +220,9 @@ impl Creations {
         let creations = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("cagents-worktree-creation".into())
-            .spawn(move || creations.run(&store, &request, consent.as_ref(), &token));
+            .spawn(move || {
+                creations.run(&store, &request, consent.as_ref(), issue.as_ref(), &token)
+            });
         if let Err(error) = spawned {
             lock(&self.creations).remove(&operation);
             return Err(format!("Couldn't start creating the worktree: {error}"));
@@ -232,12 +235,17 @@ impl Creations {
         store: &StateStore,
         request: &CreateWorktreeRequest,
         consent: Option<&PrWorktreeCreationConsent>,
+        issue: Option<&Issue>,
         token: &CancellationToken,
     ) {
         let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::pull_request_checkout::create_with_progress(
+            let mut report = crate::pull_request_checkout::create_with_progress(
                 store, request, consent, GENERATION, token, self,
-            )
+            );
+            if let Some(issue) = issue {
+                worktree_creation::link(&mut report, issue);
+            }
+            report
         }))
         .unwrap_or_else(|_| WorktreeOperationReport {
             operation_id: request.operation_id,
@@ -540,7 +548,7 @@ mod tests {
             creations.cancel(late.operation_id).unwrap(),
             Progress::Unknown
         );
-        let refused = creations.start(late, None).unwrap_err();
+        let refused = creations.start(late, None, None).unwrap_err();
         assert!(refused.contains("too late"), "{refused}");
         assert!(creations.operations(true).unwrap().is_empty());
     }
@@ -626,7 +634,9 @@ mod tests {
         for number in 0..MAX_RUNNING {
             creations.run_for_test(request(&format!("feature-{number}")));
         }
-        let refused = creations.start(request("one-more"), None).unwrap_err();
+        let refused = creations
+            .start(request("one-more"), None, None)
+            .unwrap_err();
         assert!(refused.contains("already creating"), "{refused}");
         assert_eq!(creations.operations(true).unwrap().len(), MAX_RUNNING);
     }
