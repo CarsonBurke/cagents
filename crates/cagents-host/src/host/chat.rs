@@ -27,8 +27,8 @@ pub(in crate::host) use account_recovery::{
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
-pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
+pub(in crate::host) use lost_execution::{lost_processes, nothing_runs};
 mod upgrade;
 use commands::*;
 pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};

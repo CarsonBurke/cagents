@@ -4407,6 +4407,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
+    /// The person closed the agent or what it was in while the run waited to
+    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    PutAway,
 }
 
 /// What the retained helpers a starting daemon adopted hold, as their
@@ -4602,6 +4605,12 @@ fn apply_run_update(
             };
             let (state, mut result) = match state {
                 State::Failed | State::Cancelled if limited => match left.take() {
+                    Some(left) if settler == Settler::PutAway => {
+                        let reason = result.diagnostic.take();
+                        let (state, mut ended) = left.end(state, result);
+                        ended.diagnostic = reason.or(ended.diagnostic);
+                        (state, ended)
+                    }
                     Some(left) => left.end(state, result),
                     None => (state, result),
                 },

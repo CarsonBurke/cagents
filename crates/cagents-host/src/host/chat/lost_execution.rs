@@ -117,6 +117,20 @@ pub(super) fn refuse_scheduled_agent(host: &SharedHost, session: &Session) -> Re
     Ok(())
 }
 
+/// Whether nothing of `session` still runs, whose helper left no word of how
+/// it ended. True only while the caller claims the conversation, as an exact
+/// close does; see [`settle_lost_execution`].
+pub(in crate::host) fn nothing_runs(host: &SharedHost, session: &Session) -> Result<bool, String> {
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !claimed_for_close(&state, session) {
+            return Ok(false);
+        }
+        state.proof().clone()
+    };
+    Ok(what_holds(host, session, &proof)?.is_none())
+}
+
 /// Gives back the listener allocation of a Codex conversation whose provider
 /// has ended, as its holder does when it releases. A holder that died never
 /// will, and its directory would outlive the conversation. An endpoint that

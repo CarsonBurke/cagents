@@ -392,7 +392,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         let HostedSession::Chat(source) = source else {
             return Err("This agent has no native cleanup contract".into());
         };
-        let (handle, can_settle_without_provider) = {
+        let (handle, reserved, ended) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The user took control while this actor's workspace authority
             // was reopening. Do not recycle the firing before that claim can
@@ -406,14 +406,16 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     .same_process(&HostedSession::Chat(record.session()))
             });
             // A provider from an earlier kernel boot or with a durable stop
-            // receipt cannot still own work. Fence any replacement with the
-            // same ID before settling its completed execution.
-            let can_settle_without_provider = release != AutomationRelease::Reuse
+            // receipt cannot still own work. Any other needs proof that
+            // nothing of it runs, as after a crash that took its helper too.
+            let ended = stopped
+                || source.proof.as_ref().is_some_and(|proof| {
+                    proof.is_complete() && proof.boot_id != state.proof().boot_id
+                });
+            // Fence any replacement with the same ID before settling its
+            // completed execution.
+            let reserved = release != AutomationRelease::Reuse
                 && state.proof().is_complete()
-                && (stopped
-                    || source.proof.as_ref().is_some_and(|proof| {
-                        proof.is_complete() && proof.boot_id != state.proof().boot_id
-                    }))
                 && !state.chats.contains_key(&source.id)
                 && !state.terminals.contains_key(&source.id)
                 && !state.any_live(&[source.id])
@@ -430,30 +432,32 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && !state.native_closing.contains_key(&source.id)
                 && !state.native_actor_startups.contains_key(&source.id);
             let handle = record.map(|record| record.handle());
-            if can_settle_without_provider {
+            if reserved {
                 state.chat_spawning.insert(source.id, source.clone());
                 state
                     .historical_chat_retirements
                     .insert(source.id, source.clone());
                 state.inventory_changed();
             }
-            (handle, can_settle_without_provider)
+            (handle, reserved, ended)
         };
-        if can_settle_without_provider {
-            struct HistoricalRetirement<'a>(&'a SharedHost, &'a chat::Session);
-            impl Drop for HistoricalRetirement<'_> {
-                fn drop(&mut self) {
-                    let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-                    if state.historical_chat_retirements.get(&self.1.id) == Some(self.1) {
-                        state.historical_chat_retirements.remove(&self.1.id);
-                    }
-                    if state.chat_spawning.get(&self.1.id) == Some(self.1) {
-                        state.chat_spawning.remove(&self.1.id);
-                        state.inventory_changed();
-                    }
+        struct HistoricalRetirement<'a>(&'a SharedHost, &'a chat::Session);
+        impl Drop for HistoricalRetirement<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                if state.historical_chat_retirements.get(&self.1.id) == Some(self.1) {
+                    state.historical_chat_retirements.remove(&self.1.id);
+                }
+                if state.chat_spawning.get(&self.1.id) == Some(self.1) {
+                    state.chat_spawning.remove(&self.1.id);
+                    state.inventory_changed();
                 }
             }
-            let _reservation = HistoricalRetirement(host, source);
+        }
+        let reservation = reserved.then(|| HistoricalRetirement(host, source));
+        if let Some(reservation) = reservation
+            && (ended || super::super::chat::nothing_runs(host, source)?)
+        {
             let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
             if store.latest_agent_run(agent.id)? != *expected {
                 return Err(
@@ -472,7 +476,11 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Err("The historical agent changed before its retirement".into());
             }
             drop(store);
-            drop(_reservation);
+            drop(reservation);
+            // One held for its helper to answer owes nothing any more.
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .settle_native_adoption(source.id);
             announce(host, &registry);
             return Ok(if keep_history {
                 Reconciliation::Idle
