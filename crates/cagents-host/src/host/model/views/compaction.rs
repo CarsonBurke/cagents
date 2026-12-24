@@ -181,7 +181,7 @@ fn registered_worktrees(repository: &Path) -> Option<HashSet<PathBuf>> {
         return Some(HashSet::new());
     }
     let command = RepositoryService::system("git")
-        .worktree_list_command(repository)
+        .worktree_list_command(&crate::project_location::common_directory(repository))
         .timeout(Duration::from_secs(30));
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())

@@ -491,18 +491,15 @@ mod tests {
             .unwrap()
             .block_on(async {
                 let mut events = watch(&[folder.clone()].into());
-                let mut next =
-                    async || tokio::time::timeout(Duration::from_secs(10), events.next()).await;
-                assert_eq!(next().await, Ok(Some(())), "the watch is armed");
+                let mut within = async |wait| tokio::time::timeout(wait, events.next()).await;
+                let long = Duration::from_secs(10);
+                assert_eq!(within(long).await, Ok(Some(())), "the watch is armed");
                 init(&folder);
-                assert_eq!(next().await, Ok(Some(())));
+                assert_eq!(within(long).await, Ok(Some(())));
                 assert!(crate::project_location::is_main_checkout(&folder));
-                while tokio::time::timeout(SETTLE[1] * 2, events.next())
-                    .await
-                    .is_ok()
-                {}
+                while within(SETTLE[1] * 2).await.is_ok() {}
                 std::fs::remove_dir_all(folder.join(".git")).unwrap();
-                assert_eq!(next().await, Ok(Some(())));
+                assert_eq!(within(long).await, Ok(Some(())));
             });
     }
 }

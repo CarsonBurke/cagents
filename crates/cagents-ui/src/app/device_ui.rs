@@ -713,36 +713,40 @@ async fn read_device_project(
     budget: Duration,
     cancellation: &CancellationToken,
 ) -> Result<crate::device_service::Navigation, ReadFailure> {
-    let ask = |directory, kind| async move {
-        let operation = Operation::ProjectNavigation {
-            repository: directory,
-            kind,
-        };
-        match tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
-            .await
-            .map_err(|error| ReadFailure::Failed(error.to_string()))??
-        {
-            Reply::ProjectNavigation(navigation) => Ok(navigation),
-            _ => Err(ReadFailure::Failed(
-                "Unexpected project navigation reply".into(),
-            )),
-        }
-    };
     read_with_retry(cancellation, LOST_READ_FIRST_RETRY, budget, || async {
         let read = read_device_checkouts(
             &repository,
             checkout_hint.as_deref(),
             &saved_checkouts,
-            |directory| ask(directory, kind),
+            |directory| request_navigation(directory, kind),
         )
         .await;
         if kind == ProjectKind::Git && lost_own_repository(&repository, &read) {
-            ask(repository.clone(), ProjectKind::Folder).await
+            request_navigation(repository.clone(), ProjectKind::Folder).await
         } else {
             read
         }
     })
     .await
+}
+
+async fn request_navigation(
+    directory: PathBuf,
+    kind: ProjectKind,
+) -> Result<crate::device_service::Navigation, ReadFailure> {
+    let operation = Operation::ProjectNavigation {
+        repository: directory,
+        kind,
+    };
+    match tokio::task::spawn_blocking(move || crate::device_service::request_read(operation))
+        .await
+        .map_err(|error| ReadFailure::Failed(error.to_string()))??
+    {
+        Reply::ProjectNavigation(navigation) => Ok(navigation),
+        _ => Err(ReadFailure::Failed(
+            "Unexpected project navigation reply".into(),
+        )),
+    }
 }
 
 /// Whether a device's answer means that the folder a Git project is kept under
