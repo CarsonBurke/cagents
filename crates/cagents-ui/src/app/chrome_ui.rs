@@ -3067,14 +3067,15 @@ impl Cagents {
             .and_then(|suffix| title.strip_suffix(suffix))
             .unwrap_or(title);
         let status = self.tab_status(id, labels.starting);
-        let attention = self.tab_attention(id);
+        let attention = self.sidebar_state.card_attention(id);
+        let marked = self.tab_attention(id);
         // A status takes the place of the tab's mark, as a browser's loading
         // or crashed tab does, rather than a slot after the title: on a
         // shrunk tab every trailing icon is title the reader cannot see. So
         // does what the agent is up to there, which a wider tab shows after
         // its title: only a failure beside something it asks for keeps a
         // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::attention_indicator(attention);
+        let mut trailing_attention = sidebar::attention_indicator(marked);
         let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3085,9 +3086,9 @@ impl Cagents {
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            Some(TabMark::Own) | None => match attention.state().filter(|_| compact) {
+            Some(TabMark::Own) | None => match marked.state().filter(|_| compact) {
                 Some(state) => {
-                    let failed_too = state.waits_on_user() && attention.failure().is_some();
+                    let failed_too = state.waits_on_user() && marked.failure().is_some();
                     trailing_attention = failed_too.then(|| {
                         sidebar::attention_mark(
                             crate::sidebar::AttentionState::Failed,
