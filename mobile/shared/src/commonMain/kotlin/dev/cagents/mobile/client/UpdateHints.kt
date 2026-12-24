@@ -36,6 +36,9 @@ fun chatSettingsHint(computer: String): String = "Update cagents on ${named(comp
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
 
+/** Where the chats its agents keep would be listed and searched. */
+fun historyHint(computer: String): String = "Update cagents on ${named(computer)} to find its saved chats here."
+
 /** Where the accounts and what each has left would be listed. */
 fun usageHint(computer: String): String = "Update cagents on ${named(computer)} to see your accounts' usage here."
 

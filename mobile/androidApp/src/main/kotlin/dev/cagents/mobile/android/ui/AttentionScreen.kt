@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.PauseCircle
@@ -59,11 +58,8 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.AgentAlerts
@@ -396,25 +392,14 @@ private fun AttentionCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (computer != null || context != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (computer != null) {
-                            Icon(Icons.Outlined.Computer, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(
-                            buildAnnotatedString {
-                                computer?.let {
-                                    withStyle(SpanStyle(fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurface)) { append(it) }
-                                    if (context != null) append(" · ")
-                                }
-                                context?.let(::append)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    // The computer first, where nothing cuts it off.
+                    Text(
+                        listOfNotNull(computer, context).joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 (session?.takeIf { limited != null }?.let(::limitDetail) ?: entry.detail)?.let {
                     // Answered from here, all of what is asked shows.

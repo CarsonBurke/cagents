@@ -83,7 +83,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.HistoryQuery
+import dev.cagents.mobile.client.historyHint
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.promptProblem
@@ -169,7 +171,7 @@ internal fun HistoryScreen(
     ) { padding ->
         val asked = found.filter { it.on.link.live }
         when {
-            chats.chats.isNotEmpty() || (all.size > 1 && found.any { it.on.standing.away || it.results.failure != null }) ->
+            chats.chats.isNotEmpty() || (all.size > 1 && found.any { (it.on.standing.away && it.on.link.connection != ConnectionState.Offline) || it.results.failure != null }) ->
                 Conversations(found, chats, all, onComputer, place = { placeOf(it, all, several) }, padding) { picked ->
                     val vm = all.firstOrNull { it.id == picked.computer }?.vm
                     if (vm != null) scope.launch { vm.openFor(picked.chat)?.let { onOpen(vm, it) } ?: run { chosen = picked } }
@@ -197,12 +199,16 @@ internal fun HistoryScreen(
             else -> EmptyState(
                 Icons.Outlined.History,
                 "No chats yet",
-                "Chats with your agents appear here once they have started.",
+                listOfNotNull("Chats with your agents appear here once they have started.", withoutHistory(all)).joinToString(" "),
                 Modifier.padding(padding),
             )
         }
     }
 }
+
+/** What to update for the saved chats of every one of [all] to be found; null when they are. */
+internal fun withoutHistory(all: List<OnComputer>): String? =
+    all.filter { it.link.loaded && !it.link.history }.ifEmpty { null }?.let { old -> historyHint(old.joinToString(" and ") { it.name }) }
 
 /** Where a saved chat ran, with [several] projects to tell it from, and on which computer, where another has a project of that name. */
 @Composable
@@ -230,7 +236,7 @@ private fun Conversations(
 ) {
     val now = rememberNow()
     val list = rememberLazyListState()
-    AskForMore(list, chats) { computer -> found.firstOrNull { it.on.id == computer }?.search?.more() }
+    AskForMore(list, chats, found)
     LazyColumn(
         state = list,
         contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
@@ -240,18 +246,20 @@ private fun Conversations(
         items(chats.chats, key = { it.key }, contentType = { "conversation" }) { ConversationRow(it.chat, place(it), now) { _ -> onChoose(it) } }
         historyProblems(found.filter { it.results.failedMore }, several = found.size > 1)
         if (chats.waitsFor != null) moreConversations()
+        withoutHistory(all)?.let { item(key = "outdated", contentType = "note") { FindNote(it) } }
         unreached(all, onComputer)
     }
 }
 
 /** Asks the computer [chats] waits for its next ones, once [list] shows within a screen of its end. */
 @Composable
-internal fun AskForMore(list: LazyListState, chats: SavedChats, onMore: (computer: String) -> Unit) {
-    val latestMore by rememberUpdatedState(onMore)
-    LaunchedEffect(list, chats) {
-        val computer = chats.waitsFor ?: return@LaunchedEffect
+internal fun AskForMore(list: LazyListState, chats: SavedChats, found: List<FoundOn>) {
+    val one = found.firstOrNull { it.on.id == chats.waitsFor }
+    // Asked while an earlier answer is awaited, it would be dropped: it is asked again after that one.
+    LaunchedEffect(list, chats, one?.search, one?.results?.searching, one?.results?.reading, one?.on?.link?.live) {
+        val search = one?.takeIf { !it.results.searching }?.search ?: return@LaunchedEffect
         snapshotFlow { list.layoutInfo.run { (visibleItemsInfo.lastOrNull()?.index ?: 0) >= totalItemsCount - AHEAD } }
-            .collect { near -> if (near) latestMore(computer) }
+            .collect { near -> if (near) search.more() }
     }
 }
 

@@ -9,7 +9,9 @@ import dev.cagents.mobile.protocol.WorkProject
 import dev.cagents.mobile.protocol.WorkPullRequest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /** What several computers have, as one list. */
 class NetworkTest {
@@ -75,6 +77,36 @@ class NetworkTest {
         )
         assertEquals(listOf("laptop/z", "laptop/y"), merged.items.map { it.key })
         assertEquals(RowState.Working, merged.items.last().state)
+    }
+
+    @Test
+    fun anAgentWaitingOnAPullRequestShowsWhicheverComputerItIsOn() {
+        val item = WorkItem(id = "x", project = "p", pullRequest = request("https://example.com/pull/7"), branch = "seven", sessions = listOf("s"))
+        val merged = MergedWork.of(
+            listOf(
+                ListedWork("desk", "desk", work(item), states = mapOf("s" to RowState.Working)),
+                ListedWork("laptop", "laptop", work(item), states = mapOf("s" to RowState.Approval)),
+            ),
+        )
+        assertEquals(listOf(RowState.Approval), merged.items.map { it.state })
+    }
+
+    @Test
+    fun nothingListedIsNothingInProgressOnlyOnceEveryComputerHasAnswered() {
+        val waiting = MergedWork.of(listOf(ListedWork("desk", "desk", work()), ListedWork("laptop", "laptop", work = null)))
+        assertEquals(listOf("laptop"), waiting.reading)
+        assertFalse(waiting.complete)
+        val away = MergedWork.of(listOf(ListedWork("desk", "desk", work = null, live = false)))
+        assertEquals(emptyList(), away.reading)
+        assertFalse(away.complete)
+        assertTrue(MergedWork.of(listOf(ListedWork("desk", "desk", work()))).complete)
+    }
+
+    @Test
+    fun workOfAnOlderComputerOpensItsAgent() {
+        val item = WorkItem(id = "agents/p/fix", project = "p", branch = "fix", sessions = listOf("s"))
+        val merged = MergedWork.of(listOf(ListedWork("desk", "desk", work(item), outdated = true), ListedWork("laptop", "laptop", work(item))))
+        assertEquals(listOf("s", null), merged.items.map { it.session })
     }
 
     @Test
