@@ -190,7 +190,7 @@ fn offered(id: &str) -> bool {
 /// Where Codex keeps a rule it saves for good, which is also where it can be
 /// taken back: Codex appends it to this file in the account's own folder and
 /// reads that file as each chat starts.
-const TAKE_BACK: &str = "in this chat and every new one on this Codex account. \
+const TAKE_BACK: &str = "in this chat and every new one, for every Codex account cagents manages here. \
      To take it back, remove it from rules/default.rules in the account's Codex folder.";
 
 /// What a decision does beyond answering this request, how long that lasts
