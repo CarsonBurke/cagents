@@ -75,6 +75,11 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmStageConflictMarkers { key, .. }
         | A::RequestAbortOperation { key, .. }
         | A::ConfirmAbortOperation { key, .. }
+        | A::StashesRead { key, .. }
+        | A::Stash { key }
+        | A::RestoreStash { key, .. }
+        | A::RequestDropStash { key, .. }
+        | A::ConfirmDropStash { key, .. }
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
         | A::UndoDiscard { key }
