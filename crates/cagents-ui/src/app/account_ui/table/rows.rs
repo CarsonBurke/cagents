@@ -717,10 +717,13 @@ pub(super) fn row<'a>(
         lines.push(beneath(if retry_offered || refreshing {
             caption
         } else {
-            widget::row::with_children(vec![caption, super::retry_failed_check(account, now)])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into()
+            widget::row::with_children(vec![
+                caption,
+                super::retry_failed_check(account, now).into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
         }));
     }
     if let Some(resets) = app.usage_reset_controls(account) {
