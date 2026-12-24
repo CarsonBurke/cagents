@@ -2197,7 +2197,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 58] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 61] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2256,6 +2256,9 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 58] = [
     "end_chat",
     "previous_decision",
     "quick_chat",
+    "go_back",
+    "go_forward",
+    "go_to_line",
 ];
 
 /// Introduced actions that every build writing a table at the paired
