@@ -589,11 +589,11 @@ impl CardChrome {
     }
 
     /// Shows `page` in the tab, its tooltip and what a screen reader reads of
-    /// it, each beside the address, which a page can't write.
+    /// it, the last two beside the address, which a page can't write.
     pub(super) fn with_page_title(mut self, page: Option<&str>) -> Self {
         if let Some(page) = page {
             self.tooltip = format!("{page}\n{}", self.caption);
-            self.title_width = chrome_ui::measure_tab_title(page);
+            self.title_width = chrome_ui::PAGE_TITLE_WIDTH;
             self.focused_name = card_accessible_name(self.type_label, page, &self.caption, true);
             self.unfocused_name = card_accessible_name(self.type_label, page, &self.caption, false);
             self.close_name = card_close_name(self.type_label, page);

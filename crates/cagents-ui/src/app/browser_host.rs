@@ -19,32 +19,6 @@ pub(super) fn tab_title(title: &str) -> Option<String> {
     normalize_card_name(title).filter(|title| title.chars().any(char::is_alphanumeric))
 }
 
-/// Whether `title` is only `session`'s address, which the engine reports for
-/// a page that has no title, or none yet. An address can carry a password or
-/// a token, so the site names the page instead.
-#[cfg(target_os = "linux")]
-fn is_address(title: &str, session: &crate::model::BrowserSession) -> bool {
-    let url = &session.current_url;
-    let after = |prefix: &str| {
-        title
-            .get(..prefix.len())
-            .filter(|start| start.eq_ignore_ascii_case(prefix))
-            .map(|_| &title[prefix.len()..])
-    };
-    if after(url.scheme()).is_some_and(|rest| rest.starts_with(':')) {
-        return true;
-    }
-    // The engine leaves `http://` out.
-    [
-        &url[url::Position::BeforeHost..url::Position::AfterPort],
-        session.site(),
-    ]
-    .into_iter()
-    .filter(|site| !site.is_empty())
-    .filter_map(after)
-    .any(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-}
-
 impl Cagents {
     /// The title of the page in `card`, for its tab and nothing else: a page
     /// writes its own, which can hold anything from it, such as a message's
@@ -60,11 +34,10 @@ impl Cagents {
         let Some(CardRuntime::Browser(browser)) = self.cards.get(&card.id) else {
             return None;
         };
-        browser.title.as_deref().filter(|title| {
+        browser.title.as_deref().filter(|_| {
             self.given_pane_name(card.id).is_none()
                 && self.browser_stand_in(card.id).is_none()
                 && self.browser_pane_owner(card.id, session.id) == browser_agents::Owner::Person
-                && !is_address(title, session)
         })
     }
 }

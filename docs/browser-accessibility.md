@@ -6,11 +6,11 @@ Embedded webpages currently have no supported DOM accessibility bridge. The host
 
 Public browser locations use `SanitizedLocation`: HTTP(S) locations omit user info, query, and fragment; other schemes omit their payload. Backend failure text can contain secrets, so failure messages are fixed. Explicit human pane labels remain visible, and full navigation URLs remain in internal state. URL editing controls follow the private-field policy described by their implementation, without inventing a sanitized editable value with mismatched selection offsets.
 
-A page writes its own title, which can hold a message's subject or a token, so it shows in one place: the tab of a browser pane the person opened and drives, with its tooltip and accessible names. Several tabs on one site can't be told apart otherwise. Everything else names the page by its site, such as `docs.rs` or `localhost:5173`, or **Browser** where it has none: the window title, sidebar, palette, notices and dialogs.
+A page writes its own title, which can hold a message's subject or a token, so it shows in one place: the tab of a browser pane the person opened and drives, with its tooltip and accessible names, including its close button's. Several tabs on one site can't be told apart otherwise. Everything else names the page by its site, such as `docs.rs` or `localhost:5173`, or **Browser** where it has none: the window title, sidebar, palette, notices and dialogs.
 
 - An agent's pane never shows its page's title, nor does a pane whose owner isn't known yet. A name someone gave the pane shows instead of the title.
-- The title stays in the window's memory. It isn't saved with the layout or sent to the daemon, so other windows, the phone, `cagents` commands and agents never receive it, and it isn't in notifications, logs or crash reports. The site stands in until the page loads, and after a restart.
-- A tab shows it on one line of at most 256 characters, without control or direction characters. The engine reports a page without a title by its address, which can carry a secret, so the site shows instead.
+- The title stays in the window's memory. It isn't saved with the layout or sent to the daemon, so other windows, the phone, `cagents` commands and agents never receive it, and it isn't in notifications, logs or crash reports. The site stands in until the page loads, and after a restart. Earlier versions saved titles with the layout; each is replaced by the site when its page next loads.
+- A tab shows it on one line of at most 256 characters, without control or direction characters. The engine names a page without a title by its address, which can carry a secret, so the browser host leaves that out and the site shows instead.
 - A title can claim to be another site. The tooltip and accessible names give the page's sanitized address with it, and the pane's address bar shows the real one.
 
 ## Release smoke test

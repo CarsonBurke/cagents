@@ -673,8 +673,17 @@ wrap_display_handler! {
             }
         }
 
-        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            let title = text(title).filter(|title| !title.is_empty());
+        fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
+            // Chromium gives a page that has no title, or none yet, its
+            // address for one. Only the page's history entry tells the two
+            // apart: its title is the one the page wrote.
+            let written = browser
+                .and_then(|browser| browser.host())
+                .and_then(|host| host.visible_navigation_entry())
+                .map(|entry| CefString::from(&entry.title()).to_string());
+            let title = text(title).filter(|title| {
+                !title.is_empty() && written.as_ref() == Some(title)
+            });
             host::send(Event::Title { pane: self.pane.0, title }, Vec::new());
         }
 

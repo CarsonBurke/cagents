@@ -30,6 +30,10 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
+/// The room a page's title asks for, whatever it says: a page may change its
+/// title every second, and the tabs share the width of the longest.
+pub(super) const PAGE_TITLE_WIDTH: f32 = 180.0;
+
 /// The id of the scrolling row of tabs in the title bar.
 pub(super) fn tabs_id() -> widget::Id {
     widget::Id::new("workspace.tabs")

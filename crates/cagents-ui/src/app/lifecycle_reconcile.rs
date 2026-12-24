@@ -1211,8 +1211,8 @@ impl Cagents {
                     tasks.push(self.save_reported_scroll_soon());
                 }
             }
-            // The engine reports the title with each document it shows, or
-            // the address of one without a title.
+            // Reported with each document the pane shows: `None` for one
+            // without a title.
             BrowserEvent::TitleChanged(title) => {
                 let title = title.as_deref().and_then(browser_host::tab_title);
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)

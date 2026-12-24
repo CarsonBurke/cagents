@@ -720,10 +720,12 @@ fn a_page_title_shows_in_its_tab_and_reaches_nothing_else() {
         assert!(tab.contains("example.test"), "{tab}");
     }
     assert!(chrome.close_name.contains("Reset code 4711"));
-    assert_eq!(
-        chrome.title_width,
-        chrome_ui::measure_tab_title("Reset code 4711")
-    );
+    // A page that keeps changing its title, as one that counts its unread
+    // messages, moves no tab.
+    let width = chrome.title_width;
+    report_title(&mut app, card, "(1) New message, and more");
+    assert_eq!(app.card_chrome[&card].title_width, width);
+    report_title(&mut app, card, "Reset code 4711");
 
     // What is saved, and so what is sent to the daemon, is untouched.
     assert_eq!(app.durable, before);
@@ -786,7 +788,7 @@ fn only_a_page_known_to_be_the_persons_shows_its_title() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_tab_shows_a_page_title_cleaned_and_never_its_address() {
+fn a_tab_shows_a_page_title_cleaned() {
     let (mut app, card) = running_persons_page();
     let long = "a".repeat(5_000);
     for (reported, shown) in [
@@ -796,18 +798,15 @@ fn a_tab_shows_a_page_title_cleaned_and_never_its_address() {
         ("example.test: Home", "example.test: Home"),
         ("", "example.test"),
         ("\u{202e}\u{200b}", "example.test"),
-        ("https://example.test/?token=s", "example.test"),
-        ("example.test/a b?token=s", "example.test"),
-        ("EXAMPLE.test?token=s", "example.test"),
     ] {
         report_title(&mut app, card, reported);
         assert_eq!(app.card_chrome[&card].tab_title(), shown, "{reported}");
     }
 
-    // The engine names a page still loading by its address, before it
-    // reports the address itself.
+    // A page without a title takes the last one's away.
     report_title(&mut app, card, "Docs");
-    report_title(&mut app, card, "localhost:5173/?token=s");
+    report_title(&mut app, card, "");
+    assert_eq!(app.card_chrome[&card].tab_title(), "example.test");
     let to = Url::parse("http://localhost:5173/?token=s").unwrap();
     report(&mut app, card, crate::browser::BrowserEvent::UrlChanged(to));
     drop(app.sync_chrome());
