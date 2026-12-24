@@ -6,6 +6,7 @@
 use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 
 use cosmic::{Element, Theme, iced, widget};
+use uuid::Uuid;
 
 use crate::{
     candidates::{
@@ -29,6 +30,8 @@ pub enum Command {
     Ask(Request),
     /// Open the chat of the agent that works or worked on an item.
     OpenAgent(AgentId),
+    /// Stop the run that has an item.
+    StopRun { automation: Uuid, firing: Uuid },
 }
 
 /// Something to do with one item, as a menu offers it.
@@ -82,14 +85,28 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
         divided: false,
     });
     if entry.is_held() {
-        // Its run is stopped first, from its chat or the automation's history.
-        return vec![chat.unwrap_or(Choice {
+        let chat = chat.unwrap_or(Choice {
             label: "Open its chat",
             detail: "Its agent hasn’t started yet",
             icon: Icon::Chat,
             command: None,
             divided: false,
-        })];
+        });
+        let stop = entry
+            .automation
+            .as_ref()
+            .zip(entry.firing)
+            .map(|(automation, firing)| Choice {
+                label: "Stop its run",
+                detail: "What it has done so far stays",
+                icon: Icon::Stop,
+                command: Some(Command::StopRun {
+                    automation: automation.id,
+                    firing,
+                }),
+                divided: true,
+            });
+        return std::iter::once(chat).chain(stop).collect();
     }
     let remove = Choice {
         label: "Take off the queue",
@@ -159,10 +176,10 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     choices
 }
 
-/// What can be done with `items` together: only what suits them all, as each
-/// may be anywhere in the queue.
-pub fn choices_for_all(items: &[ItemRef]) -> Vec<Choice> {
-    [
+/// What can be done with `items` together, as each may be anywhere in the
+/// queue: mark them all, and take off those that no run has.
+pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
+    let mut choices: Vec<_> = [
         (Mode::Soft, "Steward selected"),
         (Mode::Merge, "Steward and merge selected"),
     ]
@@ -176,22 +193,54 @@ pub fn choices_for_all(items: &[ItemRef]) -> Vec<Choice> {
         })),
         divided: false,
     })
-    .into()
+    .into();
+    let entries = Lookup::new(queue);
+    let mut ids: Vec<_> = items
+        .iter()
+        .filter_map(|item| queue.entries.get(entries.find(item)?))
+        .filter(|entry| !entry.is_held())
+        .map(|entry| entry.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if !ids.is_empty() {
+        choices.push(Choice {
+            label: "Take selected off the queue",
+            detail: "Except those an agent works on",
+            icon: Icon::Close,
+            command: Some(Command::Ask(Request::Remove { ids })),
+            divided: true,
+        });
+    }
+    choices
 }
 
-/// An entry's state in a word or two, with its place while it waits.
+/// An entry's state in a few words, with its place while it waits and whether
+/// something besides its turn keeps it waiting.
 pub fn words(queue: &Queue, entry: &Entry) -> Cow<'static, str> {
     let label = entry.state.label();
     if entry.state != State::Queued {
-        return label.into();
+        // Its run has something to say only while it can't go on.
+        return if entry.state == State::Running && entry.note.is_some() {
+            format!("{label} · held up").into()
+        } else {
+            label.into()
+        };
     }
+    let held_up = if entry.automation.is_none() {
+        " · no automation on"
+    } else if entry.note.is_some() {
+        " · held up"
+    } else {
+        ""
+    };
     queue
         .entries
         .iter()
         .filter(|other| other.state == State::Queued)
         .position(|other| other.id == entry.id)
         .map_or(label.into(), |ahead| {
-            format!("{label} {}", ahead + 1).into()
+            format!("{label} {}{held_up}", ahead + 1).into()
         })
 }
 
@@ -210,6 +259,9 @@ pub fn tip(entry: &Entry) -> RichTip<'static> {
         (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
             "“{name}” has taken it. Its agent hasn’t started yet"
         )),
+        (State::Running, Some(name)) if entry.note.is_some() => {
+            Some(format!("“{name}” has taken it and can’t go on yet"))
+        }
         (State::Running, Some(name)) => Some(format!("“{name}” is working on it")),
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))
@@ -462,6 +514,50 @@ mod tests {
     }
 
     #[test]
+    fn one_that_waits_says_when_more_than_its_turn_is_missing() {
+        let mut queue = Queue {
+            entries: vec![entry(branch("one"), State::Queued)],
+        };
+        queue.entries[0].note = Some("Its project is closed".into());
+        assert_eq!(words(&queue, &queue.entries[0]), "Queued 1 · held up");
+        let mut limited = entry(branch("two"), State::Running);
+        limited.note = Some("Waits for its account’s usage limit".into());
+        assert_eq!(words(&queue, &limited), "Running · held up");
+        assert_eq!(
+            tip(&limited).plain(),
+            "Steward\n“Nightly” has taken it and can’t go on yet\nWaits for its account’s usage limit"
+        );
+        queue.entries[0].automation = None;
+        assert_eq!(
+            words(&queue, &queue.entries[0]),
+            "Queued 1 · no automation on"
+        );
+    }
+
+    #[test]
+    fn several_are_taken_off_together_but_for_those_a_run_has() {
+        let queue = Queue {
+            entries: vec![
+                entry(branch("runs"), State::Running),
+                entry(branch("one"), State::Queued),
+                entry(branch("done"), State::Done),
+            ],
+        };
+        let all = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|name| branch(name)).collect();
+            choices_for_all(&queue, &items)
+        };
+        assert_eq!(all(&["runs", "new"]).len(), 2);
+        let choices = all(&["runs", "one", "done", "new"]);
+        let Some(Command::Ask(Request::Remove { ids })) = &choices[2].command else {
+            panic!("{choices:?}");
+        };
+        let mut expected = vec![queue.entries[1].id, queue.entries[2].id];
+        expected.sort_unstable();
+        assert_eq!(*ids, expected);
+    }
+
+    #[test]
     fn hovering_says_the_mode_who_takes_it_and_why() {
         let mut waits = entry(branch("one"), State::Queued);
         waits.mode = Mode::Merge;
@@ -501,13 +597,23 @@ mod tests {
             labels(&queue, &branch("new")),
             ["Steward", "Steward and merge"]
         );
-        // What a run has is neither moved nor taken off.
+        // What a run has is neither moved nor taken off, but its run can stop.
         for held in ["runs", "asks"] {
-            assert_eq!(labels(&queue, &branch(held)), ["Open its chat"]);
+            assert_eq!(
+                labels(&queue, &branch(held)),
+                ["Open its chat", "Stop its run"]
+            );
         }
+        assert_eq!(
+            choices(&queue, &branch("runs"))[1].command,
+            Some(Command::StopRun {
+                automation: Uuid::nil(),
+                firing: queue.entries[0].firing.unwrap(),
+            })
+        );
         let starting = choices(&queue, &branch("starts"));
-        assert_eq!(starting.len(), 1);
         assert_eq!(starting[0].command, None);
+        assert_eq!(starting[1].label, "Stop its run");
         assert_eq!(
             labels(&queue, &branch("one")),
             ["Move to the end", "Steward and merge", "Take off the queue"]
