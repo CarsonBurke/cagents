@@ -52,10 +52,6 @@ pub struct Candidate {
 
 #[cfg(feature = "host")]
 impl Candidate {
-    pub(crate) fn modified_ms(&self) -> i64 {
-        self.modified_ms
-    }
-
     /// The file system it is on, and which file there it is.
     pub(crate) fn file(&self) -> (u64, u64) {
         (self.version.device, self.version.inode)
@@ -410,7 +406,7 @@ fn collect(
     }
 }
 
-fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
+pub(crate) fn modified_ms(metadata: &std::fs::Metadata) -> Option<i64> {
     metadata
         .modified()
         .ok()?

@@ -339,6 +339,10 @@ fn a_transcript_edited_near_its_start_says_only_what_it_says_now() {
     assert!(!holds(&store, "secret-plan"));
 
     std::fs::write(&path, text("dinner-plan")).unwrap();
+    // Not within the same tick of the clock, however fast this runs.
+    let later = std::time::SystemTime::now() + Duration::from_secs(1);
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(later).unwrap();
     assert_eq!(read(&store, &accounts, STRETCH), 1);
     assert!(found(&store, "public-plan").is_empty());
     assert_eq!(found(&store, "dinner-plan"), [id(0)]);
@@ -358,6 +362,57 @@ fn a_stretch_that_stops_at_the_end_is_the_last() {
     assert_eq!(read(&store, &accounts, 1), 1);
     assert_eq!(read(&store, &accounts, 1), 0);
     assert_eq!(heard(&store, "two").len(), 1);
+}
+
+/// A long history takes many minutes to read, and what is read of a transcript
+/// is what it says when its turn comes.
+#[test]
+fn a_transcript_replaced_while_it_waits_to_be_read_is_read_once() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(&path, lines(&[asks("one"), asks("two")])).unwrap();
+    let cancel = AtomicBool::new(false);
+    let accounts = [claude];
+    let mut open = Store::open(&store).unwrap();
+    let (left, _) = look_over(&mut open, &accounts, &cancel).unwrap();
+    let other = folder.join("other");
+    let records: Vec<_> = (0..4).map(|n| asks(&format!("message-{n}"))).collect();
+    std::fs::write(&other, lines(&records)).unwrap();
+    std::fs::rename(&other, &path).unwrap();
+    let reached: Vec<_> = (0..4)
+        .map(|_| read_on(&mut open, &left[0], 1, &cancel).unwrap())
+        .collect();
+    assert_eq!(
+        reached,
+        [Reached::More, Reached::More, Reached::More, Reached::End]
+    );
+    assert_eq!(found(&store, "message-0"), [id(0)]);
+    assert_eq!(found(&store, "message-3"), [id(0)]);
+    assert_eq!(read(&store, &accounts, 1), 0);
+}
+
+/// A file system can have another number after a restart, which changes every
+/// stamp and nothing that was said.
+#[test]
+fn a_transcript_that_was_not_written_to_is_not_read_again() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(&path, lines(&[asks("marmalade")])).unwrap();
+    let accounts = [claude];
+    read(&store, &accounts, STRETCH);
+    let db = rusqlite::Connection::open(&store).unwrap();
+    db.execute_batch("UPDATE transcripts SET stamp = x'00'; UPDATE messages SET id = 7;")
+        .unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    let kept: i64 = db
+        .query_row("SELECT min(id) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 7, "it is the same row");
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
 }
 
 /// Whether `text` is anywhere in the file at `store`, or beside it.

@@ -8,7 +8,7 @@
 //! said up to it, so a restart reads no message twice and leaves none out.
 use super::Unread;
 use crate::agent::Provider;
-use crate::scan::{Scan, Stretch};
+use crate::scan::{Place, Stretch};
 use crate::search::Query;
 use crate::wire::{Heard, Passage};
 use regex::{Regex, RegexSet};
@@ -132,7 +132,7 @@ impl Known {
 
 pub(super) struct Store {
     db: Connection,
-    /// Whether deleted text is still to be overwritten in the file.
+    /// Whether deleted text may still have to be overwritten in the file.
     unwiped: bool,
 }
 
@@ -165,19 +165,23 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Where reading a transcript stopped, if it is still the same file: one
-    /// put in its place can differ anywhere.
-    pub(super) fn place(&self, unread: &Unread) -> Result<Option<Scan>, Trouble> {
-        let place: Option<Vec<u8>> = self
+    /// Where reading the transcript at `path` stopped.
+    pub(super) fn place(&self, path: &Path) -> Result<Option<Place>, Trouble> {
+        let place: Option<(Vec<u8>, i64, i64)> = self
             .db
-            .prepare_cached("SELECT place FROM transcripts WHERE path = ?1 AND inode = ?2")?
-            .query_row(
-                params![bytes(&unread.path), unread.inode.cast_signed()],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT place, inode, modified FROM transcripts WHERE path = ?1")?
+            .query_row([bytes(path)], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
         // One that can't be read starts over, in place of what is kept.
-        Ok(place.and_then(|place| postcard::from_bytes(&place).ok()))
+        Ok(place.and_then(|(scan, inode, modified_ms)| {
+            Some(Place {
+                scan: postcard::from_bytes(&scan).ok()?,
+                inode: inode.cast_unsigned(),
+                modified_ms,
+            })
+        }))
     }
 
     /// Keeps what the next stretch of a transcript says, and where it ends.
@@ -203,7 +207,7 @@ impl Store {
                         bytes(&unread.path),
                         unread.provider.executable(),
                         stretch.place.conversation(),
-                        unread.modified_ms,
+                        crate::catalog::modified_ms(&stretch.file).unwrap_or_default(),
                         stretch.ended.then(|| crate::catalog::stamp(&stretch.file)),
                         stretch.file.dev().cast_signed(),
                         stretch.file.ino().cast_signed(),
@@ -297,7 +301,7 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
         _ => return Ok(None),
     }
     tx.commit()?;
-    Ok(Some(Store { db, unwiped: false }))
+    Ok(Some(Store { db, unwiped: true }))
 }
 
 /// Removes the file at `path`, and what SQLite keeps beside it.

@@ -179,13 +179,36 @@ pub struct Said {
     pub text: String,
 }
 
+/// Where reading what was said in a transcript stopped, and in which file.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+pub(crate) struct Place {
+    pub scan: Scan,
+    pub inode: u64,
+    pub modified_ms: i64,
+}
+
+#[cfg(feature = "host")]
+impl Place {
+    /// Whether what `file` says up to here was read. Another file in its
+    /// place can differ anywhere, and so can one that was written to without
+    /// growing.
+    fn holds(&self, file: &mut std::fs::File, metadata: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        self.inode == metadata.ino()
+            && (self.scan.offset < metadata.len()
+                || crate::catalog::modified_ms(metadata) == Some(self.modified_ms))
+            && continues(file, metadata.len(), &self.scan)
+    }
+}
+
 /// What was said in the next stretch of a transcript.
 #[cfg(feature = "host")]
 #[derive(Debug)]
 pub(crate) struct Stretch {
     /// Where it stopped, to go on from.
     pub place: Scan,
-    /// The file as it was opened for this: later versions are to be read again.
+    /// The file as it was opened for this: later versions are still to be read.
     pub file: std::fs::Metadata,
     pub said: Vec<Said>,
     /// Whether it began at the start, so what was read before no longer counts.
@@ -201,18 +224,16 @@ pub(crate) struct Stretch {
 pub(crate) fn listen(
     provider: Provider,
     path: &Path,
-    previous: Option<&Scan>,
+    previous: Option<&Place>,
     length: u64,
     cancel: &AtomicBool,
 ) -> Option<Stretch> {
     let mut file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let len = metadata.len();
-    // One that changed without growing was edited, anywhere in it.
-    let previous =
-        previous.filter(|previous| previous.offset < len && continues(&mut file, len, previous));
+    let previous = previous.filter(|previous| previous.holds(&mut file, &metadata));
     let anew = previous.is_none();
-    let mut scan = previous.cloned().unwrap_or_default();
+    let mut scan = previous.map_or_else(Scan::default, |previous| previous.scan.clone());
     if scan.settled_negative() {
         return Some(Stretch {
             place: scan,

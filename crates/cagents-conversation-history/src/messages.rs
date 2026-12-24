@@ -42,8 +42,6 @@ const QUERY: usize = 1_024;
 struct Unread {
     provider: Provider,
     path: PathBuf,
-    modified_ms: i64,
-    inode: u64,
 }
 
 /// Looks for `query` in everything said in this computer's conversations, and
@@ -335,9 +333,7 @@ fn look_over(
         }
         left.push_back(Unread {
             provider: accounts[candidate.seed].provider,
-            modified_ms: candidate.modified_ms(),
             path: candidate.path,
-            inode,
         });
     }
     // One that is merely not found may be in a folder that can't be listed
@@ -367,7 +363,7 @@ fn read_on(
     length: u64,
     cancel: &AtomicBool,
 ) -> Result<Reached, Trouble> {
-    let place = store.place(unread)?;
+    let place = store.place(&unread.path)?;
     let Some(stretch) = scan::listen(
         unread.provider,
         &unread.path,
