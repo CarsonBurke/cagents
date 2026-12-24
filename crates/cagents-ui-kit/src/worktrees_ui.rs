@@ -2094,13 +2094,7 @@ impl<'a> View<'a> {
             }
             if git {
                 items.push(design::horizontal_rule());
-                let refusal = if primary {
-                    Some("The main checkout is the repository itself")
-                } else if worktree.locked {
-                    Some("Unlock it with git worktree unlock first")
-                } else {
-                    None
-                };
+                let refusal = primary.then_some("The main checkout is the repository itself");
                 let merged = worktree
                     .pull_request()
                     .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
