@@ -3071,6 +3071,13 @@ fn marks_refused_after_leaving_are_said() {
     drop(state.update(Action::ToggleViewed(path("a.rs"))));
     drop(state.update(Action::ToggleViewed(path("b.rs"))));
     let sending = state.viewed.id();
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    // The task takes GitHub's answers before the review hears of them.
+    let answers = [
+        (path("a.rs"), true, ViewedOutcome::Applied),
+        (path("b.rs"), true, refused.clone()),
+    ];
+    assert!(state.viewed.settle(&answers).is_empty());
     drop(state.update(Action::Open(target(2))));
     drop(state.take_effects());
     let answered = |name: &str, outcome| Action::ViewedApplied {
@@ -3080,10 +3087,6 @@ fn marks_refused_after_leaving_are_said() {
     };
     drop(state.update(answered("a.rs", ViewedOutcome::Applied)));
     assert!(state.take_effects().is_empty());
-    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
-    // Going on again meanwhile doesn't lose it.
-    drop(state.update(Action::Open(target(3))));
-    drop(state.take_effects());
     drop(state.update(answered("b.rs", refused.clone())));
     let said = "Pull request #1: Could not mark b.rs as viewed. GitHub refused.";
     assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
