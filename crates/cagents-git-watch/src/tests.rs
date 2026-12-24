@@ -1476,6 +1476,12 @@ fn a_branchs_settings_invalidate_only_the_worktree_it_is_checked_out_in() {
     let change = write(&text.replace("bare = false", "bare = false\n\tfileMode = false"));
     assert!(change.configuration);
     assert_eq!(change.worktrees, BTreeSet::from([first, linked]));
+
+    // Nor is it after events were lost.
+    pending.event(Err(notify::Error::generic("lost")));
+    pending.changes.remove(&id);
+    assert!(pending.event(Ok(modified(config.clone()))));
+    assert!(pending.changes[&id].configuration);
 }
 
 #[test]

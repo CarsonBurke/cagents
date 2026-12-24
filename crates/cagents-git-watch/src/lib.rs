@@ -999,6 +999,9 @@ impl Pending {
                     Settings::moved(&project.common_dir, self.settings.entry(id))
                 })
             } else {
+                // Writes it doesn't know of may lie between what the
+                // configuration was and what the next event finds.
+                self.settings.remove(&id);
                 let mut change =
                     Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
                 if let Err(error) = &event {

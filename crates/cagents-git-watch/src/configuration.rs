@@ -73,8 +73,11 @@ impl Settings {
         let mut section: Option<Vec<u8>> = None;
         let mut continued = false;
         for line in text.split_inclusive(|byte| *byte == b'\n') {
-            if !continued && line.trim_ascii_start().starts_with(b"[") {
-                section = branch(line.trim_ascii());
+            if line.trim_ascii_start().starts_with(b"[") {
+                // After a backslash this may be more of a value, or, where a
+                // comment ended in it, a section. Only its settings counting
+                // as shared is right for both.
+                section = (!continued).then(|| branch(line.trim_ascii())).flatten();
             }
             match &section {
                 Some(branch) => match branches.get_mut(branch) {
@@ -83,8 +86,6 @@ impl Settings {
                 },
                 None => shared.write(line),
             }
-            // A value whose line ends in a backslash goes on in the next,
-            // which then opens no section whatever it starts with.
             let line = line.trim_ascii_end();
             let backslashes = line.iter().rev().take_while(|byte| **byte == b'\\').count();
             continued = backslashes % 2 == 1;
@@ -177,6 +178,15 @@ mod tests {
         let alias = "[alias]\n\tx = \"!a \\\n[branch \\\"c\\\"]\"\n\ty = one\n";
         assert_eq!(
             moved(alias, &alias.replace("y = one", "y = two")),
+            Moved::Shared
+        );
+    }
+
+    #[test]
+    fn a_section_after_a_comment_ending_in_a_backslash_is_its_own() {
+        let config = "[branch \"a\"]\n\t# note \\\n[core]\n\tfileMode = true\n";
+        assert_eq!(
+            moved(config, &config.replace("true", "false")),
             Moved::Shared
         );
     }
