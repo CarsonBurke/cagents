@@ -1243,6 +1243,9 @@ pub(super) fn admissible(
                         "Nothing queued could go early; it goes when this turn ends."
                     }
                     Some(_) => "The queue is already on its way.",
+                    None if snapshot.stopping() && capabilities.queue_holds => {
+                        "The turn is stopping; the queue then waits for your next message."
+                    }
                     None if snapshot.stopping() => {
                         "The turn is stopping; the queue goes once it has."
                     }
