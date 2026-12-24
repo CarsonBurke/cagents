@@ -2197,7 +2197,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 61] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 62] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",

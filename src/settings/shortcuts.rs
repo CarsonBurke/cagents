@@ -469,7 +469,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 66] {
+    pub fn actions(&self) -> [&Vec<String>; 67] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -718,7 +718,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-pub(super) const SHORTCUT_ACTIONS: [&str; 66] = [
+pub(super) const SHORTCUT_ACTIONS: [&str; 67] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
