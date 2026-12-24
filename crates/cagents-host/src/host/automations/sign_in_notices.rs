@@ -31,7 +31,7 @@ fn skipped(reason: &SkipReason) -> &'static str {
             "cagents couldn't start it in time, as when this computer is asleep or off. You can run it now."
         }
         SkipReason::Overlap => "The run before it hadn't finished.",
-        SkipReason::Capacity => "Too many checks before runs were going at once.",
+        SkipReason::Capacity => "Too many automations were running their first command at once.",
         SkipReason::PrecheckExit | SkipReason::DefinitionChanged | SkipReason::Disabled => {
             "Its history says why."
         }

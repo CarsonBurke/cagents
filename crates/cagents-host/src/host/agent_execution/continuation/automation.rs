@@ -590,7 +590,7 @@ impl Attempt<'_> {
             };
             publish_automation_pane(self.host, &registry, agent, run)
         });
-        // It is tried again as the run ends.
+        // It is tried again as the prompt is sent, and as the run ends.
         if let Err(error) = shown {
             tracing::warn!(%run, %error, "cannot show the automation's conversation");
         }
