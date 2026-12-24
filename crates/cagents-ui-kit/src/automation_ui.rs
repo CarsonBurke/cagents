@@ -2819,6 +2819,8 @@ impl State {
                     Ok(Response::History(page)) if self.valid_history_page(scope, None, page) => {}
                     Err(_) => {}
                     _ => {
+                        // Its error is left to be read, not read over.
+                        self.returned = false;
                         let error = "The newest run history reply was inconsistent".to_owned();
                         self.history_status = HistoryStatus::Failed(error.clone());
                         self.set_error(error, false);
