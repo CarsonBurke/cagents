@@ -120,7 +120,7 @@ impl Prepared {
         width: f32,
         theme: crate::settings::SyntaxTheme,
         sides: patch_view::Sides,
-        on_event: impl Fn(patch_view::Event) -> Message,
+        on_event: impl Fn(patch_view::Event) -> Message + 'a,
     ) -> Element<'a, Message> {
         match self {
             Self::Same => design::body("Both sides hold the same text.").into(),
@@ -140,6 +140,7 @@ impl Prepared {
                         wrap: false,
                         theme,
                         sides,
+                        asks: false,
                     },
                     on_event,
                 )

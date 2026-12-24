@@ -26,9 +26,17 @@ impl Cagents {
             return Task::none();
         };
         let target = runtime.target;
+        self.quote_in_chat(target, quote)
+    }
+
+    /// Puts `quote` in the message box of `target`, and the keyboard there.
+    pub(super) fn quote_in_chat(&mut self, target: Target, quote: String) -> Task<Message> {
         let quoted = self.handle_chat_ui(Action::Quote(target, quote));
         self.persist();
-        Task::batch([quoted, cosmic::task::message(Message::FocusCard(chat))])
+        Task::batch([
+            quoted,
+            cosmic::task::message(Message::FocusCard(target.card)),
+        ])
     }
 
     /// [`Action::Quote`].
@@ -142,6 +150,52 @@ mod tests {
             chat_runtime(&app, chat).commands.is_idle(),
             "nothing is sent"
         );
+    }
+
+    /// Lines of an edit the chat reported go in its own message box, named
+    /// from its folder.
+    #[test]
+    fn lines_of_a_reported_edit_go_with_the_draft_of_its_own_chat() {
+        use crate::app::chat_ui::patch_view::Event;
+        use crate::repository_widget::DiffTextCommand;
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let chat = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("open"));
+        write(&mut app, chat, "Why?");
+        let runtime = chat_runtime_mut(&mut app, chat);
+        let target = runtime.target;
+        let diff = "@@ -6 +6 @@\n-let a;\n+let b;\n".to_owned();
+        runtime.changes.show_page(chat::FileChangePage {
+            request_id: 0,
+            key: chat::FileChangeKey {
+                source: chat::FileChangeSource::Conversation,
+                path: folder.path().join("src/retry.rs").display().to_string(),
+            },
+            revision: 1,
+            patches: vec![chat::FileChangePatch {
+                lines: chat::LineOrigin::File,
+                item_id: "edit-1".into(),
+                kind: chat::ChangeKind::Updated,
+                status: chat::ToolStatus::Succeeded,
+                imported: false,
+                ownership_unverified: false,
+                offset: 0,
+                total_bytes: diff.len(),
+                diff,
+                patch_too_large: false,
+            }],
+            next: None,
+            error: None,
+        });
+        for command in [DiffTextCommand::SelectAll, DiffTextCommand::AskAgent] {
+            drop(app.handle_chat_ui(Action::ChangePatchView(target, Event::Text(command))));
+        }
+        assert_eq!(
+            draft(&app, chat).trim_end(),
+            "About src/retry.rs:6, in a reported edit:\n\n```diff\n-let a;\n+let b;\n```\n\nWhy?"
+        );
+        assert_eq!(chat_runtime(&app, chat).composer.quotes().len(), 1);
     }
 
     /// A chat in another folder has other files, so the lines begin a new one.

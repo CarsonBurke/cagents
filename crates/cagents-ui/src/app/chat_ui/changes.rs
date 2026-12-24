@@ -582,6 +582,26 @@ impl State {
         }
     }
 
+    /// Follows `event` in the selected patch, whose file a copy names from
+    /// `folder`.
+    pub(super) fn update_patch(
+        &mut self,
+        event: patch_view::Event,
+        folder: &Path,
+    ) -> Task<Message> {
+        match self.models.get(self.patch_index) {
+            Some(model) => model.update(&mut self.patch_view, event, folder),
+            None => Task::none(),
+        }
+    }
+
+    /// The lines selected in the shown patch as the beginning of a message
+    /// about them.
+    pub(super) fn quote(&self, folder: &Path) -> Option<String> {
+        self.model()?
+            .quote(&self.patch_view, folder, "a reported edit")
+    }
+
     /// The selected patch, read as rows.
     fn model(&self) -> Option<&patch_view::PatchModel> {
         self.page()?;
@@ -616,6 +636,7 @@ fn prepare_page(
                 patch.lines,
                 (patch.diff.len() <= CachedItem::HIGHLIGHT_LIMIT).then_some(theme),
             )
+            .of_kind(patch.kind.clone())
         })
         .collect()
 }
@@ -1141,6 +1162,7 @@ impl Runtime {
                                         wrap: false,
                                         theme: self.syntax_theme,
                                         sides: patch_view::Sides::Change,
+                                        asks: true,
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
                                 )

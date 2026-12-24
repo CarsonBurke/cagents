@@ -133,9 +133,18 @@ impl Cagents {
         }
     }
 
-    pub(super) fn device_copy_comparison_view(&mut self, event: patch_view::Event) {
-        if let Some(comparison) = self.device_ui.comparison.as_mut() {
-            comparison.view.apply(event);
+    pub(super) fn device_copy_comparison_view(
+        &mut self,
+        event: patch_view::Event,
+    ) -> Task<Message> {
+        match self.device_ui.comparison.as_mut() {
+            // Named in full, as the dialog names it.
+            Some(Comparison {
+                prepared: Some(Prepared::Patch { model, .. }),
+                view,
+                ..
+            }) => model.update(view, event, Path::new("")),
+            _ => Task::none(),
         }
     }
 

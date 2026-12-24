@@ -126,7 +126,8 @@ impl Drawn {
             Path::new(&change.path),
             change.lines,
             (diff.len() <= CachedItem::HIGHLIGHT_LIMIT).then_some(theme),
-        );
+        )
+        .of_kind(change.kind.clone());
         if model.is_raw() {
             return if diff.len() <= MAX_TEXT {
                 Self::Text(diff.as_ref().into())
@@ -439,18 +440,31 @@ impl Cards {
         }
     }
 
-    pub(super) fn change_file(&mut self, serial: u64, file: usize, event: FileEvent) {
+    /// Follows `event` in a file of the card `serial`. A copy names the file
+    /// from `folder`.
+    pub(super) fn change_file(
+        &mut self,
+        serial: u64,
+        file: usize,
+        event: FileEvent,
+        folder: &Path,
+    ) -> Task<Message> {
         if let Some(Card {
-            changes: Changes::Read { views, .. },
+            changes: Changes::Read { views, drawn, .. },
             ..
         }) = self.by_serial(serial)
             && let Some(view) = views.get_mut(file)
         {
             match event {
                 FileEvent::Open => view.open = true,
-                FileEvent::Patch(event) => view.patch.apply(event),
+                FileEvent::Patch(event) => {
+                    if let Some(Drawn::Rows(model)) = drawn.get(file) {
+                        return model.update(&mut view.patch, event, folder);
+                    }
+                }
             }
         }
+        Task::none()
     }
 
     /// Notes that the end of a card's request was on screen.
@@ -708,11 +722,13 @@ mod tests {
         cards.note_end(serial);
         assert!(!recommended(&cards));
         // Opened, but only as far as its first rows.
-        cards.change_file(serial, 1, FileEvent::Open);
+        let folder = Path::new("");
+        let _ = cards.change_file(serial, 1, FileEvent::Open, folder);
         cards.note_end(serial);
         assert!(!recommended(&cards));
         for _ in 0..2 {
-            cards.change_file(serial, 1, FileEvent::Patch(patch_view::Event::ShowMore));
+            let more = FileEvent::Patch(patch_view::Event::ShowMore);
+            let _ = cards.change_file(serial, 1, more, folder);
         }
         assert!(!recommended(&cards), "the end has to be seen again");
         cards.note_end(serial);

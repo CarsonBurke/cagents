@@ -47,6 +47,15 @@ impl Selection {
         (self.anchor.min(self.head), self.anchor.max(self.head))
     }
 
+    /// The rows it takes as whole lines. One whose first character isn't
+    /// reached is left out.
+    #[must_use]
+    pub fn rows(&self) -> Range<usize> {
+        let (start, end) = self.ends();
+        let past = usize::from(end.byte > 0 || end.row == start.row);
+        start.row..end.row + past
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
@@ -86,8 +95,8 @@ pub trait Document {
     fn covered(&self, _side: Side, _row: usize) -> f32 {
         0.0
     }
-    /// Whether the text has a caret that the keys move, and a menu. Without
-    /// one it is no Tab stop: the pointer selects, and the keys only copy.
+    /// Whether the text has a caret that the keys move. Without one it is no
+    /// Tab stop: the pointer selects, and the keys only copy.
     fn has_caret(&self) -> bool {
         true
     }
@@ -141,26 +150,37 @@ pub trait Document {
 
     /// The selected text, its lines joined by a line feed.
     fn selected_text(&self) -> Option<String> {
-        let selection = self.selection().filter(|selection| !selection.is_empty())?;
-        let (start, end) = selection.ends();
-        let mut text = String::new();
-        let mut first = true;
-        for row in start.row..=end.row.min(self.rows().saturating_sub(1)) {
-            let Some(line) = self.line(selection.side, row) else {
-                continue;
-            };
-            if !std::mem::take(&mut first) {
-                text.push('\n');
-            }
-            let from = if row == start.row { start.byte } else { 0 };
-            let to = if row == end.row { end.byte } else { line.len() };
-            text.push_str(
-                line.get(from.min(line.len())..to.min(line.len()))
-                    .unwrap_or(""),
-            );
-        }
-        (!text.is_empty()).then_some(text)
+        selected_text_where(self, |_| true)
     }
+}
+
+/// The selected text of the rows `keep` keeps, its lines joined by a line
+/// feed.
+pub fn selected_text_where<D: Document + ?Sized>(
+    document: &D,
+    keep: impl Fn(usize) -> bool,
+) -> Option<String> {
+    let selection = document
+        .selection()
+        .filter(|selection| !selection.is_empty())?;
+    let (start, end) = selection.ends();
+    let mut text = String::new();
+    let mut first = true;
+    for row in start.row..=end.row.min(document.rows().saturating_sub(1)) {
+        let Some(line) = document.line(selection.side, row).filter(|_| keep(row)) else {
+            continue;
+        };
+        if !std::mem::take(&mut first) {
+            text.push('\n');
+        }
+        let from = if row == start.row { start.byte } else { 0 };
+        let to = if row == end.row { end.byte } else { line.len() };
+        text.push_str(
+            line.get(from.min(line.len())..to.min(line.len()))
+                .unwrap_or(""),
+        );
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 impl<D: Document + ?Sized> Document for &D {
@@ -1271,9 +1291,7 @@ impl<'a, Message: 'a> Body<'a, Message> {
             }
             // The menu this opens is for the selection, or for the line it was
             // opened on when that isn't in it.
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
-                if self.document.has_caret() =>
-            {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let by_key = std::mem::take(&mut state.menu_by_key);
                 let selection = self.document.selection().filter(|_| by_key);
                 let place = if let Some(selection) = selection {

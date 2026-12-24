@@ -14,13 +14,16 @@
 use crate::chat;
 use crate::design::{self, space};
 use crate::diff_view::{self, DiffPalette, DiffRowKind, DiffSyntax};
+use crate::repository_widget::DiffTextCommand;
+use crate::repository_widget::diff_menu::{copy_entries, text_menu, text_without_removed};
+use crate::repository_widget::diff_quote::{self, Edit};
 use crate::text_selection::document::{self, Column, Document, Selection, Side};
 use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -102,6 +105,9 @@ struct Rows {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PatchModel {
     text: Arc<str>,
+    path: PathBuf,
+    /// What the patch does to the file, as far as the caller knows.
+    kind: chat::ChangeKind,
     origin: chat::LineOrigin,
     theme: Option<crate::settings::SyntaxTheme>,
     /// `None` when the text is not a patch this can read: no hunk, or an
@@ -421,10 +427,19 @@ impl PatchModel {
         let rows = Self::rows_of(&text, path, origin, theme);
         Self {
             text,
+            path: path.to_owned(),
+            kind: chat::ChangeKind::Updated,
             origin,
             theme,
             rows,
         }
+    }
+
+    /// The same patch, known to do `kind` to its file.
+    #[must_use]
+    pub fn of_kind(mut self, kind: chat::ChangeKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     fn rows_of(
@@ -541,6 +556,8 @@ pub enum Event {
     /// Show more of the patch: past its first [`SHOWN_ROWS`] rows, up to
     /// another [`MORE_LINES`] lines, with every fold open.
     ShowMore,
+    /// Do this with the selected lines, as chosen in the menu.
+    Text(DiffTextCommand),
 }
 
 impl ViewState {
@@ -552,6 +569,8 @@ impl ViewState {
                 }
             }
             Event::ShowMore => self.more += 1,
+            // The lines are the patch's: see [`PatchModel::update`].
+            Event::Text(_) => {}
         }
     }
 
@@ -574,6 +593,9 @@ pub struct Options {
     pub theme: crate::settings::SyntaxTheme,
     /// What the two sides are, which decides the colours their lines take.
     pub sides: Sides,
+    /// Whether the menu offers to ask an agent about the selected lines. The
+    /// caller answers that [`Event::Text`] with [`PatchModel::quote`].
+    pub asks: bool,
 }
 
 /// What a patch's two sides are.
@@ -652,6 +674,263 @@ impl Document for PatchText<'_> {
 impl PatchText<'_> {
     fn name(&self) -> String {
         format!("patch.{:p}", Arc::as_ptr(&self.model.text))
+    }
+
+    fn text_without_removed(&self) -> Option<String> {
+        let rows = &self.model.rows.as_ref()?.rows;
+        text_without_removed(
+            self,
+            |row| matches!(rows.get(row), Some(Row::Line(line)) if line.kind == DiffRowKind::Deletion),
+        )
+    }
+}
+
+/// Why lines whose place in the file isn't known have no patch or reference.
+const UNPLACED: &str = "The agent didn’t say where in the file these lines are";
+
+/// The lines selected in a patch, whole, as the menu's commands take them.
+impl PatchModel {
+    /// Follows `event` in `state`, the view of this patch. What is copied
+    /// names the file from `folder`, where that holds it.
+    pub fn update<M: Send + 'static>(
+        &self,
+        state: &mut ViewState,
+        event: Event,
+        folder: &Path,
+    ) -> cosmic::app::Task<M> {
+        let Event::Text(command) = event else {
+            state.apply(event);
+            return iced::Task::none();
+        };
+        if command == DiffTextCommand::SelectAll {
+            let text = self.document(state);
+            text.select(document::everything(&text, 0));
+            return iced::widget::operation::focus(widget::Id::new(text.name()))
+                .map(cosmic::Action::App);
+        }
+        self.copied(state, command, folder)
+            .map_or_else(iced::Task::none, |text| {
+                super::text_copy::write_shared_literal(text.into())
+            })
+    }
+
+    /// What `command` copies.
+    fn copied(&self, state: &ViewState, command: DiffTextCommand, folder: &Path) -> Option<String> {
+        match command {
+            DiffTextCommand::Copy => {
+                let text = self.document(state);
+                // A right-click on a line without text still copies the line.
+                text.selected_text().or_else(|| {
+                    let selection = text.selection()?;
+                    text.line(selection.side, selection.head.row)
+                        .map(str::to_owned)
+                })
+            }
+            DiffTextCommand::CopyWithoutRemoved => self.document(state).text_without_removed(),
+            DiffTextCommand::CopyPatch => self.patch(state, folder),
+            DiffTextCommand::CopyReference => self.reference(state, folder),
+            DiffTextCommand::OpenInEditor
+            | DiffTextCommand::AskAgent
+            | DiffTextCommand::SelectAll
+            | DiffTextCommand::Find => None,
+        }
+    }
+
+    /// The selected lines as the beginning of a message about them, which
+    /// come from `comparison`.
+    pub fn quote(&self, state: &ViewState, folder: &Path, comparison: &str) -> Option<String> {
+        let reference = self.reference(state, folder)?;
+        let lines = self
+            .selected(state)
+            .map(|line| (line.kind, &self.text[line.text.clone()]));
+        Some(diff_quote::quote(&reference, comparison, &self.path, lines))
+    }
+
+    /// The patch as text to select, as far as `state` shows it.
+    fn document<'a>(&'a self, state: &'a ViewState) -> PatchText<'a> {
+        let rows = self
+            .rows
+            .as_ref()
+            .map_or(0, |rows| rows.end_of(&self.shown(rows, state).0));
+        PatchText {
+            model: self,
+            state,
+            rows,
+        }
+    }
+
+    fn selected<'a>(&'a self, state: &ViewState) -> impl Iterator<Item = &'a Line> + Clone {
+        let selected = state.selection.get().map_or(0..0, |held| held.rows());
+        self.rows
+            .iter()
+            .flat_map(|rows| &rows.rows)
+            .skip(selected.start)
+            .take(selected.len())
+            .filter_map(|row| match row {
+                Row::Line(line) => Some(line),
+                Row::Gap { .. } => None,
+            })
+    }
+
+    /// The file before the change and after it, as what is copied names them.
+    fn names<'a>(&'a self, folder: &Path) -> [&'a Path; 2] {
+        let old = match &self.kind {
+            chat::ChangeKind::Renamed { from } => Path::new(from),
+            _ => self.path.as_path(),
+        };
+        [old, self.path.as_path()].map(|path| path.strip_prefix(folder).unwrap_or(path))
+    }
+
+    /// Where the selected lines are. Excerpts can't say.
+    fn reference(&self, state: &ViewState, folder: &Path) -> Option<String> {
+        if self.origin != chat::LineOrigin::File {
+            return None;
+        }
+        let [old, new] = self.names(folder);
+        let numbers = self.selected(state).map(|line| {
+            let changed = line.kind != DiffRowKind::Context;
+            (line.old_line, line.new_line, changed)
+        });
+        diff_quote::reference(numbers, old, new, false)
+    }
+
+    /// A patch that makes only the selected changes to the version before
+    /// this one, with as much around them as this one has.
+    fn patch(&self, state: &ViewState, folder: &Path) -> Option<String> {
+        let rows = self
+            .rows
+            .as_ref()
+            .filter(|_| self.origin == chat::LineOrigin::File)?;
+        let selected = state.selection.get()?.rows();
+        self.selected(state)
+            .find(|line| line.kind != DiffRowKind::Context)?;
+
+        // So that every line has an ending, but where the patch says that the
+        // file's last one has none.
+        let text = format!("{}\n", self.text);
+        let whole = |line: &Line| {
+            let start = line.text.start;
+            let end = text[start..]
+                .find('\n')
+                .map_or(text.len(), |end| start + end);
+            if text[end..].starts_with("\n\\") {
+                &text[start..end]
+            } else {
+                &text[start..=end]
+            }
+        };
+        let mut runs = Vec::new();
+        // How many more lines the new version has than the old one so far.
+        let mut shift = 0i64;
+        let mut index = 0;
+        for run in rows.rows.split(|row| matches!(row, Row::Gap { .. })) {
+            let lines: Vec<(bool, &Line)> = run
+                .iter()
+                .enumerate()
+                .filter_map(|(at, row)| match row {
+                    Row::Line(line) => Some((selected.contains(&(index + at)), line)),
+                    Row::Gap { .. } => None,
+                })
+                .collect();
+            index += run.len() + 1;
+            // A run that only adds lines names no old one.
+            let first = lines
+                .iter()
+                .find_map(|(_, line)| line.old_line.map(i64::from))
+                .or_else(|| Some(i64::from(lines.first()?.1.new_line?) - shift));
+            let mut edits = Vec::with_capacity(lines.len());
+            // One change removes lines, then adds those that replace them.
+            for change in lines.chunk_by(|(_, line), (_, next)| {
+                line.kind == next.kind
+                    || (line.kind, next.kind) == (DiffRowKind::Deletion, DiffRowKind::Addition)
+            }) {
+                let (added, old): (Vec<_>, Vec<_>) = change
+                    .iter()
+                    .partition(|(_, line)| line.kind == DiffRowKind::Addition);
+                shift += added.len() as i64;
+                shift -= old
+                    .iter()
+                    .filter(|(_, line)| line.kind == DiffRowKind::Deletion)
+                    .count() as i64;
+                edits.extend(diff_quote::replaced(
+                    old.into_iter().map(|(selected, line)| {
+                        let removed = *selected && line.kind == DiffRowKind::Deletion;
+                        (whole(line), removed)
+                    }),
+                    added
+                        .into_iter()
+                        .filter(|(selected, _)| *selected)
+                        .map(|(_, line)| whole(line)),
+                ));
+            }
+            let lead = first.map_or(0, |first| usize::try_from(first - 1).unwrap_or(0));
+            runs.push((lead, edits));
+        }
+
+        let creates = self.kind == chat::ChangeKind::Added;
+        let deletes = self.kind == chat::ChangeKind::Deleted
+            && rows.complete
+            && matches!(&runs[..], [(0, edits)]
+                if edits.iter().all(|edit| matches!(edit, Edit::Remove(_))));
+        let mode = self
+            .text
+            .lines()
+            .take_while(|line| !line.starts_with("@@"))
+            .find_map(|line| {
+                line.strip_prefix("new file mode ")
+                    .or_else(|| line.strip_prefix("deleted file mode "))
+            })
+            .unwrap_or("100644");
+        // A rename is a change of its own, which no selected line asks for.
+        let [old, new] = self.names(folder);
+        let name = if creates { new } else { old };
+        // A patch's names are never absolute.
+        let name = name.strip_prefix("/").unwrap_or(name);
+        Some(diff_quote::patch(name, mode, creates, deletes, runs))
+    }
+
+    /// The menu, for the lines selected as it opens.
+    fn menu<M: Clone + 'static>(
+        &self,
+        state: &ViewState,
+        asks: bool,
+        on_event: &dyn Fn(Event) -> M,
+    ) -> Vec<widget::menu::Tree<M>> {
+        let nothing = self
+            .selected(state)
+            .next()
+            .is_none()
+            .then_some("Nothing is selected");
+        let unplaced = nothing.or((self.origin != chat::LineOrigin::File).then_some(UNPLACED));
+        let unchanged = self
+            .selected(state)
+            .all(|line| line.kind == DiffRowKind::Context);
+        let mut groups = vec![copy_entries(
+            self.document(state).text_without_removed().is_some(),
+            nothing,
+            unplaced.or(unchanged.then_some("No changed line is selected")),
+            unplaced,
+        )];
+        if asks {
+            groups.push(vec![("Ask an agent", DiffTextCommand::AskAgent, unplaced)]);
+        }
+        groups.push(vec![("Select all", DiffTextCommand::SelectAll, None)]);
+        text_menu(groups, &|command| on_event(Event::Text(command)))
+    }
+}
+
+impl Rows {
+    /// Past the last row that `shown` draws or folds.
+    fn end_of(&self, shown: &[Shown]) -> usize {
+        shown
+            .iter()
+            .rev()
+            .find_map(|shown| match *shown {
+                Shown::Line(index) => Some(index + 1),
+                Shown::Fold { fold, .. } => Some(self.folds[fold].end),
+                Shown::Gap(_) => None,
+            })
+            .unwrap_or(0)
     }
 }
 
@@ -754,7 +1033,7 @@ impl PatchModel {
         &'a self,
         state: &'a ViewState,
         options: Options,
-        on_event: impl Fn(Event) -> M,
+        on_event: impl Fn(Event) -> M + 'a,
     ) -> Option<Element<'a, M>> {
         let rows = self.rows.as_ref()?;
         let theme = cosmic::theme::active();
@@ -815,15 +1094,7 @@ impl PatchModel {
         let patch = PatchText {
             model: self,
             state,
-            rows: shown
-                .iter()
-                .rev()
-                .find_map(|shown| match *shown {
-                    Shown::Line(index) => Some(index + 1),
-                    Shown::Fold { fold, .. } => Some(rows.folds[fold].end),
-                    Shown::Gap(_) => None,
-                })
-                .unwrap_or(0),
+            rows: rows.end_of(&shown),
         };
         let name = widget::Id::new(patch.name());
         let patch: Rc<dyn Document + 'a> = Rc::new(patch);
@@ -1079,9 +1350,8 @@ impl PatchModel {
                 right: f32::INFINITY,
             }],
         );
-        let mut parts = vec![body];
-        if capped {
-            parts.push(
+        let more = capped.then(|| {
+            Element::from(
                 widget::row::with_children(vec![
                     crate::ui_controls::button::quiet(more_label(lines, rows.lines, state.more))
                         .on_press(on_event(Event::ShowMore))
@@ -1090,10 +1360,14 @@ impl PatchModel {
                     design::caption(format!("{lines} of {} lines shown", rows.lines)).into(),
                 ])
                 .align_y(Alignment::Center)
-                .padding([space::XXS, space::XS])
-                .into(),
-            );
-        }
+                .padding([space::XXS, space::XS]),
+            )
+        });
+        let body = crate::interaction::context_menu_lazy(body, move || {
+            self.menu(state, options.asks, &on_event)
+        });
+        let mut parts = vec![body];
+        parts.extend(more);
         Some(
             widget::container(widget::column::with_children(parts))
                 .width(Length::Fill)
@@ -1386,6 +1660,197 @@ mod tests {
         let shown = document(2);
         shown.select(document::everything(&shown, 0));
         assert_eq!(shown.selected_text().as_deref(), Some("old\nnew"));
+    }
+
+    /// A view of `patch` with its rows `rows` selected whole.
+    fn selecting(patch: &PatchModel, rows: Range<usize>) -> ViewState {
+        let state = ViewState::default();
+        let text = PatchText {
+            model: patch,
+            state: &state,
+            rows: patch.rows().len(),
+        };
+        let last = rows.end - 1;
+        text.select(Some(Selection {
+            side: 0,
+            anchor: document::At {
+                row: rows.start,
+                byte: 0,
+            },
+            head: document::At {
+                row: last,
+                byte: text.line(0, last).unwrap().len(),
+            },
+        }));
+        state
+    }
+
+    fn copied(patch: &PatchModel, rows: Range<usize>, command: DiffTextCommand) -> Option<String> {
+        patch.copied(&selecting(patch, rows), command, Path::new("/work"))
+    }
+
+    const TWO_HUNKS: &str = "@@ -3,3 +3,3 @@\n keep\r\n-old\n+new\n tail\n@@ -20,2 +20,3 @@\n twenty\n+more\n last\n\\ No newline at end of file\n";
+
+    /// A copied patch makes only the selected changes, placed in the version
+    /// before the edit, with every line as the file has it.
+    #[test]
+    fn a_copied_patch_has_the_selected_changes() {
+        let patch = PatchModel::new(
+            TWO_HUNKS.into(),
+            Path::new("/work/src/lib.rs"),
+            chat::LineOrigin::File,
+            None,
+        );
+        let header = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n";
+        let of = |rows| copied(&patch, rows, DiffTextCommand::CopyPatch);
+        assert_eq!(of(0..8), Some(format!("{header}{TWO_HUNKS}")));
+        // Without the removal the old line stays, and the new one follows it.
+        assert_eq!(
+            of(2..3),
+            Some(format!(
+                "{header}@@ -3,3 +3,4 @@\n keep\r\n old\n+new\n tail\n"
+            ))
+        );
+        // What wasn't selected above doesn't move what was.
+        assert_eq!(
+            of(6..7),
+            Some(format!(
+                "{header}@@ -20,2 +20,3 @@\n twenty\n+more\n last\n\\ No newline at end of file\n"
+            ))
+        );
+        assert_eq!(of(0..1), None, "nothing changed is selected");
+    }
+
+    #[test]
+    fn a_copied_patch_places_lines_added_without_context() {
+        let patch = file("@@ -2,0 +3,2 @@\n+a\n+b\n@@ -9,0 +12 @@\n+c\n");
+        let copied = copied(&patch, 3..4, DiffTextCommand::CopyPatch).unwrap();
+        assert!(
+            copied.ends_with("+++ b/src/lib.rs\n@@ -9,0 +10,1 @@\n+c\n"),
+            "{copied}"
+        );
+    }
+
+    #[test]
+    fn a_copied_patch_says_when_the_file_comes_or_goes() {
+        let new =
+            file("new file mode 100755\n--- /dev/null\n+++ b/run\n@@ -0,0 +1,2 @@\n+one\n+two\n")
+                .of_kind(chat::ChangeKind::Added);
+        assert_eq!(
+            copied(&new, 0..1, DiffTextCommand::CopyPatch).as_deref(),
+            Some(
+                "diff --git a/src/lib.rs b/src/lib.rs\nnew file mode 100755\n--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+one\n"
+            )
+        );
+        let gone = file("@@ -1,2 +0,0 @@\n-one\n-two\n").of_kind(chat::ChangeKind::Deleted);
+        let whole = copied(&gone, 0..2, DiffTextCommand::CopyPatch).unwrap();
+        assert!(
+            whole.contains(
+                "\ndeleted file mode 100644\n--- a/src/lib.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
+            ),
+            "{whole}"
+        );
+        let part = copied(&gone, 0..1, DiffTextCommand::CopyPatch).unwrap();
+        assert!(
+            part.ends_with("+++ b/src/lib.rs\n@@ -1,2 +1,1 @@\n-one\n two\n"),
+            "{part}"
+        );
+    }
+
+    #[test]
+    fn copies_say_where_the_lines_are_and_leave_out_removed_ones() {
+        let patch = file(TWO_HUNKS);
+        let of = |rows, command| copied(&patch, rows, command);
+        assert_eq!(
+            of(1..4, DiffTextCommand::CopyReference).as_deref(),
+            Some("src/lib.rs:4-5")
+        );
+        assert_eq!(
+            of(1..2, DiffTextCommand::CopyReference).as_deref(),
+            Some("src/lib.rs:4 (old)")
+        );
+        assert_eq!(
+            of(0..4, DiffTextCommand::CopyWithoutRemoved).as_deref(),
+            Some("keep\nnew\ntail")
+        );
+        assert_eq!(
+            patch.quote(
+                &selecting(&patch, 1..3),
+                Path::new("/work"),
+                "a reported edit"
+            ),
+            Some(
+                "About src/lib.rs:4, in a reported edit:\n\n```diff\n-old\n+new\n```\n\n"
+                    .to_owned()
+            )
+        );
+        // An excerpt's numbers aren't the file's, so only its text is copied.
+        let excerpt = model(TWO_HUNKS, chat::LineOrigin::Excerpt);
+        for command in [DiffTextCommand::CopyPatch, DiffTextCommand::CopyReference] {
+            assert_eq!(copied(&excerpt, 0..4, command), None);
+        }
+        assert_eq!(
+            copied(&excerpt, 1..3, DiffTextCommand::Copy).as_deref(),
+            Some("old\nnew")
+        );
+    }
+
+    /// A right click selects the line it is on for the menu, and one inside
+    /// the selection keeps it.
+    #[test]
+    fn a_right_click_opens_the_menu_for_the_lines_under_it() {
+        use cosmic::iced::mouse;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+        let patch = file(TWO_HUNKS);
+        let mut state = ViewState::default();
+        let mut renderer = crate::tests::headless_renderer();
+        let mut right_click = |state: &ViewState, row: f32| {
+            let view = patch
+                .view(
+                    state,
+                    Options {
+                        width: 600.0,
+                        wrap: false,
+                        theme: crate::settings::SyntaxTheme::default(),
+                        sides: Sides::Change,
+                        asks: true,
+                    },
+                    |event| event,
+                )
+                .unwrap();
+            let mut ui: UserInterface<'_, Event, cosmic::Theme, _> = UserInterface::build(
+                view,
+                iced::Size::new(600.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let _ = ui.update(
+                &[iced::Event::Mouse(mouse::Event::ButtonPressed(
+                    mouse::Button::Right,
+                ))],
+                mouse::Cursor::Available(iced::Point::new(300.0, (row + 0.5) * LINE_HEIGHT)),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+        };
+        let rows = |state: &ViewState| state.selection.get().map(|held| held.rows());
+        right_click(&state, 1.0);
+        assert_eq!(rows(&state), Some(1..2));
+        // Copy, as patch and reference; ask; select all, in three groups.
+        assert_eq!(patch.menu(&state, true, &|event| event).len(), 7);
+
+        let _: cosmic::app::Task<()> = patch.update(
+            &mut state,
+            Event::Text(DiffTextCommand::SelectAll),
+            Path::new(""),
+        );
+        assert_eq!(rows(&state), Some(0..8));
+        right_click(&state, 1.0);
+        assert_eq!(rows(&state), Some(0..8));
+        // It has removed lines beside others now, and nobody to ask.
+        assert_eq!(patch.menu(&state, false, &|event| event).len(), 6);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! The selected lines of a comparison, as something to paste elsewhere: a
-//! patch, or where they are.
+//! patch, a quote, or where they are. A repository pane's comparison has both
+//! versions whole; a chat's has only what the agent reported of them, and
+//! writes its lines with the same functions.
 use super::diff_selection::{OLD, UNIFIED, line};
-use crate::diff_view::{DiffHunk, DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT};
+use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT};
 use crate::text_selection::document::Side;
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -11,6 +13,9 @@ use std::path::Path;
 /// file, whose lines the quote names.
 const QUOTED_LINES: usize = 200;
 const QUOTED_BYTES: usize = 16 * 1024;
+
+/// The 1-based old and new line of a selected row, and whether it changes them.
+pub type Numbers = (Option<u32>, Option<u32>, bool);
 
 /// The whole lines a selection takes from a comparison. In the split layout a
 /// row is a change with both its lines, whichever side was selected.
@@ -30,9 +35,7 @@ impl<'a> Lines<'a> {
         }
     }
 
-    /// The 1-based old and new line of each row, and whether the row changes
-    /// them.
-    fn numbers(&self) -> impl Iterator<Item = (Option<u32>, Option<u32>, bool)> + '_ {
+    fn numbers(&self) -> impl Iterator<Item = Numbers> + Clone + '_ {
         self.rows.clone().map(|row| match self.mode {
             DiffMode::Inline => {
                 let row = &self.model.inline_rows[row];
@@ -50,9 +53,7 @@ impl<'a> Lines<'a> {
         self.numbers().any(|(_, _, changed)| changed)
     }
 
-    /// The lines as a message to an agent begins, with room below for the
-    /// question: where they are, of which `comparison`, and what they say. A
-    /// long selection gives its first lines and says how many there are.
+    /// The lines as [`quote`] gives them.
     pub(super) fn quote(
         &self,
         old_path: &Path,
@@ -61,77 +62,21 @@ impl<'a> Lines<'a> {
         comparison: &str,
     ) -> Option<String> {
         let reference = self.reference(old_path, path, side == OLD)?;
-        let texts = || {
-            self.rows
-                .clone()
-                .filter_map(|row| Some((row, line(self.model, side, row)?)))
-        };
-        // Removed lines beside others need their signs to be told apart.
-        let signs = side == UNIFIED && {
-            let removed = |row: usize| self.model.inline_rows[row].kind == DiffRowKind::Deletion;
-            self.rows.clone().any(removed) && !self.rows.clone().all(removed)
-        };
-        let count = texts().count();
-        let mut code = String::new();
-        let mut shown = 0;
-        for (row, text) in texts().take(QUOTED_LINES) {
-            if shown > 0 && code.len() + text.len() > QUOTED_BYTES {
-                break;
-            }
-            if signs {
-                code.push(match self.model.inline_rows[row].kind {
-                    DiffRowKind::Deletion => '-',
-                    DiffRowKind::Addition => '+',
-                    _ => ' ',
-                });
-            }
-            code.push_str(text);
-            code.push('\n');
-            shown += 1;
-        }
-        let language = if signs {
-            "diff"
-        } else {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .filter(|extension| extension.chars().all(char::is_alphanumeric))
-                .unwrap_or("")
-        };
-        // Longer than any run of backticks in the code, which would end it.
-        let ticks = code
-            .split(|character| character != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let fence = "`".repeat((ticks + 1).max(3));
-        let mut quote = format!("About {reference}, in {comparison}:\n\n");
-        let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
-        if shown < count {
-            let _ = writeln!(quote, "(The first {shown} of {count} lines.)");
-        }
-        quote.push('\n');
-        Some(quote)
+        let lines = self.rows.clone().filter_map(|row| {
+            let kind = if side == UNIFIED {
+                self.model.inline_rows[row].kind
+            } else {
+                // All of one version.
+                DiffRowKind::Context
+            };
+            Some((kind, line(self.model, side, row)?))
+        });
+        Some(quote(&reference, comparison, path, lines))
     }
 
-    /// Where the lines are, as `path:12` or `path:12-18`: in the new version,
-    /// or in the old one when only that has them or `old` asks for it.
+    /// Where the lines are, as [`reference`] says it.
     pub(super) fn reference(&self, old_path: &Path, path: &Path, old: bool) -> Option<String> {
-        let span = |of: fn((Option<u32>, Option<u32>, bool)) -> Option<u32>| {
-            let mut lines = self.numbers().filter_map(of);
-            let first = lines.next()?;
-            Some((first, lines.last().unwrap_or(first)))
-        };
-        let new = (!old).then(|| span(|(_, new, _)| new)).flatten();
-        let (path, (first, last), version) = match new {
-            Some(lines) => (path, lines, ""),
-            None => (old_path, span(|(old, _, _)| old)?, " (old)"),
-        };
-        let mut text = format!("{}:{first}", path.display());
-        if last != first {
-            let _ = write!(text, "-{last}");
-        }
-        text.push_str(version);
-        Some(text)
+        reference(self.numbers(), old_path, path, old)
     }
 
     /// A patch that makes only the selected changes to the old version. A
@@ -151,19 +96,24 @@ impl<'a> Lines<'a> {
         }
         let old_lines: Vec<&str> = self.model.before.split_inclusive('\n').collect();
         let new_lines: Vec<&str> = self.model.after.split_inclusive('\n').collect();
-        let changes: Vec<Vec<Edit<'_>>> = self
-            .model
-            .hunks
-            .iter()
-            .filter_map(|hunk| edits(hunk, &removed, &added, &old_lines, &new_lines))
-            .collect();
-        let starts: Vec<Range<usize>> = self
-            .model
-            .hunks
-            .iter()
-            .filter(|hunk| touches(hunk, &removed, &added))
-            .map(|hunk| hunk.before.start as usize..hunk.before.end as usize)
-            .collect();
+        let mut lines = Vec::with_capacity(old_lines.len() + added.len());
+        let mut at = 0;
+        for hunk in &self.model.hunks {
+            let start = hunk.before.start as usize;
+            lines.extend(old_lines[at..start].iter().map(|line| Edit::Keep(line)));
+            lines.extend(replaced(
+                hunk.before.clone().map(|line| {
+                    let selected = removed.binary_search(&line).is_ok();
+                    (old_lines[line as usize], selected)
+                }),
+                hunk.after
+                    .clone()
+                    .filter(|line| added.binary_search(line).is_ok())
+                    .map(|line| new_lines[line as usize]),
+            ));
+            at = hunk.before.end as usize;
+        }
+        lines.extend(old_lines[at..].iter().map(|line| Edit::Keep(line)));
 
         let creates = self.model.absent[0];
         let deletes = self.model.absent[1] && removed.len() == old_lines.len();
@@ -174,89 +124,171 @@ impl<'a> Lines<'a> {
         } else {
             "100644"
         };
-        let mut patch = header(name, mode, creates, deletes);
-
-        // Blocks whose context would meet are one, as `git diff` writes them.
-        let mut blocks: Vec<Range<usize>> = Vec::new();
-        for (index, start) in starts.iter().enumerate() {
-            match blocks.last_mut() {
-                Some(block) if start.start <= starts[block.end - 1].end + 2 * FOLD_CONTEXT => {
-                    block.end = index + 1;
-                }
-                _ => blocks.push(index..index + 1),
-            }
-        }
-        let mut shift = 0isize;
-        for block in blocks {
-            let lead = starts[block.start].start.saturating_sub(FOLD_CONTEXT);
-            let tail = (starts[block.end - 1].end + FOLD_CONTEXT).min(old_lines.len());
-            let mut at = lead;
-            let mut lines = Vec::new();
-            for index in block {
-                lines.extend(
-                    old_lines[at..starts[index].start]
-                        .iter()
-                        .map(|line| Edit::Keep(line)),
-                );
-                lines.extend(changes[index].iter().copied());
-                at = starts[index].end;
-            }
-            lines.extend(old_lines[at..tail].iter().map(|line| Edit::Keep(line)));
-            write_block(&mut patch, &lines, lead, &mut shift);
-        }
-        Some(patch)
+        Some(patch(name, mode, creates, deletes, [(0, lines)]))
     }
 }
 
+/// `lines` of the file at `path` as a message to an agent begins, with room
+/// below for the question: where they are, of which `comparison`, and what
+/// they say. A long selection gives its first lines and says how many there
+/// are.
+pub fn quote<'a>(
+    reference: &str,
+    comparison: &str,
+    path: &Path,
+    lines: impl Iterator<Item = (DiffRowKind, &'a str)> + Clone,
+) -> String {
+    // Removed lines beside others need their signs to be told apart.
+    let has = |removed: bool| {
+        lines
+            .clone()
+            .any(|(kind, _)| (kind == DiffRowKind::Deletion) == removed)
+    };
+    let signs = has(true) && has(false);
+    let count = lines.clone().count();
+    let mut code = String::new();
+    let mut shown = 0;
+    for (kind, text) in lines.take(QUOTED_LINES) {
+        if shown > 0 && code.len() + text.len() > QUOTED_BYTES {
+            break;
+        }
+        if signs {
+            code.push(match kind {
+                DiffRowKind::Deletion => '-',
+                DiffRowKind::Addition => '+',
+                _ => ' ',
+            });
+        }
+        code.push_str(text);
+        code.push('\n');
+        shown += 1;
+    }
+    let language = if signs {
+        "diff"
+    } else {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| extension.chars().all(char::is_alphanumeric))
+            .unwrap_or("")
+    };
+    // Longer than any run of backticks in the code, which would end it.
+    let ticks = code
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat((ticks + 1).max(3));
+    let mut quote = format!("About {reference}, in {comparison}:\n\n");
+    let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
+    if shown < count {
+        let _ = writeln!(quote, "(The first {shown} of {count} lines.)");
+    }
+    quote.push('\n');
+    quote
+}
+
+/// Where lines are, as `path:12` or `path:12-18`: in the new version, or in
+/// the old one when only that has them or `old` asks for it.
+pub fn reference(
+    lines: impl Iterator<Item = Numbers> + Clone,
+    old_path: &Path,
+    path: &Path,
+    old: bool,
+) -> Option<String> {
+    let span = |of: fn(Numbers) -> Option<u32>| {
+        let mut lines = lines.clone().filter_map(of);
+        let first = lines.next()?;
+        Some((first, lines.last().unwrap_or(first)))
+    };
+    let new = (!old).then(|| span(|(_, new, _)| new)).flatten();
+    let (path, (first, last), version) = match new {
+        Some(lines) => (path, lines, ""),
+        None => (old_path, span(|(old, _, _)| old)?, " (old)"),
+    };
+    let mut text = format!("{}:{first}", path.display());
+    if last != first {
+        let _ = write!(text, "-{last}");
+    }
+    text.push_str(version);
+    Some(text)
+}
+
+/// What a patch does with a line, which has its line ending unless the file
+/// ends without one.
 #[derive(Clone, Copy)]
-enum Edit<'a> {
+pub enum Edit<'a> {
     Keep(&'a str),
     Remove(&'a str),
     Add(&'a str),
 }
 
-fn within(lines: &[u32], range: &Range<u32>) -> Range<usize> {
-    lines.partition_point(|line| *line < range.start)
-        ..lines.partition_point(|line| *line < range.end)
-}
-
-fn touches(hunk: &DiffHunk, removed: &[u32], added: &[u32]) -> bool {
-    !within(removed, &hunk.before).is_empty() || !within(added, &hunk.after).is_empty()
-}
-
-/// What the selected part of `hunk` does to its old lines. New lines go where
-/// the last selected old one was, or after them all when none was selected.
-fn edits<'a>(
-    hunk: &DiffHunk,
-    removed: &[u32],
-    added: &[u32],
-    old_lines: &[&'a str],
-    new_lines: &[&'a str],
-) -> Option<Vec<Edit<'a>>> {
-    if !touches(hunk, removed, added) {
-        return None;
+impl Edit<'_> {
+    const fn changes(&self) -> bool {
+        !matches!(self, Self::Keep(_))
     }
-    let removed = &removed[within(removed, &hunk.before)];
-    let added = added[within(added, &hunk.after)]
-        .iter()
-        .map(|line| Edit::Add(new_lines[*line as usize]));
-    let mut edits: Vec<_> = hunk
-        .before
-        .clone()
-        .map(|line| {
-            let text = old_lines[line as usize];
-            if removed.binary_search(&line).is_ok() {
-                Edit::Remove(text)
+}
+
+/// What the selected part of one change does to its `old` lines, each with
+/// whether its removal is selected. The selected new lines go where the last
+/// removed one was, or after them all when none is.
+pub fn replaced<'a>(
+    old: impl Iterator<Item = (&'a str, bool)>,
+    added: impl Iterator<Item = &'a str>,
+) -> Vec<Edit<'a>> {
+    let mut edits: Vec<_> = old
+        .map(|(line, removed)| {
+            if removed {
+                Edit::Remove(line)
             } else {
-                Edit::Keep(text)
+                Edit::Keep(line)
             }
         })
         .collect();
-    let place = removed
-        .last()
-        .map_or(edits.len(), |line| (line - hunk.before.start) as usize + 1);
-    edits.splice(place..place, added);
-    Some(edits)
+    let place = edits
+        .iter()
+        .rposition(Edit::changes)
+        .map_or(edits.len(), |last| last + 1);
+    edits.splice(place..place, added.map(Edit::Add));
+    edits
+}
+
+/// The patch of the file at `path` that makes the edits in `runs`, each a run
+/// of consecutive lines with how many old lines come before it. Only the lines
+/// near an edit are written. `mode` is that of a file that comes or goes.
+pub fn patch<'a>(
+    path: &Path,
+    mode: &str,
+    creates: bool,
+    deletes: bool,
+    runs: impl IntoIterator<Item = (usize, Vec<Edit<'a>>)>,
+) -> String {
+    let mut patch = header(path, mode, creates, deletes);
+    let mut shift = 0;
+    for (mut lead, lines) in runs {
+        let old = |lines: &[Edit<'_>]| {
+            lines
+                .iter()
+                .filter(|line| !matches!(line, Edit::Add(_)))
+                .count()
+        };
+        let next = |from: usize| lines[from..].iter().position(Edit::changes);
+        let mut at = 0;
+        while let Some(before) = next(at) {
+            let mut end = at + before + 1;
+            // Blocks whose context would meet are one, as `git diff` writes
+            // them.
+            while let Some(between) = next(end).filter(|kept| *kept <= 2 * FOLD_CONTEXT) {
+                end += between + 1;
+            }
+            let start = at + before.saturating_sub(FOLD_CONTEXT);
+            let tail = (end + FOLD_CONTEXT).min(lines.len());
+            lead += old(&lines[at..start]);
+            write_block(&mut patch, &lines[start..tail], lead, &mut shift);
+            lead += old(&lines[start..tail]);
+            at = tail;
+        }
+    }
+    patch
 }
 
 /// One `@@` block, whose first old line is `lead`. `shift` is how many lines

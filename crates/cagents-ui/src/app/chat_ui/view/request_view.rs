@@ -442,6 +442,7 @@ impl<'a> RequestCard<'a> {
                     wrap: true,
                     theme: self.theme,
                     sides: patch_view::Sides::Change,
+                    asks: false,
                 },
                 move |change| event(FileEvent::Patch(change)),
             ),
