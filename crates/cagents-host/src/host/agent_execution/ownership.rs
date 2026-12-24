@@ -13,7 +13,8 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
-    /// The run is over, and subagents of it are still at work or being stopped.
+    /// The run is over, and subagents of it are still at work or being stopped,
+    /// or its agent may yet pass on what they found.
     /// Look again in a minute; nothing else need tell that they have ended.
     LeftAtWork,
     /// The provider finished and its console still has time to print the result.
@@ -538,7 +539,20 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 .ok_or("Provider state is unavailable")?;
             if snapshot.ready && snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
             {
-                host.execution().turn_after_work(expected.id);
+                let execution = host.execution();
+                execution.turn_after_work(expected.id);
+                // Perhaps already the turn that reads what a subagent found,
+                // which may be the last of them.
+                if release == AutomationRelease::Fresh
+                    && expected.state == State::Succeeded
+                    && snapshot
+                        .subagents
+                        .iter()
+                        .any(|agent| agent.background || agent.is_live())
+                {
+                    execution.expect_last_report(expected.id, std::time::Instant::now());
+                    return Ok(Reconciliation::LeftAtWork);
+                }
                 return Ok(Reconciliation::Busy);
             }
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {

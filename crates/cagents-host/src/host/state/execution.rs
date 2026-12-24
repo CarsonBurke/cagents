@@ -225,6 +225,20 @@ impl ExecutionCoordination {
         )
     }
 
+    /// Has `run`'s chat stay open for the last report of subagents that may have
+    /// ended before anything saw them outlive the run's turn, unless they were
+    /// seen.
+    pub(in crate::host) fn expect_last_report(&self, run: RunId, now: Instant) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.left_at_work.entry(run).or_insert(LeftAtWork {
+            since: now,
+            waiting: None,
+            seen: now,
+            stopped: None,
+            quiet: None,
+        });
+    }
+
     /// Records that `run`'s agent has a turn again, perhaps to read what its
     /// subagents reported.
     pub(in crate::host) fn turn_after_work(&self, run: RunId) {
@@ -445,5 +459,22 @@ mod tests {
             Some("“Server”")
         );
         assert_eq!(execution.none_left_at_work(run), None);
+    }
+
+    #[test]
+    fn a_report_that_is_expected_is_waited_for_as_one_of_a_subagent_that_was_seen() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(execution.quiet_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        assert_eq!(execution.quiet_after_work(run, start), Some(Duration::ZERO));
+        // Asked for again on every look, it doesn't start over.
+        execution.expect_last_report(run, start + second);
+        assert_eq!(
+            execution.quiet_after_work(run, start + second),
+            Some(second)
+        );
     }
 }
