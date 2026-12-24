@@ -685,10 +685,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(
-            &removed,
-            cagents::device::selected().map(|device| device.name.as_str()),
-        ),
+        human: removed_human(&removed),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -834,17 +831,14 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal on `device`, or this one when `None`, did. The snapshot is
-/// in that device's repository alone, so the receipt says where to restore it.
-fn removed_human(removed: &Removed, device: Option<&str>) -> String {
+/// What a removal did. The snapshot is in that device's repository alone, so
+/// the command to restore it names the device.
+fn removed_human(removed: &Removed) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
-        let device = device.map_or_else(String::new, |device| {
-            format!(" on {}", super::format::plain(device))
-        });
         let refname = &snapshot.refname;
         lines.push(format!(
-            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`{device}",
+            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
             super::format::program(),
             refname.rsplit('/').next().unwrap_or(refname),
         ));

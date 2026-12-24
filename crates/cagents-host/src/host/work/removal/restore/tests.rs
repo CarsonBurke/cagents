@@ -130,6 +130,16 @@ fn a_checkout_hook_and_whitespace_settings_change_nothing() {
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     git(&fixture.repository, &["config", "apply.whitespace", "fix"]);
+    // Git from 2.54 also runs hooks set this way.
+    let configured = "echo hook >kept";
+    git(
+        &fixture.repository,
+        &["config", "hook.setup.command", configured],
+    );
+    git(
+        &fixture.repository,
+        &["config", "hook.setup.event", "post-checkout"],
+    );
     fixture.restore(&snapshot).unwrap();
     assert_eq!(fixture.status(), before);
     assert_eq!(
@@ -138,21 +148,18 @@ fn a_checkout_hook_and_whitespace_settings_change_nothing() {
     );
 }
 
-/// The snapshot's commits stay whole, but its new files can't be read, so
-/// the worktree can be made and its unsaved work can't.
+/// The snapshot's commits stay whole, but its new file can't be read, so only
+/// the changes come back. What the message says to do then works.
 #[test]
-fn a_failed_restore_leaves_nothing_in_the_way_of_the_next() {
+fn a_half_finished_restore_says_how_to_start_over() {
     let fixture = Fixture::new();
     let snapshot = fixture.remove();
-    let resolve = |name: &str| {
-        read(
-            &fixture.repository,
-            &["rev-parse", name],
-            &CancellationToken::new(),
-        )
-        .unwrap()
-    };
-    let blob = resolve(&format!("{snapshot}^3:new/file"));
+    let blob = read(
+        &fixture.repository,
+        &["rev-parse", &format!("{snapshot}^3:new/file")],
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let object = fixture
         .repository
         .join(".git/objects")
@@ -160,17 +167,48 @@ fn a_failed_restore_leaves_nothing_in_the_way_of_the_next() {
         .join(&blob[2..]);
     let aside = fixture.repository.join("aside");
     std::fs::rename(&object, &aside).unwrap();
+    let way_out = start_over(&fixture.repository, &fixture.worktree);
     let error = fixture.restore(&snapshot).unwrap_err();
-    assert!(error.contains(&snapshot), "{error}");
+    assert!(error.contains(&way_out), "{error}");
     std::fs::rename(&aside, &object).unwrap();
-    if fixture.worktree.exists() {
-        // Something of the person's was back already, so it stays, with the
-        // way to finish.
-        assert!(error.contains("stash apply --index"), "{error}");
-    } else {
-        fixture.restore(&snapshot).unwrap();
-        assert!(fixture.worktree.join("new/file").exists());
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains(&way_out), "{error}");
+
+    let command = way_out.split('`').nth(1).unwrap();
+    let ran = std::process::Command::new("sh")
+        .args(["-c", command])
+        .status()
+        .unwrap();
+    assert!(ran.success(), "{command}");
+    fixture.restore(&snapshot).unwrap();
+    assert!(fixture.worktree.join("new/file").exists());
+}
+
+/// Only a worktree that holds nothing but its commit is taken away again.
+#[test]
+fn undoing_a_restore_never_removes_what_someone_wrote() {
+    let fixture = Fixture::new();
+    git(
+        &fixture.repository,
+        &["config", "status.showUntrackedFiles", "no"],
+    );
+    std::fs::create_dir_all(fixture.repository.join(".git/info")).unwrap();
+    std::fs::write(fixture.repository.join(".git/info/exclude"), "*.log\n").unwrap();
+    git(&fixture.worktree, &["reset", "-q", "--hard"]);
+    std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap();
+    for name in ["notes", "x.log", "kept"] {
+        let path = fixture.worktree.join(name);
+        let before = std::fs::read(&path).ok();
+        std::fs::write(&path, "mine\n").unwrap();
+        assert!(undo(&fixture.repository, &fixture.worktree).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine\n");
+        match before {
+            Some(before) => std::fs::write(&path, before).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
     }
+    undo(&fixture.repository, &fixture.worktree).unwrap();
+    assert!(!fixture.worktree.exists());
 }
 
 #[test]
@@ -202,7 +240,7 @@ fn a_worktree_is_made_only_where_it_was() {
     refused(&root.join("other"), "exists already");
     refused(&fixture.worktree, "is a worktree already");
     std::fs::rename(&fixture.worktree, root.join("moved")).unwrap();
-    refused(&fixture.worktree, "worktree prune");
+    refused(&fixture.worktree, "worktree remove -- ");
 }
 
 #[test]

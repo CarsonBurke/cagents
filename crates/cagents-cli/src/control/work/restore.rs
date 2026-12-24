@@ -19,8 +19,12 @@ pub(super) fn restore(
         ));
     }
     let mut daemon = Daemon::connect(context, false)?;
+    // The name says which project it is in, wherever this runs.
     let request = Request::Snapshots {
-        scope: daemon.scope(project)?,
+        scope: match project {
+            Some(project) => daemon.scope(Some(project))?,
+            None => Scope::All,
+        },
     };
     let Response::Snapshots(snapshots) = daemon.send(request, BOARD_TIMEOUT)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
