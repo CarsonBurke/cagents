@@ -3909,8 +3909,7 @@ impl State {
             Action::Prompt(action) => {
                 if let Some(draft) = &mut self.draft {
                     // Scrolling a prompt places no cursor in it.
-                    draft.cursor_placed |=
-                        !matches!(action, text_editor::Action::Scroll { .. });
+                    draft.cursor_placed |= !matches!(action, text_editor::Action::Scroll { .. });
                     draft.prompt.perform(action);
                 }
             }
