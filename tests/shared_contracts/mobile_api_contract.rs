@@ -114,6 +114,7 @@ fn state() -> ConversationState {
         queued: vec![QueuedMessage {
             id: "q1".into(),
             text: "Also run clippy".into(),
+            files: Vec::new(),
             with_agent: false,
         }],
         plan: vec![PlanStep {
@@ -1051,6 +1052,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     queued: vec![QueuedMessage {
                         id: "q2".into(),
                         text: "Only the unit tests".into(),
+                        files: Vec::new(),
                         with_agent: true,
                     }],
                     ..state()
