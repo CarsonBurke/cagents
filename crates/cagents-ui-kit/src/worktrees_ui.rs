@@ -1374,8 +1374,8 @@ impl<'a> View<'a> {
         editors.iter().map(move |editor| {
             popover_item(
                 crate::external_editor::icon(editor),
-                editor.name.as_str(),
-                "Open in this editor",
+                editor.open_label(),
+                "Outside cagents",
                 command(ProjectCommand::OpenEditor(editor.id.clone())),
             )
             .into()

@@ -216,7 +216,7 @@ pub(super) fn project_menu_commands(
     // Editors run on this computer, so a device window has none to offer.
     commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
         (
-            editor.name.clone(),
+            editor.open_label(),
             Some(crate::external_editor::icon(editor)),
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
@@ -659,7 +659,7 @@ pub(super) fn file_context_controls<'a>(
     if !row.directory {
         entries.extend(editors.iter().map(|editor| {
             widget::menu::Item::Button(
-                editor.name.clone(),
+                editor.open_label(),
                 Some(crate::external_editor::icon(editor)),
                 FileContextCommand::Editor {
                     key,
