@@ -785,10 +785,11 @@ class RemoteController(
 
     /**
      * What a new agent in [project], or in its [worktree], can start on, and
-     * the project's worktrees. See docs/mobile-api.md#starting-work.
+     * the project's worktrees, with [fresh] once the models are current. See
+     * docs/mobile-api.md#starting-work.
      */
-    suspend fun workOptions(project: String, worktree: String? = null): WorkOptions =
-        answer(Call.ReadWorkOptions(project, worktree)).start ?: throw unexpected("what can start there")
+    suspend fun workOptions(project: String, worktree: String? = null, fresh: Boolean = false): WorkOptions =
+        answer(Call.ReadWorkOptions(project, worktree, fresh)).start ?: throw unexpected("what can start there")
 
     override suspend fun createWorktree(project: String, branch: String): String =
         answer(Call.CreateWorktree(project, branch)).worktree ?: throw unexpected("the worktree it made")
