@@ -1763,6 +1763,151 @@ fn shared_registered_paths_keep_all_owners_when_content_work_is_exhausted() {
     assert_eq!(registrations.desired.len(), metadata + 2);
 }
 
+/// `count` checkouts inside another one, beside it and beside each other by
+/// name, all tracking `files`, whose directories exist.
+fn nested_checkouts(directory: &Path, count: usize, files: &[&str]) -> Project {
+    let mut project = project(directory);
+    let [first, linked] = [0, 1].map(|index| project.worktrees[index].clone());
+    let census = census(files);
+    let roots = [
+        first.root.clone(),
+        directory.join("first-2"),
+        directory.join("first.old"),
+    ]
+    .into_iter()
+    .chain((0..count).map(|index| first.root.join(format!(".worktrees/topic-{index}"))));
+    project.worktrees = roots
+        .enumerate()
+        .map(|(index, root)| Worktree {
+            id: WorktreeId::new(),
+            git_dir: if index == 0 {
+                first.git_dir.clone()
+            } else {
+                project.common_dir.join(format!("worktrees/{index}"))
+            },
+            root,
+            census: census.clone(),
+            interest: Interest::Shown,
+            ..linked.clone()
+        })
+        .collect();
+    std::fs::create_dir_all(project.common_dir.join("refs/heads")).unwrap();
+    for worktree in &project.worktrees {
+        std::fs::create_dir_all(&worktree.git_dir).unwrap();
+        for directory in worktree.census.directories.iter() {
+            std::fs::create_dir_all(worktree.absolute(directory)).unwrap();
+        }
+    }
+    project
+}
+
+#[test]
+fn every_owner_and_outermost_recursive_root_is_found_among_nested_checkouts() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = [
+        "src/main.rs",
+        "src/app/view.rs",
+        ".worktrees/topic-0/src/x.rs",
+    ];
+    let nested = Arc::new(nested_checkouts(directory.path(), 2, &files));
+    // Another project may list one of the same checkouts.
+    let other = Arc::new(Project {
+        id: ProjectId::new(),
+        worktrees: vec![nested.worktrees[3].clone()],
+        ..(*nested).clone()
+    });
+    let projects = BTreeMap::from([(nested.id, nested.clone()), (other.id, other.clone())]);
+    let mut registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
+    for (path, owners) in &registrations.owners {
+        for project in projects.values() {
+            if project
+                .worktrees
+                .iter()
+                .any(|worktree| worktree.tracks(path) == Some(Tracked::Directory))
+            {
+                assert!(owners.contains(&project.id), "{path:?}");
+            }
+        }
+    }
+
+    // `src-2` sorts after everything beneath `src`, and isn't beneath it.
+    let first = &nested.worktrees[0].root;
+    for path in ["src", "src/app"] {
+        registrations
+            .desired
+            .insert(first.join(path), RecursiveMode::Recursive);
+    }
+    registrations
+        .desired
+        .insert(first.join("src-2"), RecursiveMode::NonRecursive);
+    let desired = registrations.desired.clone();
+    let expected = desired
+        .keys()
+        .filter_map(|path| {
+            let root = path
+                .ancestors()
+                .skip(1)
+                .filter(|root| desired.get(*root) == Some(&RecursiveMode::Recursive))
+                .last()?;
+            Some((path.clone(), root.to_owned()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert!(expected.contains_key(&first.join("src/app")));
+    assert_eq!(registrations.combine_overlapping_watches(), expected);
+}
+
+/// What one more registration costs with the whole directory budget in use,
+/// as on a machine with hundreds of checkouts.
+#[test]
+#[ignore = "a measurement"]
+fn measure_registration_with_hundreds_of_checkouts() {
+    let directory = tempfile::tempdir().unwrap();
+    let files = (0..100)
+        .map(|index| format!("crates/part-{}/src/area/module-{index}/mod.rs", index % 10))
+        .collect::<Vec<_>>();
+    let files = files.iter().map(String::as_str).collect::<Vec<_>>();
+    let project = Arc::new(nested_checkouts(directory.path(), 300, &files));
+    let projects = BTreeMap::from([(project.id, project.clone())]);
+    let mut watcher = LimitedWatcher {
+        capacity: usize::MAX,
+        ..LimitedWatcher::default()
+    };
+    let mut registered = BTreeMap::new();
+    for pass in ["first", "second", "third"] {
+        let started = Instant::now();
+        let mut lap = started;
+        let mut step = |name: &str| {
+            println!("{pass} {name}: {:?}", lap.elapsed());
+            lap = Instant::now();
+        };
+        let mut plan = Registrations::within(&projects, MAX_DIRECTORY_BUDGET);
+        step("plan");
+        let covered = plan.combine_overlapping_watches();
+        step("combine");
+        let watches = WatchOwners::new(&plan.desired, Arc::new(plan.owners.clone()), covered);
+        step("owners");
+        reconcile(
+            &mut watcher,
+            &mut registered,
+            &mut BTreeMap::new(),
+            &plan.desired,
+            &plan.metadata,
+            &watches.paths,
+            &Rearm::default(),
+            &mut plan.failures,
+        );
+        step("reconcile");
+        project.watched_files(&registered, false);
+        project.watched_files(&registered, true);
+        step("watched files");
+        println!(
+            "{pass}: {} watches, {:?}",
+            registered.len(),
+            started.elapsed()
+        );
+    }
+}
+
 #[test]
 fn symlink_and_missing_ancestors_are_not_followed_and_can_be_recreated() {
     let directory = tempfile::tempdir().unwrap();
