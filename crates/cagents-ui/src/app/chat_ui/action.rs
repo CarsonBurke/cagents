@@ -1415,7 +1415,7 @@ impl Action {
                     | Self::ScopeQuery(..)
                     | Self::PermissionPage(..)
                     | Self::MakeDefault(..)
-                    | Self::UndoDefault(..)
+                    | Self::RemoveDefault(..)
             ),
         }
     }

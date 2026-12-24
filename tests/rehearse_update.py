@@ -408,6 +408,15 @@ class Comparison(unittest.TestCase):
                 mutate(candidate)
                 self.assertIsNone(records.verified_recovery(before,candidate))
 
+    def test_a_chat_moving_to_the_new_helper_leaves_the_recovery_verified(self):
+        before, after = self.paused_replacement()
+        after['recovery']['issued']['outcome']['chats'] = 7
+        for chats, verified in ((7, True), (6, True), (8, False), (-1, False), (None, False), (True, False)):
+            with self.subTest(chats=chats):
+                candidate = copy.deepcopy(after)
+                candidate['recovery']['current']['outcome']['chats'] = chats
+                self.assertEqual(records.verified_recovery(before, candidate) is not None, verified)
+
     def test_verified_pause_does_not_accept_foreign_history_in_original_pane(self):
         before, after = self.paused_replacement()
         after["stores"]["windows/main/sessions.sqlite3"]["rows"]["cards"][1]["content"]["launch"]["session_id"] = "foreign-thread"

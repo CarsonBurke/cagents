@@ -703,6 +703,7 @@ impl Cagents {
                     self.sidebar_model.device.as_deref(),
                     self.worktrees_current(),
                     self.modal_is_open(),
+                    card_focused,
                     &self.settings.keyboard_shortcuts,
                 )
                 .map(Message::WorktreesUi),

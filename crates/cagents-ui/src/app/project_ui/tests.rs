@@ -2679,6 +2679,21 @@ fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     let key = NoticeKey::WorktreeDelete(linked.id);
     app.notices.record_at(notice, Instant::now());
 
+    // The status bar says it until the worktree's row has; Notices keeps it.
+    let in_the_bar = |app: &Cagents| {
+        app.notices
+            .answers()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    };
+    assert!(in_the_bar(&app));
+    drop(app.update_worktrees_ui(crate::worktrees_ui::Action::DeletionReasonShown(linked.id)));
+    assert!(!in_the_bar(&app));
+    assert!(
+        app.notices
+            .recent()
+            .any(|entry| entry.notice.key.as_ref() == Some(&key))
+    );
+
     drop(app.handle_project_action(Action::RetryDelete(linked.id)));
 
     let dialog = app.project_ui.dialog.as_ref().unwrap();
@@ -4369,4 +4384,5 @@ fn a_deletion_says_which_agents_it_stops() {
             Some("1 agent is still working and will be stopped.")
         )
     );
+    assert!(!sessions.terminals, "no terminal's program stops with them");
 }
