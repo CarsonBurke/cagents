@@ -123,11 +123,7 @@ internal fun MessageField(
     placeholder: String,
     dictating: Dictating,
     modifier: Modifier = Modifier,
-    /** Shows the text but takes none, as while a kept draft is being read back. */
-    readOnly: Boolean = false,
     enabled: Boolean = true,
-    isError: Boolean = false,
-    minLines: Int = 1,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
 ) {
     val dictation = dictating.dictation
@@ -138,24 +134,19 @@ internal fun MessageField(
             dictation.edited(it)
             onValueChange(it)
         },
-        readOnly = readOnly,
         enabled = enabled,
-        isError = isError,
         placeholder = { Text(placeholder, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-        trailingIcon = if (dictation.available && !readOnly && enabled) ({ MicButton(dictating) }) else null,
+        trailingIcon = if (dictation.available && enabled) ({ MicButton(dictating) }) else null,
         keyboardOptions = keyboardOptions,
-        minLines = minLines,
-        maxLines = maxOf(6, minLines),
+        maxLines = 6,
         shape = RoundedCornerShape(24.dp),
         colors = TextFieldDefaults.colors(
             focusedContainerColor = container,
             unfocusedContainerColor = container,
             disabledContainerColor = container,
-            errorContainerColor = container,
             focusedIndicatorColor = Color.Transparent,
             unfocusedIndicatorColor = Color.Transparent,
             disabledIndicatorColor = Color.Transparent,
-            errorIndicatorColor = Color.Transparent,
         ),
         modifier = modifier.heightIn(min = 48.dp).escapeLeavesField(LocalFocusManager.current),
     )
