@@ -311,6 +311,28 @@ impl UnnamedAgentCopy {
     }
 }
 
+/// What the closed project `repository` is, which closing it forgot, from an
+/// agent of it working in `directory`. A project is known by its Git
+/// directory, which can be a bare repository with its worktrees inside, or by
+/// its own folder when it isn't a repository.
+pub(super) fn closed_project_kind(
+    repository: &Path,
+    directory: &Path,
+) -> crate::model::ProjectKind {
+    let git = repository.file_name().is_some_and(|name| name == ".git")
+        || repository
+            .extension()
+            .is_some_and(|extension| extension == "git")
+        || !directory.starts_with(repository)
+        // Another device's files can't be read from here.
+        || (!crate::device::is_remote() && repository.join("HEAD").is_file());
+    if git {
+        crate::model::ProjectKind::Git
+    } else {
+        crate::model::ProjectKind::Folder
+    }
+}
+
 impl Cagents {
     pub(in crate::app) fn blocked_draft_discard(&self, card: CardId) -> Option<TerminalId> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
@@ -819,15 +841,7 @@ impl Cagents {
         else {
             return;
         };
-        // A project is known by its Git directory, or by its own folder when
-        // it isn't a repository. Only a folder's agents all work inside it.
-        let kind = if repository.file_name().is_some_and(|name| name == ".git")
-            || !agent.spec.target.directory.starts_with(&repository)
-        {
-            crate::model::ProjectKind::Git
-        } else {
-            crate::model::ProjectKind::Folder
-        };
+        let kind = closed_project_kind(&repository, &agent.spec.target.directory);
         let name = crate::workspace_model::repository_display_name(&repository, None);
         let observed = self
             .project_close_observations()

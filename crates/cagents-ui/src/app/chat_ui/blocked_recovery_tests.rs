@@ -2715,6 +2715,39 @@ fn a_saved_pane_waiting_for_its_workspace_says_whether_the_update_holds_it() {
     }
 }
 
+/// A bare repository keeps its worktrees inside, as a folder project keeps
+/// its agents, and is known by its name or by what Git keeps in it.
+#[test]
+fn a_closed_bare_repository_reopens_as_one() {
+    use crate::model::ProjectKind;
+    let root = tempfile::tempdir().unwrap();
+    let (bare, folder) = (root.path().join("bare"), root.path().join("folder"));
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for (repository, directory, kind) in [
+        (bare.clone(), bare.join("main"), ProjectKind::Git),
+        (
+            root.path().join("shop.git"),
+            root.path().join("shop.git/main"),
+            ProjectKind::Git,
+        ),
+        (
+            root.path().join("shop/.git"),
+            root.path().join("shop"),
+            ProjectKind::Git,
+        ),
+        (folder.clone(), folder.join("notes"), ProjectKind::Folder),
+    ] {
+        assert_eq!(
+            blocked_recovery::closed_project_kind(&repository, &directory),
+            kind,
+            "{}",
+            repository.display()
+        );
+    }
+}
+
 /// An agent whose own project closed while another project shows it can't be
 /// started there. Its pane says so and offers Reopen project, which opens the
 /// project and, once the registry holds it, repeats the start it refused.
