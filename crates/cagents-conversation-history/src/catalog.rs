@@ -658,7 +658,6 @@ pub fn resumed(
     let provider = seed.launch.provider;
     let mut session = seed.clone();
     session.reset_owned_codex_listener();
-    session.request_codex_listener();
     session.id = TerminalId::new();
     session.proof = None;
     session.terminal = None;

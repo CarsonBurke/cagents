@@ -1018,14 +1018,20 @@ impl Session {
         self.native_continuity = NativeContinuity::ReconnectOnly;
     }
 
-    /// Ask for a listener as every Codex chat does, with a bare `unix://`
-    /// remote. A Codex that a person ran by hand in a terminal names none, and
-    /// its thread could then only join a shared daemon that is already running.
-    pub fn request_codex_listener(&mut self) {
-        let arguments = &mut self.launch.recipe.arguments;
-        if self.launch.provider == Provider::Codex && codex_remote_argument(arguments).is_none() {
+    /// The arguments with which this Codex thread asks for its server.
+    ///
+    /// Without a remote, a begun thread joins the account's shared daemon just
+    /// as a bare `unix://` does. A Codex that a person ran by hand in a
+    /// terminal is saved that way.
+    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+        let mut arguments = self.launch.recipe.arguments.clone();
+        if self.launch.provider == Provider::Codex
+            && self.launch.session_id.is_some()
+            && codex_remote_argument(&arguments).is_none()
+        {
             arguments.extend(["--remote".into(), "unix://".into()]);
         }
+        arguments
     }
 
     /// Whether `started` resolved this Codex pane's requested allocation.
@@ -1047,6 +1053,7 @@ impl Session {
             return false;
         }
         let mut recipe = self.launch.recipe.clone();
+        recipe.arguments = self.codex_arguments_naming_remote();
         let Some((index, remote)) = codex_remote_argument(&recipe.arguments) else {
             return false;
         };
@@ -1084,19 +1091,26 @@ impl Session {
 
     /// Point this existing Codex thread's bare `unix://` at its own listener.
     ///
-    /// A begun thread's bare remote names the account's shared daemon, which
-    /// owns the thread whenever it is running. Only the daemon calls this,
-    /// after finding the shared endpoint unserved and checking for another
-    /// process writing the thread. This method only assigns the listener;
-    /// the caller remains responsible for those launch checks.
+    /// A begun thread's bare or absent remote names the account's shared
+    /// daemon, which owns the thread whenever it is running. Only the daemon
+    /// calls this, after finding the shared endpoint unserved and checking for
+    /// another process writing the thread. This method only assigns the
+    /// listener; the caller remains responsible for those launch checks.
     pub fn claim_owned_codex_listener_for_unserved_thread(
         &mut self,
         root: &std::path::Path,
         allocator: &crate::model::HostSessionProof,
     ) -> bool {
-        self.launch.session_id.is_some()
-            && self.terminal.is_none()
-            && self.claim_codex_listener(root, allocator, true)
+        if self.launch.session_id.is_none() || self.terminal.is_some() {
+            return false;
+        }
+        let asking = self.codex_arguments_naming_remote();
+        let saved = std::mem::replace(&mut self.launch.recipe.arguments, asking);
+        let claimed = self.claim_codex_listener(root, allocator, true);
+        if !claimed {
+            self.launch.recipe.arguments = saved;
+        }
+        claimed
     }
 
     fn claim_codex_listener(
