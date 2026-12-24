@@ -98,8 +98,9 @@ pub enum Action {
         blocked: Option<String>,
         replace: bool,
     },
-    /// This window's device answered with the build its daemon runs.
-    Runs(String),
+    /// This window's device runs this older release, which this computer can
+    /// update.
+    Behind(String),
     Start(String),
     Progress(String),
     Finished(Result<Success, Failure>),
@@ -188,6 +189,7 @@ impl Cagents {
 
     /// Asks a device window's daemon, each time it comes to answer, which
     /// release it runs: one this window can use may still lack what it offers.
+    /// An offer already made no longer holds once it answers anew.
     pub(super) fn check_device_release(&mut self) -> Task<Message> {
         let release = &mut self.device_update_ui.release;
         if self.daemon_health_ui.health.unavailable() {
@@ -197,7 +199,12 @@ impl Cagents {
         if !crate::device::is_remote() || std::mem::replace(&mut release.asked, true) {
             return Task::none();
         }
-        cosmic::task::future(read_release())
+        release.older = None;
+        Task::future(read_release()).and_then(|version| {
+            Task::done(cosmic::Action::App(Message::DeviceUpdate(Action::Behind(
+                version,
+            ))))
+        })
     }
 
     fn device_update_running(&self) -> Option<&str> {
@@ -246,10 +253,8 @@ impl Cagents {
                 });
                 Task::none()
             }
-            Action::Runs(version) => {
-                self.device_update_ui.release.older =
-                    crate::device::provision::is_older_release(&version, crate::version())
-                        .then_some(version);
+            Action::Behind(version) => {
+                self.device_update_ui.release.older = Some(version);
                 Task::none()
             }
             Action::Start(device) => {
@@ -533,9 +538,27 @@ pub(super) fn strip<'a, M: Clone + 'static>(
 const RELEASE_RETRY: Duration = Duration::from_secs(10);
 const RELEASE_ATTEMPTS: usize = 6;
 
-/// The release this window's device runs. One that never says is offered no
-/// update, so there is nothing to report.
-async fn read_release() -> Message {
+/// The older release this window's device runs, when this computer can update
+/// it. One that never says, or can't be updated from here, is offered nothing.
+async fn read_release() -> Option<String> {
+    let version = served_release().await?;
+    if !crate::device::provision::is_older_release(&version, crate::version()) {
+        return None;
+    }
+    let device = crate::device::selected()?.name.as_str();
+    let (_, output) = tokio::task::spawn_blocking(move || {
+        device_ui::cli_json(&["device", "update", device, "--check"])
+    })
+    .await
+    .ok()?
+    .ok()?;
+    match checked(&output)?.need {
+        Some(Need::Behind(version)) => Some(version),
+        _ => None,
+    }
+}
+
+async fn served_release() -> Option<String> {
     for attempt in 0..RELEASE_ATTEMPTS {
         if attempt > 0 {
             tokio::time::sleep(RELEASE_RETRY).await;
@@ -552,10 +575,10 @@ async fn read_release() -> Message {
         })
         .await;
         if let Ok(Some(version)) = version {
-            return Message::DeviceUpdate(Action::Runs(version));
+            return Some(version);
         }
     }
-    Message::DeviceUpdate(Action::Runs(String::new()))
+    None
 }
 
 pub(super) enum Event {
@@ -705,6 +728,10 @@ pub(super) fn checked(output: &str) -> Option<Checked> {
         "update" => Some(Need::Update(protocol)),
         "update_when_stopped" => Some(Need::UpdateWhenStopped(protocol?)),
         "newer" => Some(Need::Newer(protocol?)),
+        // Usable, and only worth saying where this computer can change it.
+        "older" if data["blocked"].is_null() => {
+            Some(Need::Behind(data["version"].as_str()?.to_owned()))
+        }
         _ => None,
     };
     Some(Checked {

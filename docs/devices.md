@@ -245,7 +245,7 @@ running there, says how many chats and terminals would close, and restarts the
 service once you confirm. If the service is too stuck to say, so does the
 dialog. The device stops only the service you confirmed, never one started
 since. This runs `cagents daemon restart` there, which a device with an older
-cagents doesn't have; the dialog then says to update it. While a device's
+cagents doesn't have; the dialog then gives the command to run on the device. While a device's
 background service reopens its chats and terminals, the window says so rather
 than that panes failed to reconnect.
 

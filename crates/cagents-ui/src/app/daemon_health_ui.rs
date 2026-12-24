@@ -373,30 +373,27 @@ impl Cagents {
                 ),
             ]
         } else if let Some(device) = device {
-            vec![
+            let mut rows = vec![
                 design::title(format!("Restart the background service on {device}?")).into(),
                 notice_body(state.stops.as_ref().map_or_else(
                     || device_stops_unread(device),
                     |stops| device_stops(device, stops),
                 )),
-                notice_detail(format!(
+            ];
+            if !state.stops.as_ref().is_some_and(nothing_runs) {
+                rows.push(notice_detail(format!(
                     "What their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
-                )),
-                notice_detail("If it can't stop within five seconds, it is ended anyway."),
-            ]
+                )));
+            }
+            rows.push(notice_detail(forced_stop(&state.health)));
+            rows
         } else {
             vec![
                 design::title("Restart the background service?").into(),
                 notice_body(
                     "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
                 ),
-                notice_detail(
-                    if matches!(state.health, daemon_health::State::Stopping { .. }) {
-                        "If it still can't stop within five seconds, it is ended anyway. A program it couldn't close may keep running."
-                    } else {
-                        "If it can't stop within five seconds, it is ended anyway."
-                    },
-                ),
+                notice_detail(forced_stop(&state.health)),
             ]
         };
         if state.preparing {
@@ -470,7 +467,15 @@ impl Cagents {
 /// `device` reports over SSH.
 async fn prepare(device: Option<&crate::device::Device>) -> Result<PreparedTarget, String> {
     if let Some(device) = device {
-        let review = crate::device::remote_restart::review(device).await?;
+        let review = match crate::device::remote_restart::review(device).await {
+            Ok(review) => review,
+            // An older cagents can't review a restart, but one that isn't
+            // running only needs starting, which this window's bridge does.
+            Err(_) if crate::device::existing_daemon_missing() => {
+                return Ok(PreparedTarget::StartOnly);
+            }
+            Err(error) => return Err(error),
+        };
         return Ok(match review.daemon.clone() {
             Some(daemon) => PreparedTarget::DeviceRestart { daemon, review },
             None => PreparedTarget::StartOnly,
@@ -490,8 +495,14 @@ async fn restart(target: PreparedTarget) -> Result<(), String> {
         PreparedTarget::DeviceRestart { daemon, .. } => {
             let device =
                 crate::device::selected().ok_or("This window no longer shows a device.")?;
-            // The device starts it again itself.
-            return crate::device::remote_restart::restart(device, &daemon).await;
+            // The device starts it again itself. Reaching it now clears the
+            // banner; when that fails, the banner already says why.
+            crate::device::remote_restart::restart(device, &daemon).await?;
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::terminal::connect_ready_daemon_for_explicit_action().map(drop)
+            })
+            .await;
+            return Ok(());
         }
         PreparedTarget::Restart(target) => Some(target),
         PreparedTarget::StartOnly => None,
@@ -507,6 +518,20 @@ async fn restart(target: PreparedTarget) -> Result<(), String> {
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+/// What happens to a daemon that doesn't stop when asked.
+fn forced_stop(health: &daemon_health::State) -> &'static str {
+    if matches!(health, daemon_health::State::Stopping { .. }) {
+        "If it still can't stop within five seconds, it is ended anyway. A program it couldn't close may keep running."
+    } else {
+        "If it can't stop within five seconds, it is ended anyway."
+    }
+}
+
+/// Whether the device counted, and found nothing a restart would stop.
+fn nothing_runs(review: &Review) -> bool {
+    review.sessions == Some(0) && review.background_subagents.unwrap_or_default() == 0
 }
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
