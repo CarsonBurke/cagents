@@ -1552,6 +1552,61 @@ fn navigation_cache_compares_projects_only_after_they_may_have_changed() {
     assert_eq!(builds() - start_builds, 2);
 }
 
+/// Agents that edit files change what state their checkouts are in, and each
+/// new read of GitHub changes when its pull requests were read. The list is
+/// drawn again only for what it shows of them.
+#[test]
+fn the_list_ignores_checkout_and_pull_request_facts_it_does_not_show() {
+    use crate::settings::SidebarWorktrees;
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    // Whether `edit` redraws the list with checkouts hidden, with them shown,
+    // and as the rail.
+    let redraws = |edit: &dyn Fn(&mut SidebarWorktree)| {
+        let mut changed = model.clone();
+        edit(&mut changed.projects[0].worktrees[1]);
+        [
+            (SidebarWorktrees::Hidden, false),
+            (SidebarWorktrees::Expanded, false),
+            (SidebarWorktrees::Hidden, true),
+        ]
+        .map(|(mode, compact)| {
+            let mut state = SidebarState::default();
+            state.set_sidebar_worktrees(mode);
+            let props = |model| SidebarProjectsProps::capture(model, &state, compact, false);
+            props(&model) != props(&changed)
+        })
+    };
+
+    let edited = |worktree: &mut SidebarWorktree| {
+        worktree.dirty.as_mut().expect("a read checkout").unstaged += 1;
+    };
+    assert_eq!(redraws(&edited), [false, true, true]);
+
+    let pull_request = |edit: fn(&mut SidebarPullRequest)| {
+        move |worktree: &mut SidebarWorktree| {
+            let mut row = worktree.pull_request().expect("a pull request").clone();
+            edit(&mut row);
+            worktree.set_pull_request(row);
+        }
+    };
+    let read_again = pull_request(|row| {
+        row.read_at = Some(5);
+        row.confirmed_at = Some(5);
+    });
+    assert_eq!(redraws(&read_again), [false, false, false]);
+    let passes = pull_request(|row| row.checks = CheckStatus::Passing);
+    assert_eq!(redraws(&passes), [false, true, true]);
+    let lapses = pull_request(|row| {
+        let lapsed = crate::ui_controls::Holds::at(u64::MAX, Some(1));
+        row.set_holds(lapsed, lapsed, lapsed);
+    });
+    assert_eq!(redraws(&lapses), [false, true, true]);
+
+    // A pane's row names its checkout by its branch, wherever it is listed.
+    let renamed = |worktree: &mut SidebarWorktree| *worktree = self::worktree(3, "renamed", true);
+    assert_eq!(redraws(&renamed), [true, true, true]);
+}
+
 /// A channel's mark and count come from its members, so a change in who
 /// is at work redraws the list, and a refresh that finds the same members
 /// does not.
@@ -19819,6 +19874,32 @@ fn attention_rows_hold_still_under_the_pointer() {
     state.hover_list(&model, false, true);
     state.apply(&SidebarAction::SearchChanged("agent".into()));
     assert!(!state.list_held());
+}
+
+/// The whole list shows the same rows held or not, so the pointer crossing it
+/// draws none of them again. The Attention list and the rail still take their
+/// holds, also when the reader turns to them with the pointer already there.
+#[test]
+fn the_pointer_crossing_the_whole_list_draws_no_row_again() {
+    let (model, mut state, row) = progress_hold_fixture();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let settled = sidebar_props(&model, &state);
+    state.hover_list(&model, false, true);
+    assert!(state.list_held(), "the list has heard of the pointer");
+    assert_eq!(settled, sidebar_props(&model, &state));
+    state.hover_list(&model, false, false);
+    assert!(!state.list_held());
+    assert_eq!(settled, sidebar_props(&model, &state));
+
+    state.hover_list(&model, false, true);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!state.list_held(), "its next move takes the hold");
+    state.hover_list(&model, false, true);
+    assert!(state.nav.held_in_progress(row));
+
+    state.set_filter(SidebarFilter::All);
+    state.hover_list(&model, true, true);
+    assert!(state.nav.list_hold.is_held(), "the rail holds its rows");
 }
 
 /// While the pointer holds the Attention list, a row whose news puts it there

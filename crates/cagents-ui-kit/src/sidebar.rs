@@ -885,6 +885,59 @@ pub struct SidebarProject {
     chrome: ProjectChrome,
 }
 
+impl SidebarProject {
+    /// Whether the project list draws both alike. `checkout_status` is
+    /// whether it shows what state checkouts are in.
+    fn draws_as(&self, other: &Self, checkout_status: bool) -> bool {
+        let Self {
+            id,
+            repository_id,
+            name,
+            repository,
+            kind,
+            navigation_order,
+            worktrees,
+            device_primary,
+            channels,
+            panes,
+            github_ready,
+            operations,
+            avatar,
+            unreachable,
+            awaiting,
+            reloading,
+            chrome,
+            // Listed by the pull request views, never by a row here.
+            pull_requests: _,
+            github_status: _,
+            cached_display: _,
+            pull_requests_revision: _,
+            pull_request_holds: _,
+        } = self;
+        *id == other.id
+            && *repository_id == other.repository_id
+            && *name == other.name
+            && *repository == other.repository
+            && *kind == other.kind
+            && *navigation_order == other.navigation_order
+            && *device_primary == other.device_primary
+            && *github_ready == other.github_ready
+            && *reloading == other.reloading
+            && *unreachable == other.unreachable
+            && *awaiting == other.awaiting
+            && *avatar == other.avatar
+            && *operations == other.operations
+            && *channels == other.channels
+            && *panes == other.panes
+            && *chrome == other.chrome
+            && worktrees.len() == other.worktrees.len()
+            && worktrees
+                .iter()
+                .zip(&other.worktrees)
+                .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
+}
+
 /// What a project row says in place of the contents it cannot list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandIn<'a> {
@@ -1931,6 +1984,70 @@ pub struct SidebarWorktree {
 }
 
 impl SidebarWorktree {
+    /// See [`SidebarProject::draws_as`]. Without `status`, only what places,
+    /// finds and names a pane by its checkout counts.
+    fn draws_as(&self, other: &Self, status: bool) -> bool {
+        let Self {
+            id,
+            path,
+            branch,
+            detached,
+            locked,
+            dirty,
+            untracked_omitted,
+            ahead,
+            behind,
+            created_at_unix_ms,
+            checkout_birth_time,
+            deletion,
+            chrome,
+            // Drawn through `chrome.pull_request`.
+            head_repository: _,
+            pull_request_state: _,
+            archived_pull_request: _,
+        } = self;
+        let WorktreeChrome {
+            label,
+            folded_pr_title,
+            accessible_name,
+            tooltip,
+            dirty_badge,
+            pull_request,
+            // Derived from the fields compared here.
+            folded_label: _,
+            folded_branch: _,
+            folded_path: _,
+            open_id: _,
+            delete_id: _,
+            delete_name: _,
+            paneless_accessible_name: _,
+        } = chrome;
+        *id == other.id
+            && *path == other.path
+            && *branch == other.branch
+            && *detached == other.detached
+            && *created_at_unix_ms == other.created_at_unix_ms
+            && *checkout_birth_time == other.checkout_birth_time
+            && *deletion == other.deletion
+            && *label == other.chrome.label
+            && *folded_pr_title == other.chrome.folded_pr_title
+            && (!status
+                || *locked == other.locked
+                    && *dirty == other.dirty
+                    && *untracked_omitted == other.untracked_omitted
+                    && *ahead == other.ahead
+                    && *behind == other.behind
+                    && *accessible_name == other.chrome.accessible_name
+                    && *tooltip == other.chrome.tooltip
+                    && *dirty_badge == other.chrome.dirty_badge
+                    && match (pull_request, &other.chrome.pull_request) {
+                        (Some(one), Some(other)) => one.draws_as(other),
+                        (one, other) => one.is_none() && other.is_none(),
+                    })
+    }
+}
+
+impl SidebarWorktree {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: WorktreeId,
@@ -2413,6 +2530,50 @@ pub struct PullRequestSize {
     pub additions: u64,
     pub deletions: u64,
     pub files: Option<u64>,
+}
+
+impl SidebarPullRequest {
+    /// Whether a worktree row draws both alike. When each was read is not
+    /// drawn; that a read has lapsed is, through the holds.
+    fn draws_as(&self, other: &Self) -> bool {
+        let Self {
+            number,
+            title,
+            url,
+            draft,
+            checks,
+            state,
+            needs_review,
+            review_requested_again,
+            holds,
+            checks_holds,
+            review_holds,
+            head_ref: _,
+            head_repository: _,
+            author: _,
+            head_oid: _,
+            reader: _,
+            read_at: _,
+            confirmed_at: _,
+            base_ref: _,
+            updated_at_unix_ms: _,
+            review: _,
+            merges_cleanly: _,
+            size: _,
+            lapsed_text: _,
+        } = self;
+        *number == other.number
+            && *title == other.title
+            && *url == other.url
+            && *draft == other.draft
+            && *checks == other.checks
+            && *state == other.state
+            && *needs_review == other.needs_review
+            && *review_requested_again == other.review_requested_again
+            && *holds == other.holds
+            && *checks_holds == other.checks_holds
+            && *review_holds == other.review_holds
+    }
 }
 
 impl SidebarPullRequest {
@@ -3686,11 +3847,6 @@ impl NavigationListState {
         !self.query.trim().is_empty()
     }
 
-    /// Whether the pointer holds the list still.
-    fn list_held(&self) -> bool {
-        self.list_hold.is_held()
-    }
-
     /// Whether the held list kept `row` in its Working section.
     fn held_in_progress(&self, row: SelectionRow) -> bool {
         self.list_hold
@@ -4025,6 +4181,9 @@ pub struct SidebarState {
     usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
+    /// Whether the pointer is over the list, as the list last heard. Outside
+    /// `nav`, so its coming and going alone draws no row again.
+    list_hovered: bool,
     /// Keeps the strip's parts and height frozen while the pointer rests on
     /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
