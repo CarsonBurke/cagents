@@ -15814,6 +15814,71 @@ fn claude_history_correlation_budget_counts_only_retained_rewritten_carriers() {
     assert_eq!(page[1].tool_calls[&0]["input"]["new_string"], "new-2");
 }
 
+/// A conversation that outgrows the index opens on its newest part.
+#[test]
+fn a_transcript_too_long_to_index_whole_opens_on_its_end() {
+    let session = "00000000-0000-4000-8000-000000000001";
+    let mut file = tempfile::tempfile().unwrap();
+    let mut parent = Value::Null;
+    let mut write = |uuid: String, role: &str, content: Value| {
+        writeln!(
+            file,
+            "{}",
+            json!({"type":role,"uuid":uuid,"parentUuid":parent,"sessionId":session,
+                "message":{"role":role,"content":content}})
+        )
+        .unwrap();
+        parent = json!(uuid);
+    };
+    for turn in 0..40 {
+        write(
+            format!("ask-{turn}"),
+            "user",
+            json!(format!("Question {turn} about the build")),
+        );
+        let mut call = correlation_call(&format!("edit-{turn}"), "/project/a.rs");
+        call["input"]["new_string"] = json!("new");
+        write(format!("call-{turn}"), "assistant", json!([call]));
+        write(
+            format!("result-{turn}"),
+            "user",
+            json!([correlation_result(&format!("edit-{turn}"), false)]),
+        );
+    }
+    let open = |tools: usize| {
+        let mut file = file.try_clone().unwrap();
+        file.rewind().unwrap();
+        History::index_with_tool_budget(file, session, 1024 * 1024, tools).unwrap()
+    };
+    let mut whole = open(200);
+    assert_eq!(whole.chain.len(), 120);
+    let mut history = open(20);
+    // The newest history is there, with the calls its results answer.
+    let kept = history.chain.len() - 1;
+    assert!((15..60).contains(&kept), "{kept} records were kept");
+    assert_eq!(history.chain[1..], whole.chain[120 - kept..]);
+    let text = |page: &[HistoryRecord]| {
+        page.iter()
+            .filter_map(|record| record.frame["message"]["content"].as_str())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let page = history.page().unwrap();
+    assert_eq!(text(&page).last().unwrap(), "Question 39 about the build");
+    assert_eq!(
+        page.last().unwrap().tool_calls[&0]["input"]["new_string"],
+        "new"
+    );
+    // Where it begins, the reader is told that there is more.
+    assert_eq!(history.offset, 0);
+    assert!(page[0].gap.is_some_and(|gap| gap.earlier));
+    // It keeps the name its first prompt gave it.
+    assert!(history.opening_title.is_some());
+    assert_eq!(history.opening_title, whole.opening_title);
+    whole.page().unwrap();
+    assert!(whole.chain.iter().all(|link| link.offset().is_some()));
+}
+
 #[test]
 fn a_failed_earlier_page_replays_the_same_records_after_repair() {
     let history = correlation_history(vec![

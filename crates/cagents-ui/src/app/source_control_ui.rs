@@ -263,7 +263,7 @@ impl Cagents {
     /// unless a read or a change is under way that reads it anyway. Quiet
     /// checkouts gradually give the device more time between reads.
     fn schedule_device_source_read(&mut self) {
-        if self.workspace_view_shown().is_none() {
+        if !self.workspace_shown() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
             return;
@@ -326,7 +326,7 @@ impl Cagents {
     /// Changes restore the normal interval, without delaying a sooner read
     /// or interrupting one in flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote() || self.workspace_view_shown().is_none() {
+        if !crate::device::is_remote() || !self.workspace_shown() {
             return;
         }
         self.reset_device_source_poll();

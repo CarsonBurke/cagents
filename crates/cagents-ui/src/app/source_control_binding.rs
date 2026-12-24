@@ -337,6 +337,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 let focus = self.reveal_repository_pane(card);
                 Task::batch([
@@ -360,6 +361,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 task
             }
@@ -374,7 +376,14 @@ impl Cagents {
             .pending_panel_open
             .take()
             .expect("the pending open was just matched");
-        let action = if open.ignored {
+        let action = if let Some((target, focus)) = open.found {
+            RepositoryAction::OpenMatch {
+                card,
+                path: open.path,
+                target,
+                focus,
+            }
+        } else if open.ignored {
             let Ok(path) = RepoPath::parse(&open.path) else {
                 return Task::none();
             };

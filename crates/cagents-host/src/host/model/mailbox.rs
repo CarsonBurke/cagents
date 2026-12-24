@@ -1190,13 +1190,15 @@ impl Registry {
     /// `request`, the message's prompt, as that agent's next run, in one
     /// transaction: neither the message nor the run exists without the other.
     /// A message that must wait, behind an earlier one or for room, stays
-    /// pending.
+    /// pending. One a follow-up goes behind `waits_for_slot` as a run instead,
+    /// as the follow-up does.
     pub(crate) fn hand_message_to_agent(
         &mut self,
         id: MessageId,
         session: TerminalId,
         origin: &crate::agent_execution::Origin,
         request: &crate::agent_execution::Submit,
+        waits_for_slot: bool,
         now: u64,
     ) -> Result<MessageHandoff, String> {
         use super::execution::QUEUE_FULL;
@@ -1223,14 +1225,15 @@ impl Registry {
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
-        let accepted = match Self::submit_agent_in(&tx, origin, request, now, limits) {
-            Ok(accepted) => accepted,
-            Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
-            Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
-                return Ok(MessageHandoff::QueueFull);
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let accepted =
+            match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, limits) {
+                Ok(accepted) => accepted,
+                Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
+                Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
+                    return Ok(MessageHandoff::QueueFull);
+                }
+                Err(error) => return Err(error.into()),
+            };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(MessageHandoff::Accepted(Box::new(accepted)))
     }

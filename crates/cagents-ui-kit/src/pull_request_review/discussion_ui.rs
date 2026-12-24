@@ -1616,16 +1616,20 @@ impl State {
             let empty_comment = self.discussion.event == ReviewEvent::Comment
                 && self.discussion.summary.text().trim().is_empty()
                 && pending == 0;
+            let submit = (enabled && !drafting && !empty_comment && !old_head)
+                .then_some(Action::PrepareSubmit);
             // None of these can be used until the old review is discarded,
             // which leaves Discard as the way forward.
             if !old_head {
                 if own {
                     rows.push(design::caption("GitHub allows comments on your own pull request, but not approval or requests for changes.").into());
                 }
-                let mut editor = text_editor::TextEditor::new(&self.discussion.summary)
-                    .placeholder("Write a review summary (optional)")
-                    .padding(space::M)
-                    .height(96);
+                let editor =
+                    crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
+                        .id(self.question_ids.summary.clone())
+                        .placeholder("Write a review summary (optional)")
+                        .height(96);
+                let mut editor = sends(editor, submit.clone());
                 if !self.holds(cache::Sent::Summary) {
                     editor = editor.on_action(Action::Summary);
                 }
@@ -1707,16 +1711,18 @@ impl State {
                     crate::ui_controls::button::primary("Submit review")
                         .instead("Saving…", self.discussion.busy)
                         .id(self.question_ids.submit.clone())
-                        .on_press_maybe(
-                            (enabled && !drafting && !empty_comment && !old_head)
-                                .then_some(Action::PrepareSubmit),
-                        ),
+                        .on_press_maybe(submit),
                     if old_head {
-                        "Discard the pending review on the older commit before submitting."
+                        crate::interaction::RichTip::new(
+                            "Discard the pending review on the older commit before submitting.",
+                        )
                     } else if empty_comment {
-                        "Write a summary or add a pending comment to submit a Comment review."
+                        crate::interaction::RichTip::new(
+                            "Write a summary or add a pending comment to submit a Comment review.",
+                        )
                     } else {
-                        "Confirm and submit this review"
+                        crate::interaction::RichTip::new("Confirm and submit this review")
+                            .shortcut(SEND_KEYS)
                     },
                 ),
             ));

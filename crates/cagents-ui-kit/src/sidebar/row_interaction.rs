@@ -52,8 +52,8 @@ fn is_inert_key(event: &Event) -> bool {
     matches!(
         event,
         Event::Keyboard(
-            keyboard::Event::KeyPressed { key, .. } | keyboard::Event::KeyReleased { key, .. }
-        ) if !crate::interaction::moves_focus(key)
+            keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }
+        ) if !crate::interaction::moves_focus(event)
     )
 }
 

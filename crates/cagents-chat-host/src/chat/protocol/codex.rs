@@ -333,10 +333,11 @@ fn is_default_home(spec: &ProcessSpec, home: &Path) -> bool {
 /// The account's shared daemon endpoint, when `launch` would join it.
 ///
 /// A bare `unix://` remote, without a socket named after it, selects the
-/// shared daemon of the account home the launch runs under. Any named
+/// shared daemon of the account home the launch runs under. So does a begun
+/// thread that names no remote, as one run by hand in a terminal. Any named
 /// endpoint is a request for that exact server, so none is reported.
 pub fn shared_daemon_socket(launch: &Launch) -> Option<PathBuf> {
-    let mut shared = false;
+    let mut shared = launch.session_id.is_some();
     let mut named = false;
     let mut args = launch.recipe.arguments.iter();
     while let Some(arg) = args.next() {
@@ -383,14 +384,46 @@ pub(super) fn create_history_for_start(
     launch: &Launch,
     reason: &str,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    struct SavedHistory(Step);
+    struct SavedHistory {
+        pages: rollout::Pages,
+        initial: Step,
+    }
+    impl SavedHistory {
+        fn page(&mut self) -> Result<Event, super::SetupError> {
+            let items = self
+                .pages
+                .earlier()
+                .map_err(|error| super::SetupError::Unavailable(error.to_string()))?;
+            Ok(Event::History {
+                items,
+                has_earlier: self.pages.has_earlier(),
+                unfetched: None,
+            })
+        }
+    }
     impl Adapter for SavedHistory {
         fn initialize(&mut self) -> Result<Step, String> {
-            Ok(std::mem::take(&mut self.0))
+            self.initialize_for_start()
+                .map_err(|error| error.to_string())
         }
 
-        fn command(&mut self, _: Command) -> Result<Step, String> {
-            Err("The saved Codex conversation is read-only".into())
+        fn initialize_for_start(&mut self) -> Result<Step, super::SetupError> {
+            let page = self.page()?;
+            let mut step = std::mem::take(&mut self.initial);
+            step.events.insert(0, page);
+            Ok(step)
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::LoadEarlier if self.pages.has_earlier() => Ok(Step {
+                    events: vec![self.page().map_err(|error| error.to_string())?],
+                    ..Step::default()
+                }),
+                Command::LoadEarlier => Err("Codex has no earlier saved history".into()),
+                Command::Refresh => Ok(Step::default()),
+                _ => Err("The saved Codex conversation is read-only".into()),
+            }
         }
 
         fn receive(&mut self, _: Value) -> Result<Step, String> {
@@ -409,12 +442,14 @@ pub(super) fn create_history_for_start(
     let path = crate::agent::codex_rollout(&home, id)
         .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
         .map_err(super::SetupError::Unavailable)?;
-    let items = rollout::read(&path).map_err(super::SetupError::Unavailable)?;
-    let mut events = vec![Event::History {
-        items,
-        has_earlier: false,
-        unfetched: None,
-    }];
+    let pages = rollout::Pages::open(&path).map_err(super::SetupError::Unavailable)?;
+    let mut events = Vec::new();
+    // The first page need not reach the prompt that names the conversation.
+    if pages.are_several()
+        && let Some(title) = rollout::opening_title_at(&path, id)
+    {
+        events.push(Event::OpeningTitle(title));
+    }
     if let Some(steps) = rollout::last_turn_plan_at(&path, Some(id)) {
         events.push(Event::Plan { steps });
     }
@@ -428,7 +463,7 @@ pub(super) fn create_history_for_start(
     };
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.transport = TransportSpec::History;
-    Ok((spec, Box::new(SavedHistory(initial))))
+    Ok((spec, Box::new(SavedHistory { pages, initial })))
 }
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {

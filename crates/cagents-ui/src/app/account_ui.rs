@@ -2859,26 +2859,40 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
 /// though naming the window it leads with, since the rows of different
 /// accounts may lead with different windows.
 fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -> Chip {
-    let mut summary = chip_with_window(
+    let (window, mut summary) = choice_figure(account, now, mode);
+    if let Some(window) = window {
+        summary.text = format!("{window}: {}", summary.text);
+    }
+    summary
+}
+
+/// What [`choice_chip`] says, with the name of the window apart from its
+/// figure, for a row that may have to cut the name short.
+fn choice_figure(
+    account: &AccountState,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> (Option<&str>, Chip) {
+    let summary = chip_with_window(
         account,
         account.name(),
         now,
         |snapshot| snapshot.lead_window(now),
         mode,
     );
-    if summary.usage_fraction.is_some()
-        && let Some(window) = account.headline(now)
+    let window = account
+        .headline(now)
+        .filter(|_| summary.usage_fraction.is_some())
         // An account that is out waits for all of its limits.
-        && (window.kind == account::WindowKind::Scoped
-            || !account
-                .usage()
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| is_out(snapshot, Some(window), now)))
-    {
-        summary.text = format!("{}: {}", window.label, summary.text);
-    }
-    summary
+        .filter(|window| {
+            window.kind == account::WindowKind::Scoped
+                || !account
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| is_out(snapshot, Some(*window), now))
+        });
+    (window.map(|window| window.label.as_str()), summary)
 }
 
 fn refilled_chip(account: &AccountState, name: &str, mode: AccountUsageDisplay) -> Chip {
