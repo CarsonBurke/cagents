@@ -4,8 +4,8 @@ use super::{EXECUTION_CLIENT, SharedRegistry, consoles, mailbox::Courier, proces
 use crate::{
     agent::Provider,
     agent_execution::{
-        Agent, Authority, Destination, Operation, Run, Spec, State, Submit, Surface, Target,
-        same_terminal_process,
+        Agent, Authority, Destination, HostedSession, Operation, Run, Spec, State, Submit, Surface,
+        Target, same_terminal_process,
     },
     chat::{Session, runtime::Handle},
     daemon::HostLease,
@@ -571,6 +571,38 @@ fn an_agent_that_moved_after_a_failed_turn_goes_on_through_a_killed_daemon() {
     let state = daemon.host.lock().unwrap();
     assert!(!state.chats.contains_key(&original.id));
     drop(state);
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
+/// A start can fail once it dropped the console of an agent that was killed,
+/// as when a process it has to rule out can't be read for a moment.
+#[test]
+fn an_agent_whose_console_was_dropped_by_a_failed_start_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    for holder in &daemon.holders(fixture.agent) {
+        for process in [&holder.holder, &holder.root] {
+            stop_fixture_process(process);
+            wait(|| process.exited(), "a killed process stayed alive");
+        }
+    }
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let agent = daemon.agent(fixture.agent);
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has no conversation: {agent:?}");
+    };
+    assert!(session.terminal.is_some());
+    let console = agent.console.as_ref().unwrap();
+    daemon
+        .registry
+        .lock()
+        .unwrap()
+        .unbind_agent_console(agent.id, session, console)
+        .unwrap();
     fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }
