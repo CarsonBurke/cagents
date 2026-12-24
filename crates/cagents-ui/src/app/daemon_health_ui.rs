@@ -1140,9 +1140,7 @@ mod tests {
         }));
         assert_eq!(
             app.daemon_health_ui.error.as_deref(),
-            Some(
-                "Couldn't check the background service, so nothing was stopped.\ncurrent failure"
-            )
+            Some("Couldn't check the background service, so nothing was stopped.\ncurrent failure")
         );
         drop(app.daemon_health_key_event(&key(keyboard::key::Named::Escape), false));
         assert!(!app.daemon_health_ui.confirmation);
