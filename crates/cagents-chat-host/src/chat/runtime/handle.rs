@@ -248,6 +248,7 @@ impl Handle {
         source: chat::Session,
         prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
+        opening: Option<chat::Item>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         RemoteActor::spawn(
@@ -255,6 +256,7 @@ impl Handle {
             source,
             prepared_identity,
             recovery_environment,
+            opening,
             notify,
         )
         .map(|remote| Self(Owner::Remote(remote)))

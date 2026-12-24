@@ -2077,7 +2077,7 @@ fn an_agent_cut_off_after_its_run_says_so() {
              hint: `cagents agent status abcdef00` shows its latest result; \
              `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
     );
-    let row = summary_row(&entry, &[], &stopped, Detail::Sparse);
+    let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(!list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents").contains("send"));
@@ -2114,6 +2114,31 @@ fn an_agent_cut_off_after_its_run_says_so() {
              hint: `cagents resume` lists the other conversations that can be reopened"
         )
     );
+}
+
+#[test]
+fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
+    assert_eq!(taken_over_note(&[]), None);
+    let one = taken_over_note(&["abcdef00".into()]).unwrap();
+    assert!(one.contains("took over abcdef00 and may have had it carry on"));
+    let two = taken_over_note(&["abcdef00".into(), "12345678".into()]).unwrap();
+    assert!(two.contains("took over abcdef00, 12345678 and may have had them carry on"));
+
+    let entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let row = |taken_over| summary_row(&entry, &[], &[], taken_over, Detail::Sparse);
+    assert_eq!(row(true)["taken_over"], true);
+    assert_eq!(row(false).get("taken_over"), None);
+
+    // `--fields` offers every field a row can carry.
+    let complete = summary_row(&entry, &[], &[], true, Detail::Complete);
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = LIST_FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
 }
 
 /// Agents of one project are listed relative to it, under its name;

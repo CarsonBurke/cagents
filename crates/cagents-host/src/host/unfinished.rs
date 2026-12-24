@@ -166,7 +166,8 @@ impl Entry {
         })
     }
 
-    fn fact(&self) -> Option<Fact> {
+    /// What to show of the chat, on a computer that started at `booted_at`.
+    fn fact(&self, booted_at: Option<u64>) -> Option<Fact> {
         let (kind, words, detail) = match self.state {
             State::Left(Left::CutOff) => (CUT_OFF, "cut off", still_running(&self.commands)),
             State::Left(Left::Crashed) => (CRASHED, "crashed", still_running(&self.commands)),
@@ -179,6 +180,8 @@ impl Entry {
             words: words.into(),
             unfinished: true,
             at_ms: Some(self.changed_at),
+            restarted_at_ms: booted_at
+                .filter(|at| matches!(self.state, State::Left(_)) && self.changed_at < *at),
             detail,
             pull_request: None,
         })
@@ -203,6 +206,9 @@ struct Record {
     stops: Stops,
     /// Chats whose place in `halted` is to be written.
     unwritten_halts: BTreeSet<TerminalId>,
+    /// When this computer started, by the wall clock. Read once: read again
+    /// it would differ a little, and so would what the windows are told.
+    booted_at: Option<u64>,
     /// The daemon is on its way out: what happens to a chat from here on is
     /// its doing, and what was at work stays remembered.
     exiting: bool,
@@ -322,7 +328,7 @@ impl Record {
                 .or_else(|| Some(before?.commands.clone()))
                 .unwrap_or_default(),
             changed_at: before
-                .filter(|_| failed || settled)
+                .filter(|_| failed || settled && !starts)
                 .map_or(now, |entry| entry.changed_at),
         };
         if !working && entry.commands.is_empty() {
@@ -400,15 +406,15 @@ impl Record {
     /// The chat started `turn`, which takes up one that failed or was
     /// settled. A daemon on its way out hears of it too, or the next would
     /// show the failure.
-    fn turn_started(&mut self, id: TerminalId, turn: u64) -> bool {
+    fn turn_started(&mut self, id: TerminalId, turn: u64, now: u64) -> bool {
         // It can be told after the person has stopped that same turn.
         if self.stopped.get(&id).is_none_or(|stopped| *stopped < turn) {
             self.not_stopping(id);
         }
-        self.take_up_failure(id)
+        self.take_up_failure(id, now)
     }
 
-    fn take_up_failure(&mut self, id: TerminalId) -> bool {
+    fn take_up_failure(&mut self, id: TerminalId, now: u64) -> bool {
         let Some(entry) = self
             .entries
             .get_mut(&id)
@@ -417,6 +423,8 @@ impl Record {
             return false;
         };
         (entry.failed, entry.settled) = (false, false);
+        // From here on it is this turn that could be lost.
+        entry.changed_at = now;
         let at_rest = !entry.has_work();
         self.unwritten.insert(id);
         if at_rest {
@@ -545,7 +553,7 @@ impl Record {
             .filter(|seen| {
                 self.entries
                     .get(&seen.session)
-                    .and_then(Entry::fact)
+                    .and_then(|entry| entry.fact(self.booted_at))
                     .is_some_and(|fact| (&fact.kind, fact.at_ms) == (&seen.kind, seen.at_ms))
             })
             .map(|seen| seen.session)
@@ -630,6 +638,11 @@ fn now() -> u64 {
     crate::chat::now_ms().unwrap_or_default()
 }
 
+fn booted_at() -> Option<u64> {
+    let up = crate::process::clock::since_boot().ok()?;
+    crate::chat::now_ms()?.checked_sub(u64::try_from(up.as_millis()).ok()?)
+}
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
@@ -653,6 +666,7 @@ impl Handle {
                 record: Record {
                     entries,
                     halted,
+                    booted_at: booted_at(),
                     ..Record::default()
                 },
                 latest,
@@ -837,7 +851,7 @@ impl Handle {
     /// The chat started a new turn.
     #[must_use = "a change is announced to the windows"]
     pub(super) fn turn_started(&self, id: TerminalId, turn: u64) -> bool {
-        self.change_chat(id, |record| record.turn_started(id, turn))
+        self.change_chat(id, |record| record.turn_started(id, turn, now()))
     }
 
     /// The stop asked of the chat failed.
@@ -921,8 +935,9 @@ impl Handle {
     /// by itself, which leaves nobody anything to do.
     pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
         let going_on = self.going_on(host);
-        let mut chats: Vec<Chat> = self
-            .lock()
+        let inner = self.lock();
+        let booted_at = inner.record.booted_at;
+        let mut chats: Vec<Chat> = inner
             .record
             .entries
             .iter()
@@ -933,10 +948,11 @@ impl Handle {
                     provider: entry.provider,
                     conversation: entry.conversation.clone(),
                     title: None,
-                    fact: entry.fact()?,
+                    fact: entry.fact(booted_at)?,
                 })
             })
             .collect();
+        drop(inner);
         chats.sort_by_key(|chat| std::cmp::Reverse(chat.fact.at_ms));
         let coordinators = coordinators(host, chats.iter().map(|chat| chat.session));
         let mut inner = self.lock();
@@ -1046,6 +1062,7 @@ fn disconnected(host: &SharedHost) -> Vec<Chat> {
                     words: "console disconnected".into(),
                     unfinished: false,
                     at_ms: None,
+                    restarted_at_ms: None,
                     detail: Some(held.reason.clone()),
                     pull_request: None,
                 },

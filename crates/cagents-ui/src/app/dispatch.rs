@@ -88,10 +88,11 @@ impl Cagents {
                         self.update_device(device_ui::Action::ChooseProject),
                     );
                 }
-                // Project and worktree management reads this computer's
+                // The rest of project management reads this computer's
                 // Git; a device's is in Device files. A repository pane's
-                // actions pass, since the pane works on the device's files.
-                Message::ProjectUi(_) | Message::SubmitWorktree => {
+                // actions pass, since the pane works on the device's files,
+                // and so does the worktree dialog, which asks the device.
+                Message::ProjectUi(_) => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
                         "Manage a device's projects and worktrees from the device menu",
@@ -2574,15 +2575,11 @@ impl Cagents {
                     .map_or_else(Task::none, |dialog| dialog.pick_branch(field, name));
                 Task::batch([picked, self.compare_worktree_base()])
             }
-            Message::WorktreeRefsLoaded {
-                project_id,
-                repository,
-                result,
-            } => self.finish_worktree_refs_load(project_id, &repository, result),
+            Message::WorktreeRefsLoaded { dialog, result } => {
+                self.finish_worktree_refs_load(dialog, result)
+            }
             Message::WorktreeBaseCompared { copy, counts } => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.compared.insert(*copy, counts);
-                }
+                self.finish_worktree_base_comparison(*copy, counts);
                 Task::none()
             }
             Message::WorktreeDestinationChanged(value) => {
@@ -2597,13 +2594,16 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::WorktreeSetupLoaded {
-                project_id,
-                repository,
-                result,
-            } => {
-                self.finish_worktree_setup_load(project_id, repository, result);
-                Task::none()
+            Message::DeviceWorktreeLost {
+                operation,
+                generation,
+                reason,
+            } => self.lose_device_worktree(operation, generation, &reason),
+            Message::DeviceWorktreesListed { settled, result } => {
+                self.restore_device_worktrees(settled, result)
+            }
+            Message::WorktreeProjectLoaded { dialog, result } => {
+                self.finish_worktree_project_load(dialog, result.map(|project| *project))
             }
             Message::ToggleWorktreeSetupSkip => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
@@ -2613,11 +2613,11 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::WorktreeSetupTrusted {
-                project_id,
+                dialog,
                 fingerprint,
                 result,
             } => {
-                self.finish_worktree_setup_trust(project_id, fingerprint, result);
+                self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
             Message::WorktreeSetupPrepared { worktree, result } => {
@@ -2668,6 +2668,13 @@ impl Cagents {
                 worktree,
                 warnings,
             } => {
+                if crate::device::is_remote() {
+                    return self.enter_created_device_worktree(
+                        project_id,
+                        worktree.path,
+                        &warnings,
+                    );
+                }
                 if let Some(session) = &self.session {
                     session.save_worktrees([WorktreeState {
                         id: worktree.id,
@@ -2816,7 +2823,7 @@ impl Cagents {
             Message::KeyEvent { event, captured } => {
                 #[cfg(any(test, feature = "development"))]
                 let check = key_filter::take().map(|label| self.key_filter_check(label));
-                let answered = captured && is_enter_press(&event);
+                let answered = captured && (is_enter_press(&event) || is_space_press(&event));
                 let (task, key_projection) = self.key_event(event, captured);
                 #[cfg(any(test, feature = "development"))]
                 if let Some(check) = check {
