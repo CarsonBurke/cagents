@@ -1276,7 +1276,12 @@ cagents work rm fix/login --discard --yes    # delete unsaved changes
 cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
+cagents work restore 1767225600000-0123456789ab  # bring one back
 ```
+
+The plan is bound to the content it judged. `--dry-run --json` returns its
+token, and `--token` makes the removal refuse if anything changed since that
+plan.
 
 ### Remove every landed worktree
 
@@ -1306,13 +1311,53 @@ names those and fails. Remove a worktree that stays by naming its branch.
 Commits only its own reflog still reaches, such as those a `git reset --hard`
 left behind, go with a worktree, as they do when Git removes one.
 
+### Delete finished worktrees by themselves
+
+On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
+the daemon deletes worktrees whose work is done, with or without a window open.
+It is off until you turn it on, and applies to every project on that computer.
+A worktree goes only if all of this holds:
+
+- its branch counts as **Landed** on the Work board, everything in it is in the
+  default branch, and you haven't pinned its card
+- for a day, nothing was committed, its pull request didn't change, and no file
+  or folder at its top level did
+- it lies in the project's worktree directory, and isn't locked
+- no pane, agent or automation opens in it, even one that is stopped or turned
+  off, and none of your programs on that computer is in it
+- `cagents work rm --landed` would remove it: there are no uncommitted changes,
+  untracked files or ignored files outside folders that tools recreate
+
+Its branch always stays, so `git worktree add` brings the worktree back. Files
+in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
+not kept.
+
+The daemon looks every 10 minutes and deletes one worktree at a time, with a
+rest after each. Its log names each one it deleted, and why a finished one
+stays.
+Turning the setting off stops it before the next one.
+
+Everything is checked again right before the deletion. A program outside cagents
+that starts writing into the worktree in the moment Git deletes it can still
+lose what it writes. The daemon also can't see a container that has the folder
+mounted, another user's programs, or another computer that shares the disk.
+Lock a worktree that any of these uses, with `git worktree lock`, or leave the
+setting off.
+
 ### Restore what a removal kept
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project, on the
-device it was taken on. The plan is bound to the content it judged.
-`--dry-run --json` returns its token, and `--token` makes the removal refuse if
-anything changed since that plan.
+`cagents work restore SNAPSHOT` makes the removed worktree again at the same
+path, with its staged, changed and new files; `cagents work snapshots` lists the
+names. It is on its branch again, which is made anew if it went too. If the branch
+has moved on or is checked out elsewhere, the worktree is on the commit it was on
+and on no branch. Nothing happens if something is at the path now. Ignored files,
+such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+`post-checkout` hook doesn't run, since it could get in the way of your files.
+Only you can restore a worktree, not an agent.
+
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+work into another worktree of the project, run `git stash apply --index REF` there,
+on the device it was taken on.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress

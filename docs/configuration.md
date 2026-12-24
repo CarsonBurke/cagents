@@ -279,6 +279,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `send_problems_back` | boolean | `true` | When a pull request of work you handed over conflicts with its base branch, fails a check or is refused by a reviewer, tells its agent, which carries on and counts against your usage limit; see [Problems go back to the agent](user-guide.md#problems-go-back-to-the-agent). Set it under **Settings → Projects → Pull requests** for the computer the window runs on; the daemon reads it from this file |
 | `credit_cagents_in_commits` | boolean | `false` | Has agents credit cagents as co-author of the commits they make |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
+| `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
 | `work_pull_request_filter` | string | `"any"` | Which work the Worktrees view lists by its pull request: `"any"`, `"with"` or `"without"` |
 | `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view |
@@ -670,10 +671,11 @@ discard: uncommitted changes and ignored user files such as `.env`. When the
 ignored-file check cannot finish, the notice says so instead of reporting
 nothing. Each merged worktree is noticed once per app launch.
 
-Merged worktrees are never deleted automatically, including when they contain
-only build files: another program could write new user data after any
-inventory. To remove one, choose **Delete worktree** from its menu in Projects
-and confirm; the branch is retained. The option is saved as
+The notice never deletes anything. To remove a worktree, choose **Delete
+worktree** from its menu in Projects and confirm; the branch is retained. To
+have finished ones deleted without being asked, turn on
+[Delete finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves).
+The option is saved as
 `notify_merged_worktrees`; a value saved under its earlier name,
 `auto_delete_merged_worktrees`, carries over.
 

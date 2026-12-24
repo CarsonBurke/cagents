@@ -121,7 +121,8 @@ pub struct State {
     deletion_checks: Checks,
     /// Where finished deletions saved unsaved work, for the notice that
     /// reports them, since the last time none was running.
-    saved_work: Vec<(String, worktree_deletion::Saved)>,
+    pub(super) saved_work: Vec<worktree_restore::Deleted>,
+    pub(super) restorable: worktree_restore::Offers,
     editors: Vec<crate::external_editor::Editor>,
     startup_protection: Option<u64>,
 }
@@ -725,10 +726,9 @@ impl Cagents {
         Task::none()
     }
 
-    pub(super) fn acknowledge_merged_worktree_notices(
-        &mut self,
-        entry_id: Option<u64>,
-    ) -> Task<Message> {
+    /// Records that the person saw or dismissed the notice, or all of them, so
+    /// that those said once aren't said again after a restart.
+    pub(super) fn acknowledge_notices(&mut self, entry_id: Option<u64>) -> Task<Message> {
         let daemon_ids: Vec<uuid::Uuid> = self
             .notices
             .recent()
@@ -750,6 +750,14 @@ impl Cagents {
                 acknowledged.insert(worktree, fingerprint.to_owned());
                 changed = true;
             }
+        }
+        if self
+            .notices
+            .recent()
+            .filter(|entry| entry_id.is_none_or(|id| entry.id == id))
+            .any(|entry| entry.notice.key == Some(NoticeKey::DiskFull))
+        {
+            changed |= !std::mem::replace(&mut self.device_ui.disk_notice.seen, true);
         }
         if changed && self.session.is_some() && !self.settings_write_blocked {
             return self.save_settings_task(false);
@@ -2167,7 +2175,7 @@ impl Cagents {
                         let reconfirm = failure.reconfirm;
                         self.status = Some(worktree_deletion::with_retrieval(
                             deletion_notice(&target, &failure),
-                            &self.project_ui.saved_work,
+                            &worktree_restore::saved(&self.project_ui.saved_work),
                         ));
                         if let Some(deletion) = target
                             .worktree
@@ -2311,13 +2319,20 @@ impl Cagents {
                                 }
                             };
                         self.persist();
-                        self.project_ui
-                            .saved_work
-                            .extend(done.saved.map(|saved| (target.label.clone(), saved)));
-                        self.status = Some(worktree_deletion::report(
-                            &self.project_ui.saved_work,
+                        self.project_ui.saved_work.extend(done.saved.map(|saved| {
+                            worktree_restore::Deleted {
+                                project: target.project,
+                                repository: target.repository.clone(),
+                                label: target.label.clone(),
+                                saved,
+                            }
+                        }));
+                        let deleted = self.project_ui.saved_work.clone();
+                        let notice = worktree_deletion::report(
+                            &worktree_restore::saved(&deleted),
                             &done.branch,
-                        ));
+                        );
+                        self.status = Some(self.offer_worktree_restore(notice, deleted));
                         if kept {
                             self.report_kept_chat_work();
                         }

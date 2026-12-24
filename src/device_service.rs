@@ -2212,15 +2212,15 @@ fn editor_client() -> Result<crate::control::ControlClient, String> {
     )
 }
 
-/// Why a worktree review or deletion gave no answer.
+/// Why a worktree review, deletion or restore gave no answer.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorktreeDeletionError {
-    /// The daemon's own refusal, worded for the person deleting.
+    /// The daemon's own refusal, worded for the person who asked.
     Refused(String),
     /// The daemon could not be reached, so nothing was asked.
     Unreachable(String),
-    /// The answer was lost, so a deletion may have gone ahead.
+    /// The answer was lost, so what was asked may have gone ahead.
     Unanswered(String),
 }
 
@@ -2233,12 +2233,30 @@ pub fn request_worktree_deletion(
     editor_client()
         .map_err(WorktreeDeletionError::Unreachable)?
         .worktree_deletion(request)
-        .map_err(|error| match error {
-            crate::control::ControlError::Remote { message, .. } => {
-                WorktreeDeletionError::Refused(message)
-            }
-            error => WorktreeDeletionError::Unanswered(error.to_string()),
-        })
+        .map_err(WorktreeDeletionError::after_asking)
+}
+
+#[cfg(feature = "ui")]
+impl WorktreeDeletionError {
+    /// For a daemon that was reached and asked.
+    fn after_asking(error: crate::control::ControlError) -> Self {
+        match error {
+            crate::control::ControlError::Remote { message, .. } => Self::Refused(message),
+            error => Self::Unanswered(error.to_string()),
+        }
+    }
+}
+
+/// Makes a removed worktree of the computer this window shows again. `None`
+/// from a daemon that can't.
+#[cfg(feature = "ui")]
+pub fn request_worktree_restore(
+    request: crate::work::Restore,
+) -> Result<Option<crate::work::Restored>, WorktreeDeletionError> {
+    editor_client()
+        .map_err(WorktreeDeletionError::Unreachable)?
+        .restore_worktree(request)
+        .map_err(WorktreeDeletionError::after_asking)
 }
 
 /// Asks the selected device whether its worktree `name` under `root` can be

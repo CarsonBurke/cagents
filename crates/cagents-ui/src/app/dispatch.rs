@@ -1277,6 +1277,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -3238,7 +3239,7 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load.set(load);
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::DeviceLoadTransition => {
                 // The watcher already atomically updated `device_ui.load`; this
@@ -3247,7 +3248,7 @@ impl Cagents {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::CursorBlink(prefs) => {
                 // Every text cursor and wheel-animated scrollable reads these on
@@ -3337,7 +3338,7 @@ impl Cagents {
             }
             message @ (Message::DismissStatus | Message::DismissAllNotices) => {
                 let saved = if matches!(message, Message::DismissAllNotices) {
-                    self.acknowledge_merged_worktree_notices(None)
+                    self.acknowledge_notices(None)
                 } else {
                     Task::none()
                 };
@@ -3351,7 +3352,7 @@ impl Cagents {
             }
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
-                let saved = self.acknowledge_merged_worktree_notices(Some(id));
+                let saved = self.acknowledge_notices(Some(id));
                 let put_aside = self.put_update_failure_aside(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
