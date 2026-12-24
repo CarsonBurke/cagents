@@ -2921,7 +2921,7 @@ impl Actor {
 
     pub(super) fn account_projection(&mut self, state: &mut Snapshot) -> bool {
         self.retained = presentation_bytes(state);
-        if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - STATE_LIMIT) {
+        if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - TRIMMED_STATE) {
             let trimmed = presentation_bytes(state);
             tracing::warn!(
                 bytes = self.retained,
@@ -3140,6 +3140,10 @@ impl Actor {
     }
 }
 
+/// What trimming aims for. It counts text before encoding, which can come to a
+/// little more, and leaves room for what follows.
+const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
+
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
@@ -3211,7 +3215,7 @@ mod trim_tests {
                 .collect(),
             ..Snapshot::default()
         };
-        let excess = presentation_bytes(&mut state) - STATE_LIMIT;
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
         assert!(trim_presentation(&mut state, excess));
         assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
         // Every refusal is still listed, and the newest can be tried again.
@@ -3227,7 +3231,7 @@ mod trim_tests {
                 QueuedMessage::new(format!("{index}"), "y".repeat(QueuedMessage::PREVIEW_BYTES))
             })
             .collect();
-        let excess = presentation_bytes(&mut state) - STATE_LIMIT;
+        let excess = presentation_bytes(&mut state) - TRIMMED_STATE;
         assert!(trim_presentation(&mut state, excess));
         assert!(presentation_bytes(&mut state) <= STATE_LIMIT);
         assert_eq!(state.queued_messages.len(), QueuedMessage::LIMIT);
