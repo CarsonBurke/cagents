@@ -478,6 +478,14 @@ print("said by", os.path.basename(sys.argv[0]))
                     self.assertEqual(said, ["a", "rustc", "--crate-name", "a", "-Zthreads=8", "-Zallow-features="] if threads
                                      else ["rustc", "--crate-name", "a"])
 
+    def test_the_tests_files_are_where_the_job_put_them_in_memory(self):
+        prepares = steps()["Keep the tests' files in memory"]
+        self.assertIn(f"install -d -m 700 {ci.TEMPORARY}\n", prepares)
+        self.assertIn(f"sudo mount -o loop \"$image\" {ci.TEMPORARY.parent}\n", prepares)
+        self.assertIn("image=/dev/shm/", prepares)
+        names = list(steps())
+        self.assertLess(names.index("Keep the tests' files in memory"), names.index("Build and lint"))
+
     def test_a_lane_only_the_build_host_runs_is_refused(self):
         with self.assertRaises(ci.Refused):
             ci.lane_command(ROOT, "cef")

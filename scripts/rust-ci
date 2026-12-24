@@ -119,7 +119,7 @@ WAITING = ("queued", "pending", "requested", "waiting")
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
 GITHUB_TIMEOUT, LISTING = 60, 30
-# Tests bind sockets below this, so it is short; it is private and on disk.
+# Tests bind sockets below this, so it is short; it is private and on ext4.
 TEMPORARY = Path("/var/tmp/ct/t")
 # The daemon the `host` lane's tests start, which the build gate builds for them
 # before it runs any, and names to them in this variable.

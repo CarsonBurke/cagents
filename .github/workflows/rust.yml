@@ -112,9 +112,22 @@ jobs:
           runtime=/run/user/$(id -u)
           for _ in $(seq 40); do [ -S "$runtime/bus" ] && break; sleep 0.5; done
           test -S "$runtime/bus"
-          sudo install -d -m 755 -o "$USER" /var/tmp/ct
-          install -d -m 700 /var/tmp/ct/t
           printf '%s\n' "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus" >> "$GITHUB_ENV"
+
+      # Thousands of tests each open databases that sync every write, and on the
+      # runner's disk they wait for that together. In memory a sync still does all
+      # it does on ext4, at once. The image takes only what is written to it,
+      # about half a gigabyte.
+      - name: Keep the tests' files in memory
+        if: steps.plan.outputs.needed == 'true'
+        run: |
+          image=/dev/shm/rust-ci-scratch
+          truncate -s 6G "$image"
+          mkfs.ext4 -q -m 0 -O ^has_journal "$image"
+          sudo install -d /var/tmp/ct
+          sudo mount -o loop "$image" /var/tmp/ct
+          sudo chown "$USER" /var/tmp/ct
+          install -d -m 700 /var/tmp/ct/t
 
       # Tests of the app's shells pass without checking anything where fish is
       # missing or is not the login shell. This is the version the build host has:
