@@ -3399,8 +3399,11 @@ few seconds, since a change to one file can make another's list wrong:
 
 A problem that `main` has too doesn't stop the landing, so a red `main` can be
 repaired in parts. For a new one, the refusal shows what the check says and which
-list to correct. If the tree can't be unpacked, or a check takes over a minute,
-the landing goes on and says so. The lists are in files that pull requests edit,
+list to correct. A check can stop at its first failure, so mending that one may
+show another that `main` already had; it counts as new, and the landing is
+refused until the pull request mends it too. If the tree can't be unpacked, or a
+check takes over a minute, the landing goes on and says so. It also goes on,
+showing what the check says, when only `main`'s run of it can't finish. The lists are in files that pull requests edit,
 so what runs is the branch's own version of each check, with `--dry-run` too.
 Its environment has no tokens and an empty home directory, but it runs as you:
 read a branch before you try landing it.

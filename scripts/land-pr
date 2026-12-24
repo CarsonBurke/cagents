@@ -56,7 +56,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -110,6 +112,8 @@ TREE_CHECKS = (
 TREE_SECONDS = 60
 # On disk, since the tree is large and /tmp is often memory.
 TREE_DIRECTORY = "/var/tmp"
+# A tree this old was left by a landing that was killed.
+TREE_LEFT_SECONDS = 24 * 60 * 60
 
 # The lines removed from commit messages, which the app's own merges leave out
 # too. The first names the AIs that {ai} stands for in the rest.
@@ -1011,10 +1015,10 @@ def reword_description(repository, number, kept):
 
 # ---- Bringing the branch up to date -----------------------------------------
 
-def merged_tree(root, head):
-    """The tree of main merged into HEAD, or raise with the conflicting paths."""
+def merged_tree(root, head, base=f"refs/remotes/origin/{BASE}"):
+    """The tree of BASE merged into HEAD, or None with the conflicting paths."""
     result = git(root, "merge-tree", "--write-tree", "--name-only", "--no-messages",
-                 f"refs/remotes/origin/{BASE}", head, check=False)
+                 base, head, check=False)
     if result.returncode == 1:
         return None, result.stdout.splitlines()[1:]
     if result.returncode:
@@ -1023,15 +1027,17 @@ def merged_tree(root, head):
 
 
 def fetch_main(root):
+    """Main's newest commit. Other landings here move the ref meanwhile, so one
+    check must use this commit throughout."""
     git(root, "fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}")
+    return git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
 
 
-def contract_problem(root, tree):
-    """What scripts/check-protocol-contract says against TREE as main's next
-    commit, or None when it passes or main has the same contract files."""
+def contract_problem(root, tree, base):
+    """What scripts/check-protocol-contract says against TREE as the commit
+    after main's BASE, or None when it passes or main has the same contract files."""
     paths = (*protocol_contract.SELECTION, protocol_contract.CAPABILITY_WIRE_SOURCE,
              protocol_contract.FIXTURES, protocol_contract.CAPABILITY_FIXTURES)
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *paths).stdout:
         return None
     present = git(root, "ls-tree", "--name-only", tree, "--", *paths).stdout.splitlines()
@@ -1045,15 +1051,24 @@ def contract_problem(root, tree):
     return (result.stderr.strip() or f"exit {result.returncode}") if result.returncode else None
 
 
-def docs_problems(root, tree):
+def docs_problems(root, tree, base):
     """What scripts/check-docs-links says against TREE that it doesn't say
-    against main, whose own broken links are not this PR's."""
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
+    against main's BASE, whose own broken links are not this PR's."""
     if not git(root, "diff-tree", "-r", "--name-only", base, tree, "--", *docs_links.PATHS).stdout:
         return []
     found = docs_links.problems_in_tree(root, tree)
     known = set(docs_links.problems_in_tree(root, base)) if found else set()
     return [problem for problem in found if problem not in known]
+
+
+def sweep_trees():
+    """Remove this user's trees that a killed landing couldn't."""
+    for left in Path(TREE_DIRECTORY).glob("land-pr-tree-*"):
+        with contextlib.suppress(OSError):  # Another landing may be removing it.
+            found = left.lstat()
+            if (stat.S_ISDIR(found.st_mode) and found.st_uid == os.getuid()
+                    and time.time() - found.st_mtime > TREE_LEFT_SECONDS):
+                shutil.rmtree(left)
 
 
 @contextlib.contextmanager
@@ -1129,10 +1144,14 @@ def complaints(output):
 def new_complaints(output, known):
     """The complaints in OUTPUT that KNOWN, main's output, doesn't have.
 
-    unittest ends a list of differences with " : " and the assertion's message,
-    on whichever item comes last, so the two are compared apart."""
-    parts = {part for line in complaints(known) for part in line.split(" : ")}
-    return [line for line in complaints(output) if not parts.issuperset(line.split(" : "))]
+    unittest puts "AssertionError: " before the first line of a list of
+    differences and " : " with the assertion's message after the last, whichever
+    those are, so both are compared apart from the lines they are on."""
+    def parts(line):
+        return line.removeprefix("AssertionError: ").split(" : ")
+
+    had = {part for line in complaints(known) for part in parts(line)}
+    return [line for line in complaints(output) if not had.issuperset(parts(line))]
 
 
 def shown_lines(lines, limit=20, width=300):
@@ -1142,9 +1161,9 @@ def shown_lines(lines, limit=20, width=300):
                      (*shown, *([f"and {len(lines) - limit} lines more"] if len(lines) > limit else [])))
 
 
-def check_whole_tree(root, number, tree):
+def check_whole_tree(root, number, tree, base):
     """Refuse when one of TREE_CHECKS finds something in TREE that it doesn't
-    find in main, whose own problems must not stop the PR that mends them.
+    find in main's BASE, whose own problems must not stop the PR that mends them.
 
     Runs TREE's own version of each check, since the lists they compare with are
     in files that PRs edit. One that TREE lacks is skipped."""
@@ -1153,7 +1172,7 @@ def check_whole_tree(root, number, tree):
     checks = [check for check in TREE_CHECKS if check[0] in present]
     if not checks:
         return
-    base = git(root, "rev-parse", f"refs/remotes/origin/{BASE}").stdout.strip()
+    sweep_trees()
 
     def results(revision, checks, where):
         try:
@@ -1170,10 +1189,16 @@ def check_whole_tree(root, number, tree):
     failed = {check: result for check, result in results(tree, checks, f"#{number} merged with {BASE}").items()
               if result[0]}
     refusals = []
-    for check, (red, known) in (results(base, list(failed), BASE) if failed else {}).items():
+    on_main = results(base, list(failed), BASE) if failed else {}
+    for check, (status, output) in failed.items():
         script, arguments, remedy = check
-        name, (status, output) = " ".join((script, *arguments)), failed[check]
-        new = new_complaints(output, known) if red else complaints(output) or [f"exit status {status}"]
+        name, found = " ".join((script, *arguments)), complaints(output) or [f"exit status {status}"]
+        if check not in on_main:
+            say(f"`{name}` fails on #{number} merged with {BASE}, and nothing says whether {BASE} fails it too; "
+                f"landing anyway:\n{shown_lines(found)}")
+            continue
+        red, known = on_main[check]
+        new = new_complaints(output, known) if red else found
         if new:
             refusals.append(f"`{name}` fails{f' beyond what {BASE} already does' if red else ''}; {remedy}:\n"
                             + shown_lines(new))
@@ -1185,8 +1210,8 @@ def check_whole_tree(root, number, tree):
 
 
 def check_merged_tree(root, number, target):
-    fetch_main(root)
-    tree, _ = merged_tree(root, target)
+    base = fetch_main(root)
+    tree, _ = merged_tree(root, target, base)
     if tree is None:
         return "conflict"
     problems = older_clients.problems_in_tree(root, tree)
@@ -1194,15 +1219,15 @@ def check_merged_tree(root, number, target):
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the older-client check: "
                    f"{'; '.join(problems)}. Merge {BASE} in with --update, "
                    "re-prove the older clients and push")
-    problem = contract_problem(root, tree)
+    problem = contract_problem(root, tree, base)
     if problem:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} fails the protocol contract: {problem}")
-    problems = docs_problems(root, tree)
+    problems = docs_problems(root, tree, base)
     if problems:
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
                    "which stops the website deploying: "
                    f"{'; '.join(problems)}")
-    check_whole_tree(root, number, tree)
+    check_whole_tree(root, number, tree, base)
     return None
 
 

@@ -779,6 +779,73 @@ unittest.main()
         self.assertEqual(self.run_land(), land.REFUSED, self.output)
         self.assertRegex(self.output, r"(?m)^  'd'")
 
+    def test_mending_either_side_of_a_difference_is_not_a_new_problem(self):
+        def suite(*listed):
+            return ("import unittest\nfrom pathlib import Path\n\n\nclass Inventory(unittest.TestCase):\n"
+                    "    def test_every_part_is_listed(self):\n"
+                    "        found = {path.name for path in (Path(__file__).parent.parent / 'parts').iterdir()}\n"
+                    f"        self.assertEqual(found, {set(listed)!r}, 'classify each part')\n\n\nunittest.main()\n")
+
+        # Main has `one` unlisted and `gone` missing.
+        self.tree_checks(script="tests/fixture_home_guard.py", text=suite("gone"))
+        for mended, listed in (("one", ("one", "gone")), ("gone", ())):
+            with self.subTest(mended=mended):
+                self.push_feature(**{"tests__fixture_home_guard.py": suite(*listed)})
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("already fails on main, and #7 adds nothing to that", self.output)
+        self.push_feature(**{"tests__fixture_home_guard.py": suite("gone", "lost")})
+        self.assertEqual(self.run_land("--dry-run"), land.REFUSED, self.output)
+        self.assertRegex(self.output, r"(?m)^  'lost'")
+
+    def test_a_main_repaired_during_the_check_is_not_compared_with_the_merge_before_it(self):
+        self.tree_checks(listed="one\ngone\n")
+        original = land.merged_tree
+
+        def repaired_meanwhile(*args):
+            # Another landing fetches main's repair once this one has merged.
+            merged = original(*args)
+            self.advance_main("scripts/script-contracts", FAKE_CONTRACTS)
+            self.git(self.repo, "fetch", "-q", "origin")
+            return merged
+
+        head = self.remote_head()
+        with patch.object(land, "merged_tree", repaired_meanwhile), contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertIsNone(land.check_merged_tree(self.repo, 7, head))
+        self.assertIn("already fails on main", out.getvalue())
+        self.assertTidied()
+
+    def test_a_failure_main_could_not_be_compared_on_lands_and_is_shown(self):
+        self.tree_checks()
+        self.push_feature(parts__stray="")
+        original = land.run_tree_checks
+        for case in ("timeout", "unpacking"):
+            runs = []
+
+            def second_fails(private, checks):
+                runs.append(checks)
+                if len(runs) == 1:
+                    return original(private, checks)
+                if case == "unpacking":
+                    raise OSError("no space left")
+                return dict.fromkeys(checks)
+
+            with self.subTest(case=case), patch.object(land, "run_tree_checks", second_fails):
+                self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+                self.assertIn("`scripts/script-contracts verify` fails on #7 merged with main, and nothing says "
+                              "whether main fails it too; landing anyway:\n  refused: stray: unlisted\n", self.output)
+                self.assertIn("took over" if case == "timeout" else "no space left", self.output)
+                self.assertTidied()
+
+    def test_a_tree_a_killed_landing_left_goes_after_a_day(self):
+        self.tree_checks()
+        old, recent, other = (self.checkouts / name for name in ("land-pr-tree-old", "land-pr-tree-new", "else"))
+        for path in (old, recent, other):
+            (path / "tree").mkdir(parents=True)
+        for path in (old, other):
+            os.utime(path, (time.time() - land.TREE_LEFT_SECONDS - 60,) * 2)
+        self.assertEqual(self.run_land("--dry-run"), 0, self.output)
+        self.assertEqual({path.name for path in self.checkouts.iterdir()}, {"land-pr-tree-new", "else"})
+
     def test_a_check_that_takes_too_long_is_ended_and_stops_no_landing(self):
         self.tree_checks(text="import subprocess, sys\n"
                               "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
