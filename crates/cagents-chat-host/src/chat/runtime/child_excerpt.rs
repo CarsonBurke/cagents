@@ -39,25 +39,38 @@ pub(super) fn shorten(item: &mut Item) {
     }
 }
 
+/// How far from a cut to look for the line it can fall between, so that one
+/// enormous line doesn't cost what is kept.
+fn reach(kept: usize) -> usize {
+    LINE.min(kept / 4)
+}
+
 /// Where `text` was cut before, if it was, and otherwise where it is to be
 /// cut; and where its end begins.
 fn ends(text: &str, head: usize, tail: usize) -> Option<(usize, bool, usize)> {
     if text.len() <= head + tail + LINE {
         return None;
     }
-    let gap = format!("\n{GAP}\n");
     // The cut may close code it falls within, past where it was made.
     let near = text.ceil_char_boundary(head + LINE);
-    let (start, cut) = match text[..near].find(&gap) {
+    let (start, cut) = match text[..near].find(&format!("\n{GAP}\n")) {
         Some(at) => (at, true),
         None => (text.floor_char_boundary(head), false),
     };
     let from = text.ceil_char_boundary(text.len() - tail);
-    let line = text.ceil_char_boundary(from + LINE);
+    let line = text.ceil_char_boundary(from + reach(tail));
     let end = text[from..line]
         .find('\n')
         .map_or(from, |newline| from + newline + 1);
     Some((start, cut, end))
+}
+
+/// `text` without the part of a line it ends in, unless that is long.
+fn whole_lines(text: &str) -> &str {
+    match text.rfind('\n') {
+        Some(newline) if text.len() - newline <= reach(text.len()) => &text[..newline],
+        _ => text,
+    }
 }
 
 /// A step's input or output, cut between lines where it has any.
@@ -66,10 +79,7 @@ fn printed(text: &mut String, head: usize, tail: usize) {
         return;
     };
     let kept = &text[..start];
-    let kept = match kept.rfind('\n') {
-        Some(newline) if !cut && start - newline <= LINE => &kept[..newline],
-        _ => kept,
-    };
+    let kept = if cut { kept } else { whole_lines(kept) };
     *text = format!("{kept}\n{GAP}\n{}", &text[end..]);
 }
 
@@ -78,43 +88,62 @@ fn prose(text: &mut String) {
     let Some((start, cut, end)) = ends(text, HEAD, TAIL) else {
         return;
     };
-    let kept = if cut {
-        text[..start].trim_end().to_owned()
-    } else {
-        let mut kept = crate::chat::cut_markdown::cut(text, start).into_owned();
-        if let Some(fence) = open_fence(&kept) {
+    let (kept, rest) = (&text[..start], &text[end..]);
+    let before = open_fence(kept);
+    let after = open_fence(&text[..end]);
+    if let Some((opened, fence)) = before {
+        let kept = if cut { kept } else { whole_lines(kept) };
+        *text = if after.is_some_and(|(at, _)| at == opened) {
+            // All of what is left out is in one block of code, which the
+            // line then stands in.
+            format!("{kept}\n{GAP}\n{rest}")
+        } else {
             let mark = fence.trim_start();
+            let indent = &fence[..fence.len() - mark.len()];
             let run = mark.len() - mark.trim_start_matches(&mark[..1]).len();
-            let close = format!("\n{}", &mark[..run]);
-            kept.push_str(&close);
-        }
-        kept
+            format!(
+                "{kept}\n{indent}{}\n\n{GAP}\n\n{}{rest}",
+                &mark[..run],
+                reopened(after)
+            )
+        };
+        return;
+    }
+    let kept = if cut {
+        kept.into()
+    } else {
+        crate::chat::cut_markdown::cut(text, start)
     };
-    // Code the end begins within is opened again as it was.
-    let reopened = open_fence(&text[..end]).map_or(String::new(), |fence| format!("{fence}\n"));
-    *text = format!("{kept}\n\n{GAP}\n\n{reopened}{}", &text[end..]);
+    *text = format!("{}\n\n{GAP}\n\n{}{rest}", kept.trim_end(), reopened(after));
 }
 
-/// The line that opened the fenced code `text` ends within.
-fn open_fence(text: &str) -> Option<&str> {
-    let mut open: Option<&str> = None;
-    for line in text.lines() {
+/// The line that opens again the code the end begins within.
+fn reopened(fence: Option<(usize, &str)>) -> String {
+    fence.map_or(String::new(), |(_, line)| format!("{line}\n"))
+}
+
+/// The line that opened the fenced code `text` ends within, and where it is.
+fn open_fence(text: &str) -> Option<(usize, &str)> {
+    let mut open: Option<(usize, &str)> = None;
+    let mut at = 0;
+    for whole in text.split_inclusive('\n') {
+        let start = at;
+        at += whole.len();
+        let line = whole.trim_end_matches(['\n', '\r']);
         let mark = line.trim_start();
         let Some(kind) = mark.chars().next().filter(|mark| matches!(mark, '`' | '~')) else {
             continue;
         };
-        let run = mark.len() - mark.trim_start_matches(kind).len();
-        if run < 3 {
+        let run = |line: &str| line.len() - line.trim_start_matches(kind).len();
+        let length = run(mark);
+        if length < 3 {
             continue;
         }
         match open {
-            None if kind == '~' || !mark[run..].contains('`') => open = Some(line),
-            Some(fence)
-                if mark[run..].trim().is_empty()
-                    && fence.trim_start().starts_with(&mark[..run.min(3)])
-                    && fence.trim_start().len()
-                        - fence.trim_start().trim_start_matches(kind).len()
-                        <= run =>
+            None if kind == '~' || !mark[length..].contains('`') => open = Some((start, line)),
+            Some((_, fence))
+                if mark[length..].trim().is_empty()
+                    && (3..=length).contains(&run(fence.trim_start())) =>
             {
                 open = None;
             }
@@ -190,16 +219,41 @@ mod tests {
 
     #[test]
     fn code_the_cut_falls_within_stays_code() {
-        let mut item = answer(format!(
-            "Here:\n\n```rust\n{}```\n\nDone.\n",
-            lines(0, 20_000)
-        ));
+        // Indented as in a list, whose code an unindented fence would end.
+        for indent in ["", "    "] {
+            let fence = format!("{indent}```");
+            let code = lines(0, 20_000).replace("Line", &format!("{indent}Line"));
+            let mut item = answer(format!("1. Here:\n\n{fence}rust\n{code}{fence}\n\nDone.\n"));
+            shorten(&mut item);
+            let shown = text(&item);
+            assert_eq!(
+                shown.matches("```").count(),
+                2,
+                "one block, with the gap in it"
+            );
+            assert!(shown.contains(&format!("é\n{GAP}\n{indent}Line ")));
+            assert!(shown.ends_with(&format!("{fence}\n\nDone.\n")));
+        }
+    }
+
+    #[test]
+    fn separate_blocks_of_code_are_closed_and_opened() {
+        let block = |line: usize| format!("  ```rust\n{}  ```\n\n", lines(line, line + 900));
+        let whole: String = (0..20).map(|block_at| block(block_at * 900)).collect();
+        let mut item = answer(whole);
         shorten(&mut item);
         let (start, end) = text(&item).split_once(GAP).unwrap();
-        assert!(start.trim_end().ends_with("\n```"));
-        assert!(end.trim_start().starts_with("```rust\nLine "));
-        assert!(end.ends_with("```\n\nDone.\n"));
+        assert!(start.ends_with("é\n  ```\n\n"));
+        assert!(end.starts_with("\n\n  ```rust\nLine "));
+        assert_eq!(open_fence(start), None);
         assert_eq!(open_fence(text(&item)), None);
+    }
+
+    #[test]
+    fn one_enormous_line_does_not_cost_what_is_kept() {
+        let mut input = format!("{}\nEOF\n", "x".repeat(200_000));
+        printed(&mut input, INPUT, INPUT);
+        assert!(input.len() > 2 * INPUT - 100 && input.ends_with("x\nEOF\n"));
     }
 
     #[test]
