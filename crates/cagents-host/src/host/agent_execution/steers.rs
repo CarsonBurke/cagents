@@ -24,7 +24,7 @@ use crate::{
     chat::runtime::{CourierEntry, Rejection},
     host::{
         chat::Availability,
-        model::{COMMAND_RUN_KEY, Waiting},
+        model::{Waiting, command_runs::COMMAND_RUN_KEY},
     },
     model::{AgentId, MessageId, RunId, TerminalId},
 };
