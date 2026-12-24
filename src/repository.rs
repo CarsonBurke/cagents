@@ -84,6 +84,7 @@ use std::{
 };
 
 mod complete_inventory;
+mod created_base;
 mod default_branch;
 pub use default_branch::is_ref_of_branch;
 mod discard_checkout;
@@ -1298,6 +1299,10 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// What the checked-out branch was started from, where that says more
+    /// about its changes than the default branch does.
+    #[serde(default)]
+    pub created_base: Option<ValidatedRefName>,
 }
 
 impl RepositorySnapshot {
@@ -1311,8 +1316,16 @@ impl RepositorySnapshot {
             .map(|head| &head.target)
     }
 
-    /// The branch comparison base to open with, or `None` when nothing
-    /// resolves.
+    /// The branch comparison base to open with: what the branch was started
+    /// from, or [`Self::default_branch_base`].
+    #[must_use]
+    pub fn comparison_base(&self) -> Option<&ValidatedRefName> {
+        self.created_base
+            .as_ref()
+            .or_else(|| self.default_branch_base())
+    }
+
+    /// The default branch to compare with, or `None` when nothing resolves.
     ///
     /// The upstream's symbolic remote HEAD is tried first, then
     /// `refs/remotes/origin/HEAD`. A name is never guessed: without a

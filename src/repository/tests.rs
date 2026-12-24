@@ -2170,6 +2170,7 @@ fn both_halves_of_a_ref_listing_name_a_remote_the_same_way() {
         remote_heads: refs.remote_heads.clone(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     };
     assert_eq!(
         snapshot
