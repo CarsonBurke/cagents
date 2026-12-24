@@ -10,9 +10,13 @@ against private stand-ins, and counts what it cost the person:
         [--root DIR] [--keep]
     tests/fixtures/factory-day.py run --binaries DIR \\
         --accounts one-by-one|at-once [--surface chat|terminal] [--root DIR] [--keep]
+    tests/fixtures/factory-day.py run --binaries DIR \\
+        --steward [--restart update|crash|killed|reboot] [--out one|every] \\
+        [--night SECONDS] [--root DIR] [--keep]
 
 --accounts is another day: how cagents spreads ten things over three accounts. See
-"Spreading work over accounts" below.
+"Spreading work over accounts" below. --steward is a third: an automation of the
+person's works through ten marked items. See "Working through the steward queue".
 
 --surface terminal hands every thing to an agent in a terminal, whose console has to
 come back where its work goes on. `consoles` then counts those running for each thing,
@@ -110,6 +114,41 @@ move, and the most at work at once, from the starts and ends of turns. `placed` 
 every start in order, and `disagrees` the agents that `cagents agent list` had on
 another account than the one they really worked on. A start counts what had begun by
 then: together, ten starts can't know of each other's helpers.
+
+Working through the steward queue
+---------------------------------
+
+With --steward, ten branches wait in the steward queue for an automation that takes
+three at once and any account: five plain ones, some to be merged, one without a
+worktree, one whose agent asks something, one whose agent fails, one whose pull request
+merges before its turn and one whose branch goes before it.
+
+Once one is finished and three are at work, the account two or more of them are on runs
+out (`--out one`), or every account does (`--out every`) until after the restart. Then
+the daemon restarts, as --restart says, the channel of a run that isn't over is deleted,
+and the rest is let go on. The person answers the question and does nothing else.
+
+It exits 1 unless all ten end as they should, which `ENDS` lists, or if a step above
+didn't happen, such as no run being under way when the daemon ended. Eight end done, the
+two to be merged really merged; the one that fails and the one that is gone end failed.
+If the run whose channel is deleted was only waiting for its account, with no process
+left, it may end failed instead, with a note that says so.
+Work that cagents gives back to the person because of the day counts as wrong.
+
+  wrong           what didn't end as it should, item by item; empty when the day passes
+  accounted_for   of ten, those that ended so and that the queue says so of, with a
+                  reason where it isn't plain "Finished"
+  ran_twice       items more than one conversation worked on, or whose prompt was sent
+                  more than once
+  over_at_start   items the queue started although three others held a place. A run whose
+                  account is out keeps its place; one waiting for an answer doesn't
+  most_at_once    agents at work at the same time, at most. It can be four: the one that
+                  asks gives its place to the next item and goes on once answered
+  shared_folder   times two agents were at work in one folder
+  stuck           items still waiting or running at the end
+
+`items` tells each one's story, as the queue, the automation's history and the agents'
+own ledger have it.
 """
 
 import sys
@@ -127,6 +166,7 @@ import argparse
 import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 import os
 import re
 import shutil
@@ -161,6 +201,14 @@ PLAIN = {f"even-{number}": (title, f"even-{number}.txt", "done") for number, tit
     "Name the open file in the title", "Remember the window's size", "Sort tags by name",
     "Say how old a draft is", "Underline links on hover", "Keep the filter on reload",
     "Count unread notes", "Show the time zone", "Fold long quotes", "Copy a note's link"), 1)}
+# The ten of a day with --steward: branches someone has worked on already.
+MARKED = {f"item-{number}": (title, f"item-{number}.txt", "done") for number, title in enumerate((
+    "Wrap long titles", "Merge duplicate tags", "Pick a theme by time", "Ask before leaving",
+    "Break lines in tables", "Print a note", "Merged by hand", "Dropped again",
+    "Sync in the background", "Search in archives"), 1)}
+ASKS, BREAKS, MERGED_BEFORE, GONE_BEFORE = "item-4", "item-5", "item-7", "item-8"
+NO_WORKTREE = "item-6"
+TO_MERGE = ("item-2", "item-9")
 EARLY = ("main-red", "noted", "collide-1", "collide-2", "red")
 LIMITED = ("plain-3", "plain-4")
 RESTARTED = "plain-5"
@@ -204,6 +252,20 @@ def ledger(root):
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def is_over(process):
+    """Whether it is gone, or only waits for its parent to notice.
+
+    A killed process loses its environment, which `everything` knows it by, before it
+    closes its files. Until then it still holds the daemon's locks.
+    """
+    try:
+        stat = Path(f"/proc/{process}/stat").read_text()
+        return stat.rpartition(")")[2].split()[0] in "ZX" and \
+            len(list(Path(f"/proc/{process}/task").iterdir())) <= 1
+    except OSError:
+        return True
+
+
 # The offline forge's pull requests -------------------------------------------
 
 def seeds(root):
@@ -223,6 +285,25 @@ def change_pull_request(root, branch, **fields):
                 pull_request["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with atomic_fixture_write("HOME", config / "fixture-forge-prs.json") as stream:
             json.dump(listed, stream)
+
+
+def merge_pull_request(root, branch):
+    """Merge it as GitHub does, or find a conflict."""
+    pull_request = next(row for row in seeds(root)
+                        if row["headRefName"] == branch and row["state"] == "OPEN")
+    bare = root / "forge.git"
+    with open(root / "merges.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        merged = git(bare, "merge-tree", "--write-tree", "main", branch, check=False)
+        if merged.returncode:
+            change_pull_request(root, branch, mergeable="CONFLICTING", mergeStateStatus="DIRTY")
+            return False
+        commit = git(bare, "commit-tree", merged.stdout.split()[0], "-p", "main", "-p", branch,
+                     "-m", f"{pull_request['title']} (#{pull_request['number']})")
+        git(bare, "update-ref", "refs/heads/main", commit)
+    change_pull_request(root, branch, state="MERGED",
+                        mergedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return True
 
 
 def check(conclusion, name="test"):
@@ -304,12 +385,111 @@ def unanswered(history):
     return "\n".join(told)
 
 
+def refuse(root, config, session, thing):
+    """End the turn as the provider does once the account is used up."""
+    note(root, event="limit", thing=thing, session=session, account=config.name)
+    end_helpers(root, config, session, thing, "failed")
+    resets = int(time.time()) + 4 * 3600
+    frame(type="rate_limit_event", uuid="work-limit-@TURN@", session_id=session,
+          rate_limit_info={"status": "rejected", "resetsAt": resets,
+                           "rateLimitType": "five_hour", "utilization": 1.0,
+                           "unifiedWindows": {"five_hour": {
+                               "utilization": 1.0, "resetsAt": resets}},
+                           "isUsingOverage": False})
+    say("You've hit your session limit · resets 3am (UTC)", error=True)
+
+
+def ask(root, session, turn, thing):
+    """Ask the person, and return what they chose once they did."""
+    answer = os.environ.get("FIXTURE_ANSWER")
+    if not answer:
+        asked = [event for event in ledger(root) if event["event"] == "asked"
+                 and (event["session"], event["turn"]) == (session, turn)]
+        if not asked:
+            note(root, event="asked", thing=thing, session=session, turn=turn)
+            frame(type="control_request", request_id=f"question-{session[:8]}-@TURN@", request={
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                "tool_use_id": "ask-@TURN@", "input": {"questions": [QUESTION]}})
+        print('{"_sleep":0.5}')
+        return None
+    response = json.loads(answer)["response"].get("response") or {}
+    chosen = (response.get("updatedInput") or {}).get("answers") or {}
+    if response.get("behavior") != "allow" or not chosen:
+        say("I left it alone, since you didn't choose.")
+        return None
+    return next(iter(chosen.values()))
+
+
+def steward(root, config, history, turn, step, prompt, branch, mode, folder):
+    """Review one marked branch: work on it, push, and merge it where that was asked."""
+    session = Path(history).stem
+    if step == "1":
+        note(root, event="turn", thing=branch, session=session, account=config.name, turn=turn,
+             task=f"[steward: {branch} " in prompt, prompt=prompt[:120], folder=os.getcwd())
+    gated = (root / "gates" / branch).exists()
+    asks = branch == ASKS and not any(
+        row["event"] == "answered" and row["thing"] == branch for row in ledger(root))
+    if (config / "used-up").exists() and not gated and not (asks and step != "1"):
+        refuse(root, config, session, branch)
+        return
+    if gated:
+        print('{"_sleep":0.5}')
+        return
+    if asks:
+        chosen = ask(root, session, turn, branch)
+        if chosen:
+            note(root, event="answered", thing=branch, session=session, answer=chosen)
+            print('{"_sleep":0.1}')
+        return
+    if branch == BREAKS:
+        note(root, event="broke", thing=branch, session=session)
+        say("The model could not be reached", error=True)
+        return
+    project = root / "home/atlas"
+    checkout = Path(folder) if folder != "none" else project / ".worktrees" / branch
+    if not checkout.exists():
+        with open(root / "worktrees.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            git(project, "worktree", "add", "-q", str(checkout), branch)
+        tool(step, f"git worktree add .worktrees/{branch} {branch}", "")
+        return
+    subject = f"Steward {branch}"
+    if subject not in git(checkout, "log", "--format=%s", "origin/main..HEAD").splitlines():
+        file = checkout / MARKED[branch][1]
+        file.write_text(file.read_text() + "reviewed\n")
+        git(checkout, "commit", "-qam", subject)
+        note(root, event="commit", thing=branch, session=session)
+        tool(step, f"git commit -qam '{subject}'", "")
+        return
+    head = git(checkout, "rev-parse", "HEAD")
+    if git(checkout, "ls-remote", "origin-push", f"refs/heads/{branch}").split("\t")[0] != head:
+        git(checkout, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        change_pull_request(root, branch, headRefOid=head)
+        note(root, event="push", thing=branch, session=session)
+        tool(step, f"git push origin {branch}", f"{branch} -> {branch}")
+        return
+    if mode == "merge" and any(row["headRefName"] == branch and row["state"] == "OPEN"
+                               for row in seeds(root)):
+        if not merge_pull_request(root, branch):
+            fail(f"{branch} doesn't merge")
+        note(root, event="merged", thing=branch, session=session)
+        tool(step, f"gh pr merge {branch} --squash", "Merged")
+        return
+    note(root, event="done", thing=branch, session=session)
+    say(f"{branch} is reviewed" + (" and merged." if mode == "merge" else "."))
+
+
 def work(history, turn, step):
     config = require_fixture_home("CLAUDE_CONFIG_DIR")
     root = next(parent for parent in config.parents if (parent / "ledger.jsonl").exists())
     prompt = sys.stdin.read()
     # A conversation knows its own task, whatever the latest prompt says.
-    told = re.search(r"\[thing: ([a-z0-9-]+)\]", Path(history).read_text())
+    said = Path(history).read_text()
+    told = re.search(r"\[steward: ([a-z0-9-]+) (soft|merge) ([^\s\]]+)\]", said)
+    if told:
+        steward(root, config, history, int(turn), step, prompt, *told.groups())
+        return
+    told = re.search(r"\[thing: ([a-z0-9-]+)\]", said)
     if not told:
         say("Ready.")
         return
@@ -326,16 +506,7 @@ def work(history, turn, step):
         thing == "question" and step != "1" and not os.environ.get("FIXTURE_ANSWER")))
     # Its helpers ask all the while.
     if (config / "used-up").exists() and (not waits or (config / "helpers").exists()):
-        note(root, event="limit", thing=thing, session=session, account=config.name)
-        end_helpers(root, config, session, thing, "failed")
-        resets = int(time.time()) + 4 * 3600
-        frame(type="rate_limit_event", uuid="work-limit-@TURN@", session_id=session,
-              rate_limit_info={"status": "rejected", "resetsAt": resets,
-                               "rateLimitType": "five_hour", "utilization": 1.0,
-                               "unifiedWindows": {"five_hour": {
-                                   "utilization": 1.0, "resetsAt": resets}},
-                               "isUsingOverage": False})
-        say("You've hit your session limit · resets 3am (UTC)", error=True)
+        refuse(root, config, session, thing)
         return
 
     if not checkout.exists():
@@ -368,23 +539,10 @@ def work(history, turn, step):
         return
 
     if thing == "question" and not git(checkout, "log", "--format=%s", "origin/main..HEAD"):
-        answer = os.environ.get("FIXTURE_ANSWER")
-        if not answer:
-            asked = [event for event in ledger(root) if event["event"] == "asked"
-                     and (event["session"], event["turn"]) == (session, int(turn))]
-            if not asked:
-                note(root, event="asked", thing=thing, session=session, turn=int(turn))
-                frame(type="control_request", request_id=f"question-{session[:8]}-@TURN@", request={
-                    "subtype": "can_use_tool", "tool_name": "AskUserQuestion",
-                    "tool_use_id": "ask-@TURN@", "input": {"questions": [QUESTION]}})
-            print('{"_sleep":0.5}')
+        chosen = ask(root, session, int(turn), thing)
+        if not chosen:
             return
-        response = json.loads(answer)["response"].get("response") or {}
-        chosen = (response.get("updatedInput") or {}).get("answers") or {}
-        if response.get("behavior") != "allow" or not chosen:
-            say("I left the ranking alone, since you didn't choose.")
-            return
-        line = line.format(answer=next(iter(chosen.values())))
+        line = line.format(answer=chosen)
         note(root, event="answered", thing=thing, session=session, answer=line)
 
     if not git(checkout, "log", "--format=%s", "origin/main..HEAD"):
@@ -472,7 +630,7 @@ class Day:
         self.options = options
         self.steps, self.theirs, self.stuck = [], [], []
         self.words = set()
-        self.daemon, self.refusal = None, None
+        self.daemon, self.born, self.refusal = None, None, None
         self.consoles = {}
 
     def environment(self):
@@ -522,6 +680,11 @@ class Day:
             time.sleep(0.5)
         print(f"factory-day: still waiting after {seconds}s: {what}", file=sys.stderr)
         return False
+
+    def need(self, what, ready, seconds=60):
+        """Wait for what the rest of the day would prove nothing without."""
+        if not self.wait(what, ready, seconds):
+            fail(f"this day proves nothing, since it never came to this: {what}")
 
     def happened(self, event, thing):
         return any(row["event"] == event and row.get("thing") == thing for row in ledger(self.root))
@@ -588,6 +751,16 @@ class Day:
             except OSError:
                 continue
 
+    def end_everything(self, how):
+        ended = []
+        for process in self.everything():
+            try:
+                os.kill(process, how)
+                ended.append(process)
+            except ProcessLookupError:
+                pass  # It ended by itself.
+        return ended
+
     def count_consoles(self, when):
         """How many consoles run for each thing's agent, by their own command lines."""
         if self.options.surface != "terminal":
@@ -637,6 +810,22 @@ class Day:
         fail("this root's daemon isn't running")
 
     def stop(self):
+        """End what this day started, even where cagents no longer answers."""
+        try:
+            # Without a daemon, a command would start one.
+            if self.daemon is not None:
+                self.ask_to_stop()
+        except subprocess.TimeoutExpired as late:
+            print(f"factory-day: {late}", file=sys.stderr)
+        finally:
+            for ending in (signal.SIGTERM, signal.SIGKILL):
+                left = self.end_everything(ending)
+                if left:
+                    print(f"factory-day: ended {left}, left behind", file=sys.stderr)
+                if self.wait("everything ends", lambda: not list(self.everything()), 10):
+                    break
+
+    def ask_to_stop(self):
         # A provider outlives its daemon until its agent is closed.
         for thing in self.things:
             self.cagents("agent", "close", thing, check=False)
@@ -644,11 +833,7 @@ class Day:
         if allowed.returncode == 0:
             self.cagents("daemon", "stop", "--confirm",
                          json.dumps(json.loads(allowed.stdout)["data"]["capability"]), check=False)
-        if not self.wait("the daemon stops", lambda: not self.running(), 30) and self.running():
-            os.kill(self.daemon, signal.SIGTERM)
-        for process in self.everything():
-            print(f"factory-day: ending {process}, left behind", file=sys.stderr)
-            os.kill(process, signal.SIGTERM)
+            self.wait("the daemon stops", lambda: not self.running(), 30)
 
     def started(self):
         """When the daemon's process started, or nothing once it has ended."""
@@ -754,23 +939,27 @@ class Day:
             "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "body": body}], **fields)
 
-    def restart(self):
-        self.before = self.told(self.look())
-        self.count_consoles("before")
+    def end_daemon(self):
+        """End the daemon, and what else the day's restart takes with it."""
         if self.options.restart == "update":
             self.cagents("daemon", "prepare-upgrade", "--yes")
         elif self.options.restart == "crash":
             os.kill(self.daemon, signal.SIGKILL)
         else:
-            for process in self.everything():
-                os.kill(process, signal.SIGKILL)
-            self.wait("everything ends", lambda: not list(self.everything()), 30)
+            killed = self.end_everything(signal.SIGKILL)
+            self.need("everything ends", lambda: not list(self.everything()) and
+                      all(map(is_over, killed)), 30)
             if self.options.restart == "reboot":
                 (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
                 # The runtime directory is a tmpfs, which a boot begins empty.
                 shutil.rmtree(self.root / "run")
                 (self.root / "run").mkdir(mode=0o700)
-        self.wait("the daemon ends", lambda: not self.running(), 30)
+        self.wait("the daemon ends", lambda: not self.running() and is_over(self.daemon), 30)
+
+    def restart(self):
+        self.before = self.told(self.look())
+        self.count_consoles("before")
+        self.end_daemon()
         self.start()
         time.sleep(15)
         (self.root / "gates" / RESTARTED).unlink()
@@ -840,18 +1029,8 @@ class Day:
 
     def merge(self, thing):
         """The person presses Merge on GitHub: it merges, or finds a conflict."""
-        pull_request = next(row for row in seeds(self.root)
-                            if row["headRefName"] == thing and row["state"] == "OPEN")
-        bare = self.root / "forge.git"
-        merged = git(bare, "merge-tree", "--write-tree", "main", thing, check=False)
-        if merged.returncode:
-            change_pull_request(self.root, thing, mergeable="CONFLICTING", mergeStateStatus="DIRTY")
+        if not merge_pull_request(self.root, thing):
             return False
-        commit = git(bare, "commit-tree", merged.stdout.split()[0], "-p", "main", "-p", thing,
-                     "-m", f"{pull_request['title']} (#{pull_request['number']})")
-        git(bare, "update-ref", "refs/heads/main", commit)
-        change_pull_request(self.root, thing, state="MERGED",
-                            mergedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         self.fetch()
         note(self.root, event="merged", thing=thing)
         return True
@@ -1280,6 +1459,294 @@ class Spread(Day):
             "placed": placed, "ledger": events}
 
 
+class Stewarded(Day):
+    """A day with --steward: an automation works through ten marked items."""
+
+    things = MARKED
+    AT_ONCE = 3
+    # How each item has to end, whatever the day did: what the queue says, and how many
+    # runs it took. Only the one whose agent fails and the one whose branch is gone
+    # may end otherwise than done, and one put away while it waited (see `put_away`).
+    ENDS = {**{item: ("done", 1) for item in MARKED}, BREAKS: ("failed", 1),
+            MERGED_BEFORE: ("done", 0), GONE_BEFORE: ("failed", 0)}
+
+    def build(self):
+        super().build()
+        for item, (title, file, line) in MARKED.items():
+            checkout = self.project / ".worktrees" / item
+            git(self.project, "worktree", "add", "-q", "-b", item, str(checkout), "origin/main")
+            (checkout / file).write_text(line + "\n")
+            git(checkout, "add", file)
+            git(checkout, "commit", "-qm", title)
+            if item == GONE_BEFORE:
+                continue
+            git(checkout, "push", "-q", "origin", f"HEAD:refs/heads/{item}")
+            opened = subprocess.run(
+                [self.root / "bin/gh", "pr", "create", "-R", SLUG, "--base", "main", "--head", item,
+                 "--title", title, "--body-file", "-"], cwd=checkout, input=f"{title}.\n",
+                text=True, capture_output=True, env=self.environment())
+            if opened.returncode:
+                fail(opened.stderr)
+            change_pull_request(self.root, item, statusCheckRollup=check("SUCCESS"),
+                                headRefOid=git(checkout, "rev-parse", "HEAD"),
+                                mergeable="MERGEABLE", mergeStateStatus="CLEAN",
+                                reviewDecision="", fixtureReviewFiles=[])
+        self.remove_worktree(NO_WORKTREE)
+        self.fetch()
+
+    def remove_worktree(self, item):
+        git(self.project, "worktree", "remove", "--force", str(self.project / ".worktrees" / item))
+
+    def entries(self):
+        """The queue as cagents tells it, by branch."""
+        answer = self.read("work", "steward")["data"]
+        found = {}
+        for entry in answer["items"]:
+            key = entry["item"]["key"]
+            name = str(next(iter(key.values())) if isinstance(key, dict) else key)
+            found[name.rsplit("/", 1)[-1]] = entry
+        return found
+
+    def history(self):
+        """The automation's runs, by item."""
+        answer = self.read("automation", "history", self.automation)
+        runs = {}
+        for firing in answer["data"]["history"]["firings"]:
+            work = (firing["trigger"].get("steward_queue") or {}).get("work")
+            runs.setdefault(work, []).append(firing)
+        return runs
+
+    def working(self):
+        """The items whose agent is at work, by the account it is on."""
+        now = {}
+        for row in ledger(self.root):
+            if row["event"] == "turn":
+                now[row["thing"]] = row["account"]
+            elif row["event"] in ("done", "limit", "broke"):
+                now.pop(row["thing"], None)
+        return now
+
+    def evening(self):
+        self.cagents("project", "open", str(self.project))
+        self.need("the second account is linked", lambda: self.cagents(
+            "account", "link", "claude", str(self.home / ".claude-second"),
+            check=False).returncode == 0)
+        self.accounts = [account["id"] for account in self.read("account", "list")["data"]["accounts"]
+                         if account["provider"] == "claude"]
+        self.refresh()
+        definition = self.root / "steward.json"
+        definition.write_text(json.dumps({
+            "name": "Steward", "prompt": "Review {branch}. [steward: {branch} {mode} {worktree}]",
+            "agent": {"provider": "Claude", "account": None, "surface": "Chat", "model": "haiku",
+                      "target": {"repository": str(self.project), "directory": str(self.project),
+                                 "channel": None},
+                      "permission_mode": None, "reasoning_effort": None},
+            "steward_queue": {"scope": "project", "at_once": self.AT_ONCE},
+            "session_mode": "fresh", "visibility": "headfull", "precheck": None}))
+        made = self.read("automation", "create", "--definition", str(definition))["data"]["automation"]
+        self.automation = made["id"]
+        for item in MARKED:
+            if item not in ("item-1", ASKS):
+                (self.root / "gates" / item).touch()
+        self.need("the board lists all ten", lambda: set(MARKED) <= {
+            card["card"] for card in (self.read("work", "list", "--fresh", "--limit", "0", check=False)
+                                      .get("data") or {}).get("cards", [])})
+        soft = [item for item in MARKED if item not in TO_MERGE]
+        self.cagents("work", "steward", "add", *soft)
+        self.cagents("work", "steward", "add", "--merge", *TO_MERGE)
+        for item in MARKED:  # In the order of their names.
+            self.cagents("work", "steward", "move", item, "--last")
+        self.cagents("automation", "enable", made["id"], "--revision", str(made["revision"]),
+                     "--confirm")
+        self.need("the first is finished", lambda: self.happened("done", "item-1"))
+        self.need("three are at work", lambda: len(self.working()) == self.AT_ONCE)
+
+        # Two end before their turn comes.
+        merge_pull_request(self.root, MERGED_BEFORE)
+        self.remove_worktree(GONE_BEFORE)
+        git(self.project, "branch", "-D", GONE_BEFORE)
+
+        # An account runs out under those on it, or every one does.
+        by_account = list(self.working().values())
+        self.out = sorted(self.homes) if self.options.out == "every" else [
+            max(set(by_account), key=by_account.count)]
+        for home in self.out:
+            self.usage(home, 100)
+            (self.home / home / "used-up").touch()
+        self.limited = [item for item, account in self.working().items()
+                        if account in self.out and item != ASKS]
+        if not self.limited:
+            fail("this day proves nothing: no account ran out under work")
+        for item in self.limited:
+            (self.root / "gates" / item).unlink()
+            self.need(f"{item} meets the limit", lambda: self.happened("limit", item))
+            if self.options.out == "one":
+                (self.root / "gates" / item).touch()
+        if self.options.out == "one":
+            self.need("they go on elsewhere", lambda: all(
+                self.working().get(item, self.out[0]) not in self.out
+                for item in self.limited), 60)
+        time.sleep(3)
+
+    def refresh(self):
+        for account in self.accounts:
+            self.cagents("account", "info", "--account", account, "--refresh", check=False)
+
+    def restart(self):
+        self.before = {item: entry["state"] for item, entry in self.entries().items()}
+        # Those stopped by a limit have no turn open, but their runs aren't over.
+        self.cut = [item for item, state in self.before.items() if state == "running"]
+        if not self.cut or "queued" not in self.before.values():
+            fail(f"this day proves nothing: nothing was at work and waiting: {self.before}")
+        ended = (self.daemon, self.born)
+        self.end_daemon()
+        if self.running():
+            fail("the daemon didn't end")
+        self.start()
+        if (self.daemon, self.born) == ended:
+            fail("the daemon that answers is the one that was ended")
+        time.sleep(10)
+
+    def channels(self):
+        return {channel["id"] for channel in self.read("channel", "list")["data"]["channels"]}
+
+    def delete_channel(self):
+        """Delete the channel of a run that the restart cut into and that isn't over."""
+        self.channel_of, seen = None, {}
+        entries, runs = self.entries(), self.history()
+        for item in self.cut:
+            if entries[item].get("finished_at_unix_ms"):
+                continue
+            detail = self.read("automation", "run", runs[item][0]["id"])["data"]
+            placement = seen[item] = detail["run"]["agent"]["placement"]
+            channel = placement.get("Channel")
+            if channel in self.channels():
+                self.cagents("channel", "close", channel)
+                if channel in self.channels():
+                    fail(f"the channel of {item} is still there")
+                self.channel_of = {"item": item, "run": runs[item][0]["state"]}
+                return
+        fail(f"this day proves nothing: no run at work has a channel to delete: {seen}")
+
+    def finish(self):
+        for home in self.out:
+            self.usage(home, 5)
+            (self.home / home / "used-up").unlink()
+        self.refresh()
+        for gate in (self.root / "gates").iterdir():
+            gate.unlink()
+
+        def settled():
+            entries = self.entries()
+            asked = entries.get(ASKS, {})
+            if asked.get("state") == "needs_me" and not asked.get("finished_at_unix_ms") and \
+                    asked.get("agent"):
+                answer = self.read("agent", "requests", asked["agent"], check=False)
+                for request in (answer.get("data") or {}).get("requests", []):
+                    field = request["fields"][0]
+                    self.theirs.append({"thing": ASKS, "command": "cagents agent answer"})
+                    self.cagents("agent", "answer", asked["agent"], request["id"], "allow", "--field",
+                                 f"{field['id']}={field['choices'][0]['label']}", check=False)
+            return len(entries) == len(MARKED) and all(
+                entry.get("finished_at_unix_ms") for entry in entries.values())
+
+        # What is still open then is reported as stuck.
+        self.wait("the queue is worked through", settled, self.options.night or 240)
+        # A second run of a finished item would come after it.
+        time.sleep(15)
+
+    def over_at_start(self, events, runs):
+        """The items whose run began while as many others as allowed held a place.
+
+        A run holds its place from its claim until it is over, also while its account
+        is out. Only one that waits for an answer gives its place up meanwhile.
+        """
+        held = [(run["created_ms"] / 1000, (run["finished_ms"] or math.inf) / 1000, item)
+                for item, ran in runs.items() for run in ran]
+        over = []
+        for at, _, item in held:
+            holding = {other for began, ended, other in held if began <= at < ended and other != item}
+            others = set(holding)
+            for row in events:
+                if row["at"] > at:
+                    break
+                if row["event"] == "asked":
+                    others.discard(row["thing"])
+                elif row["event"] in ("turn", "answered"):
+                    others |= holding & {row["thing"]}
+            if len(others) >= self.AT_ONCE:
+                over.append(item)
+        return over
+
+    def report(self):
+        events, entries, runs = ledger(self.root), self.entries(), self.history()
+        items, open_folders, shared, at_work, most = {}, {}, 0, set(), 0
+        for row in events:
+            if row["event"] == "turn":
+                shared += any(folder == row["folder"] and item != row["thing"]
+                              for item, folder in open_folders.items())
+                open_folders[row["thing"]] = row["folder"]
+            elif row["event"] in ("done", "broke"):
+                open_folders.pop(row["thing"], None)
+            if row["event"] in ("turn", "answered"):
+                at_work.add(row["thing"])
+            elif row["event"] in ("done", "broke", "limit", "asked"):
+                at_work.discard(row["thing"])
+            most = max(most, len(at_work))
+        over_at_start = self.over_at_start(events, runs)
+        merged = {row["headRefName"] for row in seeds(self.root) if row["state"] == "MERGED"}
+        wrong = []
+        for item, (end, count) in self.ENDS.items():
+            entry, ran = entries.get(item, {}), runs.get(item, [])
+            did = [row["event"] for row in events if row.get("thing") == item]
+            state, why = entry.get("state"), entry.get("note")
+            ended = bool(entry.get("finished_at_unix_ms"))
+            # One that waited for its account with no process left ends with its channel.
+            put_away = item == self.channel_of["item"] and state == "failed" \
+                and "channel was deleted" in (why or "") \
+                and did[-1:] == ["limit"] and set(did) <= {"turn", "limit"}
+            end = "failed" if put_away else end
+            # What the agents and the forge say, not what the queue does.
+            really = put_away or ("done" in did if end == "done" and count else
+                                  "broke" in did if item == BREAKS else not did)
+            told = state == end and ended and bool(why or (end == "done" and count))
+            over = next((at for at, event in enumerate(did) if event in ("done", "broke")), None)
+            again = [] if over is None else did[over + 1:]
+            place = self.project if item == NO_WORKTREE else self.project / ".worktrees" / item
+            folders = {row["folder"] for row in events
+                       if row["event"] == "turn" and row["thing"] == item}
+            for what, stands in {
+                    f"the queue says {state}, not {end} with a reason where one is due": told,
+                    f"its agent's ledger tells otherwise: {did}": really,
+                    f"{len(ran)} runs, not {count}": len(ran) == count,
+                    f"it was worked on after it was over: {again}": not again,
+                    f"its agent worked in {folders}": folders <= {str(place)},
+                    "whether it was merged isn't what was asked":
+                        (item in merged) == (item in (*TO_MERGE, MERGED_BEFORE) and not put_away),
+                    "it was committed or merged twice":
+                        max(did.count("commit"), did.count("merged")) <= 1}.items():
+                if not stands:
+                    wrong.append(f"{item}: {what}")
+            items[item] = {
+                "queue": state, "why": why, "did": did, "ended": ended,
+                "accounted": told and really,
+                "runs": [{"state": run["state"], "why": run.get("diagnostic"),
+                          "from": run["created_ms"], "until": run["finished_ms"]} for run in ran]}
+        twice = self.twice(events)
+        wrong += [f"{item}: more than one conversation or start" for item in twice]
+        if shared:
+            wrong.append(f"two agents were at work in one folder, {shared} times")
+        wrong += [f"{item}: started beside {self.AT_ONCE} others" for item in over_at_start]
+        return {
+            "wrong": wrong, "accounted_for": sum(told["accounted"] for told in items.values()),
+            "ran_twice": len(twice), "over_at_start": over_at_start, "most_at_once": most,
+            "shared_folder": shared,
+            "stuck": [item for item, told in items.items() if not told["ended"]],
+            "restart": self.options.restart, "out": self.out, "limited": self.limited,
+            "before": self.before, "cut": self.cut, "channel_deleted": self.channel_of,
+            "twice": twice, "theirs": self.theirs, "items": items, "ledger": events}
+
+
 def main():
     if sys.argv[1:2] == ["work"]:
         work(*sys.argv[2:])
@@ -1297,6 +1764,10 @@ def main():
                         help="how the daemon ends in the night (default: update)")
     parser.add_argument("--accounts", choices=["one-by-one", "at-once"],
                         help="spread ten things over three accounts instead, handed over so")
+    parser.add_argument("--steward", action="store_true",
+                        help="have an automation work through ten marked items instead")
+    parser.add_argument("--out", choices=["one", "every"],
+                        help="with --steward, whether one account runs out or every one")
     parser.add_argument("--surface", choices=["chat", "terminal"], default="chat")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
     parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
@@ -1308,19 +1779,34 @@ def main():
     options = parser.parse_args()
     if options.accounts and (options.restart or options.limits or options.patience):
         parser.error("--accounts has no restart, limits or patience of its own")
-    options.restart = options.restart or "update"
-    # Told to end, as by timeout(1), it still ends what it started.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    day = (Spread if options.accounts else Day)(options)
+    if options.steward and (options.accounts or options.limits or options.patience
+                            or options.surface != "chat"):
+        parser.error("--steward goes only with --restart, --out and --night")
+    if options.out and not options.steward:
+        parser.error("--out goes with --steward")
+    options.restart, options.out = options.restart or "update", options.out or "one"
+    # Told to end, as by timeout(1) or a lost connection, it still ends what it started.
+    for told in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(told, lambda number, _: sys.exit(128 + number))
+    day = (Spread if options.accounts else Stewarded if options.steward else Day)(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
-    day.build()
-    day.start()
     try:
+        day.build()
+        day.start()
         day.evening()
         if options.accounts:
             day.middle()
             day.finish()
             print(json.dumps(day.report(), indent=1))
+            return
+        if options.steward:
+            day.restart()
+            day.delete_channel()
+            day.finish()
+            report = day.report()
+            print(json.dumps(report, indent=1))
+            if report["wrong"]:
+                sys.exit(1)
             return
         day.restart()
         day.night()
@@ -1331,7 +1817,8 @@ def main():
         print(json.dumps(day.report(), indent=1))
     finally:
         # A second one, as timeout(1) can send, doesn't cut the cleanup short.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for told in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(told, signal.SIG_IGN)
         day.stop()
         if not options.keep:
             shutil.rmtree(day.root)

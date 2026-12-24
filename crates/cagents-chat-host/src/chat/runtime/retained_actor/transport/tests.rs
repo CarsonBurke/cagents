@@ -2928,6 +2928,7 @@ fn a_failed_fresh_installation_retains_the_exact_reaper_and_allows_cancellation(
         *remote.state.get_mut().unwrap() = Arc::new(fixture.server.resident().unwrap());
         let (control, startup_peer) = UnixStream::pair().unwrap();
         let owner = Arc::new(StartupOwner {
+            terminal: crate::model::TerminalId::new(),
             control: Mutex::new(None),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(StartupProgress {
@@ -3012,6 +3013,7 @@ fn ordinary_exit_releases_an_already_waiting_startup_cleanup_caller() {
     use chat::protocol::{LaunchCleanup, LaunchOutcome};
     let (control, peer) = UnixStream::pair().unwrap();
     let owner = StartupOwner {
+        terminal: crate::model::TerminalId::new(),
         control: Mutex::new(Some(control)),
         cancelled: AtomicBool::new(false),
         progress: Mutex::new(StartupProgress {

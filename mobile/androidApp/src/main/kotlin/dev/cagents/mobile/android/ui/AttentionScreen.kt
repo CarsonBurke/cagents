@@ -351,7 +351,7 @@ private fun AttentionCard(
     }
     // Its channel opens on its tab: a conversation, or a terminal agent's screen.
     val target = session?.takeIf(::opensOnPhone)?.id
-    val channel = session?.channel?.let(on.channels::get)?.ifBlank { "New channel" }
+    val channel = session?.channel?.let(on.channels::get)?.ifBlank { null }
     val name = session?.let(::sessionName)
     val project = session?.project?.takeIf { it.isNotBlank() }
     val place = listOfNotNull(

@@ -10,7 +10,6 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -48,7 +47,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextRange
@@ -58,6 +56,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.busyModes
+import dev.cagents.mobile.client.chatSettingsHint
 import dev.cagents.mobile.client.fileHint
 import dev.cagents.mobile.client.photoHint
 import dev.cagents.mobile.client.runsCommand
@@ -70,16 +69,16 @@ import dev.cagents.mobile.protocol.SendMode
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.delay
 
-/** How long after a send Stop stays inactive, so a second tap meant for Send doesn't stop the turn it steered. */
+/** How long after a send Stop stays inactive, so a second tap meant for Send doesn't stop the turn it went to. */
 private val STOP_ARM_DELAY = 1500.milliseconds
 
 /**
- * Writes to the conversation, as the desktop's composer does: one row, with
- * the + for photos, files, commands and settings, the field, the microphone to
- * dictate into it, and Send. While a turn runs, Send steers it, as the field
- * says until the person writes, and the arrow beside Send, or holding Send,
- * offers queueing the message for the next turn instead, or stopping. With
- * nothing written, Stop takes Send's place. A `/` at the start offers the
+ * Writes to the conversation in the [MessageBox], as the desktop's composer
+ * does: with the + for photos, files, commands and permissions, the model,
+ * the microphone, and Send. While a turn runs, the agent reads the message as
+ * it works, as the field says until the person writes, and the arrow beside
+ * Send, or holding Send, offers sending it when the turn is done instead, or
+ * stopping. With nothing written, Stop takes Send's place. A `/` at the start offers the
  * provider's commands and skills.
  */
 @Composable
@@ -89,6 +88,10 @@ internal fun Composer(
     conversation: Conversation,
     connected: Boolean,
     caps: Capabilities,
+    /** Whose chat it is, for the model's mark. */
+    provider: String?,
+    /** What [provider] is called. */
+    agent: String?,
     watch: ConversationWatch,
     /** Whether the agent waits on a decision, which a stop wouldn't end. */
     waiting: Boolean,
@@ -105,7 +108,7 @@ internal fun Composer(
     val readingFiles = watch.attached.preparingFiles > 0
     val commands = caps.can(Feature.SlashCommands)
     // A second tap meant for Send, where Stop takes its place once the text
-    // clears, mustn't interrupt the turn it just steered.
+    // clears, mustn't interrupt the turn it just went to.
     var stopArmed by remember { mutableStateOf(true) }
     var lastSend by remember { mutableIntStateOf(0) }
     LaunchedEffect(lastSend) {
@@ -150,12 +153,13 @@ internal fun Composer(
         }
     }
 
-    Column(Modifier.padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)) {
+    Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
         if (offered.isNotEmpty()) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, bottom = 8.dp),
+                // Gives way to the message box, which stays whole over the keyboard.
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().padding(bottom = 8.dp),
             ) {
                 Column(Modifier.heightIn(max = 240.dp).verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
                     offered.forEach { suggestion ->
@@ -193,14 +197,8 @@ internal fun Composer(
         ) {
             Hint("Commands run when this turn ends")
         }
-        if (images.isNotEmpty() || preparing) {
-            PhotoStrip(images, watch.attached.preparing, removable = !sending, onRemove = watch.attached::remove)
-        }
         if (images.isNotEmpty() && !canAttach && connected) {
             Hint(if (images.size == 1) "This chat can’t take a photo now. Remove it to send." else "This chat can’t take photos now. Remove them to send.")
-        }
-        if (files.isNotEmpty() || readingFiles) {
-            FileStrip(files, watch.attached.preparingFiles, removable = !sending, onRemove = watch.attached::remove)
         }
         if (files.isNotEmpty() && !canAttachFiles && connected) {
             val outdated = caps.updateFor(Feature.AttachFiles)
@@ -213,61 +211,81 @@ internal fun Composer(
             )
         }
         if (loadedCommand && !sending) Hint("Send photos and files with a message, not a command.")
-        watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
         watch.attached.error?.let { Note(it, error = true, onDismiss = watch.attached::dismissError) }
-        DictationStatus(dictating)
-        Row(verticalAlignment = Alignment.Bottom) {
-            if (more) {
-                IconButton(onClick = { watch.sheet = SheetFrom.Composer }, enabled = !sending) {
-                    Icon(Icons.Outlined.Add, if (canAttachFiles) "Add photos, files, commands and more" else if (canAttach) "Add photos, commands and more" else "Commands and settings")
+        DictationNote(dictating)
+        MessageBox(
+            value = watch.input,
+            onValueChange = { watch.input = it },
+            placeholder = when {
+                !connected -> "Waiting for the connection…"
+                waiting -> "Reply without deciding"
+                busy -> sendModeHint(mode)
+                !state.ready -> "Starting…"
+                else -> "Message"
+            },
+            dictating = dictating,
+            focus = focus,
+            readOnly = !watch.restored,
+            attachments = {
+                if (images.isNotEmpty() || preparing) {
+                    PhotoStrip(images, watch.attached.preparing, removable = !sending, onRemove = watch.attached::remove)
                 }
-            } else if (photosOn != null) {
-                // Where the + would be, say what would bring it.
-                IconButton(onClick = { vm.tell(photoHint(photosOn)) }) {
-                    Icon(
-                        Icons.Outlined.Add, "Add a photo, needs a newer cagents on $photosOn",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                if (files.isNotEmpty() || readingFiles) {
+                    FileStrip(files, watch.attached.preparingFiles, removable = !sending, onRemove = watch.attached::remove)
+                }
+                watch.filesSent?.let { SendingFiles(it, onCancel = watch::cancelSending) }
+            },
+            add = {
+                if (more) {
+                    IconButton(onClick = { watch.sheet = ChatSheet.Add }, enabled = !sending, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Add, if (canAttachFiles) "Add photos, files, commands and more" else if (canAttach) "Add photos, commands and more" else "Commands and permissions")
+                    }
+                } else if (photosOn != null) {
+                    // Where the + would be, say what would bring it.
+                    IconButton(onClick = { vm.tell(photoHint(photosOn)) }, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            Icons.Outlined.Add, "Add a photo, needs a newer cagents on $photosOn",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                        )
+                    }
+                }
+            },
+            model = {
+                chatModelLabel(conversation.catalog, state, agent)?.let { label ->
+                    val outdated = caps.updateFor(Feature.ChatSettings)
+                    ModelButton(
+                        provider, label,
+                        onChoose = when {
+                            changesModel(conversation, caps) -> ({ watch.sheet = ChatSheet.Model })
+                            outdated != null -> ({ vm.tell(chatSettingsHint(outdated)) })
+                            else -> null
+                        },
                     )
                 }
-            } else {
-                Spacer(Modifier.width(8.dp))
-            }
-            MessageField(
-                value = watch.input,
-                onValueChange = { watch.input = it },
-                placeholder = when {
-                    !connected -> "Waiting for the connection…"
-                    waiting -> "Reply without deciding"
-                    busy -> sendModeHint(mode)
-                    !state.ready -> "Starting…"
-                    else -> "Message"
-                },
-                dictating = dictating,
-                readOnly = !watch.restored,
-                modifier = Modifier.weight(1f).focusRequester(focus),
-            )
-            Spacer(Modifier.width(6.dp))
-            if (busy && !hasDraft && !waiting) {
-                FilledTonalIconButton(
-                    onClick = { vm.interrupt(session) },
-                    enabled = connected && stopArmed,
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                    modifier = Modifier.size(48.dp),
-                ) { Icon(Icons.Outlined.Stop, "Stop the turn") }
-            } else {
-                SendButton(
-                    mode = mode,
-                    enabled = canSend,
-                    // Only while a turn runs is there another way to send.
-                    others = if (busy && !waiting && hasDraft) modes.drop(1) else emptyList(),
-                    onStop = { vm.interrupt(session); Unit }.takeIf { busy && !waiting && connected },
-                    onSend = ::send,
-                )
-            }
-        }
+            },
+            send = {
+                if (busy && !hasDraft && !waiting) {
+                    FilledTonalIconButton(
+                        onClick = { vm.interrupt(session) },
+                        enabled = connected && stopArmed,
+                        colors = IconButtonDefaults.filledTonalIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                        modifier = Modifier.size(48.dp),
+                    ) { Icon(Icons.Outlined.Stop, "Stop the turn") }
+                } else {
+                    SendButton(
+                        mode = mode,
+                        enabled = canSend,
+                        // Only while a turn runs is there another way to send.
+                        others = if (busy && !waiting && hasDraft) modes.drop(1) else emptyList(),
+                        onStop = { vm.interrupt(session); Unit }.takeIf { busy && !waiting && connected },
+                        onSend = ::send,
+                    )
+                }
+            },
+        )
     }
 }
 
@@ -308,9 +326,9 @@ internal fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>
                 Box(
                     Modifier
                         .height(48.dp)
-                        .width(28.dp)
+                        .width(48.dp)
                         .clickable(role = Role.Button, onClickLabel = "More ways to send") { open = true },
-                    contentAlignment = Alignment.CenterStart,
+                    contentAlignment = Alignment.Center,
                 ) { Icon(Icons.Outlined.ArrowDropUp, "More ways to send", tint = if (enabled) content else MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
