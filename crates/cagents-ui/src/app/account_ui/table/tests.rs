@@ -1711,6 +1711,20 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         "{}",
         used_up.text
     );
+
+    // One model's limit, though the provider marks it, doesn't hold the
+    // account past its own.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly_scoped:fable".into(),
+        kind: account::WindowKind::Scoped,
+        label: "Weekly · Fable".into(),
+        used: 1.0,
+        resets_at: Some(resets_at + 5 * 86_400),
+        span_secs: None,
+        binding: true,
+    });
+    assert_eq!(problem_of(&account).unwrap().text, used_up.text);
 }
 
 #[test]

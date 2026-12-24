@@ -254,7 +254,7 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         });
     }
     if snapshot.summary_status(now) == UsageStatus::Limited {
-        let limit = snapshot.binding_window().or_else(|| account.headline(now));
+        let limit = account.headline(now);
         return Some(Problem {
             icon: Icon::UsageLimit,
             text: if account::reports_usage_limits(account.account.provider) {
