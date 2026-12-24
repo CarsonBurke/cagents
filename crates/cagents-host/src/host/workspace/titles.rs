@@ -301,9 +301,9 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
 }
 
 /// Names a channel that holds no chat after the first of its terminals whose
-/// agent has a name for its work. Only a name that very terminal's provider
-/// gives its conversation replaces an earlier one: moving panes renames
-/// nothing, nor does a program that rewrites its terminal's title.
+/// agent has a name for its work. The channel follows that terminal's agent
+/// as its name changes. Any other cause, such as panes moving, only names a
+/// channel that has no name, or a lesser one.
 fn name_from_terminal(
     host: &SharedHost,
     registry: &mut super::Registry,
@@ -311,24 +311,29 @@ fn name_from_terminal(
     view: &crate::workspace_model::views::View,
     target: Target,
 ) -> Result<(), ProtocolError> {
-    let named = {
+    let names: Vec<_> = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        view.terminals().find_map(|(card, session)| {
-            let (title, from_provider) = state.terminals.get(&session.id)?.channel_name()?;
-            Some((card, session.id, title, from_provider))
-        })
+        view.terminals()
+            .filter_map(|(card, session)| {
+                let (title, source) = state.terminals.get(&session.id)?.channel_name()?;
+                Some((card, session.id, title, source))
+            })
+            .collect()
     };
-    let Some((card, terminal, title, from_provider)) = named else {
+    // A provider's name stands against a terminal's title only while an open
+    // terminal still goes by it, not after its agent left or began anew.
+    let outlived = channel.title_source == Provider
+        && !names.iter().any(|(_, _, title, _)| *title == channel.title);
+    let Some((card, terminal, title, source)) = names.into_iter().next() else {
         return Ok(());
     };
-    let accepted = if from_provider && target == Target::Terminal(terminal) {
-        channel
-            .title_source
-            .accepts_refresh(&channel.title, Provider)
+    let current = channel.title_source;
+    let accepted = if target == Target::Terminal(terminal) {
+        outlived || current.accepts_refresh(&channel.title, source)
     } else {
-        channel.title_source.accepts(&channel.title, Provider)
+        current.accepts(&channel.title, source)
     };
-    if !accepted || (channel.title == title && channel.title_source == Provider) {
+    if !accepted || (channel.title == title && current == source) {
         return Ok(());
     }
     let edit = ModelEdit::SuggestConversationTitle {
@@ -336,7 +341,7 @@ fn name_from_terminal(
         card,
         expected_revision: view.revision,
         title,
-        source: Provider,
+        source,
     };
     // The commit checks the view's revision, and with it that the channel
     // still holds no chat and this terminal.
@@ -350,7 +355,7 @@ fn name_from_terminal(
                     false,
                 )));
             }
-            Ok::<_, super::TitleAdmission>((state, false))
+            Ok::<_, super::TitleAdmission>((state, outlived))
         })
         .map_err(|error| error.0)?;
     if applied.changed {

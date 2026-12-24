@@ -3022,6 +3022,19 @@ fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
         switch(vec![chat.clone()], vec![terminal.clone()]),
         "Fix the parser"
     );
+    // Wherever the pane stands among the channel's terminals.
+    let shell = live_source_pane();
+    assert_eq!(
+        switch(
+            vec![shell.clone(), chat.clone()],
+            vec![shell.clone(), terminal.clone()]
+        ),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![shell.clone(), terminal.clone()], vec![shell, chat]),
+        "Fix the parser"
+    );
     let joining = live_chat_pane(Some("other-thread"));
     assert_eq!(switch(vec![terminal.clone()], vec![terminal, joining]), "");
 }

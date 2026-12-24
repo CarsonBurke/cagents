@@ -1912,8 +1912,8 @@ impl<'a> PrimaryConversation<'a> {
     }
 }
 
-fn first_terminal(view: &View) -> Option<crate::model::CardId> {
-    view.terminals().next().map(|(pane, _)| pane)
+fn holds_terminal(view: &View, card: crate::model::CardId) -> bool {
+    view.terminals().any(|(pane, _)| pane == card)
 }
 
 fn write(db: &Connection, view: &View, recorder: &mut Recorder) -> Result<(), String> {
@@ -1938,8 +1938,8 @@ pub(super) fn write_from(
             (None, None) => true,
             // A pane switched between chat and terminal goes on with its
             // conversation, so the name stays.
-            (Some(chat), None) => first_terminal(view) == Some(chat.pane),
-            (None, Some(chat)) => first_terminal(before) == Some(chat.pane),
+            (Some(chat), None) => holds_terminal(view, chat.pane),
+            (None, Some(chat)) => holds_terminal(before, chat.pane),
         };
         if !continued {
             // A new primary conversation starts a new automatic naming choice.

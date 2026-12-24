@@ -2615,8 +2615,14 @@ impl Worker {
         };
         let provider = process.provider;
         let directory = &process.launch.working_directory;
-        let own = reported.map(|title| agent_own_title(provider, title));
-        if reported.is_some_and(|title| provider.terminal_title(title, directory).is_some()) {
+        let own = reported
+            .map(|title| agent_own_title(provider, title))
+            .filter(|own| {
+                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
+            });
+        if own.is_some()
+            && reported.is_some_and(|title| provider.terminal_title(title, directory).is_some())
+        {
             return own;
         }
         if let Some(name) = &self.agent_conversation_title {
@@ -2624,15 +2630,10 @@ impl Worker {
         }
         // Named for the agent rather than the foreground group's leader,
         // which can be a wrapper such as `node`.
-        Some(
-            own.filter(|own| {
-                !own.is_empty() && !title_locates_only(own, directory, HOME_DIRECTORY.as_deref())
-            })
-            .unwrap_or_else(|| {
-                let command = provider.programs().next().unwrap_or(provider.label());
-                crate::names::process_title(command, directory)
-            }),
-        )
+        Some(own.unwrap_or_else(|| {
+            let command = provider.programs().next().unwrap_or(provider.label());
+            crate::names::process_title(command, directory)
+        }))
     }
 
     /// "command · directory" for the foreground group, unless `reported`,

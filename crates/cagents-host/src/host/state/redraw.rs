@@ -741,9 +741,8 @@ pub(super) fn record_event_from(
             }
             _ => false,
         };
-        // The title may have come before the agent was recognized.
+        // Not an agent's arrival: the title still there may be the shell's.
         let names_channel = (agent_renamed
-            || provider_changed
             || matches!(
                 wire_event,
                 WireTerminalEvent::ConversationTitleChanged { .. }

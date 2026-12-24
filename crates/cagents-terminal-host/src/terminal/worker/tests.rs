@@ -723,6 +723,9 @@ fn a_recognized_agent_replaces_the_shells_title() {
     // The shell's location title, which the agent never replaces.
     worker.process_output(format!("\x1b]2;{}\x07", working.display()).into_bytes());
     assert_eq!(worker.display_title, "sh · casmi");
+    // As bash and zsh write it; `sh · casmi` still names the shell.
+    let located = format!("\x1b]2;marvin@fw16: {}\x07", working.display());
+    worker.process_output(located.clone().into_bytes());
     worker.write_pty(b"start\n", "fixture input");
     let deadline = Instant::now() + Duration::from_secs(3);
     while worker.agent_process.is_none() {
@@ -730,6 +733,8 @@ fn a_recognized_agent_replaces_the_shells_title() {
         assert!(Instant::now() < deadline, "the agent was never recognized");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(worker.display_title, "claude · casmi");
+    worker.process_output(located.into_bytes());
     assert_eq!(worker.display_title, "claude · casmi");
     let _ = titles(&events);
 
