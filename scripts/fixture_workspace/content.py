@@ -23,7 +23,7 @@ BRANCH_WORDS = [
 ]
 
 TOPICS = [
-    "Fix the token refresh race in the auth middleware",
+    "Rotate the session signing keys without logging anyone out",
     "Add per-tenant rate limits to the public API",
     "Why does /v2/orders return 500 when the cart is empty?",
     "Write integration tests for the webhook retry queue",

@@ -227,7 +227,7 @@ class Planner:
             project = projects[channel_stream.skewed(0, len(projects) - 1, 1.6)]
             self.channels.append({
                 "id": channel_stream.uuid4(), "project": project["id"],
-                "title": channel_stream.choice(content.TOPICS)[:48],
+                "title": channel_title(channel_stream.choice(content.TOPICS)),
                 "title_source": channel_stream.weighted(TITLE_SOURCES), "cards": [], "focused": None})
         by_project = {p["id"]: p for p in projects}
         channel_views = [{"scope": {"channel": c["id"]}, "project": by_project[c["project"]], "channel": c,
@@ -513,7 +513,7 @@ class Planner:
     def name_channels(self, chats):
         """Names each channel as the app would, after its first conversation,
         and one named another way after a topic of its own."""
-        topics = {topic[:48]: topic for topic in content.TOPICS}
+        topics = {channel_title(topic): topic for topic in content.TOPICS}
         prompts = {spec.get("session_id") or spec.get("thread_id"): spec["prompts"][0]
                    for spec in self.claude + self.codex}
         for view in self.views:
@@ -525,7 +525,7 @@ class Planner:
             if channel["title_source"] == "Prompt" and prompt and first["id"] not in self.kept_titles:
                 channel["title"] = channel_title(prompt)
             else:
-                channel["title"] = self.distinct_topic(topics[channel["title"]])[:48]
+                channel["title"] = channel_title(self.distinct_topic(topics[channel["title"]]))
 
     def plan_history_edge_cases(self, stream):
         edge = self.edge

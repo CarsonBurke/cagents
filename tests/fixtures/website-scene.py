@@ -144,6 +144,20 @@ BOARD = {
     "docs-site": {"feat-dark-mode": (3 * DAY + 4 * HOUR, None)},
     "infra": {"feat-dark-mode": (21 * DAY, None)},
 }
+# What the worktrees without a pull request committed, which names their cards.
+COMMITS = {
+    ("acme-api", "feat-webhook-retries"): "Announce placed orders to webhook endpoints",
+    ("acme-api", "feat-audit-export"): "Stream the audit log as CSV",
+    ("acme-api", "feat-bulk-import"): "Import customers from a spreadsheet",
+    ("acme-api", "docs-runbook"): "Write down how to roll back a deploy",
+    ("billing-service", "feat-dark-mode"): "Print invoices on white in the dark theme",
+    ("billing-service", "docs-runbook"): "Explain what to do when a payout stalls",
+    ("ml-pipeline", "feat-dark-mode"): "Plot training curves on a dark background",
+    ("mobile-app", "feat-webhook-retries"): "Show when a push notification was retried",
+    ("web-dashboard", "feat-webhook-retries"): "List failed webhook deliveries",
+    ("docs-site", "feat-dark-mode"): "Remember the reader's theme between pages",
+    ("infra", "feat-dark-mode"): "Give the status page a dark theme",
+}
 # The Automations dialog's saved automations: name, prompt, schedule pattern
 # and timezone. An enabled schedule runs whenever its time comes, so
 # automation() refuses to print one due within the hour.
@@ -355,7 +369,8 @@ def board(root):
                 note = worktree / "notes" / f"{slug}.md"
                 write(note, f"# {slug.replace('-', ' ').capitalize()}\n")
                 git(worktree, "add", "--", str(note.relative_to(worktree)))
-                git(worktree, "commit", "--quiet", "--message", f"Start {slug}", at=at)
+                message = pull_request[1] if pull_request else COMMITS[project, slug]
+                git(worktree, "commit", "--quiet", "--message", message, at=at)
             # Uncommitted files count by their own times, and so do the
             # untracked directories that hold them.
             for entry in git(worktree, "status", "--porcelain", "-z", "--untracked-files=all").split("\0"):
