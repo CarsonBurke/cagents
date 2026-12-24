@@ -102,9 +102,9 @@ pub(in crate::app::chat_ui) enum Loaded {
 /// A step that waits for the provider's earlier messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat_ui) enum Held {
-    /// From the last match on to the first.
+    /// From the newest match around to the oldest.
     Next,
-    /// From the first match known to one before it.
+    /// From the oldest match known to an older one.
     Previous,
 }
 
@@ -1022,7 +1022,7 @@ impl Whole {
         self.unreached = self.arriving.is_none();
         !self.unreached
     }
-    /// Which way the reader stepped past the last match known that way, while
+    /// Which way the reader stepped past the end of the matches known, while
     /// the provider's earlier messages, which can hold the next one, are read.
     /// The step is taken once they are.
     pub(in crate::app::chat_ui) fn held(&self) -> Option<Held> {
@@ -1031,8 +1031,10 @@ impl Whole {
         }
         let current = self.current?;
         match self.want? {
-            Want::Next => Some(Held::Next),
-            Want::Previous if self.listed.last().is_none_or(|first| *first >= current) => {
+            Want::Next if self.listed.first().is_none_or(|newest| *newest <= current) => {
+                Some(Held::Next)
+            }
+            Want::Previous if self.listed.last().is_none_or(|oldest| *oldest >= current) => {
                 Some(Held::Previous)
             }
             _ => None,

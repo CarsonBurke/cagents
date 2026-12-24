@@ -139,8 +139,10 @@ impl Runtime {
         }
         if let Some(held) = whole.held() {
             let says = match held {
-                Held::Next => "This is the last match. Reading earlier messages to find the first…",
-                Held::Previous => "Reading earlier messages to find the match before this…",
+                Held::Next => {
+                    "This is the newest match. Reading earlier messages to find the oldest…"
+                }
+                Held::Previous => "Reading earlier messages to find an older match…",
             };
             return Some((says.to_owned(), None));
         }
