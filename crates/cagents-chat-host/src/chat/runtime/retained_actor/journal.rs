@@ -424,7 +424,7 @@ impl Journal {
             return Err(OVERFLOW_REASON.into());
         }
         if let Update::Execution { run, .. } = update {
-            self.check_run_capacity(*run)?;
+            self.check_run_capacity(std::slice::from_ref(run))?;
         }
         let tx = self.db.transaction().map_err(|error| error.to_string())?;
         tx.execute(
