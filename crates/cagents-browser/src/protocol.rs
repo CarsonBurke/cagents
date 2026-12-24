@@ -876,10 +876,6 @@ pub enum DialogKind {
         /// They let another certificate of this server's stand before.
         changed: bool,
     },
-    /// Whether to load the page again, which can't load more: the person has
-    /// opened another server on this computer since, and Chromium no longer
-    /// takes this one's certificate. The page doesn't wait on the answer.
-    CutOff,
 }
 
 /// Why a certificate can't be verified.
@@ -1079,6 +1075,14 @@ pub enum Event {
         /// stand.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         unverified: bool,
+    },
+    /// Whether the page can't load more: the person went to another server on
+    /// this computer since, and Chromium no longer takes the certificate they
+    /// let stand for this one. A [`Request::Reload`] opens it again, and a new
+    /// [`Event::Document`] isn't cut off.
+    CutOff {
+        pane: PaneId,
+        cut_off: bool,
     },
     /// The pane's session history. `first` is the index in the browser's
     /// list of the first entry carried: a list too long for a message
@@ -1503,6 +1507,7 @@ impl Event {
             | Self::Zoomed { pane, .. }
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
+            | Self::CutOff { pane, .. }
             | Self::History { pane, .. }
             | Self::Scrolled { pane, .. }
             | Self::Popup { pane, .. }

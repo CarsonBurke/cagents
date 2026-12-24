@@ -326,12 +326,14 @@ Chromium's subprocesses.
   it closes every connection of the person's profile, other panes' too.
   Chromium's record holds one certificate for each name, so of two servers with
   the same name and different certificates only the one opened last stands. The
-  other's page can't load more once the connections it had have closed. It says
-  so under its toolbar and offers to reload, which asks about its certificate
-  again; it says the same, without asking again, where opening another server
-  only had Chromium's record cleared. Neither page can load from the other's
-  server, and a page isn't told of a server it only loads parts from. Names of
-  their own, such as `app.localhost` and `api.localhost`, keep them apart.
+  other's page can load nothing more. A row under its toolbar says so and offers
+  to reload, over new connections, which asks about its certificate again. Until
+  then the page keeps the keyboard and goes on with what it has. Going to
+  another server can also clear Chromium's record of every name. The pages that
+  had one then say the same, but open again without asking. Neither page can
+  load from the other's server, and a page isn't told of a server it only loads
+  parts from. With names of their own, such as `app.localhost` and
+  `api.localhost`, two servers' certificates can stand at once.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

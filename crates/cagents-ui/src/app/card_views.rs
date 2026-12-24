@@ -543,6 +543,11 @@ impl Cagents {
                 toolbar.push(browser_view::find_bar(id, find));
                 toolbar.push(crate::design::horizontal_rule());
             }
+            // What the page waits on comes first.
+            if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
+                toolbar.push(browser_view::cut_off_notice(id));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // Its tips open over the page, which draws over what the window
             // draws.
             let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(

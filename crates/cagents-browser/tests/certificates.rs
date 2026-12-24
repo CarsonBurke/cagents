@@ -8,7 +8,7 @@
 mod support;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::TcpListener,
     sync::{Arc, Mutex},
     time::Duration,
@@ -287,52 +287,111 @@ fn a_changed_certificate_is_asked_about_at_each_port() {
     }
 }
 
-/// What each of two panes' dialogs is, as they come in any order.
+/// What two panes show, as their events come in any order.
 struct Panes<'a> {
     host: &'a Host,
-    held: HashMap<PaneId, Dialog>,
+    asked: HashMap<PaneId, Dialog>,
+    /// Those whose page can't load more.
+    cut_off: HashSet<PaneId>,
+    /// Those that opened a page since [`Panes::turn_to`], and whether each of
+    /// them was marked as unverified.
+    opened: HashMap<PaneId, bool>,
+    titles: HashMap<PaneId, String>,
 }
 
-impl Panes<'_> {
-    /// Waits until `pane` holds a dialog of `kind`, and says whether a page
-    /// opened in it meanwhile, and was marked as unverified.
-    fn until(&mut self, pane: PaneId, kind: &DialogKind) -> Option<bool> {
-        let mut opened = None;
-        if self.held.get(&pane).is_some_and(|held| held.kind == *kind) {
-            return opened;
+impl<'a> Panes<'a> {
+    fn new(host: &'a Host) -> Self {
+        Self {
+            host,
+            asked: HashMap::new(),
+            cut_off: HashSet::new(),
+            opened: HashMap::new(),
+            titles: HashMap::new(),
         }
-        self.host.until(|event| match event {
-            Event::Document {
-                pane: of,
-                unverified,
-                ..
-            } if *of == pane => {
-                opened = Some(opened.unwrap_or(true) && *unverified);
-                None
-            }
-            Event::Dialog { pane: of, dialog } => {
-                match dialog {
-                    Some(dialog) => self.held.insert(*of, dialog.clone()),
-                    None => self.held.remove(of),
-                };
-                self.held
-                    .get(&pane)
-                    .is_some_and(|held| held.kind == *kind)
-                    .then_some(())
-            }
-            _ => None,
-        });
-        opened
     }
 
-    fn give(&mut self, pane: PaneId, accept: bool) {
-        self.host.send(Request::AnswerDialog {
+    /// Waits until `wanted`, unless it is so already.
+    fn until(&mut self, wanted: impl Fn(&Self) -> bool) {
+        if wanted(self) {
+            return;
+        }
+        self.host.until(|event| {
+            match event {
+                Event::Dialog { pane, dialog } => {
+                    match dialog {
+                        Some(dialog) => self.asked.insert(*pane, dialog.clone()),
+                        None => self.asked.remove(pane),
+                    };
+                }
+                Event::CutOff { pane, cut_off } => {
+                    if *cut_off {
+                        self.cut_off.insert(*pane);
+                    } else {
+                        self.cut_off.remove(pane);
+                    }
+                }
+                Event::Document {
+                    pane, unverified, ..
+                } => {
+                    self.cut_off.remove(pane);
+                    self.titles.remove(pane);
+                    let marked = self.opened.entry(*pane).or_insert(true);
+                    *marked &= *unverified;
+                }
+                Event::Title {
+                    pane,
+                    title: Some(title),
+                } => {
+                    self.titles.insert(*pane, title.clone());
+                }
+                _ => {}
+            }
+            wanted(self).then_some(())
+        });
+    }
+
+    /// Sends what has `pane` load a page.
+    fn turn_to(&mut self, pane: PaneId, request: Request) {
+        self.opened.remove(&pane);
+        self.titles.remove(&pane);
+        self.host.send(request);
+    }
+
+    fn answer(&mut self, pane: PaneId, accept: bool) {
+        let id = self.asked.remove(&pane).unwrap().id;
+        let answer = Request::AnswerDialog {
             pane,
-            id: self.held.remove(&pane).unwrap().id,
+            id,
             accept,
             text: None,
             silence: false,
+        };
+        self.turn_to(pane, answer);
+    }
+
+    fn reload(&mut self, pane: PaneId) {
+        let reload = Request::Reload {
+            pane,
+            fresh: false,
+            past_cache: false,
+        };
+        self.turn_to(pane, reload);
+    }
+
+    /// Waits until `pane` asks about its server's certificate.
+    fn asks(&mut self, pane: PaneId) {
+        self.until(|panes| panes.asked.contains_key(&pane));
+        assert_eq!(self.asked[&pane].kind, UNKNOWN);
+    }
+
+    /// Waits until `pane` has opened the page titled `title`, marked as
+    /// unverified, with nothing asked.
+    fn opens(&mut self, pane: PaneId, title: &str) {
+        self.until(|panes| {
+            assert!(!panes.asked.contains_key(&pane), "{:?}", panes.asked);
+            panes.titles.get(&pane).is_some_and(|now| now == title)
         });
+        assert_eq!(self.opened.get(&pane), Some(&true));
     }
 }
 
@@ -341,53 +400,68 @@ impl Panes<'_> {
 #[test]
 fn a_page_another_servers_certificate_cuts_off_says_so() {
     const OTHER: PaneId = PaneId(PANE.0 + 1);
-    let server = Server::keeping(FIRST, titled("first"));
+    let server = Server::keeping(FIRST, |_| {
+        "<title>first</title><script>onkeydown = event => {\
+         document.title = 'typed ' + event.key; }</script>"
+            .into()
+    });
     let other = Server::keeping(SECOND, titled("second"));
     let host = Host::start("certificate-cut-off");
-    let mut panes = Panes {
-        host: &host,
-        held: HashMap::new(),
-    };
+    let mut panes = Panes::new(&host);
     host.open(server.url(), None);
-    panes.until(PANE, &UNKNOWN);
-    panes.give(PANE, true);
-    assert!(opened(&host, "first"));
+    panes.asks(PANE);
+    panes.answer(PANE, true);
+    panes.opens(PANE, "first");
     host.open_in(OTHER, other.url(), None);
-    panes.until(OTHER, &UNKNOWN);
-    panes.give(OTHER, true);
-    assert_eq!(panes.until(PANE, &DialogKind::CutOff), None);
-    assert_eq!(
-        panes.held[&PANE].origin.as_deref(),
-        Some(server.url().trim_end_matches('/'))
-    );
+    panes.asks(OTHER);
+    assert!(panes.cut_off.is_empty());
+    panes.answer(OTHER, true);
+    panes.opens(OTHER, "second");
+    panes.until(|panes| panes.cut_off.contains(&PANE));
 
-    // Loaded again by hand, it opens over the connection it has, marked, and
-    // at once again over a new one, which asks.
-    reload(&host);
-    assert_eq!(panes.until(PANE, &UNKNOWN), Some(true));
-    panes.give(PANE, true);
-    // That cuts off the other, whose own offer asks as well.
-    panes.until(OTHER, &DialogKind::CutOff);
-    panes.give(OTHER, true);
-    assert_eq!(panes.until(OTHER, &UNKNOWN), None);
-    // Refused, it takes no name, though Chromium's record is gone.
-    panes.give(OTHER, false);
-    panes.until(PANE, &DialogKind::CutOff);
-    // What the person let stand still does, so it isn't asked about.
-    panes.give(PANE, true);
-    let opened = host.until(|event| match event {
-        Event::Dialog {
-            pane: PANE,
-            dialog: Some(dialog),
-        } => panic!("it asked {dialog:?}"),
-        Event::Document {
-            pane: PANE,
-            unverified,
-            ..
-        } => Some(*unverified),
-        _ => None,
+    // It waits on nothing meanwhile.
+    host.send(Request::SetFocus {
+        pane: PANE,
+        focused: true,
     });
-    assert!(opened);
+    for pressed in [true, false] {
+        host.send(Request::Key {
+            pane: PANE,
+            pressed,
+            key: "x".into(),
+            code: "KeyX".into(),
+            location: Default::default(),
+            modifiers: Default::default(),
+            repeat: false,
+        });
+    }
+    panes.until(|panes| panes.titles[&PANE] == "typed x");
+
+    // Gone to by its address, it opens over the connection it has, marked,
+    // and at once again over a new one, which asks.
+    let again = Request::Navigate {
+        pane: PANE,
+        url: server.url(),
+        fresh: false,
+    };
+    panes.turn_to(PANE, again);
+    panes.asks(PANE);
+    assert_eq!(panes.opened.get(&PANE), Some(&true));
+    panes.answer(PANE, true);
+    panes.opens(PANE, "first");
+
+    // That cut off the other. Reloaded, it asks without opening first.
+    panes.until(|panes| panes.cut_off.contains(&OTHER));
+    panes.reload(OTHER);
+    panes.asks(OTHER);
+    assert_eq!(panes.opened.get(&OTHER), None);
+    // Refused, it takes no name, though Chromium's record is gone.
+    panes.answer(OTHER, false);
+    panes.until(|panes| panes.cut_off.contains(&PANE));
+    // What the person let stand still does, so it isn't asked about.
+    panes.reload(PANE);
+    panes.opens(PANE, "first");
+    assert!(!panes.cut_off.contains(&PANE));
 }
 
 #[test]

@@ -1429,12 +1429,18 @@ impl Cagents {
             } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.unverified = unverified;
+                    browser.cut_off = false;
                 }
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
                 tasks.push(self.update_browser_view(id, browser_view::Action::CloseFind));
                 self.browser_document_started(id, arrival);
+            }
+            BrowserEvent::CutOff(cut_off) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.cut_off = cut_off;
+                }
             }
             BrowserEvent::Dialog(dialog) => {
                 tasks.push(self.browser_dialog_changed(id, dialog));

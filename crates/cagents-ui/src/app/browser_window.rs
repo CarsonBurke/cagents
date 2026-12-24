@@ -62,6 +62,7 @@ mod tests {
             typing: None,
             address_error: false,
             unverified: false,
+            cut_off: false,
             cursor: None,
             load_state: None,
             title: None,

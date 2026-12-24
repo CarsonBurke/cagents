@@ -929,6 +929,7 @@ impl Client {
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
                 // Nor does anything wait on an answer.
                 card.events.semantic(BrowserEvent::Dialog(None));
+                card.events.semantic(BrowserEvent::CutOff(false));
             }
             card.surface = None;
             if emit_loading {
@@ -2241,6 +2242,9 @@ impl Client {
                     arrival,
                     unverified,
                 });
+            }
+            Event::CutOff { cut_off, .. } => {
+                card.events.semantic(BrowserEvent::CutOff(cut_off));
             }
             Event::Scrolled { scroll, .. } => {
                 card.with_history(|history, restore| history.scrolled(restore, scroll));

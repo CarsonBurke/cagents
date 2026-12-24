@@ -124,6 +124,9 @@ pub(super) struct BrowserRuntime {
     pub(super) address_error: bool,
     /// Its page's certificate can't be verified, and the person let it stand.
     pub(super) unverified: bool,
+    /// Its page can't load more until it is reloaded, and the person hasn't
+    /// put that off.
+    pub(super) cut_off: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
