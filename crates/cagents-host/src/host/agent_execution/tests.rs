@@ -6162,11 +6162,19 @@ fn the_person_answers_what_an_automations_run_asks() {
     assert!(refused.contains("automation cancel"), "{refused}");
     // A shell the person opened in cagents is theirs too, unless an agent
     // runs in it.
-    let session = session(&host, bystander_agent);
+    let shown = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(bystander_agent)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
     let presented = |person| {
         let mut shell = bystander.clone();
         shell.presented_by(Arc::new(crate::agent_execution::Presenter {
-            terminal: session,
+            terminal: shown,
             agents: vec![],
             root_is_agent: false,
             person,
