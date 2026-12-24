@@ -15,6 +15,7 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
+mod trust;
 use publish::*;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]

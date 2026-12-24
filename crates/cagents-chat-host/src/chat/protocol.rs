@@ -943,6 +943,11 @@ pub trait Adapter: Send {
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
     fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
+    /// Settles whether the conversation's project is trusted, for providers
+    /// that take it with the conversation rather than as a launch option.
+    /// `projects` is Codex's `projects` configuration. Called before
+    /// [`Self::initialize`].
+    fn trust_project(&mut self, _projects: Value) {}
     fn initialize(&mut self) -> Result<Step, String>;
     /// Preserve resource failures during history preparation without treating
     /// malformed initialization data as an invitation to repeat it.

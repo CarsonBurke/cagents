@@ -2028,6 +2028,27 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    /// The agent whose conversation is, or is starting as, the session `id`.
+    pub(in crate::host) fn agent_of_session(
+        &self,
+        id: TerminalId,
+    ) -> Result<Option<Agent>, String> {
+        if let Some(agent) = agent_for_session_in(&self.db, id)? {
+            return Ok(Some(agent));
+        }
+        self.db
+            .query_row(
+                "SELECT agents.record FROM agents JOIN agent_launches ON agent_launches.agent = agents.id
+                 WHERE agent_launches.session_id = ?1",
+                [id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|record| decode(&record))
+            .transpose()
+    }
+
     pub(crate) fn pending_agent_launch(
         &self,
         id: AgentId,

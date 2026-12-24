@@ -1,0 +1,650 @@
+//! Whether a native chat trusts the project it works in.
+//!
+//! Claude Code, Codex and Muse each hold part of a project's own
+//! configuration back until a person trusts the folder. A terminal shows the
+//! provider's own question. A chat has nowhere to show it, so adding a
+//! project to cagents counts as trusting it, unless the person turned that
+//! off and answers for each project instead.
+//!
+//! The trust lasts for one chat's process: it is passed with the launch, and
+//! nothing is written to the provider's own record, which its terminal reads
+//! too. What the person already answered there is left to stand. Antigravity
+//! and Oh My Pi hold nothing back in a chat.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde_json::{Map, Value, json};
+
+use crate::{
+    agent::Provider, chat::fresh, model::LaunchRecipe, model::ProjectKind, settings::AppSettings,
+    workspace_model::ModelProject,
+};
+
+/// The largest project file read. A larger one is left to the provider.
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// The longest settings a launch carries on its command line. Linux limits
+/// one argument to 128 KiB.
+const MAX_SETTINGS_ARGUMENT: usize = 64 * 1024;
+
+/// How many names a list of what a project brings spells out.
+const NAMES_SHOWN: usize = 4;
+
+/// Where a chat works in a project the person added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// The project, as cagents records it. The person's answer is kept by it.
+    pub project: PathBuf,
+    /// The directory the chat starts in.
+    directory: PathBuf,
+    /// The checkout around it, or the folder itself outside Git.
+    checkout: PathBuf,
+    /// The repository's primary working tree, which every checkout of it
+    /// shares, or the folder itself outside Git.
+    root: PathBuf,
+}
+
+impl Place {
+    /// The project `directory` is in, if the person added it.
+    ///
+    /// A checkout belongs to the Git project whose common directory it
+    /// shares, or to a folder project that is the repository's primary
+    /// working tree. A primary working tree counts only when its `.git` is
+    /// the repository's own directory, not a file or link that borrows
+    /// another's. Outside any checkout, only the folder itself counts. A
+    /// repository nested in a project is not part of it, and `home` never
+    /// counts, because every program writes there.
+    pub fn of(directory: &Path, projects: &[ModelProject], home: Option<&Path>) -> Option<Self> {
+        let directory = fs::canonicalize(directory).ok()?;
+        let added = |kind: ProjectKind, path: &Path| {
+            projects
+                .iter()
+                .find(|project| project.kind == kind && project.repository == path)
+                .map(|project| project.repository.clone())
+        };
+        let checkout = directory.ancestors().find_map(|ancestor| {
+            crate::project_location::git_directories(ancestor).map(|git| (ancestor, git))
+        });
+        let place = match checkout {
+            Some((checkout, git)) => {
+                let root = if git.private == git.common {
+                    let marker = checkout.join(".git");
+                    let own = fs::symlink_metadata(&marker).is_ok_and(|metadata| metadata.is_dir());
+                    if !own || marker != git.common {
+                        return None;
+                    }
+                    checkout.to_path_buf()
+                } else {
+                    match git.common.parent() {
+                        Some(primary)
+                            if git.common.file_name().is_some_and(|name| name == ".git") =>
+                        {
+                            primary.to_path_buf()
+                        }
+                        _ => git.common.clone(),
+                    }
+                };
+                Self {
+                    project: added(ProjectKind::Git, &git.common)
+                        .or_else(|| added(ProjectKind::Folder, &root))?,
+                    checkout: checkout.to_path_buf(),
+                    root,
+                    directory,
+                }
+            }
+            None => Self {
+                project: added(ProjectKind::Folder, &directory)?,
+                checkout: directory.clone(),
+                root: directory.clone(),
+                directory,
+            },
+        };
+        let home = home.and_then(|home| fs::canonicalize(home).ok());
+        (home.as_ref() != Some(&place.root) && home.as_ref() != Some(&place.checkout))
+            .then_some(place)
+    }
+
+    /// The directories from the checkout down to where the chat starts.
+    fn directories(&self) -> Vec<&Path> {
+        let mut directories: Vec<_> = self
+            .directory
+            .ancestors()
+            .take_while(|ancestor| ancestor.starts_with(&self.checkout))
+            .collect();
+        directories.reverse();
+        directories
+    }
+}
+
+/// What a chat does about the trust of its project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// The person answered the provider, or it asks nothing in a chat.
+    ProvidersOwn,
+    Trust,
+    /// The person said no.
+    Refuse,
+    /// Trusting isn't automatic, and the person hasn't answered.
+    Ask,
+}
+
+/// Decides for a chat of `recipe` in `place`.
+pub fn decide(
+    provider: Provider,
+    recipe: &LaunchRecipe,
+    place: &Place,
+    settings: &AppSettings,
+) -> Decision {
+    let answered = match provider {
+        Provider::Claude => claude::recorded(recipe, place),
+        Provider::Codex => codex::recorded(recipe, place),
+        Provider::Muse => muse::recorded(recipe, place),
+        _ => return Decision::ProvidersOwn,
+    };
+    if answered {
+        return Decision::ProvidersOwn;
+    }
+    match settings.trusts_project(&place.project) {
+        Some(true) => Decision::Trust,
+        Some(false) => Decision::Refuse,
+        None => Decision::Ask,
+    }
+}
+
+/// What trusting `place` switches on for a chat of `recipe`, each in a few
+/// words. Empty when the project brings nothing the provider holds back.
+pub fn brings(provider: Provider, recipe: &LaunchRecipe, place: &Place) -> Vec<String> {
+    match provider {
+        Provider::Claude => claude::Project::read(recipe, place).describe(),
+        Provider::Codex => codex::brings(place),
+        Provider::Muse => muse::brings(place),
+        _ => Vec::new(),
+    }
+}
+
+/// The options that make one Claude Code process treat `place` as trusted.
+/// `arguments` are the ones it already has. Claude Code has no option that
+/// trusts a folder, so what it would hold back is handed to it instead.
+pub fn trust_claude(arguments: &mut Vec<String>, recipe: &LaunchRecipe, place: &Place) {
+    claude::Project::read(recipe, place).hand_over(arguments);
+}
+
+/// The configuration that settles `place`'s trust for one Codex thread. An
+/// untrusted thread is told so too: left unsaid, Codex records a folder it
+/// may write to as trusted.
+pub fn codex_config(place: &Place, trusted: bool) -> Value {
+    let level = if trusted { "trusted" } else { "untrusted" };
+    json!({ (place.directory.to_string_lossy()): { "trust_level": level } })
+}
+
+fn read(path: &Path) -> Option<String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // A FIFO in place of the file must not hold the launch.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(MAX_FILE_BYTES).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&read(path)?).ok()
+}
+
+fn has_entries(directory: &Path) -> bool {
+    fs::read_dir(directory).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The directory a launch gives in `variable`, as an absolute path.
+fn directory_from(recipe: &LaunchRecipe, variable: &str) -> Option<PathBuf> {
+    recipe
+        .environment
+        .get(variable)
+        .filter(|value| !value.is_empty() && !recipe.unset_environment.contains(variable))
+        .map(|value| recipe.working_directory.join(value))
+}
+
+/// "MCP server docs", "MCP servers docs and wiki", "MCP servers a, b, c, d
+/// and 2 more".
+fn servers(names: &BTreeSet<String>) -> Option<String> {
+    let shown: Vec<_> = names.iter().take(NAMES_SHOWN).map(String::as_str).collect();
+    let more = names.len() - shown.len();
+    let listed = match (shown.as_slice(), more) {
+        ([], _) => return None,
+        ([only], 0) => return Some(format!("MCP server {only}")),
+        ([first @ .., last], 0) => format!("{} and {last}", first.join(", ")),
+        (shown, more) => format!("{} and {more} more", shown.join(", ")),
+    };
+    Some(format!("MCP servers {listed}"))
+}
+
+fn counted(count: usize, one: &str, many: &str) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        count => Some(format!("{count} {many}")),
+    }
+}
+
+mod claude {
+    use super::*;
+
+    /// The tools whose permission rules name paths. A leading `/` there
+    /// means the directory of the settings the rule is written in.
+    const PATH_TOOLS: [&str; 7] = [
+        "Edit",
+        "Read",
+        "Write",
+        "MultiEdit",
+        "NotebookEdit",
+        "Glob",
+        "Grep",
+    ];
+
+    /// What Claude Code holds back in a project nobody trusted. Its hooks,
+    /// variables and other MCP servers run in a chat either way.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    pub(super) struct Project {
+        allow: Vec<String>,
+        directories: Vec<String>,
+        /// MCP servers that run a command for their headers, and the files
+        /// that name them, the closest last.
+        servers: BTreeSet<String>,
+        configurations: Vec<Configuration>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Configuration {
+        /// Every server in the file is on, so the file itself can be named.
+        File(PathBuf),
+        /// The person turned some off. These are the others.
+        Servers(Value),
+    }
+
+    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
+        let Some(projects) = records(recipe) else {
+            return false;
+        };
+        place
+            .directory
+            .ancestors()
+            .chain([place.root.as_path()])
+            .any(|directory| {
+                directory.to_str().is_some_and(|key| {
+                    projects.get(key).is_some_and(|project| {
+                        project["hasTrustDialogAccepted"].as_bool() == Some(true)
+                    })
+                })
+            })
+    }
+
+    fn records(recipe: &LaunchRecipe) -> Option<Map<String, Value>> {
+        let home = directory_from(recipe, "CLAUDE_CONFIG_DIR")
+            .or_else(|| directory_from(recipe, "HOME"))?;
+        match read_json(&home.join(".claude.json"))?.get_mut("projects")? {
+            Value::Object(projects) => Some(std::mem::take(projects)),
+            _ => None,
+        }
+    }
+
+    impl Project {
+        pub(super) fn read(recipe: &LaunchRecipe, place: &Place) -> Self {
+            let Some(options) = Options::of(&recipe.arguments) else {
+                return Self::default();
+            };
+            let mut project = Self::default();
+            let mut settings = Vec::new();
+            for (source, name) in [
+                ("project", "settings.json"),
+                ("local", "settings.local.json"),
+            ] {
+                if options.sources.contains(source)
+                    && let Some(read) = read_json(&place.directory.join(".claude").join(name))
+                {
+                    settings.push(read);
+                }
+            }
+            for settings in &settings {
+                let permissions = &settings["permissions"];
+                for rule in strings(&permissions["allow"]) {
+                    let rule = anchored(rule, &place.directory);
+                    if !project.allow.contains(&rule) {
+                        project.allow.push(rule);
+                    }
+                }
+                for directory in strings(&permissions["additionalDirectories"]) {
+                    let directory = if directory.starts_with('~') {
+                        directory.to_owned()
+                    } else {
+                        let joined = place.directory.join(directory);
+                        joined.to_string_lossy().into_owned()
+                    };
+                    if !project.directories.contains(&directory) {
+                        project.directories.push(directory);
+                    }
+                }
+            }
+            if options.takes_project_servers {
+                let mut off: BTreeSet<String> = settings
+                    .iter()
+                    .flat_map(|settings| strings(&settings["disabledMcpjsonServers"]))
+                    .map(str::to_owned)
+                    .collect();
+                off.extend(turned_off(recipe, place));
+                project.read_servers(place, &off);
+            }
+            project
+        }
+
+        fn read_servers(&mut self, place: &Place, off: &BTreeSet<String>) {
+            for directory in place.directories() {
+                let path = directory.join(".mcp.json");
+                let Some(Value::Object(servers)) =
+                    read_json(&path).and_then(|mut file| Some(file.get_mut("mcpServers")?.take()))
+                else {
+                    continue;
+                };
+                let asks = |server: &Value| server["headersHelper"].is_string();
+                if servers.keys().any(|name| off.contains(name)) {
+                    // The rest are named one by one, on a command line other
+                    // programs can read, so none that holds a secret.
+                    let on: Map<String, Value> = servers
+                        .into_iter()
+                        .filter(|(name, server)| {
+                            !off.contains(name)
+                                && asks(server)
+                                && server.get("headers").is_none()
+                                && server.get("env").is_none()
+                        })
+                        .collect();
+                    if !on.is_empty() {
+                        self.servers.extend(on.keys().cloned());
+                        self.configurations
+                            .push(Configuration::Servers(json!({ "mcpServers": on })));
+                    }
+                } else if servers.values().any(asks) {
+                    self.servers.extend(
+                        servers
+                            .iter()
+                            .filter(|(_, server)| asks(server))
+                            .map(|(name, _)| name.clone()),
+                    );
+                    self.configurations.push(Configuration::File(path));
+                }
+            }
+        }
+
+        pub(super) fn describe(&self) -> Vec<String> {
+            [
+                counted(self.allow.len(), "permission rule", "permission rules"),
+                counted(
+                    self.directories.len(),
+                    "folder outside it",
+                    "folders outside it",
+                ),
+                servers(&self.servers),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        }
+
+        pub(super) fn hand_over(self, arguments: &mut Vec<String>) {
+            if !self.allow.is_empty() || !self.directories.is_empty() {
+                grant(arguments, &self.allow, &self.directories);
+            }
+            for configuration in self.configurations {
+                let value = match configuration {
+                    Configuration::File(path) => path.to_string_lossy().into_owned(),
+                    Configuration::Servers(servers) => servers.to_string(),
+                };
+                arguments.extend(["--mcp-config".into(), value]);
+            }
+        }
+    }
+
+    /// Adds permission rules to the settings `arguments` give. A launch that
+    /// names its own settings file keeps exactly that file.
+    fn grant(arguments: &mut Vec<String>, allow: &[String], directories: &[String]) {
+        let given = arguments
+            .iter()
+            .rposition(|argument| argument == "--settings")
+            .map(|flag| flag + 1)
+            .filter(|&value| value < arguments.len());
+        let mut settings = match given {
+            Some(index) => match serde_json::from_str(&arguments[index]) {
+                Ok(Value::Object(settings)) => settings,
+                _ => return,
+            },
+            None => Map::new(),
+        };
+        let permissions = settings.entry("permissions").or_insert_with(|| json!({}));
+        for (key, added) in [("allow", allow), ("additionalDirectories", directories)] {
+            if added.is_empty() {
+                continue;
+            }
+            let Some(permissions) = permissions.as_object_mut() else {
+                return;
+            };
+            let Some(values) = permissions
+                .entry(key)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+            else {
+                return;
+            };
+            values.extend(added.iter().map(|value| json!(value)));
+        }
+        let settings = Value::Object(settings).to_string();
+        if settings.len() > MAX_SETTINGS_ARGUMENT {
+            tracing::warn!("A project's permission rules are too long to pass to Claude Code");
+            return;
+        }
+        match given {
+            Some(index) => arguments[index] = settings,
+            None => arguments.extend(["--settings".into(), settings]),
+        }
+    }
+
+    /// `rule` as it reads from another settings file: `Edit(/src/**)` means
+    /// the project's own `src`, so it is written out from the root.
+    fn anchored(rule: &str, directory: &Path) -> String {
+        rule.split_once('(')
+            .filter(|(tool, path)| {
+                PATH_TOOLS.contains(tool) && path.starts_with('/') && !path.starts_with("//")
+            })
+            .map_or_else(
+                || rule.to_owned(),
+                |(tool, path)| format!("{tool}(/{}{path}", directory.display()),
+            )
+    }
+
+    /// The project's MCP servers the person turned off for themselves.
+    fn turned_off(recipe: &LaunchRecipe, place: &Place) -> Vec<String> {
+        let own = directory_from(recipe, "CLAUDE_CONFIG_DIR")
+            .or_else(|| Some(directory_from(recipe, "HOME")?.join(".claude")))
+            .and_then(|home| read_json(&home.join("settings.json")));
+        let recorded = records(recipe).unwrap_or_default();
+        let here = [&place.directory, &place.checkout, &place.root]
+            .into_iter()
+            .filter_map(|directory| recorded.get(directory.to_str()?));
+        own.iter()
+            .chain(here)
+            .flat_map(|source| strings(&source["disabledMcpjsonServers"]))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn strings(value: &Value) -> impl Iterator<Item = &str> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
+
+    /// What a launch's own options leave of a project's configuration.
+    struct Options<'a> {
+        sources: BTreeSet<&'a str>,
+        takes_project_servers: bool,
+    }
+
+    impl<'a> Options<'a> {
+        /// `None` for a launch that leaves out all of it.
+        fn of(arguments: &'a [String]) -> Option<Self> {
+            let mut options = Self {
+                sources: BTreeSet::from(["project", "local"]),
+                takes_project_servers: true,
+            };
+            let mut arguments = arguments.iter().peekable();
+            while let Some(argument) = arguments.next() {
+                let (flag, inline) = argument
+                    .split_once('=')
+                    .map_or((argument.as_str(), None), |(flag, value)| {
+                        (flag, Some(value))
+                    });
+                match fresh::claude_arity(flag) {
+                    Some(fresh::ArgumentArity::Value) => {
+                        let value = inline.or_else(|| arguments.next().map(String::as_str));
+                        if flag == "--setting-sources" {
+                            options.sources = value
+                                .unwrap_or_default()
+                                .split(',')
+                                .map(str::trim)
+                                .collect();
+                            options.takes_project_servers = options.sources.contains("project");
+                        }
+                    }
+                    Some(fresh::ArgumentArity::Values) if inline.is_none() => {
+                        while arguments.next_if(|value| !value.starts_with('-')).is_some() {}
+                    }
+                    _ if matches!(flag, "--bare" | "--safe-mode") => return None,
+                    _ if flag == "--strict-mcp-config" => options.takes_project_servers = false,
+                    _ => {}
+                }
+            }
+            Some(options)
+        }
+    }
+}
+
+mod codex {
+    use super::*;
+
+    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
+        let Some(home) = directory_from(recipe, "CODEX_HOME")
+            .or_else(|| Some(directory_from(recipe, "HOME")?.join(".codex")))
+        else {
+            return false;
+        };
+        let path = home.join("config.toml");
+        let Some(text) = read(&path) else {
+            // One that is there and can't be read may hold an answer.
+            return fs::symlink_metadata(&path).is_ok();
+        };
+        let Ok(configuration) = toml::from_str::<toml::Table>(&text) else {
+            return true;
+        };
+        let Some(projects) = configuration
+            .get("projects")
+            .and_then(toml::Value::as_table)
+        else {
+            return false;
+        };
+        [&place.directory, &place.checkout, &place.root]
+            .into_iter()
+            .filter_map(|directory| projects.get(directory.to_str()?))
+            .any(|project| project.get("trust_level").is_some())
+    }
+
+    pub(super) fn brings(place: &Place) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        let (mut settings, mut hooks, mut rules) = (false, false, false);
+        for directory in place.directories() {
+            let directory = directory.join(".codex");
+            hooks |= directory.join("hooks.json").is_file();
+            rules |= has_entries(&directory.join("rules"));
+            let configuration = read(&directory.join("config.toml"))
+                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+                .unwrap_or_default();
+            for (key, value) in &configuration {
+                match key.as_str() {
+                    "mcp_servers" => names.extend(
+                        value
+                            .as_table()
+                            .into_iter()
+                            .flatten()
+                            .map(|(k, _)| k.clone()),
+                    ),
+                    "hooks" => hooks = true,
+                    _ => settings = true,
+                }
+            }
+        }
+        [
+            settings.then(|| "Codex settings".into()),
+            servers(&names),
+            hooks.then(|| "hooks".into()),
+            rules.then(|| "command rules".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+mod muse {
+    use super::*;
+
+    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
+        directory_from(recipe, "XDG_CONFIG_HOME")
+            .or_else(|| Some(directory_from(recipe, "HOME")?.join(".config")))
+            .and_then(|home| read_json(&home.join("muse/trust.json")))
+            .is_some_and(|record| {
+                [&place.directory, &place.checkout]
+                    .into_iter()
+                    .filter_map(|directory| directory.to_str())
+                    .any(|key| record["projects"][key]["decision"].is_string())
+            })
+    }
+
+    pub(super) fn brings(place: &Place) -> Vec<String> {
+        let (mut skills, mut rules, mut hooks, mut settings) = (false, false, false, false);
+        for directory in place.directories() {
+            for name in [".agents", ".muse"] {
+                let directory = directory.join(name);
+                skills |= ["skills", "commands", "prompts"]
+                    .iter()
+                    .any(|kind| has_entries(&directory.join(kind)));
+                rules |= has_entries(&directory.join("rules"));
+                hooks |= directory.join("hooks.json").is_file();
+            }
+            settings |= directory.join(".muse/config.toml").is_file();
+        }
+        [
+            settings.then_some("Muse settings"),
+            skills.then_some("skills"),
+            rules.then_some("rules"),
+            hooks.then_some("hooks"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

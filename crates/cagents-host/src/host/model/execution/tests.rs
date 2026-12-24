@@ -3164,6 +3164,29 @@ fn process_retirement_commits_closed_agent_and_moved_pane_together() {
 }
 
 #[test]
+fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry.claim_agent_dispatch(&accepted, 2).unwrap();
+    let session = source();
+    let found = |registry: &Registry| {
+        registry
+            .agent_of_session(session.id())
+            .unwrap()
+            .map(|agent| agent.id)
+    };
+    assert_eq!(found(&registry), None);
+    registry
+        .reserve_agent_launch(accepted.agent.id, &session)
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+    registry
+        .bind_agent(accepted.agent.id, None, session.clone())
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+}
+
+#[test]
 fn automatic_cleanup_waits_for_accepted_dispatch_and_bound_ownership_retirement() {
     let (mut registry, _directory, request) = fixture();
     assert!(registry.cleanup_execution_is_quiescent().unwrap());
