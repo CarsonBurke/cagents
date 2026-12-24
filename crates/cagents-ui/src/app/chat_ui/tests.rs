@@ -32985,7 +32985,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     runtime
         .attachments
         .push(malformed_image("/tmp/unsent-attachment.png"));
-    let reason = "Send or remove the attached images before leaving the chat.";
+    let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
     assert!(!app.chat_switch_ready(card));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
