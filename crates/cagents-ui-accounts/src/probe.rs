@@ -5,7 +5,7 @@
 use std::{fmt, sync::Arc};
 
 use cagents::account::{
-    Account, AccountId, Identity, UsageSnapshot,
+    Account, AccountId, Identity, UsageSnapshot, UsageStatus,
     observations::Outcome,
     resets::may_act_for,
     schedule::{self, Millis, Schedule, Trigger},
