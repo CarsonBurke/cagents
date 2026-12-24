@@ -683,8 +683,11 @@ name matches at any depth, including its nested contents, but only where Git
 ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
 is reported. A regular file with a listed name is reported too, and so is other
 ignored content, such as `.env`. `.pyc` files in `__pycache__` are left out.
-`cagents work rm --landed` takes the same inventory and leaves a worktree in
-which it finds anything. This repository's
+`cagents work rm --landed` also reads this list, but looks no further into an
+ignored folder: it leaves a worktree that holds one by any other name, whatever
+is in it, and one with any other ignored file. Of the files in a listed
+directory it passes over only those in one that Git ignores as a whole or that
+ignores itself, as virtual environments do, and `.pyc` files. This repository's
 `mise run prune:worktrees` reads it too. The list never deletes
 anything by itself.
 

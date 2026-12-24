@@ -65,22 +65,40 @@ fn only_a_worktree_that_loses_nothing_goes() {
 }
 
 #[test]
-fn ignored_files_are_named_up_to_a_few() {
-    let holds = |paths: &[&str]| {
-        let notable = paths
-            .iter()
-            .map(|path| RepoPath::parse(*path).unwrap())
-            .collect::<Vec<_>>();
-        holds_ignored(&notable)
+fn ignored_files_no_tool_makes_again_stay() {
+    let target = ["target".to_owned()];
+    let holds = |disposable: &[String], ignored: Vec<IgnoredEntry>, total| {
+        holds_ignored(
+            &plan(|found| {
+                found.ignored = ignored;
+                found.ignored_total = total;
+            }),
+            disposable,
+        )
     };
-    assert_eq!(holds(&[]), None);
+    let folder = || entry("target/", true);
+    assert_eq!(holds(&target, vec![folder()], 1), None);
+    assert_eq!(holds(&target, vec![entry("a/target/", true)], 1), None);
+    // Git lists a file by itself where the folder isn't wholly ignored, so
+    // the folder's name says nothing about it.
+    for file in ["target/.env", "a/target/b"] {
+        assert_eq!(
+            holds(&target, vec![entry(file, false)], 1).unwrap(),
+            format!("it holds ignored files: {file}")
+        );
+    }
+    // The project says which folders those are.
+    assert!(holds(&[], vec![folder()], 1).unwrap().contains("target/"));
     assert_eq!(
-        holds(&[".env", "target/.env"]).unwrap(),
-        "it holds ignored files: .env, target/.env"
+        holds(&target, vec![folder(), entry(".env", false)], 2).unwrap(),
+        "it holds ignored files: .env"
     );
+    // A file by a build folder's name is not one.
+    assert!(holds(&target, vec![entry("target", false)], 1).is_some());
+    // What the inspection counted without listing could be anything.
     assert_eq!(
-        holds(&["a", "b", "c", "d", "e"]).unwrap(),
-        "it holds ignored files: a, b, c, 2 more"
+        holds(&target, vec![folder()], 3).unwrap(),
+        "it holds ignored files: 2 more"
     );
 }
 

@@ -369,6 +369,99 @@ fn ignored_files_are_listed_and_bound_by_the_token() {
     assert_ne!(first.token, second.token);
 }
 
+/// What `--landed` finds in a worktree that a person may have made.
+fn made(fixture: &Fixture) -> Vec<String> {
+    let found = fixture.inspect();
+    assert_eq!(found.verdict, Verdict::Landed);
+    let disposable = crate::repository::default_disposable_ignored_directories();
+    let (made, unlisted) =
+        crate::repository::ignored_beyond(&disposable, &found.ignored, found.ignored_total);
+    assert_eq!(unlisted, 0);
+    made.into_iter().map(str::to_owned).collect()
+}
+
+/// A fixture whose worktree and `main` both have `files`, added whatever is
+/// ignored.
+fn with_tracked(files: &[(&str, &str)]) -> Fixture {
+    let fixture = Fixture::new();
+    for (path, content) in files {
+        write(&fixture.repository, path, content);
+        git(&fixture.repository, &["add", "--force", path]);
+    }
+    commit(&fixture.repository, "tracked");
+    git(&fixture.worktree, &["merge", "-q", "--ff-only", "main"]);
+    fixture
+}
+
+#[test]
+fn what_tools_make_again_is_not_a_persons() {
+    let fixture = with_tracked(&[(".gitignore", "*.pyc\ntarget/\n")]);
+    let worktree = &fixture.worktree;
+    write(worktree, "target/debug/output", "made");
+    write(worktree, ".venv/.gitignore", "# Made by venv\r\n*\r\n");
+    write(worktree, ".venv/bin/python", "made");
+    write(worktree, ".venv/pyvenv.cfg", "made");
+    // More than an inspection lists.
+    for index in 0..LISTED {
+        write(worktree, &format!("tools/__pycache__/{index}.pyc"), "made");
+    }
+    assert_eq!(made(&fixture), Vec::<String>::new());
+    // What changes in them is still another state of the worktree.
+    let before = fixture.inspect().token;
+    write(worktree, ".venv/added", "mine");
+    assert_ne!(before, fixture.inspect().token);
+
+    write(worktree, "tools/kept.pyc", "mine");
+    write(worktree, "tools/__pycache__/deep/kept.pyc", "mine");
+    assert_eq!(
+        made(&fixture),
+        ["tools/__pycache__/deep/kept.pyc", "tools/kept.pyc"]
+    );
+}
+
+/// Each is a folder a build folder's name, or patterns alone, would call
+/// disposable, with a file in it that nothing makes again.
+#[test]
+fn an_ignored_file_nothing_makes_again_is_always_named() {
+    // Only the file is ignored.
+    let fixture = with_tracked(&[(".gitignore", ".env\n")]);
+    write(&fixture.worktree, "build/.env", "mine");
+    assert_eq!(made(&fixture), ["build/.env"]);
+
+    // A list of what is not ignored, around a tracked source folder and
+    // around a new one.
+    let fixture = with_tracked(&[
+        (".gitignore", "*\n!*/\n!*.py\n!.gitignore\n"),
+        ("src/build/m.py", "tracked"),
+    ]);
+    write(&fixture.worktree, "src/build/.env", "mine");
+    write(&fixture.worktree, "build/notes.txt", "mine");
+    assert_eq!(made(&fixture), ["build/notes.txt", "src/build/.env"]);
+
+    // An ignored folder with a file that was added by force.
+    let fixture = with_tracked(&[(".gitignore", "build/\n"), ("build/Dockerfile", "tracked")]);
+    write(&fixture.worktree, "build/.env", "mine");
+    assert_eq!(made(&fixture), ["build/.env"]);
+
+    // An ignored folder of the person's own, though what is in it is named
+    // like a build folder, and one that is empty so far.
+    let fixture = with_tracked(&[(".gitignore", "scratch/\ntmp/\n")]);
+    write(&fixture.worktree, "scratch/build/plan.md", "mine");
+    std::fs::create_dir(fixture.worktree.join("tmp")).unwrap();
+    assert_eq!(made(&fixture), ["scratch/", "tmp/"]);
+
+    // A folder that ignores itself, but isn't one tools make.
+    let fixture = with_tracked(&[(".gitignore", "target/\n")]);
+    write(&fixture.worktree, "private/.gitignore", "*\n");
+    write(&fixture.worktree, "private/plan.md", "mine");
+    // One whose own list leaves something out.
+    write(&fixture.worktree, ".venv/.gitignore", "*\n!kept/\n");
+    write(&fixture.worktree, ".venv/bin/python", "made");
+    let found = made(&fixture);
+    assert!(found.contains(&"private/".to_owned()), "{found:?}");
+    assert!(found.contains(&".venv/.gitignore".to_owned()), "{found:?}");
+}
+
 #[test]
 fn a_checked_out_submodule_is_beyond_a_snapshot() {
     let fixture = Fixture::new();
