@@ -249,7 +249,9 @@ impl History {
     fn copy_to(&self, copy: &mut fs::File) -> io::Result<()> {
         copy.rewind()?;
         let kept = match overlap(copy, &mut self.stored(0)?)? {
-            Overlap::Same => self.length,
+            // What both held when they were compared, which is less than was
+            // opened if the history has been cut short since.
+            Overlap::Same => copy.stream_position()?,
             Overlap::Start(kept) => kept,
             Overlap::Extended | Overlap::Divergent => 0,
         };
@@ -899,6 +901,18 @@ mod tests {
             overlap(&mut &*other, &mut &*long).unwrap(),
             Overlap::Divergent
         ));
+    }
+
+    #[test]
+    fn a_history_cut_short_while_it_is_copied_is_refused() {
+        for left in [0, 3] {
+            let source = history(b"history\n");
+            source.file.set_len(left).unwrap();
+            let mut copy = tempfile::tempfile().unwrap();
+            io::Write::write_all(&mut copy, &b"history\n"[..left as usize]).unwrap();
+            assert!(source.copy_to(&mut copy).is_err());
+            assert_eq!(copy.metadata().unwrap().len(), left);
+        }
     }
 
     #[test]

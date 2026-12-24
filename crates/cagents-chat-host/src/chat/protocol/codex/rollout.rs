@@ -1814,6 +1814,72 @@ mod tests {
     }
 
     #[test]
+    fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
+        use crate::chat::{Command, Event, Launch};
+        let id = "01234567-89ab-7def-8123-456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let day = root.path().join("sessions/2026/12/24");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-12-24T12-00-00-{id}.jsonl"));
+        let mut records = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})
+        );
+        for turn in 0..4 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            for (role, text) in [
+                ("user", format!("Question {turn}")),
+                ("assistant", "x".repeat(PAGE_BYTES as usize)),
+            ] {
+                records.push_str(&message(role, &text).to_string());
+                records.push('\n');
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+        recipe.environment.insert(
+            "CODEX_HOME".into(),
+            root.path().to_str().unwrap().to_owned(),
+        );
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe,
+            session_id: Some(id.into()),
+            draft_model: None,
+        };
+        let (_, mut adapter) = super::super::create_history_for_start(&launch, "Finished").unwrap();
+        let mut step = adapter.initialize().unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::OpeningTitle(_)))
+        );
+        let mut read: Vec<Item> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let (items, has_earlier) = step
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::History {
+                        items, has_earlier, ..
+                    } => Some((items, has_earlier)),
+                    _ => None,
+                })
+                .unwrap();
+            read.splice(0..0, items);
+            pages += 1;
+            if !has_earlier {
+                break;
+            }
+            step = adapter.command(Command::LoadEarlier).unwrap();
+        }
+        assert!(pages > 1);
+        assert_eq!(read, super::read(&path).unwrap());
+        assert!(adapter.command(Command::LoadEarlier).is_err());
+    }
+
+    #[test]
     fn short_cursor_lookups_reuse_generated_membership_after_the_digest_budget() {
         use crate::agent_execution::transcript::{cursor, matches_cursor};
         const TURN_LINES: usize = 64;

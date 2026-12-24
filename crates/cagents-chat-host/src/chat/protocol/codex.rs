@@ -374,8 +374,11 @@ pub(super) fn create_history_for_start(
         initial: Step,
     }
     impl SavedHistory {
-        fn page(&mut self) -> Result<Event, String> {
-            let items = self.pages.earlier().map_err(|error| error.to_string())?;
+        fn page(&mut self) -> Result<Event, super::SetupError> {
+            let items = self
+                .pages
+                .earlier()
+                .map_err(|error| super::SetupError::Unavailable(error.to_string()))?;
             Ok(Event::History {
                 items,
                 has_earlier: self.pages.has_earlier(),
@@ -385,6 +388,11 @@ pub(super) fn create_history_for_start(
     }
     impl Adapter for SavedHistory {
         fn initialize(&mut self) -> Result<Step, String> {
+            self.initialize_for_start()
+                .map_err(|error| error.to_string())
+        }
+
+        fn initialize_for_start(&mut self) -> Result<Step, super::SetupError> {
             let page = self.page()?;
             let mut step = std::mem::take(&mut self.initial);
             step.events.insert(0, page);
@@ -394,7 +402,7 @@ pub(super) fn create_history_for_start(
         fn command(&mut self, command: Command) -> Result<Step, String> {
             match command {
                 Command::LoadEarlier if self.pages.has_earlier() => Ok(Step {
-                    events: vec![self.page()?],
+                    events: vec![self.page().map_err(|error| error.to_string())?],
                     ..Step::default()
                 }),
                 Command::LoadEarlier => Err("Codex has no earlier saved history".into()),

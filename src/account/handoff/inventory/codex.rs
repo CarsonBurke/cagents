@@ -3,7 +3,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, config::DbConfig};
 use serde::Deserialize;
 use std::{
     fs, io,
-    io::{BufRead as _, BufReader, Read as _},
+    io::{BufRead as _, BufReader},
     path::{Path, PathBuf},
     time::Duration,
 };
