@@ -32,6 +32,13 @@ enum Call {
     Status(&'static str),
 }
 
+impl Call {
+    /// Whether it sets Codex to work on the goal.
+    fn starts(&self) -> bool {
+        matches!(self, Self::Set(_) | Self::Status("active"))
+    }
+}
+
 /// One typed `/goal`, until Codex answers it.
 #[derive(Clone)]
 pub(super) struct Request {
@@ -41,6 +48,8 @@ pub(super) struct Request {
     /// The model chosen for the next turn goes first, or the goal's turn
     /// misses it.
     model_first: bool,
+    /// A stop came while the model was being set, so the goal stays unsent.
+    stopped: bool,
     call: Call,
     /// The goal as it was. Codex reports nothing when a call leaves it so.
     before: Option<Goal>,
@@ -70,6 +79,8 @@ pub(super) struct Goals {
     current: Option<Goal>,
     /// The objective a `/goal` here gave, until Codex reports the change.
     asked: Option<String>,
+    /// A `/goal` here sets Codex to work, which it has yet to report.
+    starting: bool,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -91,7 +102,7 @@ impl Goals {
 
     /// Whether Codex would start another turn for the goal by itself.
     fn goes_on(&self) -> bool {
-        self.is("active") || self.asked.is_some()
+        self.is("active") || self.starting
     }
 
     /// Takes the goal Codex reports and returns the row that tells it. Usage
@@ -103,6 +114,7 @@ impl Goals {
             return None;
         }
         let asked = self.asked.take();
+        self.starting = false;
         let Some(goal) = &self.current else {
             return Some("Goal cleared.".into());
         };
@@ -221,8 +233,8 @@ impl Codex {
         let request = Request {
             typed: typed.trim().to_owned(),
             asked: None,
-            model_first: self.selection_dirty
-                && matches!(call, Call::Set(_) | Call::Status("active")),
+            model_first: self.selection_dirty && call.starts(),
+            stopped: false,
             call,
             before: self.goals.current.clone(),
         };
@@ -234,6 +246,7 @@ impl Codex {
     fn goal_call(&mut self, request: Request, step: &mut Step) -> Result<String, String> {
         let thread = &self.thread;
         let mut asked = self.goals.asked.clone();
+        let starts = !request.model_first && request.call.starts();
         let (method, params) = if request.model_first {
             (
                 "thread/settings/update",
@@ -265,6 +278,7 @@ impl Codex {
         self.idle_retirement.refresh_goal();
         self.call(step, method, params, Pending::Goal(request))?;
         self.goals.asked = asked;
+        self.goals.starting |= starts;
         sent_request(step, method)
     }
 
@@ -280,6 +294,8 @@ impl Codex {
         };
         let result = if let Some(error) = frame.get("error") {
             Err(refusal(error))
+        } else if request.stopped {
+            Err("Stopped before Codex had the goal. Send it again when you want it.".into())
         } else if request.model_first {
             request.model_first = false;
             request.asked = Some(asked.clone());
@@ -292,6 +308,7 @@ impl Codex {
         };
         if let Err(message) = &result {
             self.goals.asked = None;
+            self.goals.starting = false;
             step.events.push(Event::Error {
                 message: message.clone(),
                 fatal: false,
@@ -304,6 +321,7 @@ impl Codex {
                 Call::Clear => (answer["cleared"] != true).then(|| NO_GOAL.to_owned()),
                 Call::Set(_) | Call::Status(_) if now == request.before => {
                     self.goals.asked = None;
+                    self.goals.starting = false;
                     now.as_ref().map(told)
                 }
                 Call::Set(_) | Call::Status(_) => None,
@@ -358,6 +376,20 @@ impl Codex {
         }
     }
 
+    /// Keeps back a goal whose model Codex is still setting.
+    fn withhold_goal(&mut self) -> bool {
+        let waiting = self.pending.values_mut().find_map(|pending| match pending {
+            Pending::Goal(request) if request.model_first => Some(request),
+            _ => None,
+        });
+        if let Some(request) = waiting {
+            request.stopped = true;
+            true
+        } else {
+            false
+        }
+    }
+
     /// An interrupt that also pauses an active goal, or Codex would start its
     /// next turn at once. Closing the chat sends [`Command::Interrupt`]
     /// itself, and leaves the goal to go on when the chat reopens.
@@ -366,16 +398,20 @@ impl Codex {
         stopped: Result<Step, String>,
         origin: &'static str,
     ) -> Result<Step, String> {
-        if !self.ready || !self.goals.goes_on() {
+        let withheld = self.withhold_goal();
+        if !self.ready || !(withheld || self.goals.goes_on()) {
             return stopped;
         }
         // Between two of the goal's turns there is none to interrupt, and
-        // pausing the goal is the whole of the stop.
+        // the goal is all there is to stop.
         let between = self.turn().is_none() && !self.starting_turn();
         let mut step = match stopped {
             Err(_) if between => Step::default(),
             stopped => stopped?,
         };
+        if !self.goals.goes_on() {
+            return Ok(step);
+        }
         let turn = step
             .writes
             .iter()

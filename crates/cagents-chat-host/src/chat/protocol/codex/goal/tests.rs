@@ -506,6 +506,62 @@ fn a_stop_right_after_a_goal_is_sent_pauses_it() {
     assert_eq!(stop.writes[0]["params"]["status"], "paused");
 }
 
+/// Codex's answer and its report of the change come one after the other.
+#[test]
+fn a_stop_right_after_a_goal_is_resumed_pauses_it() {
+    for answered in [false, true] {
+        let mut codex = adapter();
+        codex.receive(updated("Fix the build", "paused")).unwrap();
+        let resumed = slash(&mut codex, "/goal resume").unwrap();
+        if answered {
+            codex
+                .receive(json!({"id":resumed.writes[0]["id"],
+                    "result":{"goal":goal_of("Fix the build", "active")}}))
+                .unwrap();
+        }
+        let stop = codex.interrupt_by_reader().unwrap();
+        assert_eq!(methods(&stop), ["thread/goal/set"], "answered: {answered}");
+        assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    }
+}
+
+#[test]
+fn a_stop_while_the_goals_model_is_set_keeps_the_goal_from_codex() {
+    for (typed, working) in [
+        ("/goal Fix the build", false),
+        ("/goal Fix the build", true),
+        ("/goal resume", false),
+    ] {
+        let mut codex = adapter();
+        codex.receive(updated("Fix the docs", "paused")).unwrap();
+        if working {
+            codex
+                .receive(turn("turn/started", "one", "inProgress"))
+                .unwrap();
+        }
+        codex
+            .command(Command::SetModel {
+                model: "model".into(),
+                reasoning: Some("future-effort".into()),
+            })
+            .unwrap();
+        let asked = slash(&mut codex, typed).unwrap();
+        assert_eq!(methods(&asked), ["thread/settings/update"]);
+        let stop = codex.interrupt_by_reader().unwrap();
+        let interrupts: &[&str] = if working { &["turn/interrupt"] } else { &[] };
+        assert_eq!(methods(&stop), interrupts, "{typed}");
+        let answered = codex
+            .receive(json!({"id":asked.writes[0]["id"],"result":{}}))
+            .unwrap();
+        assert!(answered.writes.is_empty(), "{typed}");
+        assert!(matches!(
+            answered.prompt_acknowledgement,
+            Some(PromptAcknowledgement::Settled { result: Err(message), .. })
+                if message.starts_with("Stopped before Codex had the goal.")
+        ));
+    }
+}
+
 #[test]
 fn an_interrupted_run_and_an_update_pause_the_goal() {
     let run = crate::model::RunId::new();
