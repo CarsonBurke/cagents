@@ -856,21 +856,40 @@ pub struct SettingsDraft {
 }
 
 impl SettingsDraft {
-    /// Preferences observed from a sibling window also update the form.
-    pub fn adopt_shared_preferences(&mut self, settings: &AppSettings) {
-        self.sidebar_worktrees = settings.sidebar_worktrees;
-        self.account_usage_display = settings.account_usage_display;
-        self.context_usage_display = settings.context_usage_display;
-        self.composer_status_bar = settings.composer_status_bar;
-        for kind in settings::Confirmation::ALL {
-            self.confirmations.insert(kind, settings.asks(kind));
-        }
-        for provider in agent::Provider::ALL {
-            self.providers
-                .insert(provider, settings.uses_provider(provider));
-        }
-        self.experiments = experiments(settings);
-        self.candidates_enabled = settings.candidates_enabled;
+    /// Takes over the text typed for `field` in `typed`, which the settings
+    /// do not hold: it waits to be saved, or was refused. A choice is never
+    /// either, so it always shows the setting.
+    pub fn keep_typed(&mut self, field: SettingsField, typed: &Self) {
+        let text = match field {
+            SettingsField::UiScale => &typed.ui_scale,
+            SettingsField::TerminalLineHeight => &typed.terminal_line_height,
+            SettingsField::TerminalPadding => &typed.terminal_padding,
+            SettingsField::TerminalScrollSize => &typed.terminal_scroll_size,
+            SettingsField::TerminalScrollSpeed => &typed.terminal_scroll_speed,
+            SettingsField::WorkStaleAfterDays => &typed.work_stale_after_days,
+            SettingsField::TerminalFontSize => &typed.terminal_font_size,
+            SettingsField::TerminalFontFamily => &typed.terminal_font_family,
+            SettingsField::BrowserSearchUrl => &typed.browser_search_url,
+            SettingsField::EditorFontFamily => &typed.editor_font_family,
+            SettingsField::EditorFontSize => &typed.editor_font_size,
+            SettingsField::TerminalScrollbackMib => &typed.terminal_scrollback_mib,
+            SettingsField::ManagedWorktreeDirectory => &typed.managed_worktree_directory,
+            SettingsField::DefaultColumnFraction => &typed.default_column_fraction,
+            SettingsField::ChatContentFraction => &typed.chat_content_fraction,
+            SettingsField::PanesSideBySide => &typed.panes_side_by_side,
+            SettingsField::InspectorWidth => &typed.inspector_width,
+            field => {
+                let Some(chords) = field
+                    .shortcut_action()
+                    .and_then(|action| typed.shortcut_value(action))
+                else {
+                    return;
+                };
+                self.set(field, chords.to_owned());
+                return;
+            }
+        };
+        self.set(field, text.clone());
     }
 
     pub fn shortcut_values(&self) -> Vec<(Command, &str)> {

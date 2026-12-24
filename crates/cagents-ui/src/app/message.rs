@@ -325,6 +325,16 @@ pub enum Message {
         saved: Result<SettingsSaved, String>,
         result: Result<(), String>,
     },
+    /// What a read of the settings file found wrong with it, ahead of the
+    /// settings it holds.
+    SettingsFileChecked {
+        generation: u64,
+        problem: Option<settings::FileProblem>,
+    },
+    /// The settings file was copied so that a reset may replace it.
+    SettingsCopyKept(Result<Option<PathBuf>, String>),
+    /// The settings file exists and can be opened.
+    SettingsFileReady(Result<PathBuf, String>),
     SharedPreferencesObserved {
         generation: u64,
         settings: Box<AppSettings>,

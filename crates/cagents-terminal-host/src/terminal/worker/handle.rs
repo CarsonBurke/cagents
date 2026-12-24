@@ -1897,15 +1897,20 @@ impl TerminalHandle {
                 }
             };
             let (reply, result) = crossbeam_channel::bounded(1);
-            if let Err(error) = self.send_command(Command::PreserveForRestart(reply)) {
-                reopen();
-                return Err(error.to_string());
-            }
-            match result.recv() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(_) if self.is_completed() => {}
-                Err(_) => return Err("terminal preservation outcome remains unconfirmed".into()),
+            match self.send_command(Command::PreserveForRestart(reply)) {
+                Ok(()) => match result.recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => return Err(error),
+                    Err(_) if self.completed_as_it_ended() => {}
+                    Err(_) => {
+                        return Err("terminal preservation outcome remains unconfirmed".into());
+                    }
+                },
+                Err(TerminalSendError::Closed) if self.completed_as_it_ended() => {}
+                Err(error) => {
+                    reopen();
+                    return Err(error.to_string());
+                }
             }
         }
         joins::request(&self.inner.worker, false, false);
@@ -1914,6 +1919,17 @@ impl TerminalHandle {
         }
         self.preserve_completed_for_restart();
         Ok(())
+    }
+
+    /// Whether a worker that takes no more commands completed its terminal. It
+    /// drops its queue before it records that, so this waits for it to end.
+    fn completed_as_it_ended(&self) -> bool {
+        if self.is_parked_for_update() || self.startup_unresolved() {
+            return false;
+        }
+        joins::request(&self.inner.worker, false, false);
+        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
+        joins::wait_until(&self.inner.worker, Some(deadline), false) && self.is_completed()
     }
 
     pub fn startup_unresolved(&self) -> bool {
@@ -2198,32 +2214,22 @@ impl TerminalHandle {
         if let Some(storage) = storage {
             admission::Permit::attach_storage(&mut permit, storage);
         }
-        self.inner
-            .commands
-            .try_send(Command::Admitted {
-                permit,
-                command: Box::new(command),
-            })
-            .map_err(|error| match error {
-                TrySendError::Full(_) => TerminalSendError::Full,
-                TrySendError::Disconnected(_) => TerminalSendError::Closed,
-            })?;
-        Ok(())
-    }
-
-    pub(super) fn command_budget(&self) -> &Arc<admission::Budget> {
-        self.inner.published.command_budget.get_or_init(|| {
-            admission::Budget::new(
-                self.inner
-                    .commands
-                    .capacity()
-                    .expect("terminal command channel is bounded"),
-            )
+        self.inner.commands.send(Command::Admitted {
+            permit,
+            command: Box::new(command),
         })
     }
 
+    pub(super) fn command_budget(&self) -> &Arc<admission::Budget> {
+        self.inner
+            .published
+            .command_budget
+            .get_or_init(|| admission::Budget::new(self.inner.commands.capacity))
+    }
+
     pub(super) fn send_command(&self, command: Command) -> Result<(), TerminalSendError> {
-        if self.is_parked_for_update() {
+        // A worker whose startup is unresolved reads only a checked close.
+        if self.is_parked_for_update() || self.startup_unresolved() {
             return Err(TerminalSendError::Closed);
         }
         let deadline = std::time::Instant::now() + WORKER_JOIN_TIMEOUT;
@@ -2231,18 +2237,9 @@ impl TerminalHandle {
             .command_budget()
             .acquire_until(deadline)
             .ok_or(TerminalSendError::Full)?;
-        self.inner
-            .commands
-            .send_timeout(
-                Command::Admitted {
-                    permit,
-                    command: Box::new(command),
-                },
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            )
-            .map_err(|error| match error {
-                crossbeam_channel::SendTimeoutError::Timeout(_) => TerminalSendError::Full,
-                crossbeam_channel::SendTimeoutError::Disconnected(_) => TerminalSendError::Closed,
-            })
+        self.inner.commands.send(Command::Admitted {
+            permit,
+            command: Box::new(command),
+        })
     }
 }

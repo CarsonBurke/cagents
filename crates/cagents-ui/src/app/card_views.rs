@@ -626,6 +626,12 @@ impl Cagents {
                 )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
+                // An agent reads its page, so the person's files stay out
+                // of it. A page that waits on a dialog takes none either.
+                .takes_files(
+                    (self.card_browser_agent(id).is_none() && browser.dialog.is_none())
+                        .then_some(("browser", id)),
+                )
                 .on_direct_input(self.browser_take_over_on_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,

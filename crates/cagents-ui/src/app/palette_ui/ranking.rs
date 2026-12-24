@@ -174,6 +174,7 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             "save changes",
         ],
         Message::Palette(Action::OpenSettingsPage(page)) => page_names(*page),
+        Message::Palette(Action::OpenSettingsFile) => &["config file", "toml", "edit settings"],
         Message::AccountUi(account_ui::Action::OpenPane) => {
             &["accounts", "usage", "limits", "sign in", "log in", "login"]
         }

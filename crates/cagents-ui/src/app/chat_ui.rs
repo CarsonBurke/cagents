@@ -247,6 +247,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+mod wakes;
 mod warm;
 mod worked;
 
@@ -2205,7 +2206,6 @@ struct CachedItem {
     /// A nonselectable loading caption, never conversation content.
     placeholder: bool,
     stamp: Option<(u64, String, String)>,
-    preview: tool_text::Preview,
     tool_input: Option<tool_text::ToolText>,
     prepared_tools: Option<Arc<tool_text::PreparedSources>>,
     tool_output: Option<tool_text::ToolText>,
@@ -2607,7 +2607,6 @@ impl CachedItem {
                 .reasoning
                 .as_ref()
                 .map_or(0, reasoning::Preview::retained_bytes)
-            + self.preview.retained_bytes()
             + self
                 .tool_input
                 .iter()
@@ -2807,15 +2806,11 @@ impl CachedItem {
                 .unwrap_or_else(|| edit_card::Slot::for_changes(changes.len())),
             _ => Arc::default(),
         };
-        let (input, output, preview, patches) = previous
+        let (input, output, patches) = previous
             .map(|mut cached| {
                 (
                     cached.tool_input.take(),
                     cached.tool_output.take(),
-                    Some(std::mem::replace(
-                        &mut cached.preview,
-                        tool_text::Preview::empty(theme),
-                    )),
                     std::mem::take(&mut cached.patches),
                 )
             })
@@ -2915,7 +2910,6 @@ impl CachedItem {
                 }
             )
             .then_some(expanded),
-            preview: tool_text::Preview::update(preview, content, title.as_ref(), theme),
             tool_input,
             prepared_tools,
             tool_output,
@@ -3146,7 +3140,6 @@ impl CachedItem {
 
     /// Discards the highlighting and does it again in `theme`.
     fn rehighlight(&mut self, theme: crate::settings::SyntaxTheme) {
-        self.preview.rehighlight(theme);
         self.highlight_fences(theme, syntax_fences::InlineEdit::Recolour);
     }
 
@@ -4870,26 +4863,6 @@ fn known_append(
 ) -> bool {
     handle.is_some_and(|handle| handle.known_append(previous, current))
         || prose.proves(previous, current)
-}
-
-#[derive(Clone)]
-struct Source(async_channel::Receiver<(Target, Wake)>);
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.same_channel(&other.0)
-    }
-}
-impl Eq for Source {}
-impl std::hash::Hash for Source {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::any::TypeId::of::<Self>().hash(state);
-    }
-}
-fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = (Target, Wake)> + Send>> {
-    Box::pin(iced::futures::stream::unfold(
-        source.0.clone(),
-        |receiver| async move { receiver.recv().await.ok().map(|wake| (wake, receiver)) },
-    ))
 }
 
 fn observed_launch(session: &TerminalSession) -> Option<LaunchRecipe> {

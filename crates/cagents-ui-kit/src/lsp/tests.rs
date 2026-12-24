@@ -374,7 +374,7 @@ fn a_uri_with_another_workspace_owner_is_refused_before_backend_admission() {
         manager.save(two, "saved during discovery");
         let refusal = manager.finish_discovery(two, ticket, root).unwrap();
         assert!(
-            matches!(&refusal, LspStatus::Unavailable { reason } if reason.contains("another language-server workspace"))
+            matches!(&refusal, LspStatus::Unavailable { reason } if reason.contains("started from a different folder"))
         );
         assert_eq!(manager.status(two), refusal);
         assert!(Arc::ptr_eq(&manager.pending_opens[&two].owner, &owner));

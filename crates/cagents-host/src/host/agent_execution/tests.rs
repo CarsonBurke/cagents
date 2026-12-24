@@ -5,6 +5,7 @@ mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -455,6 +456,11 @@ while IFS= read -r frame; do
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
           held=1
+          # A tool that outlives its provider, in the provider's group.
+          if [ -e "$HOME/../leave-survivor" ]; then
+            sleep 300 </dev/null >/dev/null 2>&1 &
+            printf '%s\n' "$!" > "$HOME/../survivor-pid"
+          fi
           : > "$HOME/../turn-open"
           continue
           ;;
@@ -642,6 +648,42 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         serde_json::json!([{"type": "text", "text": text}])
     );
     close(&host, &Authority::default(), agent).unwrap();
+}
+
+/// Where nobody chose an agent, one that needs signing in again gives way to
+/// one that can answer.
+#[test]
+fn new_candidate_feedback_starts_on_an_agent_that_is_signed_in() {
+    use crate::account::{
+        UsageSnapshot, UsageStatus,
+        cache::{Cache, Entry},
+    };
+
+    if isolated("new_candidate_feedback_starts_on_an_agent_that_is_signed_in").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let codex = root.join("bin/codex");
+    std::fs::write(&codex, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (candidate, _) = candidate_in_a_channel(&host, &root.join("project"));
+    let signed = |provider, status| {
+        let now = crate::chat::now_ms().unwrap();
+        let entry = Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(status, "", now),
+            inventory_observed_at: None,
+        };
+        let cache = Cache::installation().unwrap();
+        (cache.store_account(&Account::system(provider), entry)).unwrap();
+    };
+    let chosen = || candidates::choose_provider(&host, &candidate, None, None).unwrap();
+    signed(Provider::Claude, UsageStatus::NeedsLogin);
+    assert_eq!(chosen(), Provider::Codex);
+    signed(Provider::Claude, UsageStatus::Ok);
+    signed(Provider::Codex, UsageStatus::NeedsLogin);
+    assert_eq!(chosen(), Provider::Claude);
 }
 
 #[test]

@@ -73,7 +73,7 @@ pub(super) fn verify_candidate(
         Err(UpdateError::Cancelled) => return Err(UpdateError::Cancelled),
         Err(error) => {
             return Err(invalid(format!(
-                "cagents {} could not present its first window frame: {error}. The current version and its saved workspace are still available.",
+                "cagents {} could not present its first window frame: {error}. The current version and your saved windows are still there.",
                 job.version
             )));
         }
@@ -378,7 +378,7 @@ pub(super) fn reopen_failure(
 
 pub(super) fn unrecorded_reopen_failure(error: impl std::fmt::Display) -> UpdateError {
     invalid(format!(
-        "Some saved windows did not reopen: {error}. Once the installation is unlocked, run `cagents ui` to reopen the saved workspace."
+        "Some saved windows did not reopen: {error}. Once the installation is unlocked, run `cagents ui` to reopen them."
     ))
 }
 

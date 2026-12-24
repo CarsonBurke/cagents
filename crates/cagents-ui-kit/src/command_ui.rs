@@ -316,6 +316,18 @@ impl Draft {
         }
     }
 
+    /// The account every run on `provider` uses, when only one may.
+    fn account(&self, provider: Provider) -> Option<&AccountId> {
+        if self.automatic {
+            return None;
+        }
+        let mut pinned = self
+            .pinned
+            .iter()
+            .filter(|account| provider_of(account) == Some(provider));
+        pinned.next().filter(|_| pinned.next().is_none())
+    }
+
     /// The definition as entered, checked as far as this window can; the
     /// daemon checks it all again when saving.
     fn definition(&self, models: &Models) -> Result<Definition, String> {
@@ -329,7 +341,9 @@ impl Draft {
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let provider = variant.provider();
-            variant.launch.check(provider, models)?;
+            variant
+                .launch
+                .check(models.of(provider, self.account(provider)))?;
             variants.push(Variant {
                 provider,
                 model: variant.launch.model(),
@@ -754,14 +768,15 @@ impl State {
                 }
             }
             Action::VariantModel(index, choice) => {
-                if let Some(variant) = draft.variants.get_mut(index) {
-                    let provider = variant.provider();
-                    variant.launch.choose(choice, provider, models);
+                if let Some(provider) = draft.variants.get(index).map(VariantDraft::provider) {
+                    let models = models.of(provider, draft.account(provider));
+                    draft.variants[index].launch.choose(choice, models);
                 }
             }
             Action::VariantModelId(index, model) => {
                 if let Some(variant) = draft.variants.get_mut(index) {
                     variant.launch.model = model;
+                    variant.launch.custom = true;
                 }
             }
             Action::VariantEffort(index, effort) => {
@@ -947,6 +962,14 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     format!("{line} — {}", decision.reason.describe())
 }
 
+/// The provider `id` signs in to, which its first part names.
+fn provider_of(id: &AccountId) -> Option<Provider> {
+    let (provider, _) = id.as_str().split_once('/')?;
+    Provider::ALL
+        .into_iter()
+        .find(|candidate| candidate.executable() == provider)
+}
+
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(
@@ -956,11 +979,8 @@ pub fn account_label<'a>(
     if let Some(account) = accounts.into_iter().find(|account| account.id == *id) {
         return account.label.clone();
     }
-    let (provider, key) = id.as_str().split_once('/').unwrap_or_default();
-    let provider = Provider::ALL
-        .iter()
-        .find(|candidate| candidate.executable() == provider);
-    match (provider, key) {
+    let (_, key) = id.as_str().split_once('/').unwrap_or_default();
+    match (provider_of(id), key) {
         (Some(provider), "system") => format!("{} signed-in account", provider.label()),
         (Some(provider), _) => format!("another {} account", provider.label()),
         (None, _) => "another account".into(),
@@ -1524,6 +1544,7 @@ impl State {
         for (index, variant) in draft.variants.iter().enumerate() {
             let choices = offered(variant.provider);
             let provider = variant.provider();
+            let models = self.models.of(provider, draft.account(provider));
             let mut controls = vec![
                 widget::container(
                     crate::ui_controls::field::select(
@@ -1570,16 +1591,13 @@ impl State {
                     .align_y(Alignment::Center)
                     .into(),
                 variant.launch.model_picker(
-                    provider,
-                    &self.models,
+                    models,
                     move |choice| Action::VariantModel(index, choice),
                     move |value| Action::VariantModelId(index, value),
                 ),
                 variant
                     .launch
-                    .effort_picker(provider, &self.models, move |effort| {
-                        Action::VariantEffort(index, effort)
-                    }),
+                    .effort_picker(models, move |effort| Action::VariantEffort(index, effort)),
             ])
             .spacing(space::S);
             if draft.advanced {

@@ -1373,63 +1373,18 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::SharedPreferencesObserved { generation, settings } => {
-                // A local edit owns these fields until its save is acknowledged.
-                // A read queued by an earlier subscription can arrive after that
-                // acknowledgment; only the current save generation may apply.
-                if self.settings_persistence.is_settled_at(generation) {
-                    // Never wait for a disk save on the event loop. An in-flight
-                    // save's acknowledgment restarts this observation.
-                    let Ok(mut lane) = self.settings_persistence.save_lane.try_lock() else {
-                        return Task::none();
-                    };
-                    let adopt = |into: &mut AppSettings| {
-                        into.sidebar_worktrees = settings.sidebar_worktrees;
-                        into.sidebar_worktree_overrides = settings.sidebar_worktree_overrides.clone();
-                        into.account_usage_display = settings.account_usage_display;
-                        into.context_usage_display = settings.context_usage_display;
-                        into.composer_status_bar = settings.composer_status_bar;
-                        into.confirm_terminal_close = settings.confirm_terminal_close;
-                        into.confirmations = settings.confirmations.clone();
-                        into.providers = settings.providers.clone();
-                        into.usage_history = settings.usage_history.clone();
-                        into.adopt_experiments(&settings);
-                        into.set_candidates_enabled(settings.candidates_enabled);
-                        into.chat_permission_modes = settings.chat_permission_modes.clone();
-                        into.chat_model_preferences = settings.chat_model_preferences.clone();
-                        into.new_agents = settings.new_agents.clone();
-                        into.sidebar_worktrees_when_shown = settings.sidebar_worktrees_when_shown;
-                        into.notify_merged_worktrees = settings.notify_merged_worktrees;
-                    };
-                    if let Some(saved) = lane.as_mut() {
-                        adopt(Arc::make_mut(&mut saved.settings));
-                    }
-                    drop(lane);
-                    let new_chats = self.new_chat_defaults();
-                    let previous = self.settings.clone();
-                    adopt(&mut self.settings);
-                    adopt(Arc::make_mut(&mut self.settings_persistence.base));
-                    self.settings_ui.draft.adopt_shared_preferences(&settings);
-                    // An experiment another window turned on gives its
-                    // shortcuts here their defaults too.
-                    self.adopt_changed_shortcuts(&previous, |_| false);
-                    self.sync_sidebar_checkouts();
-                    if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
-                        self.notification_ui
-                            .preferences(self.settings.notifications);
-                    }
-                    let candidates = self.sync_candidates_enabled();
-                    let accounts = if self.account_ui.set_turned_off(&self.settings) {
-                        self.accounts_surface_changed()
-                    } else {
-                        Task::none()
-                    };
-                    let drafts = self.new_chat_defaults_changed(&new_chats);
-                    return Task::batch([candidates, accounts, drafts]);
-                }
+            Message::SettingsFileChecked { generation, problem } => {
+                self.settings_file_checked(generation, problem);
                 Task::none()
             }
+            Message::SharedPreferencesObserved { generation, settings } => {
+                self.adopt_settings_file(generation, &settings)
+            }
+            Message::SettingsCopyKept(kept) => self.settings_copy_kept(kept),
+            Message::SettingsFileReady(ready) => self.settings_file_ready(ready),
             Message::SettingsSaved { generation, result } => {
+                let mut effects = Task::none();
+                let mut failure = None;
                 match result {
                     Ok(saved) => {
                         let saved_generation = saved.generation;
@@ -1452,17 +1407,38 @@ impl Cagents {
                             "Couldn't find where to keep your settings, so changes won't be saved."
                         } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
-                            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+                            "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
+                        } else if self
+                            .settings_persistence
+                            .file_problem
+                            .as_ref()
+                            .is_some_and(settings::FileProblem::refuses_file)
+                        {
+                            "Couldn't save your settings, because settings.toml can't be read. They are saved once it's fixed."
                         } else {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
                         self.status = Some(TransientNotice::warning(Raised::Asked, message).with_cause(&error));
                         self.settings_ui.save_error = Some(message.to_owned());
+                        failure = Some(error);
                     }
                     Err(_) => {}
                 }
+                if let Some(undone) = self.undo_failed_reset() {
+                    effects = undone;
+                    self.settings_ui.save_error = None;
+                    let mut notice = TransientNotice::warning(
+                        Raised::Asked,
+                        "Couldn't reset your settings, so they are as they were.",
+                    )
+                    .with_key(NoticeKey::SettingsReset);
+                    if let Some(error) = &failure {
+                        notice = notice.with_cause(error);
+                    }
+                    self.status = Some(notice);
+                }
                 self.refresh_settings_feedback();
-                Task::none()
+                effects
             }
             #[cfg(target_os = "linux")]
             Message::UiUpdateRechecked(request, settings, saved) => {

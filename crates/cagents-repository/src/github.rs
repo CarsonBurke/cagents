@@ -525,23 +525,28 @@ impl PullRequest {
     /// replaced it at the same commit. Those say nothing any more, so they are
     /// left out.
     pub fn check_summaries(&self) -> Vec<PullRequestCheck> {
-        let checks: Vec<_> = self
-            .status_check_rollup
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|check| check.summary(&self.url))
-            .collect();
-        let replaced: Vec<_> = checks
-            .iter()
-            .map(|check| checks.iter().any(|other| other.replaces(check)))
-            .collect();
-        checks
-            .into_iter()
-            .zip(replaced)
-            .filter_map(|(check, replaced)| (!replaced).then_some(check))
-            .collect()
+        without_replaced(
+            self.status_check_rollup
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(|check| check.summary(&self.url))
+                .collect(),
+        )
     }
+}
+
+/// These checks of one commit, less each a later run replaced.
+fn without_replaced(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
+    let replaced: Vec<_> = checks
+        .iter()
+        .map(|check| checks.iter().any(|other| other.replaces(check)))
+        .collect();
+    checks
+        .into_iter()
+        .zip(replaced)
+        .filter_map(|(check, replaced)| (!replaced).then_some(check))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
