@@ -77,7 +77,7 @@ impl Cagents {
             });
         }
         if !still_there || self.workspace.focused() != focused {
-            self.report_notice(TransientNotice::warning(
+            self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 format!(
                     "You left pull request #{} before its lines were added to a chat. Select them there to ask again.",
