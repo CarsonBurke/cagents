@@ -58,6 +58,16 @@ fn an_agent_name_matching_another_lineages_id_prefix_is_refused() {
         "{error}"
     );
     assert_eq!(resolve("fade0000-0000").unwrap(), Some(Lineage(original)));
+    // One nothing runs or shows any more still says which conversation it was.
+    let replaced: TerminalId = "0dd00000-0000-4000-8000-000000000001".parse().unwrap();
+    drop(store.succeed(replaced, id, None, |_| false).unwrap());
+    let resolve = |handle: &str| super::resolve(&store, &[], &Lineage, &Origin::User, handle);
+    assert_eq!(resolve(&replaced.to_string()).unwrap(), None);
+    for handle in [replaced.to_string().as_str(), "0DD00000"] {
+        assert_eq!(earlier(&store, handle).unwrap(), Some(Lineage(original)));
+    }
+    assert_eq!(earlier(&store, "0dd0").unwrap(), None);
+    assert_eq!(earlier(&store, "not an ID").unwrap(), None);
     assert_eq!(
         resolve(&other.id.to_string()).unwrap(),
         Some(Lineage(original))

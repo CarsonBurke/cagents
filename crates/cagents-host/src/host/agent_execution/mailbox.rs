@@ -1101,15 +1101,24 @@ fn leave_as(
         };
         let (to, reply_to) = match &outgoing.to {
             To::Session(handle) => {
-                let lineage = resolve(&registry, &live, &lineage_of, &origin, handle)?
-                    .ok_or_else(|| {
-                        stopped(&listing, &registry, &origin, &model.agents, handle)
-                            .unwrap_or_else(|| {
-                                format!(
-                                    "No recipient matches {handle:?}. Use an agent name or at least {MIN_HANDLE} characters of an ID from `cagents sessions --all`"
-                                )
-                            })
-                    })?;
+                let find = |handle: &str| resolve(&registry, &live, &lineage_of, &origin, handle);
+                let stopped =
+                    |handle: &str| stopped(&listing, &registry, &origin, &model.agents, handle);
+                let lineage = if let Some(lineage) = find(handle)? {
+                    lineage
+                } else if let Some(reason) = stopped(handle) {
+                    return Err(reason.into());
+                } else {
+                    let first = earlier(&registry, handle)?.map(|lineage| lineage.to_string());
+                    let found = first.as_deref().map(find).transpose()?.flatten();
+                    found.ok_or_else(|| {
+                        first.as_deref().and_then(stopped).unwrap_or_else(|| {
+                            format!(
+                                "No recipient matches {handle:?}. Use an agent name or at least {MIN_HANDLE} characters of an ID from `cagents sessions --all`"
+                            )
+                        })
+                    })?
+                };
                 (Some(lineage), None)
             }
             To::Parent => (parent(&registry, session, from.lineage)?, None),
@@ -1482,6 +1491,30 @@ fn resolve(
     Ok(Some(lineage))
 }
 
+/// The shortest start of an earlier session's ID that is looked for. The
+/// record of them only grows, so four characters would soon match by chance.
+const MIN_EARLIER: usize = 8;
+
+/// The lineage of the session `handle` named before its conversation was
+/// resumed. Each resume gives a conversation a new session ID, and an agent,
+/// a script or a message may still hold the one it was given. Look here only
+/// when nothing current has the name.
+pub(super) fn earlier(registry: &super::Registry, handle: &str) -> Result<Option<Lineage>, String> {
+    let handle = handle.trim().to_ascii_lowercase();
+    if handle.len() < MIN_EARLIER || !is_id_prefix(&handle) {
+        return Ok(None);
+    }
+    registry.lineage_with_id_prefix(&handle)
+}
+
+/// Whether `handle` can be a session's ID or the start of one.
+fn is_id_prefix(handle: &str) -> bool {
+    (MIN_HANDLE..=36).contains(&handle.len())
+        && handle
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+}
+
 /// A whole ID or prefix can reach a live provider session or an open agent
 /// whose provider has stopped. Multiple sessions of one lineage count once.
 fn resolve_id(
@@ -1490,11 +1523,7 @@ fn resolve_id(
     lineage_of: &impl Fn(TerminalId) -> Lineage,
     handle: &str,
 ) -> Result<Option<Lineage>, String> {
-    if !(MIN_HANDLE..=36).contains(&handle.len())
-        || !handle
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    {
+    if !is_id_prefix(handle) {
         return Ok(None);
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(handle);

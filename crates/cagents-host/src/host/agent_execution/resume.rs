@@ -29,6 +29,7 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -456,6 +457,24 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
     found
 }
 
+/// How a handle that names nothing current is refused.
+const NO_MATCH: &str = "No session or agent matches";
+
+/// The sessions to look for when nothing current is named `handle`, as it is
+/// the ID of a session whose conversation was resumed since: the latest one of
+/// its lineage, then the first, whose ID names the lineage.
+pub(super) fn successors(
+    registry: &Mutex<crate::host::model::Registry>,
+    handle: &str,
+) -> Result<Vec<TerminalId>, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lineage) = mailbox::earlier(&registry, handle)? else {
+        return Ok(Vec::new());
+    };
+    let latest = registry.lineage_succession(lineage)?.first().copied();
+    Ok(latest.into_iter().chain([lineage.0]).collect())
+}
+
 /// Reopens the stopped conversation `handle` names, a session, lineage or
 /// agent ID or a prefix of one, and says what runs it now.
 pub(super) fn resume(
@@ -486,18 +505,30 @@ pub(super) fn resume(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agents(None)?;
-    let named = match resolve(
-        listing.members(),
-        &agents,
-        handle,
-        |lineage| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .lineage_succession(lineage)
-        },
-        |id| may_resume(&origin, open_agent(&agents, id)),
-    )? {
+    let find = |handle: &str| {
+        resolve(
+            listing.members(),
+            &agents,
+            handle,
+            |lineage| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .lineage_succession(lineage)
+            },
+            |id| may_resume(&origin, open_agent(&agents, id)),
+        )
+    };
+    let found = match find(handle) {
+        Err(refused) if refused.starts_with(NO_MATCH) => {
+            let ids = successors(&registry, handle)?;
+            ids.iter()
+                .find_map(|id| find(&id.to_string()).ok())
+                .ok_or(refused)?
+        }
+        found => found?,
+    };
+    let named = match found {
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
@@ -1645,7 +1676,7 @@ pub(super) fn resolve<'a>(
                 "More than one agent matches {handle}; give more of the ID"
             )),
             (None, _) => Err(format!(
-                "No session or agent matches {handle}; `cagents resume` lists the stopped sessions you can resume"
+                "{NO_MATCH} {handle}; `cagents resume` lists the stopped sessions you can resume"
             )),
         };
     };
