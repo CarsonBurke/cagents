@@ -201,6 +201,7 @@ jobs:
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.
       - name: Build and lint
+        id: build
         if: steps.plan.outputs.needed == 'true'
         timeout-minutes: 24
         run: python3 -I -B scripts/rust-ci build ${{ matrix.lane }}
@@ -235,10 +236,11 @@ jobs:
           git diff --cached --exit-code
 
       # The verdict is in by now, and losing this costs the next run only time. Output
-      # built from anything but this commit would pass for its own in the next run.
+      # built from anything but this commit would pass for its own in the next run,
+      # and where no build started there may be none, which would replace a good one.
       - name: Pack the build output for later runs
         id: keep
-        if: steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()
+        if: steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()
         timeout-minutes: 2
         continue-on-error: true
         run: python3 -I -B scripts/rust-ci keep ${{ matrix.lane }} "$RUNNER_TEMP/warm"

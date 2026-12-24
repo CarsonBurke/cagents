@@ -716,6 +716,10 @@ class Workflow(unittest.TestCase):
         pinned = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["zig"]
         script = step_script("Install the pinned Zig")
         self.assertEqual(set(re.findall(r"\d+\.\d+\.\d+", script)), {pinned})
+        # The build output it is kept in only goes where there is no target directory yet.
+        order = list(steps())
+        self.assertLess(order.index("Start from main's build output"), order.index("Install the pinned Zig"))
+        self.assertLess(order.index("Install the pinned Zig"), order.index("Build and lint"))
         self.assertRegex(script, r'"[0-9a-f]{64}  \$archive" \| sha256sum --check --strict;')
 
     def test_zig_is_downloaded_only_without_the_one_the_output_kept(self):
@@ -771,7 +775,8 @@ class Workflow(unittest.TestCase):
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
-            self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
+            self.assertEqual(text, ("        id: build\n" if command == "build" else "") +
+                             "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Without main's output the lane builds everything, and what is kept once
         # the lane is judged may be lost without failing it.
@@ -799,7 +804,7 @@ class Workflow(unittest.TestCase):
         # Only main's own runs leave anything that another run builds on, and only
         # of the sources their commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [["steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
+                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
