@@ -11,7 +11,10 @@ use crate::host::model::SessionDirectorySnapshot;
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
-    agent::{ActivityState, Provider},
+    agent::{
+        ActivityState, Provider,
+        standing::{Evidence, Failure, Standing},
+    },
     agent_execution::{
         Authority, Lineage, Origin,
         directory::{
@@ -797,12 +800,84 @@ fn saved_chats(
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,
                 failure: None,
+                switching: false,
                 chat: None,
             };
             (live, session.launch.clone())
         });
     }
     Ok(saved.into_values().collect())
+}
+
+/// What every hosted agent is doing, by everything the daemon knows of it. A
+/// plain shell is no agent, and has no entry.
+pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    let now = super::now();
+    let live = hosted_sessions(host, true);
+    let recorded = host
+        .services()
+        .unfinished()
+        .map(|unfinished| unfinished.known())
+        .unwrap_or_default();
+    // Read only once a provider reports a limit.
+    let accounts = std::cell::OnceCell::new();
+    live.iter()
+        .filter_map(|entry| {
+            let provider = entry.provider?;
+            let evidence = match &entry.chat {
+                Some(handle) => {
+                    let limited = !entry.exited
+                        && chat_limit(
+                            provider,
+                            handle,
+                            || {
+                                accounts
+                                    .get_or_init(|| super::account_info::Accounts::load(now))
+                                    .as_ref()
+                                    .and_then(|accounts| accounts.of(provider, handle))
+                            },
+                            now,
+                        )
+                        .is_some();
+                    chat_evidence(entry, handle, recorded.get(&entry.id), limited)
+                }
+                None => Evidence {
+                    activity: Some(entry.state),
+                    ..Evidence::default()
+                },
+            };
+            Some((entry.id, evidence.standing()))
+        })
+        .collect()
+}
+
+fn chat_evidence(
+    entry: &Live,
+    handle: &crate::chat::runtime::Handle,
+    recorded: Option<&crate::host::unfinished::Known>,
+    limited: bool,
+) -> Evidence {
+    use crate::agent_execution::State;
+    let ended = entry.exited || handle.is_read_only_history();
+    let out_of_reach = handle.is_out_of_reach();
+    let turn = handle.turn_generation();
+    // One that has not come up reports itself idle all the same.
+    let coming_up = !ended && !out_of_reach && turn == 0 && !handle.is_ready();
+    let start_failed = coming_up && entry.failure.is_some();
+    Evidence {
+        activity: (!ended).then_some(entry.state),
+        requesting: false,
+        failure: recorded
+            .and_then(|known| known.failure)
+            .or(start_failed.then_some(Failure::Failed)),
+        limited,
+        // A subagent works on after the turn that was stopped.
+        stopping: recorded.and_then(|known| known.stopped) == Some(turn)
+            && handle.parent_activity() == Some(State::Running),
+        starting: entry.switching || (coming_up && !start_failed),
+        out_of_reach,
+        ended,
+    }
 }
 
 /// The usage limit that stops a conversation now: the one its provider last

@@ -41,7 +41,7 @@ use std::{
 };
 
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{ActivityState, Provider, standing::Failure},
     agent_execution::Origin,
     chat::{
         Session,
@@ -598,6 +598,15 @@ struct Inner {
     going_on: BTreeSet<TerminalId>,
 }
 
+/// What the record adds to what a chat reports of itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Known {
+    /// How it went wrong, unless it goes on by itself.
+    pub(super) failure: Option<Failure>,
+    /// The turn it was in when last asked to stop.
+    pub(super) stopped: Option<u64>,
+}
+
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Shared>);
 
@@ -667,6 +676,23 @@ impl Handle {
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is on record of each chat, all read at one moment.
+    pub(super) fn known(&self) -> BTreeMap<TerminalId, Known> {
+        let inner = self.lock();
+        let mut known: BTreeMap<TerminalId, Known> = BTreeMap::new();
+        for (id, entry) in &inner.record.entries {
+            if !inner.going_on.contains(id)
+                && let Some(failure) = entry.fact().as_ref().and_then(Failure::of)
+            {
+                known.entry(*id).or_default().failure = Some(failure);
+            }
+        }
+        for (id, turn) in &inner.record.stopped {
+            known.entry(*id).or_default().stopped = Some(*turn);
+        }
+        known
     }
 
     fn write_loop(&self, mut store: store::Store) {

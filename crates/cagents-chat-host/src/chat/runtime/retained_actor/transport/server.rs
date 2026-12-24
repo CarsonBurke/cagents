@@ -535,6 +535,7 @@ impl Server {
             waiting_attention: journal.waiting_attention,
             legacy_waiting_settled: false,
             helper_lost: false,
+            attachment_lost: false,
             changed,
         })
     }

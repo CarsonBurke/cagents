@@ -38,6 +38,8 @@ pub(in crate::host) struct Live {
     /// A chat whose provider exited; only channel listings include one.
     pub(in crate::host) exited: bool,
     pub(in crate::host) failure: Option<String>,
+    /// Its provider is being replaced, as by one on another account.
+    pub(in crate::host::agent_execution) switching: bool,
     /// A chat's runtime, for what a listing reads after releasing the host.
     pub(in crate::host) chat: Option<crate::chat::runtime::Handle>,
 }
@@ -162,6 +164,7 @@ impl Hosted {
                     directory: self.directory,
                     exited,
                     failure: handle.failure(),
+                    switching: retiring,
                     chat: Some(handle),
                 })
             }
@@ -208,6 +211,7 @@ impl Hosted {
                     directory: self.directory,
                     exited: false,
                     failure: None,
+                    switching: false,
                     chat: None,
                 })
             }
