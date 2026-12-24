@@ -289,6 +289,12 @@ determine which models and permissions are available.
   pane that is out of view.
 - A menu or dialog opened from the keyboard takes it, and gives it back to
   where it was opened from when it closes.
+- **Space** or **Enter** presses the control that has the keyboard. On a pane's
+  tab, **Down** or **Enter** goes into the pane. A page of controls, such as
+  **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
+  one.
+- In the sidebar, **Left** on a channel or worktree goes to its heading. On a
+  project's, another **Left** folds it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -2766,7 +2772,9 @@ across native and CLI views automatically.
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
   the CLI stops, and the chat goes on in the chat view. Returning to
   the terminal interrupts active work and stops the native writer before
-  resuming the CLI, preserving the confirmed Claude permission mode. Unsent drafts,
+  resuming the CLI, preserving the confirmed Claude permission mode. Every chat whose
+  work would stop asks first, whether a turn is running, waiting for your answer,
+  or has left something running in the background. Unsent drafts,
   attachments, and pending commands block the return so they are not lost.
   This is a handoff, not a simultaneous live view: only one side runs at a
   time, and available history depends on the provider. The original launch

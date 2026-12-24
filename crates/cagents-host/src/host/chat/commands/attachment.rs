@@ -216,9 +216,9 @@ pub(super) fn hold_followups(
     }
     let changed = host.held_followups().set_held(chat_id, client, held);
     if held {
-        // The person wrote. A window says so again for every message, also
-        // while it holds an earlier one.
-        crate::host::agent_execution::continuation::wrote(host, chat_id);
+        // A window says so again for every message, also while it holds an
+        // earlier one.
+        crate::host::agent_execution::continuation::lined_up(host, chat_id, changed);
     }
     // A message waiting behind them may go now.
     if changed && !held {

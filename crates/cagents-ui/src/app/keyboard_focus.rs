@@ -269,8 +269,15 @@ impl Cagents {
             *offscreen_keyboard = None;
             self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
         } else {
-            iced::widget::operation::focus(self.pane_control_for_keys(card))
-                .map(cosmic::Action::App)
+            let entered = if self.pane_opens_on_its_controls(card) {
+                workspace_widget::focus_first_within(
+                    self.card_container_id(card),
+                    self.card_keyboard_focus(card),
+                )
+            } else {
+                iced::widget::operation::focus(self.pane_control_for_keys(card))
+            };
+            entered.map(cosmic::Action::App)
         };
         let focus = self.hand_over_to_pane(card, focus);
         Task::batch([claim, focus])
@@ -307,6 +314,28 @@ impl Cagents {
             workspace_widget::focus_after_loading(placeholder, self.pane_control_for_keys(card))
                 .map(cosmic::Action::App);
         Task::batch([claim, focus])
+    }
+
+    /// Whether a key that leads to `card` goes on to the first control in it.
+    /// It is a page of controls, with nothing to type into that is its own, so
+    /// its tab would have the keyboard, from where Tab leads to the other tabs
+    /// first. After the pointer the tab does have it, which rings nothing.
+    ///
+    /// The candidates' list takes it from the tab once it is read: see
+    /// [`Self::hand_keyboard_to_candidates`].
+    fn pane_opens_on_its_controls(&self, card: CardId) -> bool {
+        !crate::interaction::pointer_pressed_last()
+            && self.candidates_row_for_keys(card).is_none()
+            && match self.cards.get(&card) {
+                Some(CardRuntime::Work) => {
+                    !(self.candidates_enabled() && self.work_ui.shows_candidates())
+                }
+                Some(CardRuntime::PullRequests(_)) => true,
+                Some(CardRuntime::Automations) => !self.automation_pane_needs_open(card),
+                Some(CardRuntime::Accounts) => true,
+                _ => false,
+            }
+            && self.card_keyboard_focus(card) == self.card_header_widget_id(card)
     }
 
     /// Browser pane `card`'s page takes the typing, not a control over it.
@@ -485,7 +514,9 @@ impl Cagents {
                 || widget::Id::new(TOOLBAR_FOCUS_ID),
                 |card| self.card_keyboard_focus(card),
             );
-            if control != fallback {
+            // A page of controls was left at its tab, not at the first of them.
+            if control != fallback || pane.is_some_and(|card| self.pane_opens_on_its_controls(card))
+            {
                 return workspace_widget::focus_or(control, fallback).map(cosmic::Action::App);
             }
         }

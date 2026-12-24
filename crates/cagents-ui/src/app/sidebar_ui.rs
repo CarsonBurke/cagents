@@ -538,6 +538,13 @@ impl Cagents {
                         if expanded == (key == Named::ArrowLeft) {
                             return ControlFlow::Break(self.dispatch(Message::Sidebar(SidebarAction::ToggleProject(project))));
                         }
+                    } else if key == Named::ArrowLeft
+                        && let Some(heading) = self.sidebar_row_heading(row)
+                    {
+                        // As in any tree, from where another Left folds it.
+                        return ControlFlow::Break(
+                            sidebar::focus_and_reveal(heading).map(cosmic::Action::App),
+                        );
                     }
                     return ControlFlow::Break(Task::none());
                 }
