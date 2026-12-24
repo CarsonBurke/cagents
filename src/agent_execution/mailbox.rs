@@ -466,6 +466,26 @@ pub const CAGENTS_FRAMES_CAPABILITY: &str = "cagents-frames-1";
 #[cfg(feature = "host")]
 pub const OWNER_FRAMES_CAPABILITY: &str = "owner-frames-1";
 
+/// How long after it was sent a message says its age: what it asks for may
+/// have been done, or changed, since.
+const LATE_MS: u64 = 10 * 60 * 1000;
+
+/// What the first line of a message given at `now` adds when the recipient
+/// can't tell from its words alone: that it was sent long ago, as when it
+/// waited behind a long turn or a restart, and that the recipient read it in
+/// its inbox meanwhile, so that nothing it asks for is done twice.
+pub fn given_late(message: &Message, now: u64) -> String {
+    let mut note = String::new();
+    let age = now.saturating_sub(message.created_ms);
+    if age >= LATE_MS {
+        note = format!("; sent {} ago", crate::chat::schedule::ago(age));
+    }
+    if message.state == State::Read {
+        note.push_str("; you already read it in your inbox");
+    }
+    note
+}
+
 /// The prompt a message becomes at `now`, before the final bracket. The first line says
 /// who sent it, the last how to answer; the body between them is the sender's
 /// own.
@@ -475,12 +495,13 @@ pub fn frame(message: &Message, now: u64) -> String {
     framed(
         message,
         message.wait_until_ms.is_some_and(|until| until > now),
+        &given_late(message, now),
     )
 }
 
 /// The prompt `message` becomes, saying the sender waits for the reply only
-/// when `waiting`.
-fn framed(message: &Message, waiting: bool) -> String {
+/// when `waiting`, and `late`, what [`given_late`] says of it.
+fn framed(message: &Message, waiting: bool, late: &str) -> String {
     let kind = if message.reply_to.is_some() {
         "reply"
     } else if message.wait_until_ms.is_some() {
@@ -499,6 +520,7 @@ fn framed(message: &Message, waiting: bool) -> String {
     if waiting {
         heading.push_str("; they are waiting for your reply");
     }
+    heading.push_str(late);
     if message.from.is_cagents() {
         return format!("{heading}]\n{}\n{CAGENTS_FOOTER}", message.body.trim_end());
     }
@@ -559,6 +581,17 @@ impl FramedPrompt {
             lengths.push((text.len() - start) as u32);
         }
         Self { text, lengths }
+    }
+
+    /// Adds what [`given_late`] says to the first line of a run's stored
+    /// message: how late it is given is known only then.
+    pub fn given_late(mut self, note: &str) -> Self {
+        // No name in the first line holds a bracket; see `title`.
+        if let ([length], Some(end)) = (self.lengths.as_mut_slice(), self.text.find("]\n")) {
+            self.text.insert_str(end, note);
+            *length += note.len() as u32;
+        }
+        self
     }
 
     pub fn evidence(&self, seal: &Seal, recipient: TerminalId) -> FrameEvidence {
@@ -1011,7 +1044,7 @@ impl Seal {
     /// The prompt of the agent run that delivers `message`. A run can start
     /// long after it is accepted, so it never says the sender is waiting.
     pub fn seal_run(&self, message: &Message) -> String {
-        self.sealed(framed(message, false))
+        self.sealed(framed(message, false, ""))
     }
 
     /// The prompt of the run `from`, the session that started the agent,
@@ -1528,6 +1561,46 @@ mod tests {
     }
 
     #[test]
+    fn a_message_given_late_says_so_and_whether_it_was_read() {
+        let mut message = message();
+        let open = |text: &str| {
+            let opened = parse(text).unwrap();
+            (opened.from, opened.sender, opened.body)
+        };
+        let prompt = frame(&message, LATE_MS - 1);
+        let heading = prompt.lines().next().unwrap().trim_end_matches(']');
+        assert!(!heading.contains("; "), "{heading}");
+        let late = frame(&message, 98 * 60_000);
+        assert!(
+            late.starts_with(&format!("{heading}; sent 1 hour ago]\n")),
+            "{late}"
+        );
+        assert_eq!(open(&late), open(&prompt));
+        message.state = State::Read;
+        assert_eq!(
+            given_late(&message, LATE_MS),
+            "; sent 10 minutes ago; you already read it in your inbox"
+        );
+        assert_eq!(
+            given_late(&message, 0),
+            "; you already read it in your inbox"
+        );
+
+        // A run's message is stored when it is accepted and given later.
+        #[cfg(feature = "host")]
+        {
+            let seal = Seal::new([7; 32]);
+            let stored = seal.seal_run(&message);
+            let note = given_late(&message, LATE_MS);
+            let given = seal.unseal_run(&stored).unwrap().given_late(&note);
+            assert_eq!(given.text, format!("{}]", frame(&message, LATE_MS)));
+            assert!(looks_like_recorded(&given.text));
+            let opened = open_recorded(&given.text, &given.lengths).unwrap();
+            assert_eq!(opened[0].body, message.body.trim_end());
+        }
+    }
+
+    #[test]
     fn titles_cannot_break_out_of_a_frame() {
         assert_eq!(title("a\"b]c[d;e\n\tf"), "abcde f");
         assert_eq!(title("evil\u{202E}txt.exe\u{200B}"), "eviltxt.exe");
@@ -1759,7 +1832,7 @@ mod tests {
         let stored = seal.seal_run(&question);
         let prompt = seal.unseal_run(&stored).unwrap();
         assert_eq!(prompt.text, FramedPrompt::batch([&question], 10).text);
-        let earlier = seal.sealed(framed(&question, false).replace(REPLY, EARLIER_REPLY));
+        let earlier = seal.sealed(framed(&question, false, "").replace(REPLY, EARLIER_REPLY));
         assert_eq!(seal.unseal_run(&earlier).unwrap().text, prompt.text);
         assert!(
             seal.unseal_run(&stored.replace("Hold off", "Go ahead"))

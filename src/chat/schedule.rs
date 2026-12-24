@@ -428,7 +428,7 @@ fn takes_note(prompt: &str) -> bool {
 
 /// How long ago something `late` milliseconds past was due, in the largest
 /// whole unit: `3 minutes`, `1 hour`, `2 days`.
-fn ago(late: u64) -> String {
+pub(crate) fn ago(late: u64) -> String {
     const MINUTE: u64 = 60_000;
     const HOUR: u64 = 60 * MINUTE;
     const DAY: u64 = 24 * HOUR;

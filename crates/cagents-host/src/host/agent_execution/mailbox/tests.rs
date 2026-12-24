@@ -2389,6 +2389,48 @@ fn a_receipt_says_a_message_read_while_its_run_went_unconfirmed_arrived() {
     fixture.actor.close();
 }
 
+/// A run of a message can wait for hours behind the agent's turn, which may
+/// read the message in its inbox meanwhile.
+#[test]
+fn a_run_given_late_says_when_its_message_was_sent_and_that_it_was_read() {
+    let mut fixture = Delivering::new(&["First"]);
+    let message = fixture.messages[0].clone();
+    let agent = crate::model::AgentId::new();
+    let request = message_run(agent, &message, &Seal::new([7; 32]));
+    let soon = message.created_ms + 1_000;
+    let later = message.created_ms + 2 * 60 * 60 * 1000;
+    assert_eq!(given_late(&fixture.registry, &request, soon), "");
+    assert_eq!(
+        given_late(&fixture.registry, &request, later),
+        "; sent 2 hours ago"
+    );
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .read_messages(
+            message.to.lineage,
+            Some(fixture.session),
+            &Inbox {
+                all: true,
+                replies_to: None,
+            },
+            soon,
+        )
+        .unwrap();
+    assert_eq!(
+        given_late(&fixture.registry, &request, later),
+        "; sent 2 hours ago; you already read it in your inbox"
+    );
+    // A run made of no message says nothing.
+    let request = crate::agent_execution::Submit {
+        idempotency_key: "own".into(),
+        ..request
+    };
+    assert_eq!(given_late(&fixture.registry, &request, later), "");
+    fixture.actor.close();
+}
+
 #[test]
 fn a_running_turn_takes_no_message_ahead_of_what_the_person_wrote() {
     let mut fixture = Delivering::new(&["First"]);
