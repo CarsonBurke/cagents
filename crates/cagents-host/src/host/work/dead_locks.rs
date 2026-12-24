@@ -10,11 +10,13 @@
 //! outlives that. This is the one proof accepted here. A lock that is merely
 //! old stays, as `git commit` holds one for as long as its editor is open.
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs, io,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -22,10 +24,15 @@ use crate::{
     project_location,
 };
 
-/// How long before the computer started a lock has to have been made. The
-/// clock can be corrected by a little after the start, which moves the time
-/// the start is worked out to be.
-const MARGIN: Duration = Duration::from_secs(10 * 60);
+/// How long before the computer started a lock has to have been made. It is
+/// short, as a computer can be back within seconds of losing power: it only
+/// covers how exactly the start is known. A clock that was corrected by more
+/// since the start is what [`holder`] is for.
+const MARGIN: Duration = Duration::from_secs(2);
+
+/// How long after a lock was kept for a process that may hold it the next
+/// scan looks again.
+const AGAIN: Duration = Duration::from_secs(60);
 
 /// Locks on files that every worktree of a repository shares.
 ///
@@ -57,35 +64,63 @@ struct Computer<'a> {
     processes: &'a Path,
 }
 
-/// Removes the locks in the repository of `checkout` that were made before
-/// this computer started. Whatever cannot be proven stays, for Git to report.
-pub(super) fn clear(checkout: &Path) {
-    let started = crate::process::clock::since_boot()
-        .ok()
-        .and_then(|uptime| SystemTime::now().checked_sub(uptime));
-    let Some(started) = started else { return };
-    clear_on(
-        &Computer {
+/// The repositories whose locks were kept for a process that may hold them.
+#[derive(Default)]
+pub(super) struct Held(Mutex<HashMap<PathBuf, Instant>>);
+
+impl Held {
+    /// Removes the locks in the repository of `checkout` that were made before
+    /// this computer started. Whatever cannot be proven stays, for Git to
+    /// report. A scan that isn't the `first` of a project has nothing to look
+    /// for, as no such lock can appear while the computer runs, unless the
+    /// first one kept some.
+    pub(super) fn clear(&self, checkout: &Path, first: bool) {
+        let held = || self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if !first
+            && held()
+                .get(checkout)
+                .is_none_or(|kept| kept.elapsed() < AGAIN)
+        {
+            return;
+        }
+        let started = crate::process::clock::since_boot()
+            .ok()
+            .and_then(|uptime| SystemTime::now().checked_sub(uptime));
+        let Some(started) = started else { return };
+        let computer = Computer {
             started,
             processes: Path::new("/proc"),
-        },
-        checkout,
-    );
+        };
+        let kept = matches!(clear_on(&computer, checkout), Outcome::Held(_));
+        let mut held = held();
+        if kept {
+            held.insert(checkout.to_owned(), Instant::now());
+        } else {
+            held.remove(checkout);
+        }
+    }
 }
 
-fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Vec<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    Removed(Vec<PathBuf>),
+    /// This process may hold one of them.
+    Held(u32),
+}
+
+fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
     let Some(directories) = project_location::git_directories(checkout) else {
-        return Vec::new();
+        return Outcome::Removed(Vec::new());
     };
     let common = directories.common;
-    let dead = candidates(&common)
+    let mut dead = candidates(&common)
         .into_iter()
         .filter(|path| {
             fs::symlink_metadata(path).is_ok_and(|metadata| computer.made_before(&metadata))
         })
         .collect::<Vec<_>>();
     if dead.is_empty() {
-        return dead;
+        return Outcome::Removed(dead);
     }
     // The clock may have been set far ahead since the computer started, as
     // when it started without knowing the time. A lock made in between then
@@ -98,25 +133,24 @@ fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Vec<PathBuf> {
                 pid,
                 "Git lock files from before the computer started were kept: a process may hold them"
             );
-            return Vec::new();
+            return Outcome::Held(pid);
         }
         Err(error) => {
             tracing::warn!(repository = %common.display(), %error, "Git lock files were kept: the running processes cannot be read");
-            return Vec::new();
+            return Outcome::Removed(Vec::new());
         }
     }
-    dead.into_iter()
-        .filter(|path| match remove(computer, path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), "removed a Git lock file from before the computer started");
-                true
-            }
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "a Git lock file from before the computer started was kept");
-                false
-            }
-        })
-        .collect()
+    dead.retain(|path| match remove(computer, path) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "removed a Git lock file from before the computer started");
+            true
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "a Git lock file from before the computer started was kept");
+            false
+        }
+    });
+    Outcome::Removed(dead)
 }
 
 impl Computer<'_> {
@@ -192,6 +226,9 @@ fn candidates(common: &Path) -> Vec<PathBuf> {
 /// A process that has one of `locks` open, or a Git command that may be
 /// working in the repository. Git closes a lock it has written and keeps it
 /// until it is done, so an open file alone is not enough to go by.
+///
+/// Only this user's processes count: the locks are this user's, so nobody
+/// else's process made them.
 fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Option<u32>> {
     for entry in fs::read_dir(processes)? {
         let entry = entry?;
@@ -204,23 +241,20 @@ fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Opti
         };
         let process = entry.path();
         // A process that has ended since holds nothing.
+        if !entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.uid() == crate::daemon::current_uid())
+        {
+            continue;
+        }
         let Ok(name) = fs::read(process.join("comm")) else {
             continue;
         };
         if name.starts_with(b"git") {
             match fs::read_link(process.join("cwd")) {
-                Ok(directory) => {
-                    let same = directory.starts_with(common)
-                        || directory.ancestors().any(|directory| {
-                            project_location::git_directories(directory)
-                                .is_some_and(|found| found.common == common)
-                        });
-                    if same {
-                        return Ok(Some(pid));
-                    }
-                }
+                Ok(directory) if !works_elsewhere(&directory, common) => return Ok(Some(pid)),
+                Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                // Someone else's, such as root's, that cannot be placed.
                 Err(_) => return Ok(Some(pid)),
             }
         }
@@ -238,6 +272,16 @@ fn holder(processes: &Path, common: &Path, locks: &[PathBuf]) -> io::Result<Opti
     Ok(None)
 }
 
+/// Whether a Git command in `directory` works in another repository than the
+/// one at `common`. In no repository at all, it was told which one to use.
+fn works_elsewhere(directory: &Path, common: &Path) -> bool {
+    !directory.starts_with(common)
+        && directory
+            .ancestors()
+            .find_map(project_location::git_directories)
+            .is_some_and(|found| found.common != common)
+}
+
 /// Removes the lock at `path` if it is still one from before the start.
 fn remove(computer: &Computer<'_>, path: &Path) -> io::Result<()> {
     let changed = || io::Error::other("it changed while it was looked at");
@@ -248,7 +292,7 @@ fn remove(computer: &Computer<'_>, path: &Path) -> io::Result<()> {
     let file = fs_safety::open_beneath(&parent, Path::new(&name)).map_err(io::Error::other)?;
     if !on_local_disk(&file)? {
         return Err(io::Error::other(
-            "it is not on a disk of this computer, so another one may hold it",
+            "it may be on another computer's disk, so that one may hold it",
         ));
     }
     // Two daemons can find the same lock. Whoever removes it holds this for
@@ -268,8 +312,9 @@ fn remove(computer: &Computer<'_>, path: &Path) -> io::Result<()> {
     fs_safety::unlink_within(&parent, &name).map_err(io::Error::other)
 }
 
-/// Whether `file` is on a file system only this computer can have mounted.
-/// One not known to be is taken to be shared.
+/// Whether `file` is on a file system of this computer. One not known to be is
+/// taken to be another's. A computer that serves its own disk to others can't
+/// tell that one of them holds a lock there.
 fn on_local_disk(file: &fs::File) -> io::Result<bool> {
     const F2FS: u64 = 0xF2F5_2010;
     const ZFS: u64 = 0x2FC1_2FC1;

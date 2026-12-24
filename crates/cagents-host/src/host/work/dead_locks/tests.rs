@@ -2,6 +2,8 @@ use std::os::unix::fs::symlink;
 
 use super::{super::holders::tests::git, *};
 
+const NOTHING: Outcome = Outcome::Removed(Vec::new());
+
 struct Fixture {
     directory: tempfile::TempDir,
     root: PathBuf,
@@ -42,20 +44,22 @@ impl Fixture {
     }
 
     /// Every file here is from before a computer that starts in an hour.
-    fn clear(&self) -> Vec<PathBuf> {
+    fn clear(&self) -> Outcome {
         self.clear_started(SystemTime::now() + Duration::from_secs(3600))
     }
 
-    fn clear_started(&self, started: SystemTime) -> Vec<PathBuf> {
-        let mut cleared = clear_on(
-            &Computer {
-                started,
-                processes: &self.processes,
-            },
-            &self.root,
-        );
-        cleared.sort();
-        cleared
+    fn clear_started(&self, started: SystemTime) -> Outcome {
+        let computer = Computer {
+            started,
+            processes: &self.processes,
+        };
+        match clear_on(&computer, &self.root) {
+            Outcome::Removed(mut removed) => {
+                removed.sort();
+                Outcome::Removed(removed)
+            }
+            held => held,
+        }
     }
 
     fn process(&self, pid: u32, name: &str, cwd: &Path) -> PathBuf {
@@ -89,34 +93,41 @@ fn locks_from_before_the_start_go_and_git_works_again() {
     ]
     .map(|path| fixture.lock(path));
 
-    assert_eq!(fixture.clear(), locks);
+    assert_eq!(fixture.clear(), Outcome::Removed(locks.to_vec()));
     assert!(locks.iter().all(|path| !path.exists()));
     assert!(kept.iter().all(|path| path.exists()));
     git(&fixture.root, &["config", "example.name", "value"]);
     fs::write(fixture.root.join("file"), "text").unwrap();
     git(&fixture.root, &["add", "file"]);
     git(&fixture.root, &["pack-refs", "--all"]);
-    assert_eq!(fixture.clear(), Vec::<PathBuf>::new());
+    assert_eq!(fixture.clear(), NOTHING);
 }
 
 #[test]
-fn a_lock_made_since_the_start_or_just_before_it_stays() {
+fn a_lock_made_since_the_start_stays() {
     let fixture = Fixture::new();
     let lock = fixture.lock(fixture.common.join("index.lock"));
     let now = SystemTime::now();
-    for started in [now - Duration::from_secs(3600), now, now + MARGIN / 2] {
-        assert!(fixture.clear_started(started).is_empty());
+    for started in [now - Duration::from_secs(3600), now] {
+        assert_eq!(fixture.clear_started(started), NOTHING);
     }
     // A program can set the time a file was written, but not when it changed.
     fs::File::open(&lock)
         .unwrap()
         .set_modified(SystemTime::UNIX_EPOCH)
         .unwrap();
-    assert!(fixture.clear_started(now).is_empty());
-    assert!(lock.exists());
+    assert_eq!(fixture.clear_started(now), NOTHING);
     // The real clock says the same of a file made just now.
-    clear(&fixture.root);
+    let held = Held::default();
+    held.clear(&fixture.root, true);
     assert!(lock.exists());
+    assert!(held.0.lock().unwrap().is_empty());
+    // Power that failed is often back within seconds.
+    let started = SystemTime::now() + Duration::from_secs(15);
+    assert_eq!(
+        fixture.clear_started(started),
+        Outcome::Removed(vec![lock.clone()])
+    );
 }
 
 #[test]
@@ -129,28 +140,32 @@ fn a_lock_that_a_process_may_hold_stays() {
     // Git waiting for an editor, in either checkout or in a folder of one.
     let nested = elsewhere.join("linked/deep/folder");
     fs::create_dir_all(&nested).unwrap();
-    for directory in [&fixture.root, &nested, &fixture.common] {
+    // A folder of no repository says that Git was told which one to use.
+    for directory in [&fixture.root, &nested, &fixture.common, &PathBuf::from("/")] {
         let process = fixture.process(7, "git", directory);
-        assert!(fixture.clear().is_empty(), "{}", directory.display());
+        assert_eq!(fixture.clear(), Outcome::Held(7), "{}", directory.display());
         end(process);
     }
     // Git that cannot be placed.
     let process = fixture.process(7, "git-remote-http", &elsewhere);
     fs::remove_file(process.join("cwd")).unwrap();
     fs::write(process.join("cwd"), "").unwrap();
-    assert!(fixture.clear().is_empty());
+    assert_eq!(fixture.clear(), Outcome::Held(7));
     end(process);
     // Another program with the lock open.
     let process = fixture.process(8, "editor", &elsewhere);
     symlink(&lock, process.join("fd/3")).unwrap();
-    assert!(fixture.clear().is_empty());
+    assert_eq!(fixture.clear(), Outcome::Held(8));
     end(process);
     assert!(lock.exists());
 
     // Git at work in another repository, and a shell in this one.
-    fixture.process(7, "git", &elsewhere);
+    let other = elsewhere.join("other");
+    fs::create_dir(&other).unwrap();
+    git(&other, &["init", "-q"]);
+    fixture.process(7, "git", &other);
     fixture.process(8, "fish", &fixture.root);
-    assert_eq!(fixture.clear(), [lock]);
+    assert_eq!(fixture.clear(), Outcome::Removed(vec![lock]));
 }
 
 #[test]
@@ -166,7 +181,7 @@ fn only_an_ordinary_file_of_its_own_is_a_lock() {
     let beyond = fixture.lock(outside.join("branch.lock"));
     symlink(&outside, fixture.common.join("refs/heads/outside")).unwrap();
 
-    assert!(fixture.clear().is_empty());
+    assert_eq!(fixture.clear(), NOTHING);
     assert!(target.exists() && beyond.exists());
     assert!(fixture.common.join("config.lock").is_symlink());
 }
@@ -181,8 +196,10 @@ fn a_lock_another_daemon_is_removing_is_left_to_it() {
         unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    assert!(fixture.clear().is_empty());
+    assert_eq!(fixture.clear(), NOTHING);
     assert!(lock.exists());
-    drop(other);
-    assert_eq!(fixture.clear(), [lock]);
+    // Unlocked by name, as a child another test starts may share the file.
+    // SAFETY: the descriptor is open for the whole call.
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_UN) }, 0);
+    assert_eq!(fixture.clear(), Outcome::Removed(vec![lock]));
 }
