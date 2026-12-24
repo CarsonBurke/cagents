@@ -199,6 +199,11 @@ pub(in crate::app) mod tests {
             Some(header)
         );
         assert_eq!(app.sidebar_keyboard_neighbor(idle, Named::ArrowDown), None);
+        assert_eq!(
+            app.sidebar_row_heading(active),
+            Some(sidebar::selection_row_focus_id(header))
+        );
+        assert_eq!(app.sidebar_row_heading(idle), None, "one not drawn");
         app.sidebar_state
             .apply(&SidebarAction::ToggleProject(project));
         assert_eq!(
@@ -1006,6 +1011,27 @@ impl Cagents {
             _ => return None,
         };
         rows.get(target).copied()
+    }
+
+    /// The control of the heading `row` is listed under: its project's, or that
+    /// of the Attention list's Working section.
+    pub(super) fn sidebar_row_heading(&self, row: SelectionRow) -> Option<widget::Id> {
+        let rows = self.visible_sidebar_rows();
+        let index = rows.iter().position(|candidate| *candidate == row)?;
+        let place = sidebar::pane_row_place(
+            &self.sidebar_model,
+            &self.sidebar_state,
+            self.projects_sidebar_mode() == SidebarMode::Compact,
+            row,
+        );
+        if place == Some(sidebar::PaneRowPlace::InProgress) {
+            return Some(sidebar::in_progress_focus_id());
+        }
+        rows[..index]
+            .iter()
+            .rev()
+            .find(|row| matches!(row, SelectionRow::Project(_)))
+            .map(|project| sidebar::selection_row_focus_id(*project))
     }
 
     /// The row the keyboard goes on to as the rows of `channels` leave the

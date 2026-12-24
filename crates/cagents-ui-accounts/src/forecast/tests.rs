@@ -423,3 +423,11 @@ fn a_pool_names_a_spent_or_risky_account_before_saying_it_lasts() {
         PoolVerdict::Unknown
     );
 }
+
+#[test]
+fn a_window_named_as_a_second_long_does_not_reset_every_second() {
+    let mut reported = window(WindowKind::Session, 0.4, T as i64 + 60);
+    reported.span_secs = Some(1);
+    let forecast = WindowForecast::new(&reported, T, None, T, HOUR);
+    assert_eq!(forecast.period, HOUR);
+}

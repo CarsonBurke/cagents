@@ -448,6 +448,7 @@ impl Adapter for Codex {
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
                 step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {
                 if !self.capabilities().fast_mode {
