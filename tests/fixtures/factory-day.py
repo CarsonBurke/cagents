@@ -1554,7 +1554,7 @@ class Stewarded(Day):
     @staticmethod
     def channel_in(detail):
         agent = ((detail.get("data") or {}).get("run") or {}).get("agent") or {}
-        return ((agent.get("spec") or {}).get("target") or {}).get("channel")
+        return (agent.get("placement") or {}).get("Channel")
 
     def finish(self):
         for home in self.out:
