@@ -1373,6 +1373,8 @@ mod tests {
             .remove(0)
             .event;
         event.evidence.key = format!("{}:waiting:{}", running.id, u64::MAX);
+        // Named as it is read, and never stored so.
+        event.content = None;
         // Exercise the pending table codec without narrowing a u64 through a
         // SQLite INTEGER. This is not a claim that agent_runs supports MAX.
         registry
