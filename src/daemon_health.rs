@@ -33,7 +33,7 @@ pub enum State {
     Unresponsive {
         since: SystemTime,
         timeout: Duration,
-        /// It was found waiting for the disk since; see `disk`.
+        /// It seems to be waiting for storage; see `disk`.
         disk: bool,
     },
     Unreachable {
@@ -115,33 +115,36 @@ impl Monitor {
             && !std::mem::replace(&mut observation.stop_followed, true)
     }
     /// Whether a silence has begun that nothing looks into yet. The caller
-    /// then does until [`Self::silence_unexplained`] says no.
+    /// then does until [`Self::silence_lasts`] says no.
     fn claim_silence(&self) -> bool {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        matches!(observation.state, State::Unresponsive { disk: false, .. })
+        matches!(observation.state, State::Unresponsive { .. })
             && !std::mem::replace(&mut observation.silence_followed, true)
     }
-    fn silence_unexplained(&self) -> Option<SystemTime> {
+    /// When the silence that goes on began.
+    fn silence_lasts(&self) -> Option<SystemTime> {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let unexplained = match observation.state {
-            State::Unresponsive {
-                since, disk: false, ..
-            } => Some(since),
+        let began = match observation.state {
+            State::Unresponsive { since, .. } => Some(since),
             _ => None,
         };
-        observation.silence_followed = unexplained.is_some();
-        unexplained
+        observation.silence_followed = began.is_some();
+        began
     }
-    /// Says that the silence since `began` is the disk's, unless it ended.
-    fn waits_for_disk(&self, began: SystemTime) {
+    /// Says whether the silence since `began` seems to be the disk's, unless it
+    /// ended.
+    fn waits_for_disk(&self, began: SystemTime, waits: bool) {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let State::Unresponsive { since, disk, .. } = &mut observation.state
             && *since == began
-            && !*disk
+            && *disk != waits
         {
-            *disk = true;
+            *disk = waits;
             let state = observation.state.clone();
-            tracing::warn!("the daemon doesn't answer while it waits for the disk");
+            tracing::warn!(
+                waits,
+                "whether the silent daemon waits for the disk changed"
+            );
             self.sender.send_replace(state);
         }
     }
@@ -354,19 +357,28 @@ fn follow_stop() {
 }
 /// How long after one look at why the daemon is silent comes the next.
 const SILENCE_POLL: Duration = Duration::from_secs(2);
-/// Looks for why the primary daemon doesn't answer until it does, or until
-/// that is found. Nothing is asked of the daemon or the disk.
+/// How many looks in a row must find no wait before the disk no longer seems
+/// to be why. A struggling disk ends one wait only for the next to begin.
+const CLEAR_LOOKS: u32 = 3;
+/// Looks for why the primary daemon doesn't answer until it does. Nothing is
+/// asked of the daemon or the disk.
 fn follow_silence() {
     if !cfg!(target_os = "linux") || crate::device::is_remote() || !monitor().claim_silence() {
         return;
     }
     let follow = || {
-        while let Some(since) = monitor().silence_unexplained() {
+        let mut clear = 0;
+        while let Some(since) = monitor().silence_lasts() {
             if disk::holds_up_daemon() {
-                monitor().waits_for_disk(since);
+                clear = 0;
+                monitor().waits_for_disk(since, true);
             } else {
-                std::thread::sleep(SILENCE_POLL);
+                clear += 1;
+                if clear >= CLEAR_LOOKS {
+                    monitor().waits_for_disk(since, false);
+                }
             }
+            std::thread::sleep(SILENCE_POLL);
         }
     };
     if let Err(error) = std::thread::Builder::new()
@@ -779,7 +791,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_silence_is_looked_into_until_it_ends_or_is_the_disks() {
+    fn a_silence_is_looked_into_until_it_ends() {
         let monitor = Monitor::new();
         let timed_out = Outcome::TimedOut(Duration::from_secs(5));
         let first = SystemTime::UNIX_EPOCH;
@@ -793,20 +805,23 @@ mod tests {
         monitor.observe(timed_out, first);
         assert!(monitor.claim_silence());
         assert!(!monitor.claim_silence(), "one thread looks into it");
-        assert_eq!(monitor.silence_unexplained(), Some(first));
-        monitor.waits_for_disk(first);
+        monitor.waits_for_disk(first, true);
         assert_eq!(*monitor.sender.borrow(), state(first, true));
-        assert_eq!(monitor.silence_unexplained(), None);
-        // Later timeouts of the same silence don't take the reason back.
+        // Another timeout says nothing of the disk.
         monitor.observe(timed_out, later);
         assert_eq!(*monitor.sender.borrow(), state(first, true));
-        assert!(!monitor.claim_silence());
+        // The disk caught up and the daemon still doesn't answer.
+        assert_eq!(monitor.silence_lasts(), Some(first));
+        monitor.waits_for_disk(first, false);
+        assert_eq!(*monitor.sender.borrow(), state(first, false));
 
+        monitor.waits_for_disk(first, true);
         monitor.observe(Outcome::Responsive, later);
         assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        assert_eq!(monitor.silence_lasts(), None);
         // What was seen in the last silence says nothing of the next.
         monitor.observe(timed_out, later);
-        monitor.waits_for_disk(first);
+        monitor.waits_for_disk(first, true);
         assert_eq!(*monitor.sender.borrow(), state(later, false));
         assert!(monitor.claim_silence());
     }

@@ -1004,6 +1004,24 @@ fn read_lock_metadata<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(&metadata)?)
 }
 
+/// The process that serves as the daemon, as the lock it holds open records
+/// it, without asking it anything. An updated daemon adopted the lock from the
+/// one before, which the kernel still names as its owner.
+pub(crate) fn serving_pid(paths: &RuntimePaths) -> Result<u32, PlatformError> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        pid: u32,
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS)
+        .open(&paths.lock)?;
+    validate_lock_file(&paths.lock, &lock.metadata()?, current_uid())?;
+    let metadata: Metadata = read_lock_metadata(&lock)?;
+    open_validated_pidfd(&lock, metadata.pid)?;
+    Ok(metadata.pid)
+}
+
 /// Validate the exclusive owner before its public listener exists. Holders use
 /// this during startup adoption, and compare it to the connecting peer's PID.
 pub fn lease_owner(lock_path: &Path, proof: &HostSessionProof) -> Result<u32, PlatformError> {

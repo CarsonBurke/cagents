@@ -391,6 +391,16 @@ impl Cagents {
                 ),
             ]
         };
+        if !start_only
+            && matches!(
+                state.health,
+                daemon_health::State::Unresponsive { disk: true, .. }
+            )
+        {
+            rows.push(notice_detail(
+                "It seems to be waiting for a disk or network drive. If that stays stuck, the new one may wait for it too.",
+            ));
+        }
         if state.preparing {
             rows.push(notice_detail("Checking the background service…"));
         }
@@ -549,14 +559,14 @@ fn health_detail_in(
             "{device} has been unreachable since {}. Reconnecting…",
             moment(*since),
         ),
-        // A restart would wait for the same disk, and end the chats for it.
+        // A restart may wait for the same disk, and ends the chats for it.
         (
             daemon_health::State::Unresponsive {
                 since, disk: true, ..
             },
             None,
         ) => format!(
-            "The background service has not answered since {}. It's waiting for this computer's disk and goes on once the disk catches up. Restarting it won't help.",
+            "The background service has not answered since {}. It seems to be waiting for storage, so restarting it may not help yet.",
             moment(*since),
         ),
         (daemon_health::State::Unresponsive { since, timeout, .. }, None) => format!(
@@ -787,7 +797,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             detail,
-            "The background service has not answered since 13:15. It's waiting for this computer's disk and goes on once the disk catches up. Restarting it won't help."
+            "The background service has not answered since 13:15. It seems to be waiting for storage, so restarting it may not help yet."
         );
         let detail = health_detail_in(
             &daemon_health::State::Unreachable { since },
