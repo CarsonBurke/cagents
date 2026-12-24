@@ -38,6 +38,9 @@ use crate::chat::{
 const PAGE_BYTES: u64 = 1024 * 1024;
 /// How many items a page holds before it stops taking in earlier turns.
 const PAGE_ITEMS: usize = 100;
+/// How much text and output a page holds before it does the same: a few long
+/// replies can be as large as a whole conversation of short ones.
+const PAGE_TEXT: usize = 2 * 1024 * 1024;
 /// Keep an opening lookup cheap even when a conversation begins with images,
 /// tool output or lengthy instructions.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
@@ -99,11 +102,15 @@ impl Pages {
     pub fn earlier(&mut self) -> std::io::Result<Vec<Item>> {
         let mut remaining = self.remaining;
         let mut read = Vec::new();
-        let mut count = 0;
-        while remaining > 0 && count < PAGE_ITEMS {
+        let (mut count, mut text) = (0, 0);
+        while remaining > 0 && count < PAGE_ITEMS && text < PAGE_TEXT {
             let items = self.rollout.replay(&self.batches[remaining - 1])?;
             remaining -= 1;
             count += items.len();
+            text += items
+                .iter()
+                .map(|item| item.content.byte_len())
+                .sum::<usize>();
             read.push(items);
         }
         self.remaining = remaining;
