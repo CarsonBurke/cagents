@@ -302,6 +302,8 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// Whether the watcher has reported on this project yet.
+    registered: bool,
     /// Whether the watcher covers everything this project asked it to.
     covered: bool,
     /// With Git's bookkeeping watched, the worktrees whose own files are
@@ -364,6 +366,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            registered: false,
             covered: false,
             unwatched: None,
             watch_recoverable: false,
@@ -2672,6 +2675,8 @@ impl Scanner {
             let Some(change) = changes.get(&tracked.id) else {
                 continue;
             };
+            let first =
+                change.coverage.is_some() && !std::mem::replace(&mut tracked.registered, true);
             if let Some(covered) = change.coverage {
                 tracked.covered = covered;
                 tracked.watch_recoverable = change.recoverable;
@@ -2688,6 +2693,17 @@ impl Scanner {
                 let mut change = change.clone();
                 change.coverage = None;
                 change.error = None;
+                // The first registration names every worktree, all just read
+                // by the first scan. An edit in one whose files are not
+                // watched goes unseen a moment later too, so only a moved
+                // index, `HEAD` or configuration, which the rescan compares,
+                // is worth a second read of each.
+                if first
+                    && change.rescan
+                    && let Some(unwatched) = &tracked.unwatched
+                {
+                    change.worktrees.retain(|id| !unwatched.contains(id));
+                }
                 tracked
                     .pending
                     .get_or_insert_with(Default::default)
