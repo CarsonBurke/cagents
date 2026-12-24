@@ -190,6 +190,8 @@ printf '%s\n' "$@" > "$HOME/../claude-arguments"
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
 n=0
 held=0
+steered=0
+lifecycles=0
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 # Confirms the mode it was launched in, as Claude's initialize reply does.
 confirmed='{}'
@@ -203,6 +205,11 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
+# A version that takes messages during a turn.
+if [ -e "$HOME/../takes-steers" ]; then
+  confirmed='{"claude_code_version":"2.1.325"}'
+  lifecycles=1
 fi
 while IFS= read -r frame; do
   case "$frame" in
@@ -310,6 +317,29 @@ while IFS= read -r frame; do
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
+      # Takes a message into the turn it left open for one, which then ends.
+      # Told to, it lets go of the message instead, as the turn ended first.
+      if [ "$steered" = 1 ]; then
+        steered=0
+        printf '%s' "$frame" | grep -o 'QUEUE_ORDER_[0-9]*' | tr '\n' ' ' >> "$HOME/../steered"
+        id=${frame#*'"uuid":"'}
+        id=${id%%'"'*}
+        printf '{"type":"command_lifecycle","command_uuid":"%s","state":"queued","session_id":"%s"}\n' "$id" "$session"
+        if [ ! -e "$HOME/../refuse-steer" ]; then
+          printf '{"type":"command_lifecycle","command_uuid":"%s","state":"started","session_id":"%s"}\n' "$id" "$session"
+          while [ -e "$HOME/../hold-steered" ]; do sleep 0.01; done
+        fi
+        printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"ANSWER_TO_ALL"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n"
+        printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
+        if [ -e "$HOME/../refuse-steer" ]; then
+          printf '{"type":"command_lifecycle","command_uuid":"%s","state":"cancelled","session_id":"%s"}\n' "$id" "$session"
+        fi
+        continue
+      fi
+      if [ "$lifecycles" = 1 ]; then
+        id=${frame#*'"uuid":"'}
+        printf '{"type":"command_lifecycle","command_uuid":"%s","state":"started","session_id":"%s"}\n' "${id%%'"'*}" "$session"
+      fi
       # Refuses whatever it is asked, as an account that is out does.
       [ ! -e "$HOME/../out-of-usage" ] || frame="$frame USAGE_LIMIT"
       # Read the prompt, then exit cleanly without a result.
@@ -398,6 +428,13 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        # Leaves the turn open for one message.
+        *HOLD_FOR_STEER*)
+          steered=1
+          printf '{"type":"stream_event","uuid":"open-turn","event":{"type":"message_start","message":{"id":"open-turn","usage":{"input_tokens":7}}}}\n'
+          : > "$HOME/../turn-open"
+          continue
+          ;;
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
           held=1
@@ -10224,6 +10261,117 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     let next = settled(&host, queued.run.id);
     assert_eq!(next.state, State::Succeeded, "{next:?}");
     assert_eq!(prompts(root), 2);
+    drop(courier);
+}
+
+/// An agent whose turn takes messages in, with `orders` waiting for it.
+fn agent_that_takes_steers(
+    host: &SharedHost,
+    mut request: Submit,
+    root: &Path,
+    orders: &[usize],
+) -> (Accepted, Vec<RunId>) {
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    request.prompt = "HOLD_FOR_STEER".into();
+    let first = submit(host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let waiting = queue_in_order(host, &request, first.agent.id, orders);
+    (first, waiting)
+}
+
+/// What waits for an agent at work goes into its turn at once, oldest first,
+/// and ends with it: the one answer is the first run's.
+#[test]
+fn messages_for_an_agent_at_work_go_into_its_turn_together() {
+    if isolated("messages_for_an_agent_at_work_go_into_its_turn_together").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("hold-steered"), "").unwrap();
+    let (first, waiting) = agent_that_takes_steers(&host, request, root, &[2, 4]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let store = registry(&host).unwrap();
+    let read = |run| store.lock().unwrap().agent_run(run).unwrap();
+    eventually(
+        || {
+            waiting
+                .iter()
+                .all(|run| read(*run).taken_into() == Some(first.run.id))
+        },
+        "the turn never took the messages",
+    );
+    // The turn is what the agent's status is about.
+    let (_, run) = status(&host, &Authority::default(), first.agent.id).unwrap();
+    assert_eq!((run.id, run.state), (first.run.id, State::Running));
+    std::fs::remove_file(root.join("hold-steered")).unwrap();
+    let answered = settled(&host, first.run.id);
+    assert_eq!(answered.state, State::Succeeded);
+    assert!(answered.result.text.contains("ANSWER_TO_ALL"));
+    for run in waiting {
+        let run = settled(&host, run);
+        assert_eq!(run.state, State::Succeeded);
+        assert!(run.result.text.is_empty(), "{run:?}");
+    }
+    let steered = std::fs::read_to_string(root.join("steered")).unwrap();
+    assert_eq!(steered, "QUEUE_ORDER_2 QUEUE_ORDER_4 ");
+    assert_eq!(prompts(root), 2);
+    assert!(provider_order(root).is_empty(), "none started a turn");
+    drop(courier);
+}
+
+/// A turn that ends before its provider takes the prompt leaves it to start
+/// the next one, once.
+#[test]
+fn a_prompt_the_turn_ended_without_taking_starts_the_next_one() {
+    if isolated("a_prompt_the_turn_ended_without_taking_starts_the_next_one").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("refuse-steer"), "").unwrap();
+    let (first, waiting) = agent_that_takes_steers(&host, request, root, &[1]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let run = settled(&host, waiting[0]);
+    assert_eq!(run.state, State::Succeeded);
+    assert_eq!(run.taken_into(), None);
+    assert!(run.result.text.contains("SERVICE_RESULT"), "{run:?}");
+    let steered = std::fs::read_to_string(root.join("steered")).unwrap();
+    assert_eq!(steered, "QUEUE_ORDER_1 ");
+    assert_eq!(provider_order(root), [1]);
+    drop(courier);
+}
+
+/// A command is a turn's first word, so it waits for one, and what came after
+/// it waits behind it.
+#[test]
+fn a_command_and_what_follows_it_wait_for_the_turn_to_end() {
+    if isolated("a_command_and_what_follows_it_wait_for_the_turn_to_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, waiting) = agent_that_takes_steers(&host, request.clone(), root, &[2]);
+    let command = Submit {
+        destination: Destination::Existing(first.agent.id),
+        prompt: "/review QUEUE_ORDER_3".into(),
+        idempotency_key: "command".into(),
+        ..request.clone()
+    };
+    let (command, _) = super::prompt(&host, &Authority::default(), command, false).unwrap();
+    let after = queue_in_order(&host, &request, first.agent.id, &[4]);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let taken = settled(&host, waiting[0]);
+    assert_eq!(taken.taken_into(), Some(first.run.id));
+    for run in [command.run.id, after[0]] {
+        let run = settled(&host, run);
+        assert_eq!((run.state, run.taken_into()), (State::Succeeded, None));
+    }
+    assert_eq!(provider_order(root), [3, 4]);
     drop(courier);
 }
 

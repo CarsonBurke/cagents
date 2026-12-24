@@ -1130,11 +1130,9 @@ mod tests {
         ] {
             let lines = delivery_lines(&handed(Some(queued)));
             assert!(
-                lines
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .ends_with("that agent takes it at its next step if it can, or once its current work ends"),
+                lines.lines().next().unwrap().ends_with(
+                    "that agent takes it at its next step if it can, or once its current work ends"
+                ),
                 "{lines}"
             );
         }

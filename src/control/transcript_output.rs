@@ -295,9 +295,7 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
     .map(|arrival| (arrival_phrase(arrival), arrival))
     .chain([(QUEUED_BEFORE, Arrival::Queued)])
     .find_map(|(phrase, arrival)| {
-        let recipient = rest
-            .strip_suffix(phrase)?
-            .strip_suffix("; ")?;
+        let recipient = rest.strip_suffix(phrase)?.strip_suffix("; ")?;
         Some((recipient, arrival))
     })?;
     Some(Receipt {

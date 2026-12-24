@@ -4,8 +4,7 @@
 
 use super::{
     HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, announce,
-    live_chat, mailbox, no_live_provider, provider, registry, resume, start_gate, status,
-    steers,
+    live_chat, mailbox, no_live_provider, provider, registry, resume, start_gate, status, steers,
 };
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},

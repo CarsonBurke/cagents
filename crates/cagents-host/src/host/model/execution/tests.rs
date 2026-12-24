@@ -839,7 +839,7 @@ fn unstarted_automation_close_requires_exact_failed_dispatch_and_no_custody() {
     }
 }
 
-fn source() -> HostedSession {
+pub(super) fn source() -> HostedSession {
     HostedSession::Chat(crate::chat::Session {
         native_continuity: Default::default(),
         id: crate::model::TerminalId::new(),
@@ -1356,6 +1356,7 @@ fn startup_preserves_only_exact_helper_proven_run_and_session_pairs() {
                 &Retained {
                     runs: vec![(run, retained.clone())],
                     actors: vec![retained],
+                    steering: Vec::new(),
                 },
             )
             .unwrap();
@@ -5466,6 +5467,7 @@ fn a_run_whose_retained_helper_was_not_adopted_is_not_sent_again() {
         let adoption = Retained {
             runs: Vec::new(),
             actors: if adopted { vec![retained] } else { Vec::new() },
+            steering: Vec::new(),
         };
         registry
             .interrupt_unproven_agent_runs_except(14, &adoption)

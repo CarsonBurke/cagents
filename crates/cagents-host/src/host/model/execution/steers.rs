@@ -11,8 +11,9 @@
 
 use super::{
     ExecutionError, HostedSession, Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT,
-    agent_is_interactive_in, decode, ended_by_update, is_live_agent, limits, read_agent, read_agent_run,
-    run_is_unsent, same_dispatch_agent, waits_to_go_on, withdraw_unsent_in, write_run,
+    agent_is_interactive_in, decode, ended_by_update, is_live_agent, limits, read_agent,
+    read_agent_run, run_is_unsent, same_dispatch_agent, waits_to_go_on, withdraw_unsent_in,
+    write_run,
 };
 use crate::{
     agent_execution::{Agent, Origin, ResultSummary, Run, State, Submit, TAKEN_INTO},
@@ -431,3 +432,7 @@ impl Registry {
         release_in(&self.db, run).map_err(Into::into)
     }
 }
+
+#[cfg(test)]
+#[path = "steers_tests.rs"]
+mod tests;

@@ -47,8 +47,8 @@ use crate::{
         AcceptanceError, Accepted, Authority, Lineage, Origin,
         directory::{Member, Scope, UsageLimit},
         mailbox::{
-            Delivery, FrameEvidence, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
-            Receipt, Recognizer, Seal, Sent, State, Taken, To,
+            Delivery, FrameEvidence, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing,
+            Party, Reach, Receipt, Recognizer, Seal, Sent, State, Taken, To,
         },
     },
     chat::{self, runtime::Rejection},
@@ -242,7 +242,11 @@ pub(super) fn begin_recorded(
 
 /// Retires the evidence of a prompt its conversation refused, which never
 /// reached its history.
-pub(super) fn forget_refused(frames: &DeliveredFrames, session: TerminalId, recorded: Option<[u8; 32]>) {
+pub(super) fn forget_refused(
+    frames: &DeliveredFrames,
+    session: TerminalId,
+    recorded: Option<[u8; 32]>,
+) {
     if let Some(digest) = recorded
         && let Err(error) = frames.forget(session, digest)
     {
@@ -3011,29 +3015,29 @@ impl Handle {
         #[cfg(test)]
         let answering = tests::Answering::new(&self.0.answering);
         self.await_answer(answer, session, move |outcome| {
-                #[cfg(test)]
-                let _answering = answering;
-                work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
-                if matches!(outcome, Err(Rejection::Refused(_)))
-                    && let Some(frames) = &frames
-                {
-                    forget_refused(frames, session, recorded);
-                }
-                let courier = courier.upgrade().map(Handle);
-                let settled = answered(outcome, &registry, courier.as_ref(), claimed, || {
-                    // A conversation gone meanwhile takes nothing more;
-                    // the courier finds the lineage's next.
-                    host.upgrade()
-                        .and_then(|host| host.chat_presentation().handle(session))
-                        .is_none_or(|handle| refusal_waits(&handle, entry))
-                });
-                let Some(courier) = courier else { return };
-                match settled {
-                    HandOver::Waits => courier.wake(),
-                    HandOver::Retry => courier.retry_delivery(),
-                    _ => {}
-                }
+            #[cfg(test)]
+            let _answering = answering;
+            work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
+            if matches!(outcome, Err(Rejection::Refused(_)))
+                && let Some(frames) = &frames
+            {
+                forget_refused(frames, session, recorded);
+            }
+            let courier = courier.upgrade().map(Handle);
+            let settled = answered(outcome, &registry, courier.as_ref(), claimed, || {
+                // A conversation gone meanwhile takes nothing more;
+                // the courier finds the lineage's next.
+                host.upgrade()
+                    .and_then(|host| host.chat_presentation().handle(session))
+                    .is_none_or(|handle| refusal_waits(&handle, entry))
             });
+            let Some(courier) = courier else { return };
+            match settled {
+                HandOver::Waits => courier.wake(),
+                HandOver::Retry => courier.retry_delivery(),
+                _ => {}
+            }
+        });
     }
 
     /// Has `finish` take the answer of `session` once it comes, on a thread of
@@ -3168,7 +3172,10 @@ fn answered(
 
 /// Whether a conversation that refused the courier's messages reports, in
 /// an edge, when it may take them.
-pub(super) fn refusal_waits(handle: &chat::runtime::Handle, entry: chat::runtime::CourierEntry) -> bool {
+pub(super) fn refusal_waits(
+    handle: &chat::runtime::Handle,
+    entry: chat::runtime::CourierEntry,
+) -> bool {
     match entry {
         // A turn the person started, or what they queued with the provider,
         // ends in an edge. A refusal that leaves the conversation free

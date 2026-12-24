@@ -1615,7 +1615,10 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
         start_phrase(&Start::Sent { resumed: false }, false, Handles::default()),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, false, Handles::default()).contains("reopened"));
+    assert!(
+        start_phrase(&Start::Sent { resumed: true }, false, Handles::default())
+            .contains("reopened")
+    );
     let run = cagents::model::RunId::new();
     let behind = Start::Queued { behind: Some(run) };
     let name = Handles::default().name(run);

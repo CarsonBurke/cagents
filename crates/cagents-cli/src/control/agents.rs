@@ -665,8 +665,14 @@ impl WaitAgents for ControlClient {
                     }
                 }
                 let sampled = next.as_mut().unwrap_or(&mut *status);
-                match observe_wait_turn(self, &authority, *target, sampled, &mut summaries, deadline)
-                {
+                match observe_wait_turn(
+                    self,
+                    &authority,
+                    *target,
+                    sampled,
+                    &mut summaries,
+                    deadline,
+                ) {
                     Ok(()) => {}
                     Err(error) if is_timeout_error(&error) => {
                         // A terminal record alone cannot settle an agent wait.
