@@ -6,7 +6,8 @@
 //! row brings it back, and with several closed, each press brings the next
 //! one. So do a notification, search and Reopen closed pane. A chat that is
 //! done and seen closes as it always did. Ending one that still works is its
-//! own action, End chat.
+//! own action, End chat. One this window can't ask about for now, as while its
+//! connection is lost, may be at work, so it only loses its tab too.
 //!
 //! Which tabs are away belongs to this window and is saved with it. The strip
 //! still holds the pane, hidden as a closing one is, so everything that counts
@@ -97,9 +98,10 @@ impl Cagents {
             {
                 activity.is_some_and(goes_on)
                     || self.chat_working_session(card).is_some()
-                    // Its messages wait here to be sent.
+                    // Its messages wait here to be sent, or it continues by
+                    // itself once there is usage again.
                     || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-                        if runtime.sends_while_hidden())
+                        if runtime.sends_while_hidden() || runtime.goes_on_after_limit())
                     // The one in front is being looked at.
                     || (self.sidebar_state.has_card_update(card)
                         && self.workspace.focused() != Some(card))

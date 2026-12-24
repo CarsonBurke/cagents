@@ -412,7 +412,7 @@ pub(super) fn resolve_basis(
             if matches!(snapshot.status.head, HeadState::Unborn { .. }) {
                 return Ok(ResolvedBasis::NoCommit);
             }
-            match snapshot.default_branch_base() {
+            match snapshot.comparison_base() {
                 Some(base_ref) => resolved_branch_basis(session, worktree, base_ref.clone()),
                 None => Ok(ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),

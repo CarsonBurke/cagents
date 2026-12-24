@@ -2751,19 +2751,8 @@ fn protocol_error(error: ControlError) -> AppError {
     AppError {
         kind,
         message: match error {
-            ControlError::Remote {
-                code,
-                message,
-                retryable,
-            } => {
-                let message = format::daemon_diagnostic(&message);
-                // The daemon's own sentence on what was asked needs no
-                // account of who said it; the details keep its code.
-                if code == ProtocolErrorCode::InvalidRequest && !message.trim().is_empty() {
-                    message.into_owned()
-                } else {
-                    remote_display(code, &message, retryable)
-                }
+            ControlError::Remote { code, message, .. } => {
+                remote_display(code, &format::daemon_diagnostic(&message))
             }
             error => error.to_string(),
         },

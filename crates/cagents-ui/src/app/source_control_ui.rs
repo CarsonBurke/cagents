@@ -179,6 +179,7 @@ impl Cagents {
                 // comparison are kept current exactly as a rebuild would.
                 self.apply_worktree_status(&key, &snapshot.status);
                 let branch = self.refresh_branch_changes(&snapshot);
+                self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
                 return ControlFlow::Continue(Task::batch([
                     branch,
@@ -209,6 +210,7 @@ impl Cagents {
             self.sidebar_state.adopt_operation_message(source);
         }
         let branch = self.refresh_branch_changes(&snapshot);
+        self.leave_empty_branch();
         let amended = self.load_amended_message(&key);
         ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
     }
@@ -261,7 +263,7 @@ impl Cagents {
     /// unless a read or a change is under way that reads it anyway. Quiet
     /// checkouts gradually give the device more time between reads.
     fn schedule_device_source_read(&mut self) {
-        if self.workspace_view_shown().is_none() {
+        if !self.workspace_shown() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
             return;
@@ -324,7 +326,7 @@ impl Cagents {
     /// Changes restore the normal interval, without delaying a sooner read
     /// or interrupting one in flight.
     pub(super) fn device_source_activity(&mut self, regained_focus: bool) {
-        if !crate::device::is_remote() || self.workspace_view_shown().is_none() {
+        if !crate::device::is_remote() || !self.workspace_shown() {
             return;
         }
         self.reset_device_source_poll();
@@ -474,6 +476,10 @@ impl Cagents {
             MutationKind::Push => Some("The push finished before it could be cancelled"),
             // It may have stopped at a conflict rather than finished.
             MutationKind::Pull => Some("The pull was too far along to cancel"),
+            MutationKind::Stash => Some("The changes were stashed before it could be cancelled"),
+            MutationKind::RestoreStash => {
+                Some("The stash was restored before it could be cancelled")
+            }
             _ => None,
         };
         let notice_key = match kind {
@@ -487,7 +493,10 @@ impl Cagents {
             | MutationKind::RestoreDiscarded
             | MutationKind::Abort
             | MutationKind::Continue
-            | MutationKind::Skip => None,
+            | MutationKind::Skip
+            | MutationKind::Stash
+            | MutationKind::RestoreStash
+            | MutationKind::DropStash => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
@@ -1192,6 +1201,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            created_base: None,
         }
     }
 

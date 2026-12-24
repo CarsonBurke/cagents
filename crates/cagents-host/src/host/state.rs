@@ -1001,6 +1001,8 @@ pub(crate) struct HostLock {
     agent_probes: Arc<super::activity::Probes>,
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
+    worktree_restores: super::worktree_removal::Restores,
+    unattended_removals: std::sync::Mutex<crate::process::CancellationToken>,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1043,6 +1045,7 @@ impl HostLock {
         let agent_probes = Arc::clone(&state.agent_probes);
         let account_lifecycle = Arc::clone(&state.account_lifecycle);
         let worktree_removals = Arc::clone(&state.worktree_removals);
+        let worktree_restores = state.worktree_restores.clone();
         let native_execution_observations = state.native_execution_observations.clone();
         let native_actor_outcomes = state.native_actor_outcomes.clone();
         let exited_queue_archive = state.exited_queue_archive.clone();
@@ -1083,6 +1086,8 @@ impl HostLock {
             agent_probes,
             account_lifecycle,
             worktree_removals,
+            worktree_restores,
+            unattended_removals: Default::default(),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1245,8 +1250,22 @@ impl HostLock {
         &self.account_lifecycle
     }
 
+    /// Stops the removals nobody asked for, until the next round of them. An
+    /// upgrade or shutdown that a removal held up cancels it.
+    pub(in crate::host) fn unattended_removals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::process::CancellationToken> {
+        self.unattended_removals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {
         &self.worktree_removals
+    }
+
+    pub(in crate::host) fn worktree_restores(&self) -> &super::worktree_removal::Restores {
+        &self.worktree_restores
     }
 
     pub(in crate::host) fn native_execution_observations(
@@ -1969,6 +1988,7 @@ pub(crate) struct HostState {
     pub(super) control_gate: Arc<super::control_gate::ControlGate>,
     pub(super) account_lifecycle: super::account_lifecycle::Reservations,
     pub(super) worktree_removals: super::worktree_removal::Reservations,
+    pub(super) worktree_restores: super::worktree_removal::Restores,
     upgrade: Option<PreparedUpgrade>,
     /// Explicit conversation closure ends the need to retain its issued pane aliases.
     pub(super) unconfirmed_deliberate_closes: BTreeMap<TerminalId, (uuid::Uuid, u64)>,
@@ -2168,6 +2188,7 @@ impl HostState {
             terminal_recovery_proc_root: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
+            worktree_restores: Default::default(),
             proof,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(

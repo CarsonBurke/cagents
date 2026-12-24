@@ -706,6 +706,14 @@ impl Account {
                 && matches!(self.home, AccountHome::Managed { .. }))
     }
 
+    /// Whether the daemon can sign this account out and archive it, keeping
+    /// its files.
+    pub fn can_archive(&self) -> bool {
+        Self::PROVIDERS.contains(&self.provider)
+            && self.provider != Provider::Antigravity
+            && matches!(self.home, AccountHome::Managed { .. })
+    }
+
     pub fn is_system(&self) -> bool {
         matches!(
             self.home,
@@ -1717,7 +1725,8 @@ pub fn format_remaining(seconds: i64) -> String {
 }
 
 /// A moment as the reader would name it from `now`: `18:00` today,
-/// `Wed 18:00` within the week, `Sep 30` beyond it.
+/// `Wed 18:00` within the week, `Sep 30` beyond it, and `Jan 5, 2027` in
+/// another year.
 pub fn format_local_moment(unix_seconds: i64, now_seconds: i64) -> String {
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
@@ -1731,6 +1740,13 @@ pub fn format_local_moment(unix_seconds: i64, now_seconds: i64) -> String {
         clock
     } else if (unix_seconds - now_seconds).abs() < 6 * 86_400 {
         format!("{} {clock}", WEEKDAYS[moment.weekday])
+    } else if moment.year != now.year {
+        format!(
+            "{} {}, {}",
+            MONTHS[moment.month],
+            moment.day,
+            moment.year + 1900
+        )
     } else {
         format!("{} {}", MONTHS[moment.month], moment.day)
     }
@@ -2608,6 +2624,14 @@ mod tests {
         );
         let next_month = format_local_moment(now + 30 * 86_400, now);
         assert!(next_month.starts_with("Oct"), "{next_month:?}");
+        assert!(!next_month.contains(','), "{next_month:?}");
+        // Without its year, a day of another reads as this year's.
+        let next_year = format_local_moment(now + 365 * 86_400, now);
+        assert!(
+            next_year.starts_with("Sep 2") && next_year.ends_with(", 2027"),
+            "{next_year:?}"
+        );
+        assert!(format_local_moment(now - 365 * 86_400, now).ends_with(", 2025"));
     }
 
     /// A report older than the reading is dropped, however slightly - unless

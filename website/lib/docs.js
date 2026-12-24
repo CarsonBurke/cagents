@@ -65,7 +65,7 @@ export const DOC_GROUPS = [
         summary: "Open projects, arrange terminals, chats and editors side by side, group them in channels, and open more windows.",
         search: {
           title: "Projects, panes, channels and windows",
-          description: "Find your way around cagents: open a project folder, arrange panes, group conversations in channels, and open more windows.",
+          description: "Find your way around cagents: open a project folder, arrange panes, group chats in channels, and open more windows.",
         },
       },
       shortcuts: {
@@ -96,18 +96,18 @@ export const DOC_GROUPS = [
           "Dictation",
           "Switching between terminal and chat",
         ],
-        summary: "Start a conversation, send messages while the agent works, answer its permission requests, attach images and dictate.",
+        summary: "Start a chat, send messages while the agent works, answer its permission requests, attach images and dictate.",
         search: {
           title: "Chat with Claude Code, Codex and other agents",
           description: "Use Claude Code, Codex and other agents in native chat: start a conversation, steer or queue messages, answer permission requests and attach images.",
         },
       },
       resume: {
-        title: "Resume and back up conversations",
+        title: "Resume and back up chats",
         file: "user-guide.md",
         lead: true,
-        sections: ["Resume a saved conversation", "Keep and back up conversation history"],
-        summary: "Find an earlier conversation and continue it, also after a restart, and keep a copy of your history.",
+        sections: ["Resume a saved chat", "Keep and back up chat history"],
+        summary: "Find an earlier chat and continue it, also after a restart, and keep a copy of your history.",
         search: {
           title: "Resume and back up agent conversations",
           description: "Continue an earlier Claude Code, Codex or Oh My Pi conversation in cagents, resume stopped ones after a restart, and back up your history.",
@@ -129,14 +129,14 @@ export const DOC_GROUPS = [
         summary: "Several Claude Code, Codex and Antigravity logins: usage, defaults, resets and removing an account.",
         search: {
           title: "Use multiple Claude Code and Codex accounts",
-          description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new conversations use, and remove an account.",
+          description: "Add several Claude Code, Codex and Antigravity logins, see the usage left on each, choose which one new chats use, and remove an account.",
         },
       },
       usage: {
         title: "What agents used",
         file: "user-guide.md",
         sections: ["What agents used"],
-        summary: "Add up tokens and cost across every conversation on a computer, by project or by model, with cagents usage.",
+        summary: "Add up tokens and cost across every chat on a computer, by project or by model, with cagents usage.",
         search: {
           title: "See what your coding agents used",
           description: "Add up the tokens and cost of every Claude Code, Codex and Oh My Pi conversation on your computer, by project or by model, with cagents usage.",
@@ -212,11 +212,11 @@ export const DOC_GROUPS = [
         title: "Work board",
         file: "user-guide.md",
         lead: true,
-        sections: ["Work board", "A conversation's work"],
-        summary: "Every branch, worktree and pull request in progress, and what each conversation worked on.",
+        sections: ["Work board", "A chat's work"],
+        summary: "Every branch, worktree and pull request in progress, and what each chat worked on.",
         search: {
           title: "Work board: branches and pull requests in progress",
-          description: "Follow every branch, worktree and pull request in progress across your projects, and see what each conversation worked on.",
+          description: "Follow every branch, worktree and pull request in progress across your projects, and see what each chat worked on.",
         },
       },
       "source-control": {
@@ -226,7 +226,7 @@ export const DOC_GROUPS = [
         summary: "See what changed, stage it, commit it and push it, from the inspector beside your agent.",
         search: {
           title: "Stage, commit and push your agents' changes",
-          description: "See what your agents changed, then stage, commit and push it from the inspector beside the conversation in cagents.",
+          description: "See what your agents changed, then stage, commit and push it from the inspector beside the chat in cagents.",
         },
       },
       review: {
@@ -622,6 +622,23 @@ const partText = (tokens) => tokens.flatMap((token) => {
   return token.type === "inline" ? [token.children.map((child) => (child.type === "softbreak" ? " " : child.content)).join("")] : [];
 }).join(" ").replace(/\s+/g, " ").trim();
 
+// Headings that were renamed, as each guide's old id → its new one. Links to the
+// old ones still lead to the section, and it isn't taken for a new one.
+const RENAMED = {
+  "user-guide.md": {
+    "group-conversations-in-channels": "group-chats-in-channels",
+    "a-conversations-work": "a-chats-work",
+    "keep-one-conversation-across-runs": "keep-one-chat-across-runs",
+    "resume-a-saved-conversation": "resume-a-saved-chat",
+    "keep-and-back-up-conversation-history": "keep-and-back-up-chat-history",
+    "when-a-conversation-has-finished": "when-a-chat-has-finished",
+  },
+};
+
+// What a block says, whichever word it uses for a chat: a guide that only
+// changed the word says nothing newer.
+const sameWords = (text) => text.replace(/\bconversation(s?)\b/gi, "chat$1").toLowerCase();
+
 // Finds where a guide says what's under the heading `id`: that heading, or when
 // it has no text of its own, the next one with the same words that does.
 // Undefined when there is none.
@@ -654,22 +671,23 @@ function markNewer(page, tokens, opening, released) {
   const known = new Map();
   for (const { file, intro, sections } of Object.values(released.guides).filter(Boolean)) {
     for (const { id, tokens: part } of pageParts([...intro, ...sections.flatMap((section) => section.tokens)])) {
-      for (const text of partBlocks(part)) if (!known.has(text)) known.set(text, { file, id });
+      for (const text of partBlocks(part).map(sameWords)) if (!known.has(text)) known.set(text, { file, id });
     }
   }
   const guide = released.guides[page.file];
   if (!guide) return "page";
   const headingThen = headingFinder(guide);
   const releasedIds = guideIds(guide);
-  const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(text)));
+  const idThen = (id) => Object.entries(RENAMED[page.file] ?? {}).find(([, now]) => now === id)?.[0];
+  const newer = pageParts(tokens).filter((part) => partBlocks(part.tokens).some((text) => !known.has(sameWords(text))));
   for (const { at, id, tokens: part } of newer.reverse()) {
     // The same heading (for the page's opening, the one it's under in the
     // guide), or the one that had some of this text then, or the same heading
     // with nothing under it.
     const heading = id || opening;
-    const same = headingThen(heading);
+    const same = headingThen(heading) ?? headingThen(idThen(heading));
     const then = same ? { file: page.file, id: same }
-      : known.get(partBlocks(part).find((text) => known.has(text))) ?? (releasedIds.has(heading) ? { file: page.file, id: heading } : null);
+      : known.get(partBlocks(part).map(sameWords).find((text) => known.has(text))) ?? (releasedIds.has(heading) ? { file: page.file, id: heading } : null);
     tokens.splice(at, 0, note(then
       ? `Updated since ${version}. If your copy looks different, <a href="${escapeHtml(`${REPOSITORY}/blob/${released.tag}/docs/${then.file}${then.id ? `#${then.id}` : ""}`)}">read this part as of ${version}</a>.`
       : `Written since ${version}. If your copy doesn't have this, it comes with the next release.`));
@@ -716,9 +734,12 @@ export function renderDocs(root, read, released = null) {
 function movedAnchors(map) {
   const files = Object.values(docPages).map(({ file }) => file);
   const split = [...new Set(files.filter((file, at) => files.indexOf(file) !== at))];
-  return Object.fromEntries(split.map((file) => [file, Object.fromEntries([...map]
-    .filter(([from]) => from.startsWith(`${file}#`) && from !== `${file}#`)
-    .map(([from, { path, id }]) => [from.slice(file.length + 1), `/${path}${id ? `#${id}` : ""}`]))]));
+  const address = ({ path, id }) => `/${path}${id ? `#${id}` : ""}`;
+  return Object.fromEntries(split.map((file) => [file, Object.fromEntries([
+    ...[...map].filter(([from]) => from.startsWith(`${file}#`) && from !== `${file}#`)
+      .map(([from, place]) => [from.slice(file.length + 1), address(place)]),
+    ...Object.entries(RENAMED[file] ?? {}).map(([then, now]) => [then, address(map.get(`${file}#${now}`))]),
+  ])]));
 }
 
 export const guideFiles = [...new Set(Object.values(docPages).map(({ file }) => file))];

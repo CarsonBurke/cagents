@@ -219,7 +219,7 @@ impl Runtime {
 
     /// Whether the line says that this conversation goes on by itself once
     /// there is usage again: it is held up then, and nothing failed.
-    pub(super) fn goes_on_after_limit(&self) -> bool {
+    pub(in crate::app) fn goes_on_after_limit(&self) -> bool {
         self.limit_wait_shown()
             && self
                 .limit_wait

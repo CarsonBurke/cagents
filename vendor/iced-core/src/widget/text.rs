@@ -751,7 +751,7 @@ where
             y,
             width,
             height,
-        } = layout.bounds();
+        } = layout.bounds() - layout.virtual_offset();
         let bounds = Rect::new(
             x as f64,
             y as f64,

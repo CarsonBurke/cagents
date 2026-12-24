@@ -212,6 +212,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsSearchChanged(_)
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
+        | Message::TrustProject { .. }
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
@@ -333,6 +334,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
             | Message::RefreshUi(refresh_ui::Action::SourceReload(_))
+            // What a conversation set going, which only its inspector shows.
+            | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
             // Other devices' registries, which nothing the window shows
@@ -378,6 +381,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
                 | Message::UseWorktreeBase(_)
+                | Message::PickWorktreeBranch(..)
+                | Message::DeclineWorktreeIssue
+                | Message::RetryWorktreeIssue
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
                 | Message::SubmitWorktree
@@ -399,6 +405,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
+                | Message::TrustProject { .. }
                 | Message::SettingsDraftChanged { .. }
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings

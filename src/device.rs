@@ -1265,6 +1265,26 @@ pub fn saved(name: &str) -> io::Result<Option<Device>> {
     saved_from_path(&configuration_path()?, name)
 }
 
+/// Every saved device that has connected before, so that its ID is known, and
+/// that this version can connect to. A device saved under two names goes by
+/// the first.
+pub fn known() -> io::Result<Vec<(DeviceId, Device)>> {
+    known_from_path(&configuration_path()?)
+}
+
+fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
+    let mut known: Vec<(DeviceId, Device)> = Vec::new();
+    for saved in read_devices(path)? {
+        if let Some(id) = saved.device_id
+            && !known.iter().any(|(other, _)| *other == id)
+            && let Ok(device) = saved.into_connectable()
+        {
+            known.push((id, device));
+        }
+    }
+    Ok(known)
+}
+
 /// The names saved devices had when this process last read or wrote
 /// `devices.json`, by ID. A device that has since been removed keeps the
 /// name it was last saved under, which still names it best.
@@ -1813,6 +1833,39 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command);
     command
 }
+/// How long [`run_cli`] waits for a device, connecting included.
+const CLI_TIMEOUT: Duration = Duration::from_secs(40);
+const CLI_OUTPUT_LIMIT: usize = 64 * 1024;
+
+/// Runs `cagents ARGUMENTS` on `device` for one short answer. What varies goes
+/// in `input`, never in the command line the device's shell reads. An error
+/// means it couldn't be run or didn't finish in time.
+pub fn run_cli(
+    device: &Device,
+    arguments: &'static str,
+    input: Vec<u8>,
+) -> io::Result<crate::process::ProcessOutput> {
+    validate(device)?;
+    let ssh = plain_ssh();
+    let mut spec = crate::process::CommandSpec::new(ssh.get_program())
+        .args(ssh.get_args())
+        // A master this left behind would hold the output open.
+        .args(["-o", "ControlMaster=no", "--", device.host.as_str()])
+        .arg(remote_cli_command(&device.executable, arguments))
+        .stdin(input)
+        .timeout(CLI_TIMEOUT)
+        .output_limits(CLI_OUTPUT_LIMIT, CLI_OUTPUT_LIMIT);
+    for (name, value) in ssh.get_envs() {
+        spec = match value {
+            Some(value) => spec.env(name, value),
+            None => spec.env_remove(name),
+        };
+    }
+    crate::process::SystemProcessExecutor
+        .execute_here(&spec)
+        .map_err(io::Error::other)
+}
+
 fn ssh_options(command: &mut Command) {
     // A session's capability is this computer's alone; on the device it
     // proves itself through a link instead. A `SendEnv` must not carry it.

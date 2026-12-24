@@ -6,7 +6,7 @@
     "origin": [1548, 90]
   },
   "account-picker": {
-    "alt": "A new conversation’s account picker with Personal, Work and Side project, each with its plan and the weekly allowance left.",
+    "alt": "A new chat’s account picker with Personal, Work and Side project, each with its plan and the weekly allowance left.",
     "themes": ["dark"],
     "full": "full/account-picker.webp",
     "origin": [1530, 1420]
@@ -24,7 +24,7 @@
     "origin": [521, 90]
   },
   "compare-claude-terminal": {
-    "alt": "The same Claude Code conversation resumed in a terminal with 14 tests passing.",
+    "alt": "The same Claude Code chat resumed in a terminal with 14 tests passing.",
     "themes": ["dark"],
     "full": "full/terminal.webp",
     "origin": [521, 90]
@@ -42,13 +42,13 @@
     "origin": [1750, 90]
   },
   "editor": {
-    "alt": "Editing src/api.rs beside the conversation.",
+    "alt": "Editing src/api.rs beside the chat.",
     "themes": ["dark"],
     "mobile": "editor-mobile",
     "origin": [1750, 90]
   },
   "review": {
-    "alt": "Reviewing the working tree diff beside the conversation.",
+    "alt": "Reviewing the working tree diff beside the chat.",
     "themes": ["dark"],
     "mobile": "review-detail",
     "origin": [1750, 90]
@@ -67,7 +67,7 @@
     "origin": [2300, 1480]
   },
   "sidebar-attention": {
-    "alt": "The Projects sidebar filtered to conversations with unread messages.",
+    "alt": "The Projects sidebar filtered to chats with unread messages.",
     "themes": ["dark"],
     "full": "full/sidebar-attention.webp",
     "origin": [0, 90]

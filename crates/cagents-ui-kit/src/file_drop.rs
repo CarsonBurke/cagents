@@ -356,7 +356,7 @@ pub enum Item {
 }
 
 /// The text a drop inserts, and how many of its entries it had to leave out.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Insertion {
     pub text: String,
     pub refused: usize,

@@ -890,11 +890,13 @@ impl Cagents {
                 runtime.followups.clear();
                 runtime.replace_draft(text_editor::Content::new());
                 runtime.replace_attachments(Vec::new());
+                runtime.attachment_inserts.unsent = None;
                 runtime.commands.forget_unconfirmed();
             }
         }
         self.chat_ui.drafts.contains_key(&closed)
             || self.chat_ui.draft_attachments.contains_key(&closed)
+            || self.chat_ui.unsent_attachments.contains_key(&closed)
             || self.chat_ui.unconfirmed.contains_key(&closed)
             || self.chat_ui.waiting.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
@@ -918,6 +920,9 @@ impl Cagents {
         }
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&source) {
             self.chat_ui.draft_attachments.insert(card, attachments);
+        }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&source) {
+            self.chat_ui.unsent_attachments.insert(card, unsent);
         }
         if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
             self.chat_ui
@@ -1110,6 +1115,38 @@ mod tests {
         snapshot.generation += 1;
         handle.publish_snapshot_for_test(snapshot);
         assert_eq!(app.chat_working_session(card), None);
+    }
+
+    /// The question says what the chat does now, not what it did when the
+    /// question opened (#2254).
+    #[test]
+    fn the_close_question_follows_what_the_chat_does() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.ready = true;
+        snapshot.busy = true;
+        handle.publish_snapshot_for_test(snapshot.clone());
+        drop(app.update(Message::EndCard(card)));
+        assert!(dialog_text(&app).contains("It is still working"));
+
+        snapshot.waiting = true;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot.clone());
+        let text = dialog_text(&app);
+        assert!(text.contains("It is waiting for your answer"), "{text}");
+
+        snapshot.waiting = false;
+        snapshot.busy = false;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        assert!(app.chat_close_dialog_visible());
+        let text = dialog_text(&app);
+        assert!(!text.contains("working"), "{text}");
+        assert!(!text.contains("Stop"), "{text}");
+        close(&mut app, card);
     }
 
     /// Closes `card` as its close button does, answering any question with

@@ -83,6 +83,7 @@ mod card_runtime;
 mod card_views;
 mod chat_activity;
 mod file_navigation;
+mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -211,6 +212,7 @@ mod workspace_switcher;
 mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
+mod worktree_restore;
 mod worktree_ui;
 pub use daemon_stop::run_daemon_stop_confirmation;
 pub use device_reconnect::{Request as DeviceReconnectRequest, run_device_reconnect};
@@ -653,6 +655,8 @@ pub struct Cagents {
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
+    /// Each pane's search of its worktree's files.
+    file_searches: file_search::Searches,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1076,6 +1080,8 @@ impl Cagents {
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
+            self.device_ui.disk_notice =
+                device_load_ui::DiskNotice::restored(view.saw_disk_is_full);
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),
@@ -1792,6 +1798,7 @@ impl Application for Cagents {
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
             review_advanced: None,
+            file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
@@ -1896,6 +1903,7 @@ impl Application for Cagents {
         app.sidebar_state
             .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.start_chart_range(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
         // starts at zero, and `PanSurface` only publishes its real bounds once
         // it has been mounted and redrawn. A strip projected against zero
@@ -2776,6 +2784,7 @@ fn spawn_browser(
                 |draft| BrowserAddress::user_input(draft.to_string()),
             ),
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

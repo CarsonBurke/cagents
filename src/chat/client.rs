@@ -50,6 +50,11 @@ use retirement::*;
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often one send asks for its account switch while what the conversation
+/// shows keeps going out of date.
+const SWITCH_ASKS: usize = 4;
+/// How long a refused switch waits for the newer state it was refused for.
+const SWITCH_NEWER_STATE: Duration = Duration::from_secs(2);
 const CHAT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePolicy) -> Intent {
@@ -1719,9 +1724,90 @@ impl ClientHandle {
         )
     }
 
-    /// Moves the idle conversation `source` to `replacement`'s account
-    /// before a send, unless `cancel` takes the send back first.
+    /// Moves this idle conversation, saved as `source`, to `replacement`'s
+    /// account before a send made while it showed `shown`, unless `cancel`
+    /// takes the send back first.
     pub fn switch_account(
+        &self,
+        endpoint: DeviceEndpoint,
+        source: Session,
+        replacement: Session,
+        shown: &Snapshot,
+        cancel: SwitchCancel,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let wake = Arc::new(wake);
+        self.ask_until_current(shown, &cancel, |generation| {
+            let wake = Arc::clone(&wake);
+            Self::ask_to_switch(
+                endpoint,
+                source.clone(),
+                replacement.clone(),
+                generation,
+                cancel.clone(),
+                move |change| wake(change),
+            )
+        })
+    }
+
+    /// Asks for a switch from the state in `shown`, and again from this
+    /// conversation's newer one where the daemon finds the first out of date.
+    ///
+    /// A turn's last reports, such as its final usage, can follow its end, so
+    /// a send right after it names a state that has just passed. The switch
+    /// is still the one the person asked for while no other turn has begun
+    /// and the settings it takes along are those they saw. The daemon judges
+    /// each state afresh, so one with work under way is refused as ever.
+    fn ask_until_current<T>(
+        &self,
+        shown: &Snapshot,
+        cancel: &SwitchCancel,
+        mut ask: impl FnMut(u64) -> Result<T, StartFailure>,
+    ) -> Result<T, StartFailure> {
+        let mut generation = shown.generation;
+        for _ in 1..SWITCH_ASKS {
+            let refused = match ask(generation) {
+                Err(failure)
+                    if failure.recovery == super::Recovery::NotAdmitted
+                        && failure.message == super::failure::ACCOUNT_SWITCH_OUTDATED =>
+                {
+                    failure
+                }
+                answered => return answered,
+            };
+            cancel.ask_again();
+            // The newer state arrives over this conversation's own
+            // connection, which the refusal can overtake.
+            let deadline = Instant::now() + SWITCH_NEWER_STATE;
+            let newer = loop {
+                let current = self.snapshot();
+                if current.generation != generation {
+                    break current;
+                }
+                if cancel.cancelled() {
+                    return Err(switch_withdrawn());
+                }
+                if !self.is_connected() || Instant::now() >= deadline {
+                    return Err(refused);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if newer.exited
+                || newer.turn_generation != shown.turn_generation
+                || newer.permission_mode != shown.permission_mode
+                || newer.selected_model != shown.selected_model
+                || newer.reasoning != shown.reasoning
+                || newer.fast_mode != shown.fast_mode
+            {
+                return Err(refused);
+            }
+            generation = newer.generation;
+        }
+        ask(generation)
+    }
+
+    /// Asks the daemon once for the switch of [`Self::switch_account`].
+    fn ask_to_switch(
         endpoint: DeviceEndpoint,
         source: Session,
         replacement: Session,

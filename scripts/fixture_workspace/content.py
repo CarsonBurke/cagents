@@ -23,7 +23,7 @@ BRANCH_WORDS = [
 ]
 
 TOPICS = [
-    "Fix the token refresh race in the auth middleware",
+    "Rotate the session signing keys without logging anyone out",
     "Add per-tenant rate limits to the public API",
     "Why does /v2/orders return 500 when the cart is empty?",
     "Write integration tests for the webhook retry queue",
@@ -48,6 +48,31 @@ TOPICS = [
     "Write a runbook for the on-call rotation",
     "Add faceted search to the catalog page",
     "Stop the cache stampede when the config reloads",
+]
+
+# Topics only for open conversations whose drawn topic another already has, so
+# a window shows no title twice until every one of these is on it.
+MORE_TOPICS = [
+    "Show a retry button when an upload fails",
+    "Move the nightly report off the request path",
+    "Cut the Docker image down, it is over a gigabyte",
+    "Let admins resend an invitation that expired",
+    "Find out why search ignores accents",
+    "Group the notification emails into one a day",
+    "Trace the duplicate charges reported this week",
+    "Add request IDs to every log line",
+    "Shorten the cold start of the thumbnail worker",
+    "Validate the config file and name the bad line",
+    "Remember the table's column widths",
+    "Check the backups by restoring one",
+    "Replace the hand-written date picker",
+    "Lock the deploy while a migration runs",
+    "Drop the unused indexes on the events table",
+    "Warn before a session expires",
+    "Split the settings page into sections",
+    "Paginate the members list",
+    "Explain how webhooks are signed",
+    "Record which experiment produced each model",
 ]
 
 # First prompts of the channels a long-lived project's main checkout gathers,

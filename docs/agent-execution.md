@@ -74,6 +74,20 @@ column shows each directory relative to it, leaving it out when every agent
 works in the checkout itself. Agents from several projects get a PROJECT
 column and full directories instead.
 
+A run that succeeded may have left a command running, and the agent waiting for
+it. When the computer or cagents stops before that command ends, a STOPPED
+column says so (`stopped` with `--json`, and a `Stopped:` line in
+`agent status`), as does the list `cagents resume` prints. Nothing restarts the
+command. `cagents agent send` reopens the conversation and goes on; one it
+refuses is reopened with `cagents resume` first. An agent whose console is open
+in a terminal isn't covered.
+
+Agents that stopped and that another agent, an automation or another terminal
+started follow under "Other agents that stopped" when you list yours
+(`data.other_stopped` with `--json`, each with its `id`, `name` and `stopped`).
+`agent status` names the command that goes on with one. If cagents can't say
+whether anything was cut off, both commands say so (`data.stopped_unknown`).
+
 In a terminal you opened you can also read and answer an agent you didn't start,
 one that another agent or an automation did: `agent status`, `requests` and
 `answer` take its ID, which `cagents automation run` and `cagents work steward`
@@ -187,7 +201,7 @@ reopen. `agent close` still retires a stopped agent.
 
 Every command takes an agent by its exact name, or an agent or run by its whole ID or any unique prefix of one, matched against the caller's open agents and their latest runs; an ambiguous prefix fails and names the candidates. An agent handle stands for its latest run, and a run handle for its agent. A whole ID outside that list is passed on as an agent, or to `wait` as an older run. Names resolve without case sensitivity and take precedence over ID prefixes. People read eight-character IDs; JSON always carries whole ones.
 
-Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
+Human output is compact: one line per agent, and a run's state followed by the last 20 lines of its result (`--tail N`, or `--full`). Lines before those that show a picture in Markdown are printed too, up to eight. `--json` before `agent` selects the regular CLI envelope. Spawn/send return `data.agent`, `data.run`, `data.created`, and `data.idempotency_key`, plus `data.timed_out` with `--wait`; status returns `data.agent`, `data.run`, and `data.timed_out`; wait always returns `data.results` (each with `agent`, `run`, and `outcome`), `data.timed_out`, `data.ended_by`, and the aggregate `data.outcome`; list returns `data.agents`, a compact row per agent: its `id`, `name`, `provider`, `model`, `account`, lowercase `state`, latest `run`, `project` name, `directory`, `channel` or `worktree`, hosted `session` and `console` IDs, `stopped` where work was cut off, and `created_at` in Unix seconds, leaving out what an agent lacks, such as a name or model it was not given. There `id` is the agent's ID and `session` its session's, where a session listing's `id` is the session's and `agent` the agent's. `agent status` prints an agent's whole record, its hosted session's and console's launch recipes included, though no recipe includes its `environment`, whose values can be credentials. `agent list --fields name,state,run` returns only those fields of each row, stating every field named; requests, answer, and interrupt return `data.requests`, the requests still pending.
 
 An agent can start another turn on its own after its last run ends. While that
 turn is active, `list` reports the agent's current state. `status` and `wait`
@@ -248,7 +262,9 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. All callers together may hold one slot for each GiB of the computer's memory, at least 32 and at most 128, and each caller a quarter of that, at least 8. A computer with 64 GB allows about 62 in all and 15 for each caller. The limits keep agents from using up the computer's memory, and one caller that starts agents without end from taking every slot. A caller is a session lineage or one automation. What a person starts from their own shells counts only toward the total, so they can hand over ten things at once. These are the daemon's own limits, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past the total: the agents holding those slots may be stopped on the prompts it answers. It still runs once at a time.
 
-A submission past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
+A follow-up for an agent that is idle when either limit is reached is accepted and waits, unsent and without a slot. It starts once one is free, and `cagents agent status` says that is what it waits for. It has no claim on the next free slot: a new agent started first takes it. The daemon looks when a run ends and about every 15 seconds, so a raised limit starts it too. `cagents agent interrupt` withdraws it. With `--interrupt`, nothing is stopped for a prompt that has no slot. `agent send --wait --json` prints nothing until the run ends or the wait times out; meanwhile the run's `result.diagnostic` in `agent status --json` says that it waits for a slot. A prompt typed in the agent's own console is refused at the limit, unless prompts already wait there.
+
+A new agent past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
 
 ```text
 cagents: Agent limit reached: you have 8 agent runs active or unconfirmed, and may have 8 at once. Nothing was started.

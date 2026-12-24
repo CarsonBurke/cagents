@@ -1,7 +1,7 @@
 # Device windows
 
 A cagents window can connect to a daemon on another computer while the window
-runs on your desktop. Terminals, native conversations, account probes, and the
+runs on your desktop. Terminals, native chats, account probes, and the
 **Device files** tools execute on the selected device. Each device has its own
 saved windows; opening another device does not move or stop the existing jobs.
 
@@ -110,6 +110,12 @@ choose **Open**. The project is published to the remote daemon and the window
 enters its checkout, as a local open does. In the file browser, the folder
 button beside the path does the same for the folder being browsed.
 
+VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
+folders over SSH, from the same menus and buttons as in a local window. The
+editor makes its own SSH connection to the destination cagents uses, and sets
+up its own server on the device the first time. VS Code and Cursor need
+their Remote - SSH extension, and VSCodium needs Open Remote - SSH.
+
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
 editor reports that the file was saved with unconfirmed durability. The new
@@ -126,11 +132,11 @@ host without that login runtime directory must configure an owned private
 
 On Linux, SSH runs the bridge command without your login startup files, such
 as `~/.profile`, so its `PATH` can lack directories they add, such as
-`~/.local/bin`. Every daemon on Linux reads your login shell once at startup,
+`~/.local/bin`. Every daemon reads your login shell once at startup,
 as `ssh build-host` would start it, allowing 5 seconds for its startup files,
 unless the daemon that started it already did. It then uses that shell's
 `PATH`, after any directories only the `PATH` it was given names, such as a
-script's own, so terminals, provider CLIs and conversations on the device find
+script's own, so terminals, provider CLIs and chats on the device find
 the same programs an SSH login does, in the same order, whether a device
 window, the desktop or its autostart entry started the daemon. If the shell
 does not answer in time, the daemon keeps the `PATH` it was given.
@@ -264,10 +270,8 @@ background service reopens its chats and terminals, the window says so rather
 than that panes failed to reconnect.
 
 ### The device's notifications
-
 They appear on the computer you are at, starting with the device's name; see
 [Notifications from another computer](notifications.md#notifications-from-another-computer).
-
 ## Updating a device
 
 The desktop and the device's daemon speak an internal protocol that changes
@@ -382,7 +386,7 @@ or run. Without either, it is looked up on this computer only.
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
 Like a session on the device, it can also read every terminal's screen and
-every conversation there, including your own, so allow agents only on a device
+every chat there, including your own, so allow agents only on a device
 whose contents you would show them. Through cagents it may not change accounts,
 the daemon, installations or device links, and, as on this computer, it may
 only use a project already open on the device. Its agents there are its
@@ -401,8 +405,8 @@ them.
 Mail comes back on its own. The replies a session gets from the device's
 agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
-computer's own sessions do: in a conversation as its next prompt, or in a
-terminal through its hook or `cagents inbox`. A conversation sees each marked
+computer's own sessions do: in a chat as its next prompt, or in a
+terminal through its hook or `cagents inbox`. A chat sees each marked
 `sent from build-host`. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
