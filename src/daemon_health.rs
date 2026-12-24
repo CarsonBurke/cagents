@@ -24,6 +24,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod disk;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum State {
     #[default]
@@ -31,6 +33,8 @@ pub enum State {
     Unresponsive {
         since: SystemTime,
         timeout: Duration,
+        /// It was found waiting for the disk since; see `disk`.
+        disk: bool,
     },
     Unreachable {
         since: SystemTime,
@@ -68,6 +72,8 @@ struct Observation {
     replied: u64,
     /// Whether a thread reads how its stop is going; see [`follow_stop`].
     stop_followed: bool,
+    /// Whether a thread looks for why it is silent; see [`follow_silence`].
+    silence_followed: bool,
 }
 struct Monitor {
     state: Mutex<Observation>,
@@ -81,6 +87,7 @@ impl Monitor {
                 state: State::Responsive,
                 replied: 0,
                 stop_followed: false,
+                silence_followed: false,
             }),
             sender,
         }
@@ -106,6 +113,37 @@ impl Monitor {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
         matches!(observation.state, State::Stopping { .. })
             && !std::mem::replace(&mut observation.stop_followed, true)
+    }
+    /// Whether a silence has begun that nothing looks into yet. The caller
+    /// then does until [`Self::silence_unexplained`] says no.
+    fn claim_silence(&self) -> bool {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(observation.state, State::Unresponsive { disk: false, .. })
+            && !std::mem::replace(&mut observation.silence_followed, true)
+    }
+    fn silence_unexplained(&self) -> Option<SystemTime> {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let unexplained = match observation.state {
+            State::Unresponsive {
+                since, disk: false, ..
+            } => Some(since),
+            _ => None,
+        };
+        observation.silence_followed = unexplained.is_some();
+        unexplained
+    }
+    /// Says that the silence since `began` is the disk's, unless it ended.
+    fn waits_for_disk(&self, began: SystemTime) {
+        let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let State::Unresponsive { since, disk, .. } = &mut observation.state
+            && *since == began
+            && !*disk
+        {
+            *disk = true;
+            let state = observation.state.clone();
+            tracing::warn!("the daemon doesn't answer while it waits for the disk");
+            self.sender.send_replace(state);
+        }
     }
     fn stop_continues(&self) -> bool {
         let mut observation = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -157,6 +195,7 @@ impl Observation {
                 _ => State::Unresponsive {
                     since: now,
                     timeout,
+                    disk: false,
                 },
             },
             Outcome::Incompatible(actual) => State::Incompatible {
@@ -224,6 +263,7 @@ impl Devices {
             state: State::Responsive,
             replied: 0,
             stop_followed: false,
+            silence_followed: false,
         });
         // A device's first answer is news too: until then, nothing said it
         // could be reached.
@@ -267,6 +307,7 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
         Target::Primary => {
             monitor().observe_request(outcome, now, request);
             follow_stop();
+            follow_silence();
         }
         Target::Device(device) => {
             // Nothing follows another device's stop, so it reads as before:
@@ -309,6 +350,33 @@ fn follow_stop() {
         tracing::warn!(%error, "could not follow the daemon's stop");
         let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
         observation.stop_followed = false;
+    }
+}
+/// How long after one look at why the daemon is silent comes the next.
+const SILENCE_POLL: Duration = Duration::from_secs(2);
+/// Looks for why the primary daemon doesn't answer until it does, or until
+/// that is found. Nothing is asked of the daemon or the disk.
+fn follow_silence() {
+    if !cfg!(target_os = "linux") || crate::device::is_remote() || !monitor().claim_silence() {
+        return;
+    }
+    let follow = || {
+        while let Some(since) = monitor().silence_unexplained() {
+            if disk::holds_up_daemon() {
+                monitor().waits_for_disk(since);
+            } else {
+                std::thread::sleep(SILENCE_POLL);
+            }
+        }
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("daemon-silence".into())
+        .spawn(follow)
+    {
+        // The next timeout tries again.
+        tracing::warn!(%error, "could not look into why the daemon is silent");
+        let mut observation = monitor().state.lock().unwrap_or_else(|p| p.into_inner());
+        observation.silence_followed = false;
     }
 }
 pub fn current() -> State {
@@ -617,7 +685,8 @@ mod tests {
             *monitor.sender.borrow(),
             State::Unresponsive {
                 since: first,
-                timeout: Duration::from_secs(5)
+                timeout: Duration::from_secs(5),
+                disk: false
             }
         );
         monitor.observe(Outcome::Responsive, first + Duration::from_secs(31));
@@ -708,6 +777,38 @@ mod tests {
         assert!(
             matches!(control_outcome(&remote), Some(Outcome::TimedOut(timeout)) if timeout == Duration::from_secs(75))
         );
+    }
+    #[test]
+    fn a_silence_is_looked_into_until_it_ends_or_is_the_disks() {
+        let monitor = Monitor::new();
+        let timed_out = Outcome::TimedOut(Duration::from_secs(5));
+        let first = SystemTime::UNIX_EPOCH;
+        let later = first + Duration::from_secs(30);
+        let state = |since, disk| State::Unresponsive {
+            since,
+            timeout: Duration::from_secs(5),
+            disk,
+        };
+        assert!(!monitor.claim_silence());
+        monitor.observe(timed_out, first);
+        assert!(monitor.claim_silence());
+        assert!(!monitor.claim_silence(), "one thread looks into it");
+        assert_eq!(monitor.silence_unexplained(), Some(first));
+        monitor.waits_for_disk(first);
+        assert_eq!(*monitor.sender.borrow(), state(first, true));
+        assert_eq!(monitor.silence_unexplained(), None);
+        // Later timeouts of the same silence don't take the reason back.
+        monitor.observe(timed_out, later);
+        assert_eq!(*monitor.sender.borrow(), state(first, true));
+        assert!(!monitor.claim_silence());
+
+        monitor.observe(Outcome::Responsive, later);
+        assert_eq!(*monitor.sender.borrow(), State::Responsive);
+        // What was seen in the last silence says nothing of the next.
+        monitor.observe(timed_out, later);
+        monitor.waits_for_disk(first);
+        assert_eq!(*monitor.sender.borrow(), state(later, false));
+        assert!(monitor.claim_silence());
     }
     #[test]
     fn a_stop_is_followed_until_the_daemon_ends_or_another_answers() {
