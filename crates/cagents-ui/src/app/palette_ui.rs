@@ -1922,11 +1922,7 @@ impl Cagents {
         // The line the query names is a result of its own, not one of those
         // built when the palette opened.
         self.palette.entries.retain(|entry| entry.category != ':');
-        if !self.palette_is_picker()
-            && let Some((label, detail, message)) =
-                self.palette_line_result(self.palette.query.as_deref().unwrap_or(""))
-        {
-            let entry = (label, detail.into(), message);
+        if let Some(entry) = self.queried_line() {
             let entry = self.palette_entry(entry, false, true, &RecentRanks::from_recents(&[]));
             self.palette.entries.push(entry);
         }
@@ -1937,6 +1933,15 @@ impl Cagents {
             self.palette.results.reset();
         }
         self.palette.matches = matches;
+    }
+
+    /// The result for a query that names a line, as `:42` does.
+    fn queried_line(&self) -> Option<(String, Detail, Message)> {
+        if self.palette_is_picker() {
+            return None;
+        }
+        let (label, detail, message) = self.palette_line_result(self.palette.query.as_deref()?)?;
+        Some((label, detail.into(), message))
     }
 
     /// Whether the palette is a picker, the move picker or the slot
@@ -2280,7 +2285,9 @@ impl Cagents {
     /// The results the query matches, best first, built afresh from the
     /// workspace rather than read from what the palette keeps.
     pub(super) fn palette_entries(&self) -> Vec<(String, String, Message)> {
-        self.filter_palette_entries(self.palette_candidates(false))
+        let mut candidates = self.palette_candidates(false);
+        candidates.extend(self.queried_line());
+        self.filter_palette_entries(candidates)
     }
 
     /// Everything the palette can offer, unranked.

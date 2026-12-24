@@ -413,6 +413,9 @@ impl Cagents {
         let destination = editing
             .or_else(|| self.repository_panel_destination(&key.canonical_path, &path, Some(from)));
         let Some(card) = destination else {
+            // A new chat nothing was written in would give way to the editor,
+            // and take the search with it.
+            self.keep_default_chat(from);
             let (card, opened) = self.add_repository_card(
                 key.project_id,
                 key.canonical_path.clone(),
@@ -662,6 +665,45 @@ mod tests {
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
             "first\ntide two\n"
         );
+    }
+
+    /// The new chat a channel opens with gives way to other panes until it
+    /// is used, and a search whose matches are being read uses it.
+    #[test]
+    fn a_new_chat_stays_for_the_search_made_beside_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let mut app = context_inspector_test_app(false);
+        drop(app.select_worktree(root.clone(), true));
+        let from = app.workspace.focused().unwrap();
+        assert!(app.chat_is_unused_default(from));
+        let mut state = State::default();
+        let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
+            panic!("new words are searched for");
+        };
+        state.update(Action::Found(
+            ticket,
+            vec![found("one.txt", 0, "", "tide one")],
+        ));
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: sidebar::test_support::main_key().worktree_id,
+            canonical_path: root,
+        };
+        app.file_searches.panes.insert(
+            from,
+            Search {
+                key,
+                state,
+                running: None,
+            },
+        );
+        drop(app.show_file_match(from, 0, false));
+        assert_eq!(app.workspace.order().count(), 2);
+        assert!(!app.chat_is_unused_default(from));
+        app.discard_unused_default_chats();
+        assert!(app.card_state(from).unwrap().existence.is_open());
+        assert!(app.file_searches.panes.contains_key(&from));
     }
 
     /// A search ends with the pane it was made in.
