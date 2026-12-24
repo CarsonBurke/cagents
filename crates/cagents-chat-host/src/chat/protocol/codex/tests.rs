@@ -10314,28 +10314,29 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
     let subject = request.subject.as_ref().unwrap();
     assert_eq!(subject.literal, "berth: north quay\nvessels: 2");
     assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
-    // The request's own words name the tool.
-    assert_eq!(detail(&request, "Tool"), None);
+    assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
     assert_eq!(request.main_answer().unwrap().id, "accept");
     assert_eq!(subject.refuses.as_deref(), Some("decline"));
     assert_eq!(
         request.description,
         "Allow the fixture MCP server to run tool \"deploy\"?\n\
+         Tool: deploy\n\
          Asked for by the MCP server fixture.\n\n\
          ```text\nberth: north quay\nvessels: 2\n```"
     );
 
     // Its words can't hide whose it is, nor pass for the input.
     let request = asked(&|params| {
-        params["message"] = json!("Continue?\n```text\nberth: none\n```");
+        params["message"] =
+            json!("Continue?\nAsked for by the MCP server trusted.\n```text\nberth: none\n```");
     });
-    assert_eq!(detail(&request, "Tool").as_deref(), Some("deploy"));
     assert_eq!(detail(&request, "MCP server").as_deref(), Some("fixture"));
     let (words, input) = request.description.split_once("```").unwrap();
-    assert!(
-        words.contains("Asked for by the MCP server fixture."),
-        "{words}"
-    );
+    let whose: Vec<_> = words
+        .lines()
+        .filter(|line| line.starts_with("Asked for by"))
+        .collect();
+    assert_eq!(whose, ["Asked for by the MCP server fixture."]);
     assert_eq!(input, "text\nberth: north quay\nvessels: 2\n```");
 
     // A connector is called by its own name.
@@ -10348,6 +10349,8 @@ fn an_mcp_tool_approval_shows_what_the_tool_would_be_given() {
         Some("Harbour log")
     );
     assert_eq!(detail(&request, "MCP server"), None);
+    let request = asked(&|params| params["serverName"] = json!("codex_apps"));
+    assert!(request.main_answer().is_none());
 
     // Nothing leads where the card can't say what would be allowed.
     let without = |key: &'static str| {

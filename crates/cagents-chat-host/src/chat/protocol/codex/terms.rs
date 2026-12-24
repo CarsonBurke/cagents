@@ -56,24 +56,28 @@ pub(super) fn tool_call(params: &Value, child: bool, subject: &mut chat::Subject
     }
     .into();
     subject.reason = message.into();
-    let mut description = message.to_owned();
-    // Its words may name it by what it is for alone.
-    if let Some(tool) = meta["tool_name"].as_str()
-        && !message.contains(tool)
-    {
-        subject.detail("Tool", tool);
+    // In one text, a line of the server's own could pass for one of these.
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut description = one_line(message);
+    if let Some(tool) = meta["tool_name"].as_str() {
+        let tool = one_line(tool);
         description.push_str(&format!("\nTool: {tool}"));
+        subject.detail("Tool", tool);
     }
     match params["serverName"].as_str() {
         Some(CONNECTORS) => {
             if let Some(connector) = meta["connector_name"].as_str() {
-                subject.detail("Connector", connector);
+                let connector = one_line(connector);
                 description.push_str(&format!("\nConnector: {connector}"));
+                subject.detail("Connector", connector);
+            } else {
+                subject.unshown = "Codex didn\u{2019}t say which connector this is for.".into();
             }
         }
         Some(server) => {
-            subject.detail("MCP server", server);
+            let server = one_line(server);
             description.push_str(&format!("\nAsked for by the MCP server {server}."));
+            subject.detail("MCP server", server);
         }
         None => subject.unshown = "Codex didn\u{2019}t say which MCP server this is for.".into(),
     }
