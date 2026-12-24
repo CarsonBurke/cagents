@@ -404,15 +404,23 @@ fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window
     assert!(app.device_ui.switching.is_none());
     assert!(!app.device_ui.busy());
     assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+    // The banner names what holds the switch, without a notice of its own.
+    assert_eq!(
+        app.device_switch_blocker(),
+        Some("Finish saving or resolve your editor changes.")
+    );
+    assert_eq!(app.notices.recent().count(), 0);
+
+    // Selecting the same device again consults the retained switch, and says
+    // why it can't finish.
+    drop(app.update(Message::Device(Action::Device(0))));
+    assert!(!app.device_ui.busy());
     assert!(
         app.notices
             .recent()
-            .any(|entry| entry.notice.message == "Opened fixture-device in a separate window")
+            .any(|entry| entry.notice.message == "This window can't switch devices yet")
     );
-
-    // Selecting the same device again consults the retained switch.
-    drop(app.update(Message::Device(Action::Device(0))));
-    assert!(!app.device_ui.busy());
+    assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::Notices));
     assert!(app.window_exit.exit.is_none());
     app.chrome_ui.close_popup(chrome_ui::Popup::Notices);
 
