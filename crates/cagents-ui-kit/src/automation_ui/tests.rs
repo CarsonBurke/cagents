@@ -2876,8 +2876,20 @@ fn another_automation_can_be_chosen_while_one_is_read() {
     };
     state.update(reply(late, &first));
     assert!(state.selected.is_none());
-    state.update(reply(sequence, &second));
+    let runs = state.update(reply(sequence, &second));
+    assert!(matches!(
+        runs,
+        Some(Effect::Request {
+            request: Request::History { .. },
+            ..
+        })
+    ));
     assert_eq!(state.selected.as_ref().map(|it| it.id), Some(second.id));
+
+    // Nor does it cost the wait for its runs.
+    assert!(state.update(Action::Select(second.id)).is_none());
+    let (_, id) = asked(state.update(Action::Select(first.id)));
+    assert_eq!((id, state.current_row()), (first.id, Some(first.id)));
 }
 
 #[test]
