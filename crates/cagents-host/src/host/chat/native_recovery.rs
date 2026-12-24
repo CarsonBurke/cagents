@@ -502,7 +502,10 @@ fn restore_reserved(
     let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
         .map_err(SetupError::Unavailable)?;
     if exited {
-        return Err("The retained native server exited; explicitly resume the conversation to start another server".into());
+        return Err(SetupError::Invalid(chat::native_holder::exit_report(
+            &record,
+            recovery.server_process.as_ref(),
+        )));
     }
     if !recovery.recognizes(source) {
         return Err("Native holder does not recognize this exact issued descriptor".into());

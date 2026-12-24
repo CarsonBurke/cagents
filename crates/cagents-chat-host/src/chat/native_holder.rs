@@ -2,6 +2,7 @@
 //! protocol actor. The holder never submits a prompt or answers an approval.
 
 mod cleanup;
+mod exit;
 mod parked_codex;
 mod transport;
 #[cfg(feature = "test-support")]
@@ -15,6 +16,8 @@ pub use cleanup::{
     confirm_pair_closed, export_close_receipts_for_downgrade, maintain_close_receipts,
     parked_codex_source, retire_abandoned, supersede_parked_codex_source,
 };
+pub(super) use exit::ProviderExit;
+pub use exit::exit_report;
 pub(super) use parked_codex::CodexParkedLaunch;
 pub use parked_codex::CodexParkedProof;
 pub use transport::{Holder, adopt, adopt_for_close, inspect, inspect_sources, spawn};
@@ -398,10 +401,13 @@ pub(crate) fn verified_codex_version(user_agent: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
+pub(in crate::chat) use tests::recovery as fixture_recovery;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    pub(super) fn recovery() -> Recovery {
+    pub(in crate::chat) fn recovery() -> Recovery {
         let id = crate::model::TerminalId::new();
         let proof = HostSessionProof {
             host_session_id: crate::model::HostSessionId::new("fixture-host"),
