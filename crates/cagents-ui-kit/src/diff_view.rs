@@ -141,6 +141,8 @@ pub struct DiffModel {
     /// as empty text. Creating or deleting a file is a whole-file change, not
     /// a hunk of one.
     pub absent: [bool; 2],
+    /// Whether the mode of `[before, after]` lets the file be run.
+    pub executable: [bool; 2],
     pub inline_rows: Vec<InlineDiffRow>,
     pub split_rows: Vec<SplitDiffRow>,
     pub inline_change_starts: Vec<usize>,
@@ -2338,6 +2340,15 @@ impl RenderedDiff {
                 old_label,
                 new_label,
             } => {
+                let executable = [&old, &new].map(|side| {
+                    matches!(
+                        side,
+                        crate::repository::DiffSide::Text {
+                            executable: true,
+                            ..
+                        }
+                    )
+                });
                 if !old.is_diffable() || !new.is_diffable() {
                     return Self::NoText(DiffContent::Comparison {
                         old,
@@ -2356,6 +2367,7 @@ impl RenderedDiff {
                     matches!(old, crate::repository::DiffSide::Absent),
                     matches!(new, crate::repository::DiffSide::Absent),
                 ];
+                model.executable = executable;
                 Self::Text {
                     model: Arc::new(model),
                     old_label,
@@ -2470,6 +2482,7 @@ fn build_diff_rows(
             after: Arc::clone(before),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: Vec::with_capacity(ranges.len()),
             split_rows: Vec::with_capacity(ranges.len()),
             inline_change_starts: Vec::new(),
@@ -2710,6 +2723,7 @@ fn build_diff_rows(
         after: Arc::clone(after),
         hunks,
         absent: [false; 2],
+        executable: [false; 2],
         inline_rows,
         split_rows,
         inline_change_starts,

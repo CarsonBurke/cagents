@@ -112,6 +112,27 @@ object AgentAlerts {
         alerts.mapNotNullTo(HashSet()) { alert -> alert.key.takeIf { alert.wasShown(shown) } }
 
     /**
+     * The sessions of [showing], each with the key of its notification, that
+     * the person hasn't [seen] in the app, for the notice a locked phone shows.
+     */
+    fun unseen(showing: Map<String, String>, seen: Set<String>): Set<String> =
+        showing.filterValues { !seen.covers(it) }.keys
+
+    /** Of [seen], what still says that a notification with one of the keys [showing] was. */
+    fun retainSeen(seen: Set<String>, showing: Collection<String>): Set<String> =
+        seen.filterTo(HashSet()) { earlier -> showing.any { coveredBy(it, earlier) } }
+
+    /** [seen] once the notification with [key] has something new to say. */
+    fun unsee(seen: Set<String>, key: String): Set<String> = seen.filterNotTo(HashSet()) { coveredBy(key, it) }
+
+    /** The keys of those of [posts] not [posted] before that the person had [seenInApp] by then. */
+    fun seenBefore(posts: List<AlertPost>, posted: List<PostedAlert>, seenInApp: Set<String>): Set<String> =
+        posts.map { it.alert }
+            .filter { PostedAlert(it.session, it.key) !in posted }
+            .filter { alert -> seenKey(alert.entry)?.let { seenInApp.covers(it) } == true }
+            .mapTo(HashSet()) { it.key }
+
+    /**
      * Brings the [posted] notifications in line with [alerts]. A new one
      * alerts unless its request or notice was [seenInApp]. One showing for
      * the same key is updated quietly. One the person swiped away, whose

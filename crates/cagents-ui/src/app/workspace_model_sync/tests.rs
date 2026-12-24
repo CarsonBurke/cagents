@@ -7660,6 +7660,23 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             .iter()
             .any(|(label, _)| label == "Project nested")
     );
+    // The window asks which channel takes the pane, before a nested Folder
+    // can claim its directory. This daemon names none, so it makes one.
+    app.channel_ui.strip_adoption_pending = true;
+    app.adopt_strip_cards();
+    let asked = drain(&published)
+        .into_iter()
+        .find_map(|edit| match edit {
+            ModelEdit::CreateChannel { id, .. } => Some(id),
+            _ => None,
+        })
+        .expect("the window asks for the pane's channel");
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::StripChannelAnswered {
+            request: asked,
+            channel: None,
+        },
+    ))));
     reopen(&mut app, &nested, 4);
     let nested_key = app
         .sidebar_model
@@ -12136,4 +12153,81 @@ fn cancel_racing_the_answer_reports_the_connection_it_ended() {
         drop(client);
         server.join().unwrap();
     }
+}
+
+/// A window that asks for the channel of panes in none hears of the one the
+/// daemon chose, after the model that holds it. A daemon that predates the
+/// question answers at once, and the window makes the channel itself.
+#[test]
+fn asking_for_a_strips_channel_reports_the_one_the_daemon_chose() {
+    use crate::terminal::ipc::named::{CheckoutChannel, CheckoutChannelReply};
+
+    let request = ChannelId::new();
+    let chosen = ChannelId::new();
+    let model = WorkspaceModel {
+        identity: uuid::Uuid::new_v4(),
+        sequence: 3,
+        ..WorkspaceModel::default()
+    };
+    let publication = ModelRequest {
+        strip_channel: true,
+        ..ModelEdit::CreateChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            title: "feature".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            checkout: Some("/feature".into()),
+        }
+        .into()
+    };
+
+    let (mut client, server) = test_server::checkout_channel_publisher(
+        CheckoutChannel {
+            id: request,
+            repository: "/repo/.git".into(),
+            checkout: Some("/feature".into()),
+            title: "feature".into(),
+        },
+        CheckoutChannelReply {
+            channel: chosen,
+            created: false,
+        },
+        model.clone(),
+    );
+    let (send_updates, updates) = async_channel::unbounded();
+    send_with_mirror(
+        &mut client,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::Read(read) if read == model
+    ));
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: Some(channel) }
+            if asked == request && channel == chosen
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(client);
+    server.join().unwrap();
+
+    let (mut older, server) = test_server::publisher_connection(|_, _| {});
+    send_with_mirror(
+        &mut older,
+        &publication,
+        &send_updates,
+        &mut Mirror::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        updates.try_recv().unwrap(),
+        ModelUpdate::StripChannelAnswered { request: asked, channel: None } if asked == request
+    ));
+    assert!(updates.try_recv().is_err());
+    drop(older);
+    server.join().unwrap();
 }

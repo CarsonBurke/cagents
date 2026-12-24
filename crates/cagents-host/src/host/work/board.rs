@@ -359,7 +359,7 @@ fn pull_request_for(
 /// Converts a snapshot pull request for the Work board. A project sync's
 /// `Forge::Synced` confirms the viewer's own listing (including `304 Not
 /// Modified` probes), whereas a cached branch lookup (`others`) keeps only
-/// its own lookup timestamp.
+/// its own lookup timestamp. Neither says that the checks were read again.
 fn board_pull_request(
     project: &ProjectView<'_>,
     snapshot: &forge::Snapshot,
@@ -1216,7 +1216,14 @@ mod tests {
             .as_ref()
             .unwrap();
 
-        assert_eq!(listed.read, Some(crate::work::Read::new("me", NOW)));
+        // The checks are no newer than the listing that has them.
+        assert_eq!(
+            listed.read,
+            Some(crate::work::Read {
+                at_unix_ms: NOW,
+                ..listed_read
+            })
+        );
         assert_eq!(other.read, Some(other_read));
     }
 }

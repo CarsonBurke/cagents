@@ -1685,7 +1685,14 @@ impl Cagents {
                         });
                         if matches!(command, ProjectCommand::PullRequest) {
                             if let Some(pr) = row.and_then(|row| row.pull_request()) {
-                                return self.open_clicked_link(pr.url.clone());
+                                let (number, url) = (pr.number, pr.url.clone());
+                                return self.dispatch(Message::Sidebar(
+                                    SidebarAction::OpenPullRequest {
+                                        project_id,
+                                        number,
+                                        url,
+                                    },
+                                ));
                             }
                             return self.dispatch(Message::Sidebar(
                                 SidebarAction::CreatePullRequest {

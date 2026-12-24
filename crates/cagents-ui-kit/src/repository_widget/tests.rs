@@ -2048,6 +2048,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 new: DiffSide::Text {
                     text: format!("{source}\n"),
                     bytes: source.len() as u64 + 1,
+                    executable: false,
                 },
                 old_label: "old".into(),
                 new_label: "new".into(),
@@ -4432,6 +4433,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: Vec::new(),
             split_rows: Vec::new(),
             inline_change_starts: vec![0, 2],
@@ -6028,6 +6030,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![row; 200],
             split_rows: Vec::new(),
             inline_change_starts: vec![5, 100],
@@ -6153,6 +6156,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![inline; 100_000],
             split_rows: vec![split; 100_000],
             inline_change_starts: vec![0, 50_000, 99_999],
@@ -7221,6 +7225,7 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![
                 InlineDiffRow {
                     old_line: Some(1),
@@ -9947,6 +9952,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
     let text = || DiffSide::Text {
         text: "a\n".into(),
         bytes: 2,
+        executable: false,
     };
 
     runtime.set_diff_state(
@@ -10058,6 +10064,7 @@ fn model_with(additions: u32) -> DiffModel {
         after: Arc::from(""),
         hunks: Vec::new(),
         absent: [false; 2],
+        executable: [false; 2],
         inline_rows: Vec::new(),
         split_rows: Vec::new(),
         inline_change_starts: Vec::new(),
