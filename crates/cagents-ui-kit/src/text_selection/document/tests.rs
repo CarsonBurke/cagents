@@ -177,13 +177,13 @@ fn a_match_scrolls_its_line_no_further_than_it_needs() {
 #[test]
 fn a_page_is_as_long_as_the_screen_whatever_its_rows_wrap_onto() {
     let mut page = Page::new(&[Some("text"); 40]);
-    assert_eq!(page_rows(&page, 0, 0, 100.0, true), 9);
-    assert_eq!(page_rows(&page, 0, 20, 100.0, false), 9);
+    assert_eq!(page_rows(&page, 0, 0, page.extent(0).0, 100.0, true), 9);
+    assert_eq!(page_rows(&page, 0, 20, page.extent(20).0, 100.0, false), 9);
     page.wrapped = [1, 4].repeat(20);
     // The tops of rows 2 and 4 are 50 and 100 down, and 90 is as far as it goes.
-    assert_eq!(page_rows(&page, 0, 0, 100.0, true), 3);
-    assert_eq!(page_rows(&page, 0, 1, 100.0, true), 3);
-    assert_eq!(page_rows(&page, 0, 5, 100.0, false), 3);
+    assert_eq!(page_rows(&page, 0, 0, page.extent(0).0, 100.0, true), 3);
+    assert_eq!(page_rows(&page, 0, 1, page.extent(1).0, 100.0, true), 3);
+    assert_eq!(page_rows(&page, 0, 5, page.extent(5).0, 100.0, false), 3);
 }
 
 /// A row taller than the screen has no place where all of it shows, so it is
@@ -195,4 +195,116 @@ fn a_row_scrolls_into_view_and_a_taller_one_stays_once_there() {
     assert!(row_scroll(200.0, 10.0, 50.0, 100.0) > 60.0 - 0.1);
     assert_eq!(row_scroll(0.0, 900.0, 300.0, 100.0), 0.0);
     assert_eq!(row_scroll(500.0, 900.0, 300.0, 100.0), 200.0);
+}
+
+/// A row that wraps onto more lines than the screen has is read like any
+/// other text: a line at a time, and by pages that pass over none of it.
+#[test]
+fn the_keys_read_a_wrapped_row_line_by_line() {
+    use cosmic::iced::advanced::{clipboard::Null, layout};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{event, widget};
+
+    const LINE: f32 = 10.0;
+    const SCREEN: Size = Size::new(200.0, 10.0 * LINE);
+    let words: Vec<_> = (0..150).map(|word| format!("word{word:03}")).collect();
+    let long: &'static str = Box::leak(words.join(" ").into_boxed_str());
+    let code = |text: &'static str| {
+        rich::<(), ()>(vec![Span::new(text)])
+            .size(8.0)
+            .font(Font::MONOSPACE)
+            .line_height(LineHeight::Absolute(LINE.into()))
+            .wrapping(Wrapping::Word)
+    };
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut page = Page::new(&[Some("first"), Some(long), Some("last")]);
+    let lines = {
+        let mut text: Element<'_, ()> = code(long).into();
+        let mut tree = Tree::new(text.as_widget());
+        let limits = layout::Limits::new(Size::ZERO, Size::new(SCREEN.width, f32::INFINITY));
+        let node = text.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        (node.size().height / LINE).round() as u16
+    };
+    assert!(lines > 25, "{lines}");
+    page.wrapped = vec![1, lines, 1];
+    let page = Rc::new(page);
+    let rows = widget::Column::with_children((0..page.rows()).map(|row| {
+        let shared: Rc<dyn Document> = page.clone();
+        code(page.line(0, row).unwrap()).row(shared, 0, row).into()
+    }))
+    .width(SCREEN.width);
+    let id = Id::from("page");
+    let content: Element<'_, ()> = document(
+        widget::scrollable(rows)
+            .width(SCREEN.width)
+            .height(SCREEN.height),
+        page.clone(),
+        id.clone(),
+        "Page".into(),
+        vec![Column {
+            side: 0,
+            left: 0.0,
+            right: SCREEN.width,
+        }],
+    );
+    let mut ui = UserInterface::build(content, SCREEN, Cache::new(), &mut renderer);
+    ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+    page.select(Some(Selection::caret(0, at(0, 0))));
+    let mut press = |key: Named| {
+        let key = keyboard::Key::Named(key);
+        let (_, statuses) = ui.update(
+            &[
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            ],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut Null,
+            &mut Vec::new(),
+        );
+        assert_eq!(statuses[0], event::Status::Captured);
+        page.selection().unwrap().head
+    };
+
+    let starts: Vec<_> = (0..lines).map(|_| press(Named::ArrowDown)).collect();
+    assert_eq!(starts[0], at(1, 0));
+    assert!(starts.is_sorted_by(|above, below| above < below));
+    assert!(
+        starts
+            .iter()
+            .all(|start| start.row == 1 && long[start.byte..].starts_with("word")),
+        "each is where a line begins: {starts:?}"
+    );
+    assert_eq!(press(Named::ArrowDown), at(2, 0));
+    assert_eq!(press(Named::ArrowUp), starts[starts.len() - 1]);
+    assert_eq!(press(Named::ArrowUp), starts[starts.len() - 2]);
+
+    assert_eq!(press(Named::PageUp).row, 1);
+    while press(Named::PageUp) != at(0, 0) {}
+    let line = |head: At| match head.row {
+        0 => 0,
+        1 => 1 + starts.iter().position(|start| *start == head).unwrap(),
+        _ => 1 + starts.len(),
+    };
+    let (mut from, mut pages) = (0, 0);
+    loop {
+        let to = line(press(Named::PageDown));
+        assert!(to > from && to - from < 10, "from line {from} to {to}");
+        from = to;
+        pages += 1;
+        if from > starts.len() {
+            break;
+        }
+    }
+    assert!(pages <= starts.len() / 9 + 2, "{pages} pages");
 }

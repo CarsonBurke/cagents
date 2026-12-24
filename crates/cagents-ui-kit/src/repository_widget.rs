@@ -3183,6 +3183,8 @@ pub struct RepositoryRuntime {
     /// Whether comparisons wrap in this pane, once the reader chose.
     wrap_diff: Option<bool>,
     measuring_wrap: Option<diff_wrap::Measuring>,
+    /// Where a first visit put the comparison: at its first change.
+    opened_diff_offset: Option<f32>,
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,

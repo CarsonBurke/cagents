@@ -439,6 +439,25 @@ fn column_byte(line: &str, column: usize) -> usize {
         .map_or(line.len(), |(byte, _)| byte)
 }
 
+/// The byte `column` characters into the drawn line `line` of `text`. Past the
+/// last character of a line that wraps is where the next one begins, so there
+/// it is that character.
+fn byte_in_line(text: &str, line: &Range<usize>, column: usize) -> usize {
+    let start = floor_boundary(text, line.start);
+    let end = floor_boundary(text, line.end).max(start);
+    let shown = &text[start..end];
+    let byte = column_byte(shown, column);
+    start
+        + if byte == shown.len() && end < text.len() {
+            shown
+                .grapheme_indices(true)
+                .next_back()
+                .map_or(0, |(last, _)| last)
+        } else {
+            byte
+        }
+}
+
 /// One column of text: where its lines begin and end across the body.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
@@ -507,16 +526,18 @@ fn row_scroll(top: f32, height: f32, shown: f32, room: f32) -> f32 {
     }
 }
 
-/// How many rows a page of `height` moves from `row`: as far as leaves one
-/// line of what was on screen, by how tall each row on the way is.
+/// How many rows a page of `height` moves from a line `from` down the content,
+/// in `row`: as far as leaves one line of what was on screen, by how tall each
+/// row on the way is.
 fn page_rows<D: Document + ?Sized>(
     document: &D,
     side: Side,
     row: usize,
+    from: f32,
     height: f32,
     forward: bool,
 ) -> usize {
-    let (from, mut line) = document.extent(row);
+    let (_, mut line) = document.extent(row);
     let (mut row, mut rows) = (row, 0);
     while let Some(next) = next_line(document, side, row, forward) {
         let (top, tall) = document.extent(next);
@@ -671,7 +692,18 @@ struct FindCaret {
     frame: Frame,
     side: Side,
     at: At,
-    found: Option<Rectangle>,
+    /// The caret there, and all of the row's text.
+    found: Option<(Rectangle, Rectangle)>,
+}
+
+/// One line of a row as it is drawn. A row that wraps has several.
+struct DrawnLine {
+    /// The caret in it.
+    caret: Rectangle,
+    /// All of the row's text.
+    text: Rectangle,
+    /// The bytes of the row it shows.
+    bytes: Range<usize>,
 }
 
 impl Operation for FindCaret {
@@ -702,7 +734,7 @@ impl Operation for FindCaret {
         {
             let bounds = self.frame.bounds(bounds);
             let caret = caret_bounds(&text.paragraph, &text.plain, self.at.byte, bounds.height);
-            self.found = Some(caret + (bounds.position() - Point::ORIGIN));
+            self.found = Some((caret + (bounds.position() - Point::ORIGIN), bounds));
         }
     }
 }
@@ -819,6 +851,19 @@ impl<'a, Message: 'a> Body<'a, Message> {
         side: Side,
         at: At,
     ) -> Option<Rectangle> {
+        self.find_caret(tree, layout, renderer, side, at)
+            .map(|(caret, _)| caret)
+    }
+
+    /// Where `at` of `side` is drawn, and all of its row's text.
+    fn find_caret(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        side: Side,
+        at: At,
+    ) -> Option<(Rectangle, Rectangle)> {
         let mut find = FindCaret {
             frame: Frame::default(),
             side,
@@ -829,6 +874,115 @@ impl<'a, Message: 'a> Body<'a, Message> {
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut find);
         find.found
+    }
+
+    /// The bytes of `row` drawn on its line level with `y`.
+    fn bytes_level(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        (side, row): (Side, usize),
+        text: Rectangle,
+        y: f32,
+    ) -> Option<Range<usize>> {
+        // Inside the first character, and past the last of any line.
+        let [left, right] = [text.x + 0.5, text.x + 1.0e6].map(|x| {
+            self.locate(tree, layout, renderer, Point::new(x, y), Some(side))
+                .filter(|place| place.row == row)
+                .map(|place| place.byte)
+        });
+        let (left, right) = (left?, right?);
+        Some(left.min(right)..left.max(right))
+    }
+
+    /// The drawn line `at` of `side` is on, when its row is mounted.
+    fn drawn_line(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        side: Side,
+        at: At,
+    ) -> Option<DrawnLine> {
+        let (caret, text) = self.find_caret(tree, layout, renderer, side, at)?;
+        let bytes = self.bytes_level(
+            tree,
+            layout,
+            renderer,
+            (side, at.row),
+            text,
+            caret.center_y(),
+        )?;
+        Some(DrawnLine { caret, text, bytes })
+    }
+
+    /// Where a key takes a caret at `from` up or down the lines as they are
+    /// drawn, so that a row which wraps is read line by line and page by page.
+    /// `column` is how far into a line a run of such moves began; it comes
+    /// back for the next.
+    fn up_or_down(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        (side, from): (Side, At),
+        motion: Motion,
+        column: Option<usize>,
+    ) -> (At, usize) {
+        let document = Rc::clone(&self.document);
+        let text = document.line(side, from.row).unwrap_or("");
+        let here = self.drawn_line(tree, layout, renderer, side, from);
+        let column = column.unwrap_or_else(|| {
+            let start = here.as_ref().map_or(0, |line| line.bytes.start);
+            column_of(text, from.byte).saturating_sub(column_of(text, start))
+        });
+        let forward = motion.forward();
+        let paged = matches!(motion, Motion::PageUp | Motion::PageDown);
+        let screen = layout.bounds().height;
+        let (mut top, _) = document.extent(from.row);
+        if let Some(line) = &here {
+            let height = line.caret.height;
+            let step = if paged {
+                (screen - height).max(height)
+            } else {
+                height
+            };
+            let y = line.caret.center_y() + if forward { step } else { -step };
+            if y >= line.text.y
+                && y < line.text.y + line.text.height
+                && let Some(bytes) =
+                    self.bytes_level(tree, layout, renderer, (side, from.row), line.text, y)
+            {
+                let byte = byte_in_line(text, &bytes, column);
+                return (At { byte, ..from }, column);
+            }
+            if line.text.height > height * 1.5 {
+                top += line.caret.y - line.text.y;
+            }
+        }
+        let page = if paged {
+            page_rows(&*document, side, from.row, top, screen, forward)
+        } else {
+            0
+        };
+        let mut to = motion.apply(&*document, side, from, column, page);
+        if to.row != from.row {
+            // The nearest line of the row it comes to.
+            let text = document.line(side, to.row).unwrap_or("");
+            let near = At {
+                row: to.row,
+                byte: if forward { 0 } else { text.len() },
+            };
+            if let Some(line) = self.drawn_line(tree, layout, renderer, side, near) {
+                to.byte = byte_in_line(text, &line.bytes, column);
+            } else if !forward
+                && here.is_some_and(|line| document.extent(to.row).1 > line.caret.height * 1.5)
+            {
+                to = near;
+            }
+        }
+        (to, column)
     }
 
     /// Where the caret is drawn, or the nearest place on screen to it.
@@ -1406,7 +1560,15 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 && keyboard_owner::owns(state.identity)
                 && !shell.is_event_captured() =>
             {
-                if self.take_key(tree, layout, key, *physical_key, *modifiers, clipboard) {
+                if self.take_key(
+                    tree,
+                    layout,
+                    renderer,
+                    key,
+                    *physical_key,
+                    *modifiers,
+                    clipboard,
+                ) {
                     shell.capture_event();
                     shell.request_redraw();
                 }
@@ -1416,10 +1578,12 @@ impl<'a, Message: 'a> Body<'a, Message> {
     }
 
     /// Whether the key was the document's.
+    #[allow(clippy::too_many_arguments)]
     fn take_key(
         &mut self,
         tree: &mut Tree,
         layout: Layout<'_>,
+        renderer: &Renderer,
         key: &keyboard::Key,
         physical_key: keyboard::key::Physical,
         modifiers: keyboard::Modifiers,
@@ -1466,34 +1630,23 @@ impl<'a, Message: 'a> Body<'a, Message> {
         {
             // An arrow leaves a selection at its near end.
             if motion.forward() { end } else { start }
-        } else {
-            let line = self
-                .document
-                .line(selection.side, selection.head.row)
-                .unwrap_or("");
-            let column = state
-                .column
-                .filter(|_| motion.vertical())
-                .unwrap_or_else(|| column_of(line, selection.head.byte));
-            state.column = motion.vertical().then_some(column);
-            let page = match motion {
-                Motion::PageUp | Motion::PageDown => page_rows(
-                    &*self.document,
-                    selection.side,
-                    selection.head.row,
-                    layout.bounds().height,
-                    motion.forward(),
-                ),
-                _ => 0,
-            };
-            motion.apply(
-                &*self.document,
-                selection.side,
-                selection.head,
+        } else if motion.vertical() {
+            let column = state.column;
+            let (head, column) = self.up_or_down(
+                tree,
+                layout,
+                renderer,
+                (selection.side, selection.head),
+                motion,
                 column,
-                page,
-            )
+            );
+            tree.state.downcast_mut::<BodyState>().column = Some(column);
+            head
+        } else {
+            state.column = None;
+            motion.apply(&*self.document, selection.side, selection.head, 0, 0)
         };
+        let state = tree.state.downcast_mut::<BodyState>();
         state.reveal = REVEAL_FRAMES;
         state.reveal_whole = false;
         self.document.select(Some(Selection {

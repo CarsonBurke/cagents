@@ -125,6 +125,7 @@ impl RepositoryRuntime {
             auto_save: true,
             wrap: crate::settings::EditorWrap::default(),
             wrap_diff: None,
+            opened_diff_offset: None,
             measuring_wrap: None,
             line_height: 1.5,
             syntax_theme: crate::settings::SyntaxTheme::Auto,

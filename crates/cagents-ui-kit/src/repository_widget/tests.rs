@@ -15450,6 +15450,79 @@ fn wrapping_keeps_the_line_the_reader_is_on() {
     assert!(!runtime.needs_diff_wrap(300.0));
 }
 
+/// A comparison opens on its first change, which stays on screen when the
+/// lines above it turn out to wrap.
+#[test]
+fn a_comparison_opens_on_its_first_change_however_its_context_wraps() {
+    let card = CardId::new();
+    let long = "word ".repeat(200);
+    let context: String = (0..40).map(|line| format!("{line} {long}\n")).collect();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.diff_viewport_height.set(200.0);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&context, &format!("{context}added\n")).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    runtime.reset_diff_viewports();
+    let shown = |runtime: &RepositoryRuntime| {
+        let layout = runtime.diff_layout().unwrap();
+        let model = runtime.diff_model().unwrap();
+        let change = layout
+            .folded(runtime.diff_mode)
+            .display(model.change_starts(runtime.diff_mode)[0]);
+        let top =
+            layout.rows(runtime.diff_mode).offset(change) - runtime.live_diff_viewport().offset;
+        (0.0..200.0).contains(&top)
+    };
+    assert!(shown(&runtime));
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    assert!(shown(&runtime));
+    wrap_diff_at(&mut runtime, card, 200.0);
+    assert!(shown(&runtime));
+}
+
+/// Wrapping turned off and on again asks anew, and the answer to the first
+/// question, which was given up, isn't taken for the second's.
+#[test]
+fn a_measurement_given_up_is_not_taken_for_the_one_after_it() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff("", &"word ".repeat(200)).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    let ask = |runtime: &mut RepositoryRuntime| {
+        drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+        drop(runtime.update(RepositoryAction::MeasureDiffWrap {
+            card,
+            available: 300.0,
+        }));
+    };
+    ask(&mut runtime);
+    let given_up = runtime.measured_diff_wrap().unwrap();
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    ask(&mut runtime);
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(given_up),
+    }));
+    let measured = runtime.measured_diff_wrap().expect("still on its way");
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(measured),
+    }));
+    assert!(runtime.diff_rows().unwrap().lines(0) > 1);
+}
+
 /// #7795: a folder or scratch note without Git has no comparison to open
 /// and no index to stage into, so its toolbar offers neither.
 #[test]

@@ -587,13 +587,20 @@ impl DiffLayout {
                 .iter()
                 .map(|(row, extra)| (previous_model.row_texts(mode, *row), *extra))
                 .collect();
-            let rows = if lines.is_empty() {
-                Vec::new()
-            } else {
+            // Every row is asked about at each edit; most are too short to be
+            // one that wraps.
+            let longest =
+                |texts: &[Option<&str>; 2]| texts.iter().flatten().map(|text| text.len()).max();
+            let shortest = lines.keys().filter_map(longest).min();
+            let rows = shortest.map_or_else(Vec::new, |shortest| {
                 (0..model.row_count(mode))
-                    .filter_map(|row| Some((row, *lines.get(&model.row_texts(mode, row))?)))
+                    .filter_map(|row| {
+                        let texts = model.row_texts(mode, row);
+                        let extra = (longest(&texts)? >= shortest).then(|| lines.get(&texts))??;
+                        Some((row, *extra))
+                    })
                     .collect()
-            };
+            });
             self.set_wrapped(
                 mode,
                 Some(Wrapped {

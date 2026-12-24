@@ -134,14 +134,18 @@ impl RepositoryRuntime {
             cancellation: cancellation.clone(),
         });
         cosmic::task::future(async move {
-            let work = key.clone();
-            let rows = tokio::task::spawn_blocking(move || measure(&work, &cancellation))
+            let (work, token) = (key.clone(), cancellation.clone());
+            let rows = tokio::task::spawn_blocking(move || measure(&work, &token))
                 .await
                 .ok()
                 .flatten();
             RepositoryAction::DiffWrapMeasured {
                 card,
-                measured: Box::new(DiffWrapMeasured { key, rows }),
+                measured: Box::new(DiffWrapMeasured {
+                    key,
+                    rows,
+                    cancellation,
+                }),
             }
         })
     }
@@ -153,6 +157,7 @@ impl RepositoryRuntime {
         Some(DiffWrapMeasured {
             key: measuring.key.clone(),
             rows: measure(&measuring.key, &measuring.cancellation),
+            cancellation: measuring.cancellation.clone(),
         })
     }
 
@@ -160,17 +165,32 @@ impl RepositoryRuntime {
         &mut self,
         measured: DiffWrapMeasured,
     ) -> Task<RepositoryAction> {
-        let DiffWrapMeasured { key, rows } = measured;
-        if self
-            .measuring_wrap
-            .as_ref()
-            .is_none_or(|measuring| measuring.key != key)
-        {
+        let DiffWrapMeasured {
+            key,
+            rows,
+            cancellation,
+        } = measured;
+        // A later measurement, even of the same, has taken its place.
+        if cancellation.is_cancelled() {
             return Task::none();
         }
         self.measuring_wrap = None;
+        let Some(rows) = rows else {
+            // The worker failed. Lines that scroll sideways can still be read.
+            self.wrap_diff = Some(false);
+            return self.unwrap_diffs();
+        };
         let mode = key.mode;
-        let anchor = self.current_diff_viewport();
+        // A change the pane opened on stays where the reader sees it, however
+        // the lines above it wrap.
+        let anchor = if self.rests_on_first_change() {
+            DiffViewportAnchor {
+                horizontal: self.live_diff_horizontal(),
+                ..DiffViewportAnchor::FIRST_CHANGE
+            }
+        } else {
+            self.current_diff_viewport()
+        };
         let Some((_, DiffState::Ready(RenderedDiff::Text { model, .. }, layout))) = self
             .diffs
             .iter_mut()
@@ -189,9 +209,7 @@ impl RepositoryRuntime {
             mode,
             Some(Wrapped {
                 width: key.width,
-                // A worker that failed leaves one line to a row, and isn't
-                // asked the same again.
-                rows: rows.unwrap_or_default(),
+                rows,
                 key: Some(key),
             }),
         );
@@ -222,4 +240,6 @@ fn measure(key: &WrapKey, cancellation: &CancellationToken) -> Option<Vec<(usize
 pub struct DiffWrapMeasured {
     key: WrapKey,
     rows: Option<Vec<(usize, u16)>>,
+    /// Cancelled once nothing waits for this measurement.
+    cancellation: CancellationToken,
 }
