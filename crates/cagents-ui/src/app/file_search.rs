@@ -236,13 +236,10 @@ impl Cagents {
         }
         self.file_searches.went.remove(&card);
         let focus = self.focus_pane(from);
-        let uncover = aside
-            .then(|| self.uncover_inspector(from))
-            .flatten()
-            .unwrap_or_else(Task::none);
+        let shown = self.keep_file_search_shown(from);
         Some(Task::batch([
             focus,
-            uncover,
+            shown,
             cosmic::task::message(Message::FileSearch(from, Action::Field { select: false })),
         ]))
     }
@@ -381,6 +378,13 @@ impl Cagents {
         ))
     }
 
+    /// Brings `card`'s inspector, on its search, back over the pane's content
+    /// if it stepped aside for want of room.
+    fn keep_file_search_shown(&mut self, card: CardId) -> Task<Message> {
+        self.sync_pane_inspectors();
+        self.uncover_inspector(card).unwrap_or_else(Task::none)
+    }
+
     /// Shows a match in the editor: the pane that has its file open, or the
     /// browser beside, which the next match then takes, so moving through
     /// them opens one pane and not one for each.
@@ -428,14 +432,18 @@ impl Cagents {
                 ignored: false,
                 found: Some((target, focus)),
             });
+            // The room the editor takes would push the search aside, and the
+            // rest of its matches with it.
+            let keep = self.keep_file_search_shown(from);
             if focus {
                 self.file_searches.went.insert(card, from);
-                return opened;
+                return Task::batch([opened, keep]);
             }
             // The pane opens beside the search, which keeps the keyboard.
             let back = self.focus_pane(from);
             return Task::batch([
                 opened,
+                keep,
                 back,
                 cosmic::task::message(Message::FileSearch(from, Action::Field { select: false })),
             ]);
@@ -677,6 +685,12 @@ mod tests {
         drop(app.select_worktree(root.clone(), true));
         let from = app.workspace.focused().unwrap();
         assert!(app.chat_is_unused_default(from));
+        app.workspace.resize_viewport(1000.0);
+        app.open_pane_inspector_now(from);
+        assert_eq!(
+            app.pane_inspector_layout(from),
+            Some(pane_inspector::InspectorLayout::Docked)
+        );
         let mut state = State::default();
         let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
             panic!("new words are searched for");
@@ -700,6 +714,9 @@ mod tests {
         );
         drop(app.show_file_match(from, 0, false));
         assert_eq!(app.workspace.order().count(), 2);
+        // The editor takes half the room, and the list stays in reach.
+        assert!(app.pane_too_narrow(from));
+        assert!(app.pane_inspectors.is_open(from));
         assert!(!app.chat_is_unused_default(from));
         app.discard_unused_default_chats();
         assert!(app.card_state(from).unwrap().existence.is_open());
