@@ -37,7 +37,7 @@ internal fun ResumeBox(
     MessageBox(
         value = message.input,
         onValueChange = { message.input = it },
-        placeholder = "Message",
+        placeholder = "Message to resume",
         dictating = dictating,
         focus = remember { FocusRequester() },
         readOnly = !message.restored,

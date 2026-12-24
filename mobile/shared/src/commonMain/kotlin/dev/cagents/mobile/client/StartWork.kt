@@ -569,24 +569,42 @@ sealed interface CheckoutChoice {
 }
 
 /** The model and reasoning effort the person chose, each null for the provider's own default. */
+@Serializable
 data class ModelPick(val model: String?, val reasoning: String?)
 
 /** The permission mode the person chose, null for the one the provider's own settings choose. */
 data class ModePick(val mode: String?)
 
 /**
- * What the phone last started on a computer, which the next chat there
- * starts as: the provider, and with each provider its model, reasoning
- * effort and permission mode.
+ * What the phone last started on a computer in place of what the computer
+ * would have, which the next chat there starts as: the provider, and with
+ * each provider its model and effort. Each holds for as long as the
+ * computer would still start the same thing, so a default made there since
+ * comes first. Permissions are never kept: the computer says which it used
+ * last, and leaves out those that let an agent act without asking.
  */
 @Serializable
-data class LastStart(val provider: String? = null, val agents: Map<String, Used> = emptyMap()) {
+data class LastStart(val provider: Used<String>? = null, val models: Map<String, Used<ModelPick>> = emptyMap()) {
+    /** [choice], used where the computer would have started [instead]. */
     @Serializable
-    data class Used(val model: String? = null, val reasoning: String? = null, val permissionMode: String? = null)
+    data class Used<T>(val choice: T, val instead: T?)
 
-    /** After [agent] started too. */
-    fun then(agent: AgentChoice): LastStart =
-        LastStart(agent.provider, agents + (agent.provider to Used(agent.model, agent.reasoning, agent.permissionMode)))
+    /** After [agent] started too, where the computer offered [options]. */
+    fun then(agent: AgentChoice, options: WorkOptions): LastStart {
+        val own = options.providers.firstOrNull { it.id == agent.provider }?.usual?.pick
+        val model = ModelPick(agent.model, agent.reasoning)
+        return LastStart(
+            Used(agent.provider, options.defaultProvider).takeIf { it.choice != it.instead },
+            if (own == null || model == own) models - agent.provider else models + (agent.provider to Used(model, own)),
+        )
+    }
+
+    /** The provider used last, unless [options] would start another one than then. */
+    internal fun provider(options: WorkOptions): String? = provider?.takeIf { it.instead == options.defaultProvider }?.choice
+
+    /** The model [provider] was used with last, unless the computer would start it on another one than then. */
+    internal fun model(provider: StartProvider?): ModelPick? =
+        models[provider?.id]?.takeIf { it.instead == provider?.usual?.pick }?.choice
 
     fun encode(): String = MemoryJson.encodeToString(serializer(), this)
 
@@ -638,22 +656,18 @@ data class StartChoices(
 
     /**
      * What starts: these choices, else what was used [last] where [options]
-     * still offers it, else the computer's defaults. A permission mode used
-     * last never stands in for one the computer says to choose, or for the
-     * stricter one it starts in instead of the person's own.
+     * still offers it, else the computer's defaults.
      */
     fun resolve(options: WorkOptions, last: LastStart = LastStart()): ResolvedStart {
         val providers = options.providers.filter { Surface.Chat in it.surfaces }
-        val named = providers.firstOrNull { it.id == provider } ?: providers.firstOrNull { it.id == last.provider }
+        val named = providers.firstOrNull { it.id == provider } ?: last.provider(options)?.let { used -> providers.firstOrNull { it.id == used } }
         val agent = named ?: providers.firstOrNull { it.id == options.defaultProvider } ?: providers.firstOrNull()
-        val used = last.agents[agent?.id]
+        val used = last.model(agent)
         val accounts = agent?.accounts.orEmpty()
         val account = accounts.firstOrNull { it.id == account } ?: accounts.firstOrNull { it.id == agent?.defaultAccount }
         val offer = account?.offer ?: agent?.offer ?: StartOffer()
         val modes = offer.permissionModes
         val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
-            ?: used?.permissionMode?.takeIf { id -> modes.any { it.id == id } && !offer.mustChoosePermissionMode && offer.permissionModeReplaced == null }
-                ?.let(::ModePick)
         val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
         val mode = modes.firstOrNull { it.id == modeId }
         // Another account may not have the model chosen, or not at that
@@ -661,9 +675,9 @@ data class StartChoices(
         // while its list isn't known.
         val chosenModel = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
             // Without a list, only the computer knows whether it still has the one used last.
-            ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }?.let { ModelPick(it.model, it.reasoning) }
+            ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
         val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
-            ?: ModelPick(offer.model, offer.reasoning)
+            ?: offer.pick
         // Each says why a default isn't what was chosen for new chats, until the person chooses here.
         val replaced = listOfNotNull(
             options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
@@ -829,6 +843,12 @@ private const val UNNAMED_DEFAULT = "Default model"
 
 /** Claude lists its default as a model of its own, under this ID. */
 private const val DEFAULT_ALIAS = "default"
+
+/** What the computer would start on when nothing is chosen. */
+private val StartOffer.pick: ModelPick get() = ModelPick(model, reasoning)
+
+/** What [this] starts with when no account is chosen. */
+private val StartProvider.usual: StartOffer get() = accounts.firstOrNull { it.id == defaultAccount }?.offer ?: offer
 
 /** One row of the model list: a model by its [id], or with none the provider's own default. */
 data class ModelRow(

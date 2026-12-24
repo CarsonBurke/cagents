@@ -120,7 +120,7 @@ class NewWorkRunTest {
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
                 StartOptions(scope, { _, _ -> WorkOptions().also { optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
-                { started, _ -> shown += started.agent }, keep, used::add,
+                { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
             )
         }
 
@@ -190,6 +190,7 @@ class NewWorkRunTest {
         val app = app()
         val run = app.sheet("a")
         assertTrue(run.untouched)
+        run.options.load("shop", null)
         type(run, PROMPT)
         assertFalse(run.untouched)
         run.start(request, "Claude Code")

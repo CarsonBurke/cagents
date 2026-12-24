@@ -300,8 +300,8 @@ internal class NewWorkRun(
     private val onStarted: (Started, label: String) -> Unit,
     /** Keeps what the start holds, and the error showing, where it outlives the app; see [StartsUnderWay]. */
     private val keep: suspend (StartMemory, error: String?) -> Unit,
-    /** The chat started as this, which the next one starts as too. */
-    private val onUsed: (AgentChoice) -> Unit = {},
+    /** The chat started as this where the computer offered that, for the next one to start as too. */
+    private val onUsed: (AgentChoice, WorkOptions) -> Unit = { _, _ -> },
 ) {
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
@@ -408,10 +408,12 @@ internal class NewWorkRun(
         if (_progress.value.busy || _progress.value.started != null) return
         _progress.update { it.copy(busy = true, error = null) }
         attached.dismissError()
+        // What the person chose from, which may be read again while it starts.
+        val offered = options.state.value.options
         starting = scope.launch {
             try {
                 val started = starter.start(request)
-                if (request.surface == SessionSurface.Chat) onUsed(request.agent)
+                if (request.surface == SessionSurface.Chat && offered != null) onUsed(request.agent, offered)
                 onStarted(started, label)
                 _progress.value = StartProgress(memory = starter.memory, started = started)
                 sent()
@@ -786,7 +788,9 @@ internal fun NewWorkSheet(
     val request = {
         project?.let {
             resolved?.request(
-                it, target.channel, fixedPlace?.title.orEmpty(), shownBranch.ifEmpty { worktreeBranch(run.prompt, branchId) },
+                it, target.channel, fixedPlace?.title.orEmpty(),
+                // Only a new worktree has one, and this is asked on every key pressed.
+                if (resolved.checkout == CheckoutChoice.New) shownBranch.ifEmpty { worktreeBranch(run.prompt, branchId) } else shownBranch,
                 run.prompt, attached.images, attached.outgoing,
             )
         }
@@ -900,7 +904,10 @@ internal fun NewWorkSheet(
                     StartPicker(
                         open, options, last, resolved, choices, where.ifBlank { "the computer" },
                         listsModels = !remote.lacks(Feature.StartChoices),
-                        onChoose = { choices = it }, onBack = back, content,
+                        onChoose = { choices = it },
+                        // Asked for by the sheet itself, before anything can start.
+                        onBack = if (resolved.mustChoosePermissions) ({ run.picking = null }) else back,
+                        content,
                     )
                 }
                 return@ModalBottomSheet

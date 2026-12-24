@@ -49,11 +49,12 @@ What it does:
 - **New chat.** The button on Projects asks for a message and starts a chat
   with it. The title names the project; tap it for another, on any of your
   computers. The model's button lists every agent's models, so choosing one
-  also chooses the agent, with its reasoning effort beneath. It starts as
-  the last chat on that computer did, and the first one in a project with
-  an agent at work. Permissions, the account and a new worktree are
-  behind **+**, and what differs from the computer's own choice is said
-  above the message.
+  also chooses the agent, with its reasoning effort beneath. It starts on
+  the agent and model used last on that computer, and the first one in a
+  project with an agent at work. Permissions are always the ones that
+  computer would use. Those, the account and a new worktree are behind
+  **+**, and what differs from the computer's own choice is said above the
+  message.
 - **Older computers.** The app shows only what the computer's cagents
   serves. Where a newer one would do more, such as opening a command's
   output, it says to update cagents on that computer, by name. One that

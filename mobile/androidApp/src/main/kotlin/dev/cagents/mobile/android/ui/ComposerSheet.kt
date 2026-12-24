@@ -68,7 +68,7 @@ private val FastMode.on: Boolean get() = state == FastModeState.On || state == F
 /** The model a chat is on, as its button says it, or its [agent] on the default; null until the computer has said. */
 internal fun chatModelLabel(catalog: Catalog, state: ConversationState, agent: String?): String? {
     val listed = catalog.models.firstOrNull { it.id == state.model }
-    val name = listed?.label ?: state.model?.ifBlank { null } ?: return if (catalog.models.isEmpty()) null else agent ?: "Default model"
+    val name = listed?.label ?: state.model?.ifBlank { null } ?: return if (catalog.models.isEmpty() && state.fastMode == null) null else agent ?: "Default model"
     return modelLabel(name, state.reasoning, listed?.defaultReasoning, fast = state.fastMode?.on == true)
 }
 

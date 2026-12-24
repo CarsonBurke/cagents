@@ -723,7 +723,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             onStarted = ::followStart,
             keep = keep,
-            onUsed = { agent -> startedWith.write(settings.value.computerId, lastStart().then(agent).encode()) },
+            onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
         )
     }
 
@@ -746,7 +746,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /** A chat was started in [project]; see [projectToStartIn]. */
     internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
 
-    /** The agent, model and permissions a chat was last started with from this phone, by computer. */
+    /** The agent and model a chat was last started with from this phone, by computer. */
     private val startedWith = PreferencesTextStore(app.getSharedPreferences("started-with", android.content.Context.MODE_PRIVATE))
 
     /** What the next chat there starts as, unless the person chooses otherwise. */

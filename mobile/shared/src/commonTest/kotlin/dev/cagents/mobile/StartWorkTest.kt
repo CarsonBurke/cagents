@@ -797,33 +797,53 @@ class StartWorkTest {
     @Test
     fun whatWasUsedLastIsTheStart() {
         val asked = AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high")
-        val last = assertNotNull(LastStart.decode(LastStart().then(AgentChoice(Surface.Chat, "claude", "manual", "opus", "high")).then(asked).encode()))
+        val last = LastStart.decode(LastStart().then(AgentChoice(Surface.Chat, "claude", "manual", "opus", "high"), twoAgents).then(asked, twoAgents).encode())
         val shown = StartChoices().resolve(twoAgents, last)
         assertEquals("GPT-5.5 · High", shown.modelLabel)
-        assertEquals(listOf("codex", "yolo", "gpt-5.5", "high"), listOf(shown.provider?.id, shown.permissionMode?.id, shown.model, shown.reasoning))
-        assertEquals(listOf("yolo"), shown.changes(twoAgents))
+        assertEquals(listOf("codex", "gpt-5.5", "high"), listOf(shown.provider?.id, shown.model, shown.reasoning))
         // Each agent keeps its own.
-        val claude = StartChoices().modelGroups(twoAgents, last)[1].choices.resolve(twoAgents, last)
-        assertEquals(listOf("manual", "opus", "high"), listOf(claude.permissionMode?.id, claude.model, claude.reasoning))
-        // The person's choice comes first, even of the agent's own settings.
-        assertNull(StartChoices(permissionMode = ModePick(null)).resolve(twoAgents, last).permissionMode)
-        assertEquals("readOnly", StartChoices(permissionMode = ModePick("readOnly")).resolve(twoAgents, last).permissionMode?.id)
+        val claude = StartChoices().modelGroups(twoAgents, last).first { it.provider.id == "claude" }.shown
+        assertEquals(listOf("opus", "high"), listOf(claude.model, claude.reasoning))
+    }
+
+    @Test
+    fun permissionsAreTheComputersEachTime() {
+        val usual = StartChoices().resolve(twoAgents)
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", "yolo", "opus", "high"), twoAgents)
+            .then(AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high"), twoAgents)
+        StartChoices().modelGroups(twoAgents, last).forEach { group ->
+            assertEquals(StartChoices(provider = group.provider.id).resolve(twoAgents).permissionMode, group.shown.permissionMode)
+        }
+        assertEquals(emptyList(), StartChoices().resolve(twoAgents, last).changes(twoAgents))
+        assertEquals(usual.permissionMode, StartChoices(provider = usual.provider?.id).resolve(twoAgents, last).permissionMode)
     }
 
     @Test
     fun whatWasUsedLastGivesWayToTheComputer() {
-        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", "acceptEdits", "gone", "high"))
         // Gone since: the computer's own.
-        val shown = StartChoices().resolve(choosable, last)
+        val gone = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "gone", "high"), choosable)
+        val shown = StartChoices().resolve(choosable, gone)
         assertEquals("haiku" to "low", shown.model to shown.reasoning)
-        assertEquals(claude, StartChoices().resolve(options, LastStart("gone")).provider)
         assertEquals(LastStart(), LastStart.decode("{"))
-        // Permissions are never loosened unseen, past what the computer asks or put in place of the person's own.
-        val must = options.copy(providers = listOf(claude.copy(defaultPermissionMode = null, mustChoosePermissionMode = true)))
-        assertTrue(StartChoices().resolve(must, last).mustChoosePermissions)
-        val stricter = options.copy(providers = listOf(claude.copy(defaultPermissionMode = "manual", permissionModeReplaced = "No auto.")))
-        val held = StartChoices().resolve(stricter, last)
-        assertEquals("manual" to listOf("No auto."), held.permissionMode?.id to held.replaced)
+
+        // Another default made on the computer since comes first.
+        val opus = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", "high"), choosable)
+        assertEquals("opus", StartChoices().resolve(choosable, opus).model)
+        val changed = choosable.copy(providers = choosable.providers.map { if (it.id == "claude") it.copy(reasoning = null) else it })
+        assertEquals("haiku" to null, StartChoices().resolve(changed, opus).run { model to reasoning })
+        val codex = LastStart().then(AgentChoice(Surface.Chat, "codex", null, null, null), twoAgents.copy(defaultProvider = "claude"))
+        assertEquals("codex", StartChoices().resolve(twoAgents.copy(defaultProvider = "claude"), codex).provider?.id)
+    }
+
+    @Test
+    fun whatTheComputerWouldStartIsNotKept() {
+        // Such as a start made before the computer had listed its models.
+        val unlisted = twoAgents.copy(defaultProvider = "claude", providers = listOf(claude))
+        assertEquals(LastStart(), LastStart().then(AgentChoice(Surface.Chat, "claude", "acceptEdits", null, null), unlisted))
+        // Going back to the computer's own forgets the choice before it.
+        val picked = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", null), unlisted)
+        assertEquals(setOf("claude"), picked.models.keys)
+        assertEquals(LastStart(), picked.then(AgentChoice(Surface.Chat, "claude", null, null, null), unlisted))
     }
 
     @Test
