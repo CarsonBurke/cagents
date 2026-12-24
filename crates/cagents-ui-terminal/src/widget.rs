@@ -1234,7 +1234,8 @@ struct WidgetState {
     focused: bool,
     focus_requested: bool,
     pending_paste: Option<PendingPaste>,
-    pressed_buttons: u8,
+    /// The buttons whose presses went to the program, oldest first.
+    held_buttons: Vec<MouseButton>,
     modifiers: KeyModifiers,
     last_cursor: Option<Point>,
     scrollbar_drag: Option<f32>,
@@ -1333,6 +1334,16 @@ impl operation::Focusable for WidgetState {
 }
 
 impl WidgetState {
+    fn hold_button(&mut self, button: MouseButton) {
+        // A press whose release never arrived is still listed.
+        self.release_button(button);
+        self.held_buttons.push(button);
+    }
+
+    fn release_button(&mut self, button: MouseButton) {
+        self.held_buttons.retain(|held| *held != button);
+    }
+
     fn begin_selection(
         &mut self,
         grid: SelectionGrid<'_>,
@@ -2238,7 +2249,7 @@ impl<Message> TerminalWidget<Message> {
             Ok(()) => {
                 state.focused = self.model_focused;
                 if !state.focused {
-                    state.pressed_buttons = 0;
+                    state.held_buttons.clear();
                     state.scrollbar_drag = None;
                     // A composition belongs to whoever holds the keyboard, and
                     // the input method reopens on the next focus: keeping the
@@ -2323,7 +2334,7 @@ impl<Message> TerminalWidget<Message> {
             screen_height: geometry.screen_height_px(),
             cell_width: geometry.cell_width_px,
             cell_height: geometry.cell_height_px,
-            any_button_pressed: state.pressed_buttons != 0,
+            any_button_pressed: !state.held_buttons.is_empty(),
         };
         if let Err(error) = self.handle.mouse(input) {
             // Pointer motion fires continuously across cells; don't flood
@@ -3265,13 +3276,14 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             self.request_paste(state, clipboard, clipboard::Kind::Primary);
                         }
                         button => {
-                            state.pressed_buttons = state.pressed_buttons.saturating_add(1);
+                            let button = map_iced_button(*button);
+                            state.hold_button(button);
                             self.send_mouse(
                                 state,
                                 geometry,
                                 position,
                                 MouseAction::Press,
-                                Some(map_iced_button(*button)),
+                                Some(button),
                                 shell,
                             );
                         }
@@ -3310,7 +3322,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     state.selection = None;
                 }
                 if let Some(position) = state.selection_click.take() {
-                    state.pressed_buttons = state.pressed_buttons.saturating_add(1);
+                    state.hold_button(MouseButton::Left);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3319,7 +3331,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         Some(MouseButton::Left),
                         shell,
                     );
-                    state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
+                    state.release_button(MouseButton::Left);
                     self.send_mouse(
                         state,
                         geometry,
@@ -3332,8 +3344,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 shell.request_redraw();
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::ButtonReleased(button)) if state.pressed_buttons != 0 => {
-                state.pressed_buttons = state.pressed_buttons.saturating_sub(1);
+            Event::Mouse(mouse::Event::ButtonReleased(button))
+                if state.held_buttons.contains(&map_iced_button(*button)) =>
+            {
+                let button = map_iced_button(*button);
+                state.release_button(button);
                 if let Some(position) = geometry.cursor_position(cursor).or(state.last_cursor) {
                     state.last_cursor = Some(position);
                     self.send_mouse(
@@ -3341,7 +3356,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         geometry,
                         position,
                         MouseAction::Release,
-                        Some(map_iced_button(*button)),
+                        Some(button),
                         shell,
                     );
                     shell.capture_event();
@@ -3404,7 +3419,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         }
                         state.link_hover_cell = Some(cell);
                     }
-                    if (snapshot.scroll.mouse_tracking || state.pressed_buttons != 0)
+                    if (snapshot.scroll.mouse_tracking || !state.held_buttons.is_empty())
                         && state.last_motion_cell != Some(cell)
                     {
                         state.last_motion_cell = Some(cell);
@@ -3413,7 +3428,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             geometry,
                             position,
                             MouseAction::Motion,
-                            None,
+                            // A program tells a drag from a hover, and one
+                            // button's drag from another's, by this button.
+                            state.held_buttons.last().copied(),
                             shell,
                         );
                     }

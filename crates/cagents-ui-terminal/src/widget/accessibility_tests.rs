@@ -808,3 +808,77 @@ fn remounted_owner_blocks_input_and_identity_replacement_drops_selection() {
     tree.diff(&mut widget as &mut dyn Widget<Message, Theme, Renderer>);
     assert!(!reviewing(&tree));
 }
+
+/// A program that follows drags, as a pane divider or a scrollbar in one does,
+/// gets the held button with each motion, and none once every button is up.
+#[test]
+fn a_drag_tells_the_program_which_button_is_held() {
+    use cagents::terminal::{MouseAction as Did, MouseButton as Button};
+    let peer = Peer::new();
+    let renderer = renderer();
+    let mut widget = widget(
+        &peer,
+        "dragged-card",
+        ReviewInputBarrier::default(),
+        true,
+        false,
+    );
+    widget.snapshot_override = Some(Arc::new(RenderSnapshot {
+        generation: 1,
+        rows: 10,
+        columns: 40,
+        scroll: ScrollSnapshot {
+            mouse_tracking: true,
+            ..Default::default()
+        },
+        ..RenderSnapshot::empty()
+    }));
+    let mut tree = Tree::new(&widget as &dyn Widget<Message, Theme, Renderer>);
+    let mut at = |event, x| {
+        dispatch_at(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            Event::Mouse(event),
+            Point::new(x, 80.0),
+        );
+    };
+    let moved = |x| mouse::Event::CursorMoved {
+        position: Point::new(x, 80.0),
+    };
+    at(moved(60.0), 60.0);
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Left), 60.0);
+    at(moved(100.0), 100.0);
+    at(mouse::Event::ButtonPressed(IcedMouseButton::Right), 100.0);
+    at(moved(140.0), 140.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Right), 140.0);
+    at(moved(180.0), 180.0);
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Left), 180.0);
+    // This one was not pressed here, so its release is not the program's.
+    at(mouse::Event::ButtonReleased(IcedMouseButton::Middle), 180.0);
+    at(moved(220.0), 220.0);
+    let sent: Vec<_> = peer
+        .fence()
+        .into_iter()
+        .filter_map(|request| match request {
+            ClientRequest::Mouse { input, .. } => {
+                Some((input.action, input.button, input.any_button_pressed))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (Did::Motion, None, false),
+            (Did::Press, Some(Button::Left), true),
+            (Did::Motion, Some(Button::Left), true),
+            (Did::Press, Some(Button::Right), true),
+            (Did::Motion, Some(Button::Right), true),
+            (Did::Release, Some(Button::Right), true),
+            (Did::Motion, Some(Button::Left), true),
+            (Did::Release, Some(Button::Left), false),
+            (Did::Motion, None, false),
+        ]
+    );
+}
