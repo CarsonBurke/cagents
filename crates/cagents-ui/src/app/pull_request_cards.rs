@@ -432,6 +432,9 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
+        if let Some(said) = applied.marks_refused {
+            self.status = Some(TransientNotice::warning(Raised::Asked, said));
+        }
         if !observed_reads.is_empty() {
             self.observe_pull_requests(|seen| {
                 seen.take_listed(observed_reads.iter().map(|(pr, read)| (pr.as_ref(), *read)))

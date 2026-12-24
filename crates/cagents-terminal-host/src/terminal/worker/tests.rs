@@ -805,7 +805,6 @@ fn a_recognized_agent_replaces_the_shells_title() {
     worker.run();
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn fallback_process_title_tracks_foreground_process_directory() {
     use std::io::Read as _;
@@ -837,7 +836,12 @@ fn fallback_process_title_tracks_foreground_process_directory() {
     let title = super::foreground_process_title(Some(child.id() as libc::pid_t), &launch);
     child.stdin.take().unwrap().write_all(b"release\n").unwrap();
     assert!(child.wait().unwrap().success());
-    assert_eq!(title, "sh · alpha");
+    // macOS's /bin/sh is a stub that becomes another shell.
+    if cfg!(target_os = "macos") {
+        assert!(title.ends_with(" · alpha"), "{title}");
+    } else {
+        assert_eq!(title, "sh · alpha");
+    }
 }
 
 #[test]

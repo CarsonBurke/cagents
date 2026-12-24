@@ -2590,6 +2590,15 @@ pub(super) fn editable_document_view<'a>(
                     {
                         Some(EditorLspAction::Format)
                     }
+                    // For whoever switches input sources with Control+Space.
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
+                            && !press.modifiers.logo() =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
                     Key::Named(Named::F8)
                         if !press.modifiers.control()
                             && !press.modifiers.alt()

@@ -302,10 +302,14 @@ impl Cagents {
             .cards
             .keys()
             .copied()
-            .filter(|card| self.workspace.visibility(*card) != Some(VisibilityClass::Visible))
-            .filter(|card| self.card_index(*card).is_some())
-            .filter_map(|card| {
-                let detail = self.refused_start_reason(card)?;
+            // Read after every message: what rules out nearly every pane
+            // comes first.
+            .filter_map(|card| Some((card, self.refused_start_reason(card)?)))
+            .filter(|(card, _)| {
+                self.workspace.visibility(*card) != Some(VisibilityClass::Visible)
+                    && self.card_index(*card).is_some()
+            })
+            .map(|(card, detail)| {
                 let fact = Fact {
                     kind: sidebar::START_REFUSED.into(),
                     words: "couldn’t start".into(),
@@ -314,7 +318,7 @@ impl Cagents {
                     detail: Some(detail),
                     pull_request: None,
                 };
-                Some((card, fact))
+                (card, fact)
             })
             .collect();
         if refused == self.notification_ui.refused_starts {

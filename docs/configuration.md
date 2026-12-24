@@ -689,12 +689,19 @@ The notice's ignored-file inventory skips the default disposable-directory names
 name matches at any depth, including its nested contents, but only where Git
 ignores the directory as a whole. With only `.env` in `.gitignore`, `build/.env`
 is reported. A regular file with a listed name is reported too, and so is other
-ignored content, such as `.env`. The notice leaves out `.pyc` files in
-`__pycache__`. `cagents work rm --landed` also reads this list: it leaves a
-worktree that holds any other ignored content, and one with an ignored file in
-a listed directory that Git doesn't ignore as a whole. This repository's
-`mise run prune:worktrees` reads it too. The list never deletes
-anything by itself.
+ignored content, such as `.env`. `.pyc` files in `__pycache__` are left out.
+
+`cagents work rm --landed` reads this list too, and is stricter. It leaves a
+worktree with any ignored file or folder except:
+
+- a listed directory that Git ignores as a whole
+- a listed directory that ignores itself, with a `.gitignore` of only `*`, as
+  virtual environments do
+- `.pyc` files directly in a `__pycache__`
+
+An ignored folder by any other name keeps the worktree, whatever is in it. This
+repository's `mise run prune:worktrees` reads the list as well. The list never
+deletes anything by itself.
 
 There is no settings control for this list. To change it for one clone, set its
 clone-local Git configuration, which its linked worktrees share:

@@ -34,9 +34,12 @@ use crate::{
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
         PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_file_tree, line_change_counts,
+        build_change_tree, line_change_counts,
     },
-    sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
+    sidebar::{
+        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
+        toggle_folded,
+    },
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
 
@@ -379,10 +382,13 @@ pub enum Action {
     ToggleViewedAndAdvance,
     ViewedApplied {
         sending: u64,
+        /// The pull request the marks are on, which may have been left.
+        number: u64,
         results: Vec<(RepoPath, bool, ViewedOutcome)>,
     },
     ViewedBatchSummary {
         sending: u64,
+        number: u64,
         shortfall: ViewedShortfall,
         total: usize,
     },
@@ -460,6 +466,9 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Say that viewed marks on a pull request the person has left were
+    /// refused.
+    MarksRefused(String),
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -474,6 +483,9 @@ pub struct AgentAsk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    innermost: RepoPath,
     depth: usize,
     label: Box<str>,
     /// Index into [`State::files`] for a file row; `None` for a directory.
@@ -1573,6 +1585,9 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// Which viewed marks were refused after the person left, if any (last
+    /// wins).
+    pub marks_refused: Option<String>,
 }
 
 impl State {
@@ -1600,6 +1615,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            marks_refused: None,
         };
         for effect in self.take_effects() {
             match effect {
@@ -1635,6 +1651,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::MarksRefused(said) => applied.marks_refused = Some(said),
             }
         }
         applied
@@ -2045,9 +2062,12 @@ impl State {
                 ActionTask::none()
             }
             Action::ToggleDirectory(path) => {
-                if !self.collapsed_directories.remove(&path) {
-                    self.collapsed_directories.insert(path);
-                }
+                let innermost = self
+                    .rows
+                    .iter()
+                    .find(|row| row.file.is_none() && row.path == path)
+                    .map_or(&path, |row| &row.innermost);
+                toggle_folded(&mut self.collapsed_directories, &path, innermost);
                 self.clamp_file_viewport();
                 ActionTask::none()
             }
@@ -2118,16 +2138,25 @@ impl State {
                 }
                 task
             }
-            Action::ViewedApplied { sending, results } => {
-                self.viewed_applied(sending, results);
+            Action::ViewedApplied {
+                sending,
+                number,
+                results,
+            } => {
+                self.viewed_applied(sending, number, results);
                 ActionTask::none()
             }
             Action::ViewedBatchSummary {
                 sending,
+                number,
                 shortfall,
                 total,
             } => {
-                if sending == self.viewed.id() && !shortfall.is_empty() {
+                if sending != self.viewed.id() {
+                    if shortfall.refused > 0 {
+                        self.refused_after_leaving(number, &shortfall.summary(total));
+                    }
+                } else if !shortfall.is_empty() {
                     // One summary for the whole operation, replacing the
                     // notices of its batches.
                     self.notice = Some(shortfall.summary(total));
@@ -3898,7 +3927,7 @@ impl State {
     ) -> Element<'a, Action> {
         let state = (unknown == 0).then(|| CheckState::of(viewed, total));
         let all_viewed = state == Some(CheckState::Checked);
-        let collapsed = self.collapsed_directories.contains(&row.path);
+        let collapsed = is_folded(&self.collapsed_directories, &row.path, &row.innermost);
         let content = widget::row::with_children(vec![
             widget::Space::new()
                 .width(Length::Fixed(f32::from(
@@ -3922,7 +3951,7 @@ impl State {
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
-                row.path.display()
+                row.innermost.display()
             ))
             .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
             .padding([0.0, space::XS])
@@ -3931,7 +3960,7 @@ impl State {
         widget::row::with_children(vec![
             folder.into(),
             viewed_control(
-                &row.path,
+                &row.innermost,
                 state,
                 if all_viewed {
                     "Mark folder not viewed"
@@ -4902,7 +4931,7 @@ fn visible_review_rows<'a>(
             }
             skip_below = None;
         }
-        if row.file.is_none() && collapsed.contains(&row.path) {
+        if row.file.is_none() && is_folded(collapsed, &row.path, &row.innermost) {
             skip_below = Some(row.depth);
         }
         true
@@ -4917,10 +4946,10 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
         .enumerate()
         .map(|(index, path)| (path, index))
         .collect();
-    build_file_tree(&paths)
+    build_change_tree(&paths)
         .into_iter()
         .map(|entry| Row {
-            label: entry.path.file_name().into_owned().into_boxed_str(),
+            label: entry.label.into_boxed_str(),
             file: if entry.directory {
                 None
             } else {
@@ -4928,6 +4957,7 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
             },
             depth: entry.depth,
             path: entry.path,
+            innermost: entry.innermost,
         })
         .collect()
 }
@@ -5617,6 +5647,10 @@ pub mod test_support {
         state.viewed.settle(&results);
         Action::ViewedApplied {
             sending: state.viewed.id(),
+            number: state
+                .target
+                .as_ref()
+                .map_or(1, |target| target.pull_request.number),
             results,
         }
     }

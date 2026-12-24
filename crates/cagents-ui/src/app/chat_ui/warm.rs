@@ -206,6 +206,35 @@ mod tests {
     }
 
     #[test]
+    fn a_prepared_message_takes_in_only_a_new_publication() {
+        let (mut runtime, handle) = attached(items());
+        assert!(runtime.cache.values().any(|cached| cached.placeholder));
+        assert!(
+            runtime.shows_publication(),
+            "nothing was published since it was attached"
+        );
+
+        // Published while its messages are being prepared.
+        let mut next = handle.snapshot().as_ref().clone();
+        next.generation += 1;
+        next.items.push(answer("new", "A new answer.".into()));
+        handle.deliver_snapshot_for_test(next);
+        assert!(!runtime.shows_publication());
+        preparation::drain_fixture(&mut runtime);
+        assert!(runtime.shows_publication());
+        assert_eq!(runtime.snapshot.items.len(), items().len() + 1);
+        assert!(
+            runtime.cache.contains_key("new")
+                && runtime.cache.values().all(|cached| !cached.placeholder),
+            "the new answer is prepared with the rest"
+        );
+
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(!runtime.shows_publication(), "a cold chat reads it again");
+    }
+
+    #[test]
     fn a_hidden_chat_keeps_its_presentation_and_shows_it_again_at_once() {
         let (mut runtime, handle) = shown(items());
         let prepared = revisions(&runtime);

@@ -133,15 +133,26 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
-/// The text a key press types, or `None` for a chord with Ctrl, Alt or
-/// Super, a control key, or a blank: Space presses the focused row.
+/// Whether `modifiers` make a key press a chord rather than typing: Ctrl, Alt
+/// or Super on Linux, and Ctrl or Cmd on macOS, where Option types characters,
+/// such as `@` or `[` on a German keyboard.
+pub fn is_chord(modifiers: cosmic::iced::keyboard::Modifiers) -> bool {
+    chord_held(modifiers, cfg!(target_os = "macos"))
+}
+
+fn chord_held(modifiers: cosmic::iced::keyboard::Modifiers, macos: bool) -> bool {
+    modifiers.control() || modifiers.logo() || (modifiers.alt() && !macos)
+}
+
+/// The text a key press types, or `None` for a chord ([`is_chord`]), a
+/// control key, or a blank: Space presses the focused row.
 pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
     match event {
         cosmic::iced::keyboard::Event::KeyPressed {
             text: Some(text),
             modifiers,
             ..
-        } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+        } if !is_chord(*modifiers)
             && !text.chars().any(char::is_control)
             && !text.trim().is_empty() =>
         {
@@ -1780,9 +1791,7 @@ fn is_typed_text(event: &Event) -> bool {
             modifiers,
             ..
         }) if character.as_str() != " "
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.logo()
+            && !is_chord(*modifiers)
     )
 }
 
