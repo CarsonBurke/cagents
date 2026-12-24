@@ -4866,7 +4866,8 @@ impl Cagents {
                         .map(|account| DefaultChoice {
                             id: account.id.clone(),
                             label: state.display_name(account),
-                            standing: state.standing(account, self.settings.account_usage_display),
+                            standing: state
+                                .choice_standing(account, self.settings.account_usage_display),
                             selected: !state.registry.automatic(provider)
                                 && state.registry.is_default(&account.account),
                         })

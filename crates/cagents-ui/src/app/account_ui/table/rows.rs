@@ -1510,7 +1510,7 @@ pub(super) fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Archive duplicate",
-                        format!("Keep {}. Its login, files and saved sessions are kept, and you can restore it from Archived.", state.display_name(retained)),
+                        format!("Keep {}. This one moves to Archived with its login, files and saved sessions.", state.display_name(retained)),
                         action(Action::ArchiveDuplicate(id.clone())),
                     )
                     .into(),

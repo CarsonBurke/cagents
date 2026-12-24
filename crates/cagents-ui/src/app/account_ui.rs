@@ -835,9 +835,15 @@ impl State {
     /// How `account` stands as one to start new chats on: why it can't be
     /// chosen, else its plan and what it has left. `None` where neither its
     /// plan nor its usage is reported.
-    fn standing(&self, account: &AccountState, mode: AccountUsageDisplay) -> Option<String> {
+    fn choice_standing(&self, account: &AccountState, mode: AccountUsageDisplay) -> Option<String> {
         if let Some(conflict) = self.login_conflict(account) {
-            return Some(format!("{}, can't be chosen", conflict.label()));
+            let label = conflict.label();
+            // The one in use is chosen already.
+            return Some(if self.registry.is_default(&account.account) {
+                label.to_owned()
+            } else {
+                format!("{label}, can't be chosen")
+            });
         }
         let chip = choice_chip(account, self.now_ms, mode);
         let usage = (chip.known || account::reports_usage_limits(account.account.provider))
