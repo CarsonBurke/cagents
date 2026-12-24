@@ -784,6 +784,8 @@ pub enum Message {
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
+    /// The search of files in this pane's inspector.
+    FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
     /// A quick action from the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),

@@ -337,6 +337,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 let focus = self.reveal_repository_pane(card);
                 Task::batch([
@@ -360,6 +361,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 task
             }
@@ -374,7 +376,14 @@ impl Cagents {
             .pending_panel_open
             .take()
             .expect("the pending open was just matched");
-        let action = if open.ignored {
+        let action = if let Some((target, focus)) = open.found {
+            RepositoryAction::OpenMatch {
+                card,
+                path: open.path,
+                target,
+                focus,
+            }
+        } else if open.ignored {
             let Ok(path) = RepoPath::parse(&open.path) else {
                 return Task::none();
             };
@@ -1060,6 +1069,23 @@ impl Cagents {
         + Send
         + 'static,
     ) -> Task<Message> {
+        self.mutation_work(key, operation, action, move |cancellation| {
+            report(cagents_source_control::answer_repository(
+                request,
+                cancellation,
+            ))
+        })
+    }
+
+    /// As [`Self::mutation_task`], for one that takes several requests: `work`
+    /// asks them off the UI thread and reports on them all.
+    pub(super) fn mutation_work(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        action: MutationOperation,
+        work: impl FnOnce(&CancellationToken) -> (Option<MutationReport>, bool) + Send + 'static,
+    ) -> Task<Message> {
         let mutation = self
             .source_control_mutations
             .get(&key.canonical_path)
@@ -1076,10 +1102,7 @@ impl Cagents {
         };
         let run = cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                let (outcome, committed) = report(cagents_source_control::answer_repository(
-                    request,
-                    &cancellation,
-                ));
+                let (outcome, committed) = work(&cancellation);
                 let outcome = if cancellation.is_cancelled() {
                     outcome.map(MutationReport::cancelled)
                 } else {

@@ -367,11 +367,13 @@ print("said by", os.path.basename(sys.argv[0]))
             # The longest and the first each end only once the other has started.
             for name, does in (("cargo", cargo), ("long_one_more-0a1b", tells), ("first-0a1b", ": > ../first; " + waits % (("long",) * 2)),
                                ("long_one-0a1b", ": > ../long; " + waits % (("first",) * 2))):
-                (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
+                (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran, ${{RUST_TEST_THREADS-as many}} at once" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
                 (home / name).chmod(0o755)
-            self.assertEqual(ci.run_in_two([str(home / "cargo")], home, dict(os.environ), "long_one"), 0)
-            for name in ("first", "long_one", "long_one_more"):
-                self.assertEqual((home / f"{name}-0a1b.ran").read_text(), "--show-output ran\n")
+            environment = {name: value for name, value in os.environ.items() if name != "RUST_TEST_THREADS"}
+            with mock.patch.dict(ci.LONGEST_THREADS, long_one=7):
+                self.assertEqual(ci.run_in_two([str(home / "cargo")], home, environment, "long_one"), 0)
+            for name, ran in (("first", "ran, as many at once"), ("long_one", "ran, 7 at once"), ("long_one_more", "ran")):
+                self.assertEqual((home / f"{name}-0a1b.ran").read_text(), f"--show-output {ran}\n")
             elsewhere = f"{ci.OTHER_PART}\n"
             longest = f"Running first-0a1b\n{elsewhere}Running long_one-0a1b\nsaid by long_one-0a1b\nRunning long_one_more-0a1b\n{elsewhere}"
             others = (f"Running first-0a1b\nsaid by first-0a1b\nRunning long_one-0a1b\n{elsewhere}Running long_one_more-0a1b\n"
@@ -835,7 +837,11 @@ class Workflow(unittest.TestCase):
                       steps()["Decide whether the lane has to run"])
 
     def test_landings_made_while_main_is_tested_share_the_next_run(self):
-        self.assertIn("  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}\n", WORKFLOW)
+        # Two groups, so that one run of main compiles while the other tests.
+        group = " ".join(re.search(r"^  group: >-\n((?:    .*\n)+)", WORKFLOW, re.MULTILINE)[1].split())
+        even = " || ".join(f"endsWith(github.run_number, '{digit}')" for digit in "02468")
+        self.assertEqual(group, "rust-${{ github.event_name != 'push' && github.run_id "
+                                f"|| ({even}) && 'main-even' || 'main-odd' }}}}")
         self.assertNotIn("cancel-in-progress", WORKFLOW)
 
     def test_a_job_waits_only_for_a_runner(self):

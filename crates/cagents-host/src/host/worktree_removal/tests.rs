@@ -402,3 +402,16 @@ fn content_is_read_again_after_a_passing_process() {
     );
     assert_eq!((result, reads.get()), (using(), READ_ATTEMPTS));
 }
+
+/// Between Git's two steps a restored worktree lacks its unsaved work.
+#[test]
+fn a_shutdown_waits_for_a_restore() {
+    let host = host();
+    let shutdown = crate::terminal_ipc::ClientRequest::Shutdown;
+    let restoring = host.worktree_restores().begin();
+    let another = host.worktree_restores().begin();
+    drop(another);
+    assert!(admit(&host, &shutdown).is_err());
+    drop(restoring);
+    assert!(admit(&host, &shutdown).is_ok());
+}

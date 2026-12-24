@@ -570,7 +570,25 @@ impl Limited {
         self.switch_to(self.chat.id, &self.accounts.other)
     }
 
+    /// Asks again as the window does while a turn's last reports, which can
+    /// follow its end, put the state it asked from out of date.
     fn switch_to(&self, chat: TerminalId, account: &Account) -> Result<TerminalId, ProtocolError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.ask_to_switch(chat, account) {
+                Err(refused)
+                    if refused.message == crate::chat::failure::ACCOUNT_SWITCH_OUTDATED
+                        && Instant::now() < deadline => {}
+                answered => return answered,
+            }
+        }
+    }
+
+    fn ask_to_switch(
+        &self,
+        chat: TerminalId,
+        account: &Account,
+    ) -> Result<TerminalId, ProtocolError> {
         let source = self.session(chat);
         let generation = self.handle(chat).snapshot(None).unwrap().generation;
         let mut replacement = source.account_successor();

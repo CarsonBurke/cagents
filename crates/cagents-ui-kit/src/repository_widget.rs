@@ -1,6 +1,7 @@
 //! Native repository-card state, asynchronous file review tasks, and focused UI.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Range,
@@ -24,6 +25,7 @@ mod document;
 mod document_watch;
 mod file_history;
 mod file_host;
+mod match_target;
 mod runtime;
 mod save_and_reload;
 mod trail;
@@ -31,6 +33,7 @@ mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
+pub use match_target::{MatchMiss, MatchTarget};
 pub use trail::Travel;
 #[cfg(test)]
 use view::{
@@ -1181,6 +1184,21 @@ pub enum RepositoryAction {
         card: CardId,
         travel: Travel,
     },
+    /// Opens `path` at a match a search of the worktree's files found, with
+    /// the match selected. Without `focus` it is only shown, for a reader
+    /// moving through the matches elsewhere.
+    OpenMatch {
+        card: CardId,
+        path: PathBuf,
+        target: Box<MatchTarget>,
+        focus: bool,
+    },
+    /// Why a match that was asked for isn't what is on screen, for the shell
+    /// to say.
+    MatchMissed {
+        card: CardId,
+        miss: MatchMiss,
+    },
 }
 
 /// What the comparison's menu does with the lines selected in it.
@@ -1301,6 +1319,8 @@ impl RepositoryAction {
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
             | Self::Travel { card, .. }
+            | Self::OpenMatch { card, .. }
+            | Self::MatchMissed { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -1477,6 +1497,25 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
+    /// The earlier version of the file recovered edits were made to, until
+    /// the reader has chosen between them and the file. It outlasts
+    /// `disk_version`, which follows the file as it changes, goes and returns.
+    superseded: Option<blake3::Hash>,
+    /// Where the history holds edits recovered over a newer file, and that
+    /// file's version. Undoing them settles the choice, and redoing them asks
+    /// for it again.
+    recovered_edits: Option<RecoveredEdits>,
+    /// The copy kept of the unsaved text, while no file is about to hold it.
+    unsaved_copy: crate::editor::unsaved::UnsavedCopy,
+    /// The reader saved this text to the file it came from although the link
+    /// they opened no longer leads there, so the link being broken is not
+    /// news again.
+    left_link: bool,
+    /// Whether the file may be saved although its permissions say read-only.
+    write_protection: WriteProtection,
+    /// The bits of the file's mode that let it run, which it gets again when
+    /// it is created again.
+    executable: u32,
     /// The history revision a reload from disk replaced, and the disk
     /// version it took, while that is still the file's version. Undoing back
     /// to it reverts a change made outside the editor, which autosave must
@@ -1529,6 +1568,17 @@ enum DiskProblem {
     NotText { cause: String },
 }
 
+/// What the reader decided about a file whose permissions make it read-only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum WriteProtection {
+    #[default]
+    Unasked,
+    /// A save was refused, and the notice asks.
+    Refused,
+    /// The reader saves it anyway, for as long as it stays open.
+    Allowed,
+}
+
 impl DiskProblem {
     /// What a read answered in place of `document`'s file. A read of the same
     /// file's text is no problem, and is answered as the link leading
@@ -1540,11 +1590,7 @@ impl DiskProblem {
             // A row that led to the file says nothing of the file itself.
             Err(FileIoError::Missing(_)) if linked => Self::Relinked { opens: false },
             Ok(LoadedFile {
-                content:
-                    FileContent::ReadOnly(ReadOnlyReason::Symlink {
-                        refusal: LinkRefusal::Dangling,
-                        ..
-                    }),
+                content: FileContent::ReadOnly(ReadOnlyReason::Symlink { .. }),
                 ..
             }) if linked => Self::Relinked { opens: false },
             Err(FileIoError::Missing(_)) => Self::Deleted,
@@ -1578,7 +1624,7 @@ impl DiskProblem {
             Self::Deleted => "Deleted on disk",
             Self::Unreadable { .. } => "Can't read the file",
             Self::Relinked { opens: true } => "The link leads elsewhere",
-            Self::Relinked { opens: false } => "The link is broken",
+            Self::Relinked { opens: false } => "The link no longer opens",
             Self::NotText { .. } => "No longer a text file",
         }
     }
@@ -1619,7 +1665,7 @@ impl DiskProblem {
 }
 
 /// A file as a notice names it.
-fn file_name(path: &Path) -> std::borrow::Cow<'_, str> {
+fn file_name(path: &Path) -> Cow<'_, str> {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
@@ -1630,9 +1676,39 @@ struct DiskVersion {
     text: String,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
-    /// The reader undid a reload, rather than the file changing under
-    /// their edits.
-    undone: bool,
+    origin: DiskVersionOrigin,
+}
+
+/// Edits of an earlier version of a file, put over a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveredEdits {
+    /// The history revision that holds them.
+    revision: u64,
+    /// The version they were made to.
+    base: blake3::Hash,
+    /// The version they were put over.
+    over: blake3::Hash,
+}
+
+/// How the buffer and the file on disk came to differ, with the reader asked
+/// which to keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskVersionOrigin {
+    /// The file changed under unsaved edits.
+    Changed,
+    /// The reader undid a reload.
+    Undone,
+    /// A window that ended before saving them left these edits.
+    Recovered,
+}
+
+impl DiskVersion {
+    /// Whether the file is as the buffer last read it, so that the buffer
+    /// returning to that text settles the question, and a read finding that
+    /// text again does not.
+    fn is_baseline(&self) -> bool {
+        self.origin != DiskVersionOrigin::Changed
+    }
 }
 
 /// What one editor action did to the buffer's text.
@@ -3274,6 +3350,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A match to show in the file still loading, and whether the reader goes
+    /// to it.
+    pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
     /// The places jumps have left, for going back and forward.
     trail: trail::Trail,
     pending_editor_focus: Option<AsyncIdentity>,
@@ -3691,7 +3770,7 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                     &cancellation,
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(match snapshot.default_branch_base() {
+            Ok(match snapshot.comparison_base() {
                 Some(base_ref) => return resolved_branch_basis(worktree, base_ref.clone()),
                 None => ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),

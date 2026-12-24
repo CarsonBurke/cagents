@@ -918,22 +918,10 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
     };
     let restore = format!(
         "Removed /repo/.worktrees/login\n\
-         Unsaved work is in {SNAPSHOT}; restore it with `git stash apply --index {SNAPSHOT}` \
-         in any worktree of"
+         Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
+        super::super::format::program()
     );
-    assert_eq!(
-        removed_human(&removed("/repo/.git"), None),
-        format!("{restore} /repo")
-    );
-    assert_eq!(
-        removed_human(&removed("/repo/.git"), Some("fw16")),
-        format!("{restore} /repo on fw16")
-    );
-    // A bare repository has no checkout of its own to name.
-    assert_eq!(
-        removed_human(&removed("/srv/repo.git"), None),
-        format!("{restore} /srv/repo.git")
-    );
+    assert_eq!(removed_human(&removed("/repo/.git")), restore);
 }
 
 #[test]

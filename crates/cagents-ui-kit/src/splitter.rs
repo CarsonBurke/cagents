@@ -572,7 +572,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
             y,
             width,
             height,
-        } = layout.bounds();
+        } = layout.bounds() - layout.virtual_offset();
         let mut node = Node::new(Role::Splitter);
         node.add_action(Action::Focus);
         node.add_action(Action::Increment);
