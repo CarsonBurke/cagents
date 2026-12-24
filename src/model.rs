@@ -2644,7 +2644,7 @@ pub struct UnsentAnswer {
     pub chat: TerminalId,
     pub request: String,
     pub field: String,
-    /// What was asked, the only question it is put back to.
+    /// A digest of what was asked, the only question it is put back to.
     pub asked: String,
     pub values: Vec<String>,
 }

@@ -5,11 +5,20 @@ use super::*;
 use crate::model::UnsentAnswer;
 
 /// What `field` asks, which tells it from another question under the same ID:
-/// a restarted agent numbers its requests from the start.
+/// a restarted agent numbers its requests from the start. It is a digest, as
+/// the description can be a whole command, which is not ours to save.
 fn asked(request: &chat::Request, field: &chat::Field) -> String {
-    [&request.title, &field.label, &field.description]
-        .map(String::as_str)
-        .join("\n")
+    let mut asked = blake3::Hasher::new();
+    for text in [
+        &request.title,
+        &request.description,
+        &field.label,
+        &field.description,
+    ] {
+        asked.update(&(text.len() as u64).to_le_bytes());
+        asked.update(text.as_bytes());
+    }
+    asked.finalize().to_hex().to_string()
 }
 
 /// The answer a field starts with.
@@ -81,14 +90,12 @@ impl Runtime {
             }
             let values = self
                 .answers
-                .entry((saved.request.clone(), saved.field))
+                .entry((saved.request, saved.field))
                 .or_insert_with(|| initial(field));
-            // What was answered since is newer.
+            // What was answered since is newer. A refusal's note comes back
+            // closed, under "Return to your note", so that none is sent unseen.
             if *values == initial(field) {
                 *values = saved.values;
-                if field.id == chat::DENIAL_NOTE {
-                    self.denial_notes.insert(saved.request);
-                }
             }
         }
         // An idle agent waits for none of them.
@@ -171,7 +178,7 @@ mod tests {
         }
     }
 
-    fn ask(app: &mut Cagents, card: CardId, title: &str) {
+    fn ask(app: &mut Cagents, card: CardId, title: &str, description: &str) {
         let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
         snapshot.generation += 1;
         snapshot.busy = true;
@@ -179,7 +186,7 @@ mod tests {
             kind: Default::default(),
             id: "1".into(),
             title: title.into(),
-            description: String::new(),
+            description: description.into(),
             fields: vec![
                 field("report", &["first", "second"], false),
                 field("why", &[], false),
@@ -202,7 +209,7 @@ mod tests {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Claude, Some("asks"));
         let target = chat_runtime(&app, card).target;
-        ask(&mut app, card, "Before I start");
+        ask(&mut app, card, "Before I start", "Two reports");
         assert!(app.unsent_text().is_empty());
         app.navigation_save = None;
         drop(app.update(Message::ChatUi(Action::Field(
@@ -229,9 +236,15 @@ mod tests {
         assert_eq!(saved.answers.len(), 2);
         assert!(!serde_json::to_string(&saved).unwrap().contains("hunter2"));
 
-        for (title, report, why) in [
-            ("Before I start", vec!["second"], vec!["It has the trace"]),
-            ("Another question", vec![], vec![]),
+        for (title, description, report, why) in [
+            (
+                "Before I start",
+                "Two reports",
+                vec!["second"],
+                vec!["It has the trace"],
+            ),
+            ("Another question", "Two reports", vec![], vec![]),
+            ("Before I start", "Two other reports", vec![], vec![]),
         ] {
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.answers.clear();
@@ -243,9 +256,13 @@ mod tests {
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.restore_answers(saved.answers.clone());
             assert_eq!(app.unsent_text(), saved, "kept until the question is back");
-            ask(&mut app, card, title);
-            assert_eq!(answer(&app, card, "report"), report, "{title}");
-            assert_eq!(answer(&app, card, "why"), why, "{title}");
+            ask(&mut app, card, title, description);
+            assert_eq!(
+                answer(&app, card, "report"),
+                report,
+                "{title}: {description}"
+            );
+            assert_eq!(answer(&app, card, "why"), why, "{title}: {description}");
             assert!(answer(&app, card, "token").is_empty());
         }
 
