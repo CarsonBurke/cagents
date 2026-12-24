@@ -27,6 +27,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::super::terminal_output;
 use super::recorded_agents;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
@@ -1634,12 +1635,44 @@ fn superseded_by(raw_name: &str) -> Option<Recorded> {
     }
 }
 
+/// How a recorded step ended. A rollout holds items once they are complete.
 fn item_status(item: &Value) -> ToolStatus {
-    match item["status"].as_str() {
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        Some("in_progress" | "inProgress") => ToolStatus::Running,
-        _ => ToolStatus::Succeeded,
+    super::step_status(item["status"].as_str(), true)
+}
+
+/// A path as the file system knows it: Codex records some as `file://` URIs.
+fn recorded_path(path: &Value) -> String {
+    let path = path.as_str().unwrap_or_default();
+    path.starts_with("file://")
+        .then(|| url::Url::parse(path).ok()?.to_file_path().ok())
+        .flatten()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| path.strip_prefix("file://").unwrap_or(path).to_owned())
+}
+
+/// An MCP call, named as the live chat names it: by the app it went through
+/// or its server, and then its tool.
+fn mcp_call(item: &Value) -> ItemContent {
+    let named = |key: &str| item[key].as_str().filter(|name| !name.trim().is_empty());
+    let tool = named("action_name")
+        .or_else(|| named("tool"))
+        .unwrap_or("tool");
+    let error = item["error"]["message"].as_str();
+    ItemContent::Tool {
+        name: match named("app_name").or_else(|| named("server")) {
+            Some(server) => format!("{server} / {tool}"),
+            None => tool.to_owned(),
+        },
+        input: value_text(&item["arguments"]),
+        output: match error {
+            Some(error) => bounded(error),
+            None => bounded(&content_text(&item["result"]["content"])),
+        },
+        status: if error.is_some() || item["result"]["isError"] == true {
+            ToolStatus::Failed
+        } else {
+            item_status(item)
+        },
     }
 }
 
@@ -1734,43 +1767,39 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         "CommandExecution" => ItemContent::Command {
             label: String::new(),
             command: command_line(&item["command"]),
-            working_directory: item["cwd"]
-                .as_str()
-                .map(|cwd| cwd.strip_prefix("file://").unwrap_or(cwd).to_owned())
-                .unwrap_or_default(),
+            working_directory: recorded_path(&item["cwd"]),
             action: CommandAction::Run,
             status: status(),
             exit_code: item["exit_code"]
                 .as_i64()
                 .and_then(|code| i32::try_from(code).ok()),
             duration_ms: None,
-            output: bounded(item["aggregated_output"].as_str().unwrap_or_default()),
+            output: bounded(&terminal_output::display(
+                item["aggregated_output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+            )),
         },
         "FileChange" => ItemContent::Changes {
             changes: recorded_changes(&item["changes"]),
             status: status(),
         },
-        "McpToolCall" => ItemContent::Tool {
-            name: item["tool"].as_str().unwrap_or("tool").into(),
-            input: value_text(&item["arguments"]),
-            output: bounded(&content_text(&item["result"]["content"])),
-            status: if item["result"]["isError"] == true {
-                ToolStatus::Failed
-            } else {
-                status()
-            },
-        },
+        "McpToolCall" => mcp_call(item),
         "CollabAgentToolCall" | "SubAgentActivity" => return recorded_agents::item(item),
         "WebSearch" => ItemContent::WebSearch {
             query: item["query"].as_str().unwrap_or_default().into(),
             results: Vec::new(),
         },
-        "ImageView" => ItemContent::Image {
-            path: item["path"].as_str().unwrap_or_default().into(),
-            description: String::new(),
-            reference: None,
-            steered: false,
-        },
+        "ImageView" => {
+            let path = recorded_path(&item["path"]);
+            ItemContent::Image {
+                description: super::image_file_name(&path).unwrap_or_default().into(),
+                path,
+                reference: None,
+                steered: false,
+            }
+        }
         // The `compacted` record that accompanies it carries any summary.
         "ContextCompaction" => return None,
         "Extension" => ItemContent::Tool {
@@ -2630,6 +2659,91 @@ mod tests {
             item["id"] = "unrelated".into();
             let items = parse(lines(&[raw("second"), completed(item)]).as_bytes());
             assert_eq!(items.len(), 2, "{name}: different IDs cannot supersede");
+        }
+    }
+
+    /// A saved step reads as it did live, whatever way Codex recorded it.
+    #[test]
+    fn a_saved_step_says_what_it_said_live() {
+        let saved = |item: Value| turn_item(&item).unwrap().1;
+        let ItemContent::Command {
+            output,
+            working_directory,
+            ..
+        } = saved(
+            json!({"type":"CommandExecution","command":["bash","-lc","make"],
+            "cwd":"file:///work/my%20project","status":"completed",
+            "aggregated_output":"\u{1b}[32mok\u{1b}[0m\n10%\r100%"}),
+        )
+        else {
+            panic!("not a command");
+        };
+        assert_eq!(output, "ok\n100%");
+        assert_eq!(working_directory, "/work/my project");
+
+        for (item, name, output, status) in [
+            (
+                json!({"type":"McpToolCall","server":"linear","tool":"get_issue","arguments":{},
+                    "status":"failed","error":{"message":"No such issue"}}),
+                "linear / get_issue",
+                "No such issue",
+                ToolStatus::Failed,
+            ),
+            (
+                json!({"type":"McpToolCall","server":"codex_apps","app_name":"Linear","tool":"linear_get_issue",
+                    "action_name":"get_issue","arguments":{},"status":"completed",
+                    "result":{"content":[{"type":"text","text":"Open"}]}}),
+                "Linear / get_issue",
+                "Open",
+                ToolStatus::Succeeded,
+            ),
+            (
+                json!({"type":"McpToolCall","tool":"get_issue","arguments":{},"status":"inProgress"}),
+                "get_issue",
+                "",
+                ToolStatus::Stopped,
+            ),
+        ] {
+            let ItemContent::Tool {
+                name: shown,
+                output: said,
+                status: ended,
+                ..
+            } = saved(item)
+            else {
+                panic!("not a tool");
+            };
+            assert_eq!(
+                (shown.as_str(), said.as_str(), ended),
+                (name, output, status)
+            );
+        }
+
+        for (status, ended) in [
+            ("in_progress", ToolStatus::Stopped),
+            ("interrupted", ToolStatus::Stopped),
+            ("declined", ToolStatus::Denied),
+            ("completed", ToolStatus::Succeeded),
+        ] {
+            let ItemContent::Changes { status: shown, .. } =
+                saved(json!({"type":"FileChange","changes":{},"status":status}))
+            else {
+                panic!("not an edit");
+            };
+            assert_eq!(shown, ended, "{status}");
+        }
+
+        for path in ["file:///work/Screen%20shot.png", "/work/Screen shot.png"] {
+            let ItemContent::Image {
+                path, description, ..
+            } = saved(json!({"type":"ImageView","path":path}))
+            else {
+                panic!("not an image");
+            };
+            assert_eq!(
+                (path.as_str(), description.as_str()),
+                ("/work/Screen shot.png", "Screen shot.png")
+            );
         }
     }
 
