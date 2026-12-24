@@ -52,7 +52,9 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
-pub(super) use automations::{AccountRoute, AccountWait, Claimed, SlotRetry, UnsentRun};
+pub(super) use automations::{
+    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
+};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;

@@ -2630,6 +2630,7 @@ mod tests {
             next: None,
             active_firing: None,
             last_state: None,
+            waiting: None,
             blocked: None,
             visibility: Visibility::Headfull,
             event: None,

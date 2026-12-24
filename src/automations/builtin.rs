@@ -123,6 +123,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             // built-in.
             session_mode: SessionMode::Reuse,
             reuse_minutes: (version >= 2).then_some(REVIEWER_REUSE_MINUTES),
+            account_chosen: false,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
@@ -148,6 +149,7 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             // Each merge is its own question; nothing carries over.
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
@@ -202,6 +204,7 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     }
     let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
     upgraded.agent.account = definition.agent.account.clone();
+    upgraded.account_chosen = definition.account_chosen;
     upgraded.visibility = definition.visibility;
     if upgraded.session_mode == SessionMode::Reuse
         && chose_reuse_time(

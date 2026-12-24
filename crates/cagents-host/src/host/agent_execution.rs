@@ -904,6 +904,14 @@ enum Provider {
     Gone(Box<chat::Session>),
 }
 
+/// Whether nothing runs `agent`, so it may start anywhere.
+pub(super) fn has_no_process(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
+    Ok(matches!(
+        provider(host, &registry(host)?, agent, false)?,
+        None | Some(Provider::Gone(_))
+    ))
+}
+
 fn live_chat(host: &SharedHost, session: &chat::Session) -> Option<chat::runtime::Handle> {
     host.chat_presentation().live_chat_handle(session)
 }
