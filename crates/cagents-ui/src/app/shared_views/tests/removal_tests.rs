@@ -1538,11 +1538,22 @@ fn a_closed_chat_is_named_as_its_tab_was() {
             .cloned()
             .expect("the Close is published");
         assert_eq!(matches!(scope, Scope::Worktree { .. }), worktree, "{case}");
+        assert_eq!(
+            app.closed_pane_notice_title(pane.id, &scope).as_deref(),
+            Some(name),
+            "{case}: once closed"
+        );
+        // A worktree Close carries its own operation, so its pane is never
+        // taken back and no second removal follows (#9577). Only a channel's
+        // goes on to be refused twice and reported.
+        if worktree {
+            continue;
+        }
         let view = view_holding(&app, &scope);
         registry_refuses(&mut app, first, change, view);
         drop(app.update(Message::ChatUi(Action::Retired(stopping, Ok(())))));
-        let (retry, change) =
-            resent_close(&app, pane.id, first).expect("its removal is sent once more");
+        let (retry, change) = resent_close(&app, pane.id, first)
+            .unwrap_or_else(|| panic!("{case}: its removal is sent once more"));
         let view = view_holding(&app, &scope);
         registry_refuses(&mut app, retry, change, view);
 
