@@ -845,7 +845,7 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
                 accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
-                label: entry.label().into_boxed_str(),
+                label: entry.label.into_boxed_str(),
             };
             FileRow {
                 path: entry.path,

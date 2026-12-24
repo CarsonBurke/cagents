@@ -16812,6 +16812,29 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
 }
 
 #[test]
+fn a_folded_folder_stays_folded_as_its_neighbours_leave_and_return() {
+    let rows =
+        |paths: &[&str]| change_rows(&paths.iter().map(|path| repo_path(path)).collect::<Vec<_>>());
+    let folded = BTreeSet::from([repo_path("crates")]);
+    let shown = |rows: &[FileRow]| {
+        visible_change_rows(rows, Some(&folded), false)
+            .0
+            .iter()
+            .map(|row| folder_row_location(&row.path, &row.chrome.label))
+            .collect::<Vec<_>>()
+    };
+    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs", "top.rs"]);
+    assert_eq!(shown(&both), ["crates", "top.rs"]);
+    let one = rows(&["crates/a/src/lib.rs", "top.rs"]);
+    assert_eq!(shown(&one), ["crates/a/src", "top.rs"]);
+    // Within another folder, the row still names all of its path.
+    assert_eq!(
+        folder_row_location(&both[1].path, &both[1].chrome.label),
+        "crates/a/src"
+    );
+}
+
+#[test]
 fn change_folders_fold_independently_and_survive_view_restore() {
     let source = source_control();
     let mut state = SidebarState::default();

@@ -1821,7 +1821,7 @@ fn files_section_parts<'a>(
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
             state.panel_selection.as_ref(),
-            Some(PanelSelection { path, basis: None }) if *path == row.path
+            Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
             &*chrome.accessible_name,
@@ -2251,6 +2251,15 @@ pub(super) fn file_row_page<'a>(
         );
     }
     (visible, count)
+}
+
+/// The whole path a folder's row stands for: its own, down to the innermost of
+/// the folders that share the row.
+pub(crate) fn folder_row_location(path: &RepoPath, label: &str) -> String {
+    match path.display().rsplit_once('/') {
+        Some((above, _)) => format!("{above}/{label}"),
+        None => label.to_owned(),
+    }
 }
 
 /// Change trees start expanded. A folded directory hides its descendants
@@ -2683,7 +2692,7 @@ fn branch_changes_section<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            folder_row_location(&file.path, &file.chrome.label)
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2813,7 +2822,7 @@ fn change_group_view<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            folder_row_location(&file.path, &file.chrome.label)
                         ),
                         file.depth,
                         widget::row::with_children(vec![

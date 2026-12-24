@@ -973,25 +973,15 @@ impl StatusSnapshot {
 /// without recursively walking their descendants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTreeEntry {
+    /// For a run of folders that [`build_change_tree`] put on one row, the
+    /// outermost: it is there however far the run reaches as changes come and
+    /// go, so what is folded or has the keyboard stays so.
     pub path: RepoPath,
+    /// What the row says: its own name, or the run of folders it stands for.
+    pub label: String,
     /// Number of ancestors, for indentation in a flat virtualized list.
     pub depth: usize,
     pub directory: bool,
-    /// How many names at the end of `path` this row stands for: more than one
-    /// for a run of folders that [`build_change_tree`] put on one row.
-    names: usize,
-}
-
-impl FileTreeEntry {
-    /// What the row says: its own name, or the run of folders it stands for.
-    pub fn label(&self) -> String {
-        let path = self.path.display();
-        let start = path
-            .rmatch_indices('/')
-            .nth(self.names - 1)
-            .map_or(0, |(slash, _)| slash + 1);
-        path[start..].to_owned()
-    }
 }
 
 #[derive(Debug, Default)]
@@ -1009,9 +999,6 @@ pub fn build_file_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
 /// The tree of a list of changes: [`build_file_tree`], but a folder that holds
 /// nothing except one other folder shares that folder's row. A change deep in
 /// a repository then takes one folder row rather than one for every level.
-///
-/// The row's path is the innermost folder's, so folding it hides exactly what
-/// is listed beneath it.
 pub fn build_change_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
     let mut rows = Vec::with_capacity(paths.len());
     emit_file_tree(
@@ -1133,8 +1120,12 @@ fn emit_file_tree(
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
+            let start = prefix.len();
             prefix.extend_from_slice(name);
-            let mut names = 1;
+            // Every component came from an already validated `RepoPath`, so a
+            // rejection here is impossible; skipping rather than panicking
+            // keeps a future validation change from taking the tree down.
+            let path = RepoPath::from_bytes(prefix);
             if directory && runs == FolderRuns::Joined {
                 while child.children.len() == 1
                     && let Some((name, only)) = child.children.first_key_value()
@@ -1142,19 +1133,15 @@ fn emit_file_tree(
                 {
                     prefix.push(b'/');
                     prefix.extend_from_slice(name);
-                    names += 1;
                     child = only;
                 }
             }
-            // Every component came from an already validated `RepoPath`, so a
-            // rejection here is impossible; skipping rather than panicking
-            // keeps a future validation change from taking the tree down.
-            if let Ok(path) = RepoPath::from_bytes(prefix) {
+            if let Ok(path) = path {
                 rows.push(FileTreeEntry {
                     path,
+                    label: String::from_utf8_lossy(&prefix[start..]).into_owned(),
                     depth,
                     directory,
-                    names,
                 });
             }
             if directory {

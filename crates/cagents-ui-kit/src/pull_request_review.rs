@@ -3876,7 +3876,7 @@ impl State {
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
-                row.path.display()
+                crate::sidebar::folder_row_location(&row.path, &row.label)
             ))
             .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
             .padding([0.0, space::XS])
@@ -4755,7 +4755,7 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
     build_change_tree(&paths)
         .into_iter()
         .map(|entry| Row {
-            label: entry.label().into_boxed_str(),
+            label: entry.label.into_boxed_str(),
             file: if entry.directory {
                 None
             } else {

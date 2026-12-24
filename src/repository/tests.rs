@@ -2225,7 +2225,7 @@ fn change_tree(paths: &[&str]) -> Vec<(String, String, usize, bool)> {
         .iter()
         .map(|row| {
             (
-                row.label(),
+                row.label.clone(),
                 row.path.display().into_owned(),
                 row.depth,
                 row.directory,
@@ -2255,11 +2255,11 @@ fn a_run_of_folders_that_hold_only_each_other_takes_one_row() {
         ]),
         [
             change_row("crates", "crates", 0, true),
-            change_row("a/src", "crates/a/src", 1, true),
+            change_row("a/src", "crates/a", 1, true),
             change_row("lib.rs", "crates/a/src/lib.rs", 2, false),
             change_row("b", "crates/b", 1, true),
             change_row("lib.rs", "crates/b/lib.rs", 2, false),
-            change_row("deep/in/the/tree", "deep/in/the/tree", 0, true),
+            change_row("deep/in/the/tree", "deep", 0, true),
             change_row("one.rs", "deep/in/the/tree/one.rs", 1, false),
             change_row("two.rs", "deep/in/the/tree/two.rs", 1, false),
             change_row("top.rs", "top.rs", 0, false),
@@ -2270,11 +2270,22 @@ fn a_run_of_folders_that_hold_only_each_other_takes_one_row() {
         change_tree(&["a/x.rs", "a/b/c/y.rs"]),
         [
             change_row("a", "a", 0, true),
-            change_row("b/c", "a/b/c", 1, true),
+            change_row("b/c", "a/b", 1, true),
             change_row("y.rs", "a/b/c/y.rs", 2, false),
             change_row("x.rs", "a/x.rs", 1, false),
         ]
     );
+}
+
+#[test]
+fn a_folder_row_stays_the_same_row_as_its_run_joins_and_splits() {
+    let folder = |paths: &[&str]| {
+        let (_, path, depth, directory) = change_tree(paths).swap_remove(0);
+        (path, depth, directory)
+    };
+    let joined = folder(&["crates/a/src/lib.rs"]);
+    assert_eq!(joined, ("crates".to_owned(), 0, true));
+    assert_eq!(folder(&["crates/a/src/lib.rs", "crates/b/x.rs"]), joined);
 }
 
 #[test]

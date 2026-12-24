@@ -108,6 +108,7 @@ use project_list::{
     primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
     worktree_group_focus_id,
 };
+pub(crate) use worktree_panel::folder_row_location;
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
