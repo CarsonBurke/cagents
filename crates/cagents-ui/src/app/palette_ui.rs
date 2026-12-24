@@ -1622,7 +1622,7 @@ impl Cagents {
         } = event
             && *modifiers == keyboard::Modifiers::COMMAND
             && let Some(id) = self.selected_saved_command()
-            && self.command_has_subject(id)
+            && self.command_subject(id).is_some()
         {
             return Some((
                 self.update_command_run(command_run::Action::Ask(id)),
@@ -2917,14 +2917,20 @@ impl Cagents {
             results_id(),
             "Results",
         );
-        let keys = if self
+        let keys = if let Some(kind) = self
             .selected_saved_command()
-            .is_some_and(|command| self.command_has_subject(command))
+            .and_then(|command| self.command_subject(command))
         {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),
-                (&[NEW_SLOT_CHORD][..], "change what it runs on"),
+                (
+                    &[NEW_SLOT_CHORD][..],
+                    match kind {
+                        crate::commands::SubjectKind::PullRequest => "change PR",
+                        crate::commands::SubjectKind::Issue => "change issue",
+                    },
+                ),
                 (&["Shift+Enter"][..], "edit"),
                 (&["Escape"][..], "close"),
             ])

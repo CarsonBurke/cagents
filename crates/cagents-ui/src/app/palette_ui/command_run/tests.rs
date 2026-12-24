@@ -138,7 +138,7 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
     let (card, task) = app.add_pull_requests_card(repository.clone());
     drop(task);
     assert_eq!(app.workspace.focused(), Some(card));
-    assert!(!app.command_has_subject(review.id), "none is chosen there");
+    assert_eq!(app.command_subject(review.id), None, "none is chosen there");
     if let CardKind::PullRequests(view) = &mut app.card_state_mut(card).unwrap().kind {
         view.selected_number = Some(48);
     }
@@ -146,7 +146,10 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
     assert_eq!(context.subject, Some(open(SubjectKind::PullRequest, "48")));
     assert_eq!(context.repository, Some(repository));
     assert_eq!(app.command_context(Accepts::Issue).subject, None);
-    assert!(app.command_has_subject(review.id));
+    assert_eq!(
+        app.command_subject(review.id),
+        Some(SubjectKind::PullRequest)
+    );
 
     let _ = app.update_command_run(Action::Ask(review.id));
     assert!(matches!(flow(&app).stage, Stage::Asking(None)));
@@ -155,6 +158,29 @@ fn a_command_takes_the_pull_request_open_in_the_focused_pane() {
     let request = flow(&app).request().unwrap();
     assert_eq!(request.subject.unwrap().number, 51);
     assert_eq!(request.project, context.project);
+}
+
+/// A link taken from a browser stays while its project is opened, whatever
+/// has the focus then.
+#[test]
+fn an_open_link_waits_for_its_project() {
+    let review = summary("Review", Accepts::PullRequest, None);
+    let mut app = app_with(vec![review.clone()]);
+    let link = "https://github.com/acme/other/pull/9";
+    let context = Context {
+        subject: Some(open(SubjectKind::PullRequest, link)),
+        ..app.command_context(Accepts::PullRequest)
+    };
+    let mut refused = Flow::new(Chosen::from_summary(&review), context);
+    assert!(!refused.typed());
+    refused.stage = Stage::Refused(RunError::UnknownRepository {
+        repository: GitHubRepoKey::new("github.com", None, "acme", "other").unwrap(),
+    });
+    app.palette.command_run = Some(refused);
+    let _ = app.update_command_run(Action::OpenProject);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    assert_eq!(flow(&app).subject, link);
 }
 
 #[test]
@@ -1129,9 +1155,12 @@ fn a_number_typed_in_one_worktree_is_there_in_another_of_its_project() {
     assert_eq!(beside.take_up(unsent.clone()), None);
     assert_eq!(beside.subject, "42");
 
-    let mut elsewhere = on("/work/other", "/work/other/.git");
-    assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
-    assert_eq!(elsewhere.subject, "");
+    typed.subject = "#42".into();
+    for unsent in [unsent, typed.unsent()] {
+        let mut elsewhere = on("/work/other", "/work/other/.git");
+        assert_eq!(elsewhere.take_up(unsent.clone()), Some(unsent));
+        assert_eq!(elsewhere.subject, "");
+    }
 }
 
 /// A run nobody had confirmed when its window went is sent again as the same

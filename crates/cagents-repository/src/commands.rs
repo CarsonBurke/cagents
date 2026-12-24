@@ -27,6 +27,18 @@ impl SubjectKind {
             Self::Issue => "issues",
         }
     }
+
+    /// What to say of text that names no item of this kind.
+    fn example(self) -> &'static str {
+        match self {
+            Self::PullRequest => {
+                "Use a number, or a link such as https://github.com/owner/repository/pull/7"
+            }
+            Self::Issue => {
+                "Use a number, or a link such as https://github.com/owner/repository/issues/7"
+            }
+        }
+    }
 }
 
 impl Subject {
@@ -45,30 +57,19 @@ impl Subject {
         {
             (None, value.parse().map_err(|_| invalid_number)?)
         } else if kind == SubjectKind::PullRequest {
-            let key = PullRequestKey::from_url(value).map_err(
-                |_| "Use a number, or a link such as https://github.com/owner/repository/pull/7",
-            )?;
+            let key = PullRequestKey::from_url(value).map_err(|_| kind.example())?;
             (Some(key.repository), key.number)
         } else {
-            let url = Url::parse(value).map_err(
-                |_| "Use a number, or a link such as https://github.com/owner/repository/issues/7",
-            )?;
-            if url.scheme() != "https"
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(
-                    "Use an HTTPS issue URL without credentials, query, or fragment".into(),
-                );
+            let url = Url::parse(value).map_err(|_| kind.example())?;
+            if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+                return Err(kind.example().into());
             }
             let mut segments: Vec<_> = url.path_segments().into_iter().flatten().collect();
             if segments.last() == Some(&"") {
                 segments.pop();
             }
             let [owner, repo, "issues", number] = segments.as_slice() else {
-                return Err("Use an issue URL ending in /OWNER/REPOSITORY/issues/NUMBER".into());
+                return Err(kind.example().into());
             };
             if !number.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(invalid_number.into());

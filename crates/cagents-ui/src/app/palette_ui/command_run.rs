@@ -1,5 +1,5 @@
 //! Running a saved command from the palette: in the selected project, on the
-//! open worktree's pull request when the command takes one, asking inline for
+//! open pull request or issue when the command takes one, asking inline for
 //! anything else it needs, and saying where the run went or why it could not
 //! start, with the way forward.
 use super::super::{command_ui::send, request_failure::Failure};
@@ -80,6 +80,15 @@ pub(in crate::app) struct Context {
 /// link.
 fn typed_subject(subject: &Subject) -> String {
     subject.url().unwrap_or_else(|| subject.number.to_string())
+}
+
+/// Whether `typed` names an item only within the project it runs in.
+fn is_bare_number(typed: &str) -> bool {
+    typed
+        .trim()
+        .trim_start_matches('#')
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
 }
 
 fn kind_taken(accepts: Accepts) -> Option<SubjectKind> {
@@ -189,11 +198,27 @@ impl Flow {
     }
 
     /// Whether something was typed for it and it has not started, so that
-    /// leaving the palette must not lose what was typed.
+    /// leaving the palette must not lose what was typed. A link whose project
+    /// has to be opened first counts: the pane it came from may not be the
+    /// focused one by then.
     fn typed(&self) -> bool {
         !matches!(self.stage, Stage::Done(..))
             && (!self.input.is_empty()
-                || self.subject != Self::first_subject(&self.command, &self.context))
+                || self.subject != Self::first_subject(&self.command, &self.context)
+                || self.lacks_project() && self.is_linked())
+    }
+
+    /// Whether it was refused for want of an open project.
+    fn lacks_project(&self) -> bool {
+        self.seeks_project
+            || matches!(
+                self.stage,
+                Stage::Refused(
+                    RunError::NoFocusedProject
+                        | RunError::ProjectClosed { .. }
+                        | RunError::UnknownRepository { .. }
+                )
+            )
     }
 
     /// What was typed for it, for the window to save and for a later run of
@@ -226,8 +251,7 @@ impl Flow {
         }
         let here = unsent.project.as_ref() == self.context.numbers();
         if let Some((_, subject)) = unsent.subject.take_if(|(kind, subject)| {
-            self.subject_kind() == Some(*kind)
-                && (here || !subject.trim().bytes().all(|byte| byte.is_ascii_digit()))
+            self.subject_kind() == Some(*kind) && (here || !is_bare_number(subject))
         }) {
             self.subject = subject;
         }
@@ -247,16 +271,12 @@ impl Flow {
     /// Goes back to what was typed for it, to run afresh: the account or
     /// project chosen to get past a refusal was for that attempt.
     fn ask_again(&mut self) {
-        match &self.stage {
-            Stage::Failed(_) | Stage::Refused(RunError::Unavailable(_)) => {
-                self.unconfirmed = self.last.clone();
-            }
-            Stage::Refused(
-                RunError::NoFocusedProject
-                | RunError::ProjectClosed { .. }
-                | RunError::UnknownRepository { .. },
-            ) => self.seeks_project = true,
-            _ => {}
+        self.seeks_project = self.lacks_project();
+        if matches!(
+            self.stage,
+            Stage::Failed(_) | Stage::Refused(RunError::Unavailable(_))
+        ) {
+            self.unconfirmed = self.last.clone();
         }
         self.account = None;
         self.project = None;
@@ -611,6 +631,39 @@ impl State {
     }
 }
 
+/// `number` of `project`'s pull requests, in its worktree if it has one.
+fn pull_request_context(project: &SidebarProject, number: u64) -> Context {
+    let worktree = project.worktrees.iter().find(|worktree| {
+        worktree
+            .pull_request()
+            .is_some_and(|pull_request| pull_request.number == number)
+    });
+    Context {
+        project: Some(worktree.map_or_else(
+            || project.repository.clone(),
+            |worktree| worktree.path.clone(),
+        )),
+        repository: Some(project.repository.clone()),
+        label: Some(match worktree {
+            Some(worktree) => format!("{} · {}", project.name, worktree.label()),
+            None => project.name.clone(),
+        }),
+        subject: Some(Subject {
+            kind: SubjectKind::PullRequest,
+            repository: None,
+            number,
+        }),
+    }
+}
+
+fn lists_pull_request(project: &SidebarProject, subject: &Subject) -> bool {
+    subject.kind == SubjectKind::PullRequest
+        && project.display_pull_requests().iter().any(|pull_request| {
+            pull_request.number == subject.number
+                && Subject::parse(subject.kind, pull_request.url.as_str()).as_ref() == Ok(subject)
+        })
+}
+
 impl Cagents {
     /// Where a command that `accepts` runs from here, and on what.
     pub(in crate::app) fn command_context(&self, accepts: Accepts) -> Context {
@@ -629,34 +682,37 @@ impl Cagents {
                     .sidebar_model
                     .projects
                     .iter()
-                    .find(|project| project.repository == view.repository)?;
-                let worktree = project.worktrees.iter().find(|worktree| {
-                    worktree
-                        .pull_request()
-                        .is_some_and(|pull_request| pull_request.number == number)
-                });
-                Some(Context {
-                    project: Some(worktree.map_or_else(
-                        || project.repository.clone(),
-                        |worktree| worktree.path.clone(),
-                    )),
-                    repository: Some(project.repository.clone()),
-                    label: Some(match worktree {
-                        Some(worktree) => format!("{} · {}", project.name, worktree.label()),
-                        None => project.name.clone(),
-                    }),
-                    subject: Some(Subject {
-                        kind,
-                        repository: None,
-                        number,
-                    }),
-                })
+                    .find(|project| project.repository == view.repository);
+                // Of a project that was closed, it is asked for: the
+                // worktree's own pull request is not the one on screen.
+                Some(project.map_or_else(
+                    || Context {
+                        subject: None,
+                        ..self.workspace_context()
+                    },
+                    |project| pull_request_context(project, number),
+                ))
             }
             CardKind::Browser(session) => {
                 let subject = Subject::parse(kind, session.current_url.as_str()).ok()?;
-                Some(Context {
-                    subject: Some(subject),
-                    ..self.workspace_context()
+                let here = self.workspace_context();
+                // One of an open project's own pull requests runs in it, and
+                // in the selected one of several clones.
+                let mut listing = self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .filter(|project| lists_pull_request(project, &subject));
+                let project = listing
+                    .clone()
+                    .find(|project| Some(&project.repository) == here.repository.as_ref())
+                    .or_else(|| listing.next().filter(|_| listing.next().is_none()));
+                Some(match project {
+                    Some(project) => pull_request_context(project, subject.number),
+                    None => Context {
+                        subject: Some(subject),
+                        ..here
+                    },
                 })
             }
             _ => None,
@@ -752,13 +808,12 @@ impl Cagents {
         Task::batch([next, save])
     }
 
-    /// Whether `command` runs on something open here, rather than ask.
-    pub(super) fn command_has_subject(&self, command: Uuid) -> bool {
-        self.commands.find(command).is_some_and(|command| {
-            self.command_context(command.accepts)
-                .subject_for(command.accepts)
-                .is_some()
-        })
+    /// The kind of thing open here that `command` runs on without asking.
+    pub(super) fn command_subject(&self, command: Uuid) -> Option<SubjectKind> {
+        let accepts = self.commands.find(command)?.accepts;
+        self.command_context(accepts)
+            .subject_for(accepts)
+            .map(|subject| subject.kind)
     }
 
     fn command_run_takes_subject(&self) -> bool {
@@ -803,7 +858,7 @@ impl Cagents {
         let mut flow = self.palette.runs_aside.remove(index);
         let context = self.command_context(flow.command.accepts);
         // A pull request filled in for it was the old worktree's.
-        if flow.subject == Flow::first_subject(&flow.command, &flow.context) {
+        if !flow.is_linked() && flow.subject == Flow::first_subject(&flow.command, &flow.context) {
             flow.subject = Flow::first_subject(&flow.command, &context);
         }
         flow.context = context;
