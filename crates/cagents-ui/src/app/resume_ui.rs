@@ -1000,6 +1000,22 @@ fn index(
     reading.finish();
 }
 
+/// What a conversation in the history of `account` resumes from. Nothing there
+/// says who chose the account. Where cagents chooses the provider's, nobody is
+/// taken to have, so the conversation can go on under another while that one is
+/// out.
+fn seed(
+    account: &Account,
+    directory: PathBuf,
+    chosen_by_cagents: bool,
+) -> Result<chat::Session, String> {
+    let mut seed = chat::fresh_session(account.provider, TerminalId::new(), directory, account)?;
+    if chosen_by_cagents {
+        crate::account::routing::Hold::Preferred.record(&mut seed.launch.recipe);
+    }
+    Ok(seed)
+}
+
 /// The conversation `source` resumed without the service's preparation,
 /// which runs under an identity of its own.
 fn unprepared_resume(mut source: chat::Session) -> chat::Session {
@@ -1429,6 +1445,11 @@ impl Cagents {
             })
             .collect();
         let accounts = self.resume_catalog_accounts();
+        let automatic: HashSet<_> = accounts
+            .iter()
+            .map(|account| account.provider)
+            .filter(|provider| self.account_ui.registry.automatic(*provider))
+            .collect();
         // A device window reads the device's histories, which its daemon
         // reads; its seeds start in the device's home, never this computer's.
         let remote = crate::device::is_remote();
@@ -1508,13 +1529,8 @@ impl Cagents {
                 let seeds = accounts
                     .into_iter()
                     .filter_map(|account| {
-                        let seed = chat::fresh_session(
-                            account.provider,
-                            TerminalId::new(),
-                            directory.clone(),
-                            &account,
-                        )
-                        .ok()?;
+                        let chosen_by_cagents = automatic.contains(&account.provider);
+                        let seed = seed(&account, directory.clone(), chosen_by_cagents).ok()?;
                         Some((seed, account))
                     })
                     .collect();

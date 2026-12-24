@@ -67,6 +67,17 @@ fn exporting_the_default_home_or_not_lists_one_conversation() {
     );
 }
 
+/// Its history doesn't say who chose the account.
+#[test]
+fn a_chat_from_history_leaves_a_spent_account_only_where_cagents_chooses() {
+    use crate::account::routing::Hold;
+    for (automatic, hold) in [(true, Some(Hold::Preferred)), (false, None)] {
+        let account = Account::system(Provider::Claude);
+        let seed = seed(&account, "/project".into(), automatic).unwrap();
+        assert_eq!(Hold::recorded(&seed.launch.recipe), hold);
+    }
+}
+
 fn saved(directory: &Path) -> SavedConversation {
     let mut session = chat::fresh_session(
         Provider::Claude,
