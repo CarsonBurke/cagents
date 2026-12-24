@@ -1,6 +1,6 @@
 ---
 name: cagents
-description: "Use for the cagents CLI, separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets. In cagents the user reads your last answer in a chat that shows pictures: after changing anything visible, put the pictures you have of it in that answer, as `![Before](/absolute/before.png)` and `![After](/absolute/after.png)`, each on its own line. Don't only describe them or name their files."
+description: "Use for the cagents CLI, separate agent sessions, messaging other sessions, finding which session has a pull request, or Linear tickets. In a cagents chat the user reads your last answer, which shows pictures: after changing anything visible, put the pictures you have of it in that answer, as `![Before](/absolute/before.png)` and `![After](/absolute/after.png)`, each on its own line, with nothing private in view. Don't only describe them or name their files."
 ---
 
 - `cagents <command> --help` is the reference. Use `--json` when you will parse the output; on `ls`, `whoami`, `transcript`, `work` and `agent list`, `--fields id,state` returns only the fields you name, as JSON.
