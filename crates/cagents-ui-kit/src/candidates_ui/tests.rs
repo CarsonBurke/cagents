@@ -277,7 +277,7 @@ fn the_keyboard_walks_the_work_and_the_line_of_old_rows() {
     let effects = press(&mut state, "Enter", none);
     let third = CardRef::of(&branch("comet", "c", "Third", 3));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == third),
+        matches!(&effects[..], [Effect::Show(card), Effect::Opened(_)] if *card == third),
         "{effects:?}"
     );
     assert_eq!(current(&state).as_deref(), Some("Third"));
@@ -345,7 +345,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
     let effects = state.update(Action::OpenCurrent);
     let first = CardRef::of(&branch("atlas", "a", "First", 1));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == first),
+        matches!(&effects[..], [Effect::Show(card), Effect::Opened(_)] if *card == first),
         "{effects:?}"
     );
 
@@ -355,7 +355,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
     let effects = state.update(Action::OpenCurrent);
     let old = CardRef::of(&branch("atlas", "old", "Left alone", 24 * 30));
     assert!(
-        matches!(&effects[..], [Effect::Show(card)] if *card == old),
+        matches!(&effects[..], [Effect::Show(card), Effect::Opened(_)] if *card == old),
         "{effects:?}"
     );
     state.update(Action::Query("nothing like it".into()));
@@ -1339,10 +1339,11 @@ fn work_is_unread_until_opened_and_again_once_it_changes() {
     read_looks(&mut state, Vec::new(), looked_at(&items, "a"));
     assert!(unread(&state).is_empty());
     // Changes in a worktree show in it, but not on a pull request's page.
+    let since = crate::live_read::now_ms().max(NOW) + 1;
     for item in &mut items {
         item.dirty = Some(work::Dirty {
             paths: 1,
-            newest_modified_at_unix_ms: Some(NOW),
+            newest_modified_at_unix_ms: Some(since),
             ..work::Dirty::default()
         });
     }
@@ -1396,6 +1397,16 @@ fn a_pull_request_seen_since_the_board_read_it_is_read() {
     };
     assert_eq!(read_again("b"), 0);
     assert_eq!(read_again("c"), 1);
+
+    // GitHub, where it can open instead, doesn't tell what it showed.
+    let url = items[0].pull_request.as_ref().unwrap().url.clone();
+    assert_eq!(
+        state.opened_on_github("https://github.com/acme/other"),
+        None
+    );
+    let read = state.opened_on_github(&url).expect("it is listed");
+    assert_eq!(read.items[0].1.head, Some("c".repeat(40)));
+    assert!(unread(&state).is_empty());
 }
 
 #[test]

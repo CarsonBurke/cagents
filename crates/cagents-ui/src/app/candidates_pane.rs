@@ -464,10 +464,11 @@ impl Cagents {
 
     /// Has the daemon remember the commit a pull request pane shows, once for
     /// each, so that the list no longer has it as unread. One loaded out of
-    /// sight counts once the pane is.
+    /// sight, or while the person is in another window, counts at the first
+    /// read once it is before them.
     pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
         if !self.candidates_enabled()
-            || !self.refresh_ui.watching()
+            || !self.refresh_ui.focused
             || self.workspace.visibility(card) != Some(VisibilityClass::Visible)
         {
             return Task::none();
@@ -493,6 +494,15 @@ impl Cagents {
         };
         pane.read = Some(now);
         remember_read(read).discard()
+    }
+
+    /// Opens a pull request where no pane here shows it.
+    pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
+        let read = self.candidates_ui.opened_on_github(url.as_str());
+        Task::batch([
+            read.map_or_else(Task::none, |read| remember_read(read).discard()),
+            self.open_clicked_link(url),
+        ])
     }
 
     /// Remembers which work the view lists by its pull request.

@@ -847,6 +847,22 @@ impl State {
         self.find_unread();
     }
 
+    /// Shows the pull request at this address as read, as it opens on GitHub,
+    /// where nothing tells which commit the person saw.
+    pub fn opened_on_github(&mut self, url: &str) -> Option<Read> {
+        let (row, item) = self.rows.iter().find_map(|row| {
+            let item = self.item(row)?;
+            let shown = item.pull_request.as_ref()?;
+            (row.pull_request && shown.url == url).then_some((row, item))
+        })?;
+        let read = Read {
+            items: vec![self.as_listed(row, item)],
+            filed: Vec::new(),
+        };
+        self.take_read(&read);
+        Some(read)
+    }
+
     /// The branch or pull request a row is, while the board has it.
     fn item(&self, row: &Row) -> Option<&crate::work::Item> {
         self.board.as_ref()?.items.get(row.item?)
