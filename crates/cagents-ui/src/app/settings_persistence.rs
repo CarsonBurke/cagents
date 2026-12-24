@@ -890,6 +890,8 @@ impl Cagents {
         tasks.push(self.sync_candidates_enabled());
         self.sidebar_state
             .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
+        self.sidebar_state
+            .set_long_titles(self.settings.sidebar_titles);
         if previous.app_theme != self.settings.app_theme
             || previous.ui_scale != self.settings.ui_scale
         {

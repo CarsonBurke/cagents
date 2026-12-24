@@ -71,6 +71,7 @@ pub fn row_end<'a, Message: 'a>(
         gap: 0.0,
         end_inset: 0.0,
         height: Length::Shrink,
+        band: None,
         actions: None,
     }
 }
@@ -82,6 +83,7 @@ pub struct RowEnd<'a, Message> {
     gap: f32,
     end_inset: f32,
     height: Length,
+    band: Option<f32>,
     actions: Option<(Element<'a, Message>, Region, RowFill)>,
 }
 
@@ -104,6 +106,13 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
     /// the full height of the row that holds it.
     pub fn height(mut self, height: impl Into<Length>) -> Self {
         self.height = height.into();
+        self
+    }
+
+    /// Centres the marks in the first `band` of the row's height, beside the
+    /// first line of a title of several, rather than in the whole of it.
+    pub fn marks_within(mut self, band: f32) -> Self {
+        self.band = Some(band);
         self
     }
 
@@ -137,6 +146,7 @@ impl<'a, Message: 'a> From<RowEnd<'a, Message>> for Element<'a, Message> {
             gap: row.gap,
             end_inset: row.end_inset,
             height: row.height,
+            band: row.band,
             reveal,
         })
     }
@@ -150,6 +160,7 @@ struct RowEndWidget<'a, Message> {
     gap: f32,
     end_inset: f32,
     height: Length,
+    band: Option<f32>,
     reveal: Option<(Region, RowFill)>,
 }
 
@@ -293,7 +304,11 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         );
         let centred = |node: &layout::Node| (size.height - node.size().height) / 2.0;
         let title_y = centred(&title);
-        let marks_at = Point::new(size.width - self.end_inset - marks_width, centred(&marks));
+        let band = self.band.map_or(size.height, |band| band.min(size.height));
+        let marks_at = Point::new(
+            size.width - self.end_inset - marks_width,
+            (band - marks.size().height) / 2.0,
+        );
         let actions_at = Point::new(size.width - actions.size().width, centred(&actions));
         layout::Node::with_children(
             size,
@@ -753,6 +768,7 @@ mod tests {
             gap: GAP,
             end_inset: 0.0,
             height: Length::Shrink,
+            band: None,
             reveal: Some((region, fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
@@ -827,6 +843,7 @@ mod tests {
             gap: GAP,
             end_inset: 0.0,
             height: Length::Shrink,
+            band: None,
             reveal: Some((region.clone(), fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
