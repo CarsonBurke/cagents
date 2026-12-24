@@ -1652,6 +1652,24 @@ fn channel_spawn_opens_the_project_then_creates_the_channel_it_minted() {
     );
 }
 
+/// Answers the reads a close makes of what runs in the channels it takes.
+fn answer_nothing_running(stream: &mut UnixStream, envelope_proof: &HostSessionProof) {
+    for _ in 0..3 {
+        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
+        let response = closing::tests::nothing_running(&request.request);
+        write_frame(
+            stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(request.request_id),
+                proof: envelope_proof.clone(),
+                message: ServerMessage::Response { response },
+            },
+        )
+        .unwrap();
+    }
+}
+
 fn model_envelope(
     request_id: u64,
     envelope_proof: HostSessionProof,
@@ -2048,9 +2066,10 @@ fn project_close_refuses_to_take_channels_with_it_unconfirmed() {
         assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
         write_frame(
             &mut server_stream,
-            &model_envelope(read.request_id, peer_proof, served),
+            &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         // Nothing else may arrive: the client drops the connection without
         // ever sending an edit.
         read_frame::<ClientEnvelope>(&mut server_stream).unwrap()
@@ -2106,6 +2125,7 @@ fn a_confirmed_project_close_reports_the_channels_it_took() {
             &model_envelope(read.request_id, peer_proof.clone(), served),
         )
         .unwrap();
+        answer_nothing_running(&mut server_stream, &peer_proof);
         let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
         assert_eq!(
             edit.request,
@@ -2229,6 +2249,7 @@ fn a_channel_created_during_project_close_is_never_taken_unreported() {
                 &model_envelope(read.request_id, peer_proof.clone(), raced),
             )
             .unwrap();
+            answer_nothing_running(&mut server_stream, &peer_proof);
             if confirmed {
                 let edit: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
                 assert_eq!(
