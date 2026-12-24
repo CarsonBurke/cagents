@@ -867,7 +867,16 @@ mod tests {
             from = Start::Before(found.next);
         }
         assert!(kept, "a pause keeps the words found before it");
-        assert_eq!(matches, whole.matches);
+        // The words around a match are read where the last answer looked, so
+        // that they can be those around another of the words.
+        let places = |matches: &[Match]| -> Vec<_> {
+            let of = |found: &Match| (found.item.clone(), found.index, found.hidden.clone());
+            matches.iter().map(of).collect()
+        };
+        assert_eq!(places(&matches), places(&whole.matches));
+        for found in &matches {
+            assert!(!found.passage.as_ref().unwrap().marks.is_empty());
+        }
 
         // A passage, in quotes or from a window that asks for one, stands as
         // it is written.

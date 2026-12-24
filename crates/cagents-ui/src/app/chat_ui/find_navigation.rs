@@ -2503,22 +2503,29 @@ fn raw_scan_inner(
             }
             // A message's quotes are folded to chips beside its own words: a
             // match in the lines of one opens that one, and only a match in
-            // the words opens the words.
+            // the words opens the words. Where neither holds every word that
+            // is looked for, each that holds one of them opens.
             let mut words = true;
             if let (true, chat::Role::User, ItemContent::Text { text, .. }) =
                 (matched, &item.role, &item.content)
             {
                 let (quotes, own) = quotes::parts(text);
-                if !quotes.is_empty() {
-                    words = matches_checked(own.trim(), &pattern, current)?;
-                }
-                for (index, quote) in quotes.iter().enumerate() {
-                    if matches_checked(quote.code(), &pattern, current)?
-                        || matches_checked(quote.note().unwrap_or_default(), &pattern, current)?
-                    {
-                        let part = prompt::quote_part(index);
-                        charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
-                        parts.push(format!("{}#{part}", item.id));
+                let look = |text: &str| query.look(text, find::Reading::Written, 0, current);
+                let held: Vec<_> = quotes
+                    .iter()
+                    .map(|quote| {
+                        Some(look(quote.code())? | look(quote.note().unwrap_or_default())?)
+                    })
+                    .collect::<Option<_>>()?;
+                let own = look(own.trim())?;
+                let entire = own == everything || held.contains(&everything);
+                let opens = |found| found == everything || (!entire && found != 0);
+                words = quotes.is_empty() || opens(own);
+                for (index, _) in held.iter().enumerate().filter(|(_, held)| opens(**held)) {
+                    let part = prompt::quote_part(index);
+                    charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
+                    parts.push(format!("{}#{part}", item.id));
+                    if entire {
                         break;
                     }
                 }
