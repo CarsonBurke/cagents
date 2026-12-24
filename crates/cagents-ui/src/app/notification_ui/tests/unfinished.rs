@@ -320,6 +320,86 @@ fn stopped_chats_are_known_by_their_sessions_and_settled_by_their_records() {
     assert_eq!(left, [elsewhere]);
 }
 
+/// The turn a usage limit stopped is recorded as failed, which outlasts a
+/// restart where the process that met the limit doesn't. While the chat waits
+/// for usage its row says that and until when, not that it failed.
+#[test]
+fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
+    use crate::{
+        agent::{Activity, ActivityState},
+        terminal_ipc::named::{LimitWaitState, LimitWaitView},
+    };
+    let mut window = Window::new();
+    let session = window.session();
+    let mut fact = cut_off(session.id, session.launch.provider, None);
+    fact.fact.kind = FAILED.into();
+    fact.fact.words = "failed".into();
+    window.told(vec![fact]);
+    let shown = |window: &Window| {
+        let row = &window.app.sidebar_model.projects[0].channels[0];
+        let tab = window.app.sidebar_state.card_attention(window.card);
+        assert_eq!(row.attention.state(), tab.state(), "row and tab agree");
+        let words = row.unfinished.as_ref().and_then(|left| left.words.clone());
+        (tab.state(), words)
+    };
+    assert_eq!(shown(&window), (Some(AttentionState::Failed), None));
+
+    let now = crate::chat::now_ms().unwrap();
+    let waiting = LimitWaitView {
+        chat: session.id,
+        state: LimitWaitState::Waiting,
+        until_ms: Some(now + 3_600_000),
+        back: false,
+        own: false,
+        account: None,
+    };
+    window.app.limit_waits_told(vec![waiting.clone()]);
+    let (state, words) = shown(&window);
+    assert_eq!(state, Some(AttentionState::Limited));
+    assert!(words.unwrap().starts_with("Out of usage until "));
+    let left = window.app.sidebar_model.projects[0].channels[0]
+        .unfinished
+        .clone()
+        .unwrap();
+    assert!(!left.settles, "it goes on by itself");
+    assert!(!left.described.contains("ailed"), "{}", left.described);
+    assert_eq!(
+        window.app.channel_ui.schedules_change_at(),
+        waiting.until_ms,
+        "the row is said again once that has passed"
+    );
+
+    for (until_ms, said) in [(None, "Out of usage"), (Some(now - 1), "Usage is due back")] {
+        window.app.limit_wait_told(
+            session.id,
+            Some(LimitWaitView {
+                until_ms,
+                ..waiting.clone()
+            }),
+        );
+        let (state, words) = shown(&window);
+        assert_eq!(state, Some(AttentionState::Limited));
+        assert_eq!(words.as_deref(), Some(said));
+    }
+
+    window.app.observe_agent_activity_for_card(
+        window.card,
+        Some(Activity::new(Provider::Codex, ActivityState::Working)),
+    );
+    window.app.refresh_sidebar_channels();
+    assert_eq!(shown(&window).0, Some(AttentionState::Working));
+    window.app.observe_agent_activity_for_card(
+        window.card,
+        Some(Activity::new(Provider::Codex, ActivityState::Idle)),
+    );
+    // The person said it doesn't go on, in whichever window.
+    window.app.limit_waits_told(vec![LimitWaitView {
+        state: LimitWaitState::Ended,
+        ..waiting
+    }]);
+    assert_eq!(shown(&window), (Some(AttentionState::Failed), None));
+}
+
 /// Looking at a failed chat leaves its mark, in the row and on its tab, and
 /// "Next failed" keeps going to it. Trying again ends both, and the filter
 /// keeps the row where it was; so does "Mark as done".

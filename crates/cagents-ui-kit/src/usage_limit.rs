@@ -50,14 +50,17 @@ pub fn limit_fact(limit: &UsageLimit, provider: Provider, now_ms: u64) -> Option
 }
 
 /// [`limit_fact`] for a chat that goes on by itself at `until_ms`, or once
-/// there is usage again where that isn't known. `None` once it has passed.
-pub fn waiting_fact(until_ms: Option<u64>, now_ms: u64) -> Option<Fact> {
+/// there is usage again where that isn't known. `back` says that there is, and
+/// that it is about to.
+pub fn waiting_fact(until_ms: Option<u64>, back: bool, now_ms: u64) -> Fact {
+    const BACK: &str = "Usage is due back";
     let resets_at = until_ms.and_then(|until| i64::try_from(until.div_ceil(1_000)).ok());
     let words = match resets_at {
-        Some(at) => until_moment(at, now_ms)?,
+        _ if back => BACK.to_owned(),
+        Some(at) => until_moment(at, now_ms).unwrap_or_else(|| BACK.to_owned()),
         None => OUT.to_owned(),
     };
-    Some(out_fact(words, None))
+    out_fact(words, None)
 }
 
 fn out_fact(words: String, detail: Option<String>) -> Fact {

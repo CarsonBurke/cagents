@@ -57,6 +57,19 @@ impl Unfinished {
         }
     }
 
+    /// [`Self::fact`] beside what the `window` says of the same pane. The
+    /// turn a usage limit stopped is recorded as failed, and is no more than
+    /// that limit.
+    pub(in crate::app) fn fact_beside(
+        &self,
+        card: &CardState,
+        window: Option<&Fact>,
+    ) -> Option<&Fact> {
+        let limited = window.is_some_and(|fact| fact.kind == sidebar::OUT_OF_USAGE);
+        self.fact(card)
+            .filter(|fact| !(limited && fact.kind == crate::chat::unfinished::FAILED))
+    }
+
     /// Why the agent whose console `terminal` is runs on without it.
     fn console_disconnected(&self, terminal: TerminalId) -> Option<&Fact> {
         self.sessions
@@ -343,11 +356,29 @@ impl Cagents {
     }
 
     /// Every open chat that left something unfinished, by its pane.
-    pub(in crate::app) fn unfinished_cards(&self) -> impl Iterator<Item = (CardId, &Fact)> {
+    fn unfinished_cards(&self) -> impl Iterator<Item = (CardId, &Fact)> {
         self.durable
             .cards
             .iter()
             .filter(|card| card.existence.is_open())
             .filter_map(|card| Some((card.id, self.notification_ui.unfinished.fact(card)?)))
+    }
+
+    /// What the rows say of the open chats: what they left unfinished, and
+    /// what `window` says of them.
+    pub(in crate::app) fn row_facts<'a>(
+        &'a self,
+        window: &'a BTreeMap<CardId, Fact>,
+    ) -> impl Iterator<Item = (CardId, &'a Fact)> {
+        let unfinished = &self.notification_ui.unfinished;
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+            .filter_map(|card| {
+                let fact = unfinished.fact_beside(card, window.get(&card.id))?;
+                Some((card.id, fact))
+            })
+            .chain(window.iter().map(|(card, fact)| (*card, fact)))
     }
 }

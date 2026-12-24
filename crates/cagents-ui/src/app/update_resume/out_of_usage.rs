@@ -39,7 +39,7 @@ fn rests(wait: &LimitWaitView) -> bool {
 }
 
 fn goes_on(wait: &LimitWaitView) -> bool {
-    wait.state == LimitWaitState::Waiting && !wait.back
+    wait.state == LimitWaitState::Waiting
 }
 
 /// Puts what is now known of `chat` in `waits`.
@@ -148,11 +148,39 @@ fn not_started_notice(labels: &[String], why: &str) -> String {
 
 impl Cagents {
     pub(in crate::app) fn limit_waits_told(&mut self, waits: Vec<LimitWaitView>) {
-        let waiting = self.update_resume.waits.waiting.clone();
-        self.update_resume.waits.all(waits);
-        if self.update_resume.waits.waiting != waiting {
+        self.change_waits(|known| known.all(waits));
+    }
+
+    /// Changes what is known of the waits, and the rows that say so.
+    fn change_waits(&mut self, change: impl FnOnce(&mut Waits)) {
+        let waits = &mut self.update_resume.waits;
+        let was = waits.waiting.clone();
+        change(waits);
+        if waits.waiting != was {
             self.refresh_limit_rows();
         }
+    }
+
+    /// The open chats that wait for usage, by their panes.
+    fn waiting_cards(&self) -> impl Iterator<Item = (CardId, &LimitWaitView)> {
+        self.update_resume.waits.waiting.iter().filter_map(|wait| {
+            let (card, _) = self.session_card(wait.chat)?;
+            (self.card_device(card) == DeviceKey::Primary).then_some((card, wait))
+        })
+    }
+
+    /// Marks the panes of the chats that wait for usage as stopped by their
+    /// limit. A chat reopened since says only that its last turn failed.
+    pub(in crate::app) fn mark_usage_waits(&mut self) {
+        let cards = self.waiting_cards().map(|(card, _)| card).collect();
+        self.sidebar_state.set_usage_waits(cards);
+    }
+
+    /// When a row of [`Self::waiting_facts`] next says something else.
+    pub(in crate::app) fn waiting_facts_change_at(&self, now: u64) -> Option<u64> {
+        self.waiting_cards()
+            .filter_map(|(_, wait)| wait.until_ms.filter(|until| *until > now))
+            .min()
     }
 
     /// What a row says of each open chat that waits for usage, by its pane. A
@@ -162,20 +190,16 @@ impl Cagents {
         &self,
     ) -> impl Iterator<Item = (CardId, crate::chat::unfinished::Fact)> + '_ {
         let now = crate::chat::now_ms().unwrap_or_default();
-        self.update_resume
-            .waits
-            .waiting
-            .iter()
-            .filter_map(move |wait| {
-                let (card, _) = self.session_card(wait.chat)?;
-                let busy = matches!(
-                    self.cards.get(&card),
+        self.waiting_cards()
+            .filter(|(card, _)| {
+                !matches!(
+                    self.cards.get(card),
                     Some(CardRuntime::Chat(runtime)) if runtime.turn_runs()
-                );
-                if busy || self.card_device(card) != DeviceKey::Primary {
-                    return None;
-                }
-                Some((card, crate::usage_limit::waiting_fact(wait.until_ms, now)?))
+                )
+            })
+            .map(move |(card, wait)| {
+                let fact = crate::usage_limit::waiting_fact(wait.until_ms, wait.back, now);
+                (card, fact)
             })
     }
 
@@ -185,13 +209,10 @@ impl Cagents {
         chat: TerminalId,
         wait: Option<LimitWaitView>,
     ) {
-        let waits = &mut self.update_resume.waits;
-        let was = waits.waiting.clone();
-        replace(&mut waits.waiting, chat, wait.clone().filter(goes_on));
-        replace(&mut waits.resting, chat, wait.filter(rests));
-        if waits.waiting != was {
-            self.refresh_limit_rows();
-        }
+        self.change_waits(|waits| {
+            replace(&mut waits.waiting, chat, wait.clone().filter(goes_on));
+            replace(&mut waits.resting, chat, wait.filter(rests));
+        });
     }
 
     /// Those at `state` that this window holds a tab for.
@@ -256,14 +277,16 @@ impl Cagents {
             refused,
             waits,
         } = answer;
-        let state = &mut self.update_resume.waits;
-        state.asking.retain(|(chat, _)| !chats.contains(chat));
-        match waits {
-            Some(waits) => state.all(waits),
-            None => state.resting.retain(|wait| {
-                !chats.contains(&wait.chat) || refused.iter().any(|(chat, _)| *chat == wait.chat)
-            }),
-        }
+        self.change_waits(|state| {
+            state.asking.retain(|(chat, _)| !chats.contains(chat));
+            match waits {
+                Some(waits) => state.all(waits),
+                None => state.resting.retain(|wait| {
+                    !chats.contains(&wait.chat)
+                        || refused.iter().any(|(chat, _)| *chat == wait.chat)
+                }),
+            }
+        });
         if let Some((_, why)) = refused.first() {
             let labels: Vec<_> = refused
                 .iter()

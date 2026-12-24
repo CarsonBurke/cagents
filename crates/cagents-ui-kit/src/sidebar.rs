@@ -3907,6 +3907,10 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Cards whose agent goes on by itself once its account has usage again.
+    /// The background service keeps the wait, so it outlasts the process that
+    /// met the limit.
+    usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Keeps the strip's parts and height frozen while the pointer rests on
