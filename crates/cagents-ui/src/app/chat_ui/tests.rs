@@ -22278,6 +22278,13 @@ fn parked_claude_chat() -> (Cagents, CardId, Target) {
 }
 
 fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<ClientHandle> {
+    let (attempt, handle) = parked_resume(app, card, ready);
+    answer_start(app, attempt, Ok(handle.clone()));
+    handle
+}
+
+/// The start that wakes a parked chat, and the connection that answers it.
+fn parked_resume(app: &Cagents, card: CardId, ready: bool) -> (Target, Arc<ClientHandle>) {
     let attempt = app.chat_ui.attempt(card).expect("parked chat wakes");
     assert_eq!(attempt.intent, chat::Intent::Resume);
     let mut session = attempt.session.clone();
@@ -22289,9 +22296,10 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     snapshot.provider_parked = false;
     snapshot.ready = ready;
     snapshot.session_id = Some(KNOWN_THREAD.into());
-    let handle = Arc::new(ClientHandle::fixture(session, snapshot));
-    answer_start(app, attempt.target, Ok(handle.clone()));
-    handle
+    (
+        attempt.target,
+        Arc::new(ClientHandle::fixture(session, snapshot)),
+    )
 }
 
 /// A chat that was resumed and then asks something is one that needs the
@@ -22485,6 +22493,53 @@ fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
             .any(|text| text.contains("did not start again")),
         "failed resume must explain what happened: {labels:?}"
     );
+}
+
+/// A message that woke a parked chat stays in the composer, which says that
+/// it wasn't sent, however the chat's provider fails to come up.
+#[test]
+fn a_message_whose_chat_did_not_wake_says_that_it_was_not_sent() {
+    for lost in ["before", "after", "exited", "failed"] {
+        let (mut app, card, target) = parked_claude_chat();
+        write(&mut app, card, "Go on");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let (attempt, handle) = parked_resume(&app, card, false);
+        if lost == "before" {
+            // It ended before this window could take it.
+            handle.disconnect_for_test();
+        }
+        if lost == "failed" {
+            answer_start(
+                &mut app,
+                attempt,
+                Err(chat::StartFailure::retry("Provider failed to restart.")),
+            );
+        } else {
+            answer_start(&mut app, attempt, Ok(handle.clone()));
+        }
+        if lost == "after" || lost == "exited" {
+            assert!(chat_runtime(&app, card).idle_resume.is_some());
+        }
+        if lost == "after" {
+            handle.disconnect_for_test();
+            drop(app.handle_chat_ui(Action::Wake(
+                attempt,
+                Wake::Disconnected("Connection closed".into()),
+            )));
+        } else if lost == "exited" {
+            republish(&handle, |snapshot| snapshot.exited = true);
+            drop(app.handle_chat_ui(Action::Wake(attempt, Wake::Changed)));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.idle_resume.is_none(), "{lost}");
+        assert!(runtime.commands.is_idle(), "{lost}");
+        assert_eq!(runtime.composer.text().trim(), "Go on", "{lost}");
+        assert_eq!(
+            runtime.composer_note(),
+            Some("This chat didn't connect, so your message wasn't sent. It's kept here."),
+            "{lost}"
+        );
+    }
 }
 
 #[test]

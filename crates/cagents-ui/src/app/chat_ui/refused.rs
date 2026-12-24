@@ -368,6 +368,25 @@ impl Cagents {
         }
     }
 
+    /// Ends what waits for the start `attempted` to bring its chat's provider
+    /// up, now that it won't, and says what that came to.
+    pub(super) fn end_idle_resume(&mut self, attempted: Target) {
+        let runtime = match self.cards.get_mut(&attempted.card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get_mut(&attempted.card),
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let target = runtime.target;
+        if let Some((_, pending)) = runtime
+            .idle_resume
+            .take_if(|(waits_for, _)| *waits_for == attempted)
+        {
+            self.say_wake_refused(target, &pending);
+        }
+    }
+
     /// Says what `pending` came to when the chat it woke didn't start again,
     /// unless the start said why itself.
     pub(super) fn say_wake_refused(&mut self, target: Target, pending: &IdleResumeAction) {
@@ -394,6 +413,9 @@ impl Cagents {
                 )
                 .note(undone)
             });
+        } else if submits && runtime.disconnected && runtime.connect == saved_view::Connect::Failed
+        {
+            // The card that says it didn't connect says this too.
         } else if runtime.composer_note().is_none() {
             runtime.note_attempt(if submits {
                 draft_start::NOT_CONNECTED_NOT_SENT.to_owned()

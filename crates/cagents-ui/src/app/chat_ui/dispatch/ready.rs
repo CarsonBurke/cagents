@@ -695,34 +695,20 @@ impl Cagents {
                     // is taken back.
                     self.note_cancelled_account_send(target);
                 }
-                let idle_resume_action = match self.cards.get_mut(&target.card) {
-                    Some(CardRuntime::Chat(runtime))
-                        if (confirmed_idle_resume || confirmed_reconnect) && !disconnected =>
-                    {
-                        let matches = runtime
-                            .idle_resume
-                            .as_ref()
-                            .is_some_and(|(attempt_target, _)| *attempt_target == target);
-                        if !matches {
-                            runtime.idle_resume = None;
-                            None
-                        } else if runtime.snapshot.ready || runtime.silently_parked() {
-                            runtime.idle_resume.take().map(|(_, pending)| pending)
-                        } else {
-                            // Wait for the resumed provider's first ready Wake::Changed.
-                            None
-                        }
+                let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                let mut idle_resume_action = None;
+                if let Some(runtime) = self.chat_card_runtime_mut(target)
+                    && let Some((attempted, pending)) = runtime.idle_resume.take()
+                {
+                    if !confirmed || attempted != target {
+                        self.say_wake_refused(target, &pending);
+                    } else if runtime.snapshot.ready || runtime.silently_parked() {
+                        idle_resume_action = Some(pending);
+                    } else {
+                        // Wait for the resumed provider's first ready Wake::Changed.
+                        runtime.idle_resume = Some((attempted, pending));
                     }
-                    Some(CardRuntime::Chat(runtime)) => {
-                        if let Some((_, IdleResumeAction::Submit { .. })) =
-                            runtime.idle_resume.take()
-                        {
-                            runtime.note_attempt(super::super::draft_start::NOT_CONNECTED_NOT_SENT);
-                        }
-                        None
-                    }
-                    _ => None,
-                };
+                }
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
                     .and_then(|send| self.automatic_send_after_switch(target, send));
@@ -1057,12 +1043,10 @@ impl Cagents {
                     // the actor the resume may already have ended.
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
-                    runtime
-                        .idle_resume
-                        .take_if(|(attempt_target, _)| *attempt_target == target);
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
+                    self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
                     Task::none()
                 } else if matches!(
