@@ -275,8 +275,8 @@ mod tests {
                 pull_requests: vec![ConversationPullRequest {
                     repository: ask.target.repository.clone(),
                     number: 7,
-                    url: ABOUT.into(),
                     relation: Relation::Mentioned,
+                    by_subagent: false,
                     current_branch,
                     pull_request: None,
                     observed_at_unix_ms: None,
