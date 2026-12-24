@@ -718,7 +718,10 @@ impl Cagents {
             let Some(CardRuntime::Repository(runtime)) = cards.get_mut(&card) else {
                 return false;
             };
-            if workspace.visibility(card) != Some(VisibilityClass::Visible) {
+            // A read under way may have missed the change.
+            if workspace.visibility(card) != Some(VisibilityClass::Visible)
+                || runtime.file_list_read_outstanding()
+            {
                 return true;
             }
             tasks.push(repository_task(runtime.refresh_changed(card)));

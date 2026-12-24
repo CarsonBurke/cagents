@@ -1176,7 +1176,7 @@ impl RepositoryRuntime {
     /// on `file_list_loading` for the rest of the session, and a card that
     /// silently stops refreshing is a far worse failure than one redundant
     /// Git read a minute.
-    pub(super) fn file_list_read_outstanding(&self) -> bool {
+    pub fn file_list_read_outstanding(&self) -> bool {
         self.file_list_loading
             && self
                 .file_list_started

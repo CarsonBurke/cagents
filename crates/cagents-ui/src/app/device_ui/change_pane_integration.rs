@@ -185,8 +185,16 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
     assert!(!moved(1));
     assert!(moved(2));
     assert!(app.mark_changed_panes(|changed| *changed == key));
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get(&pane) else {
+        panic!("the pane that showed the change");
+    };
+    let reading = runtime.file_list_read_outstanding();
     drop(app.refresh_changed_panes());
-    assert!(!app.refresh_ui.changed_panes.contains(&pane));
+    assert_eq!(
+        app.refresh_ui.changed_panes.contains(&pane),
+        reading,
+        "read now, or once the read that may have missed it lands"
+    );
 
     app.cancel_source_read();
     app.refresh_ui.source_reload = Default::default();

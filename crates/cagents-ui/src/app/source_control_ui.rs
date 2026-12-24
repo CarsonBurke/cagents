@@ -57,7 +57,8 @@ impl InspectorSources {
         Some((entry.model, needs_reload))
     }
 
-    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, model: SourceControlModel) {
+    pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        model.reads_cancelled();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
         {
@@ -1437,7 +1438,7 @@ mod tests {
         let model = app.sidebar_model.source_control.as_mut().unwrap();
         // Without a kept digest, the worker has to compare the actual read
         // with the snapshot captured when the reload starts.
-        model.set_source_digest(None);
+        model.read_unchanged(None);
         model.branch_changes = sidebar::BranchChanges::Unavailable("Waiting for a branch read");
         let snapshot = Arc::clone(model.source_snapshot().unwrap());
         assert!(snapshot.status.dirty.is_dirty());

@@ -441,6 +441,17 @@ impl SourceControlModel {
         self.history_requested = true;
     }
 
+    /// Forgets the history page and the commit's files that were being read,
+    /// so that they are asked for again rather than waited for.
+    pub fn reads_cancelled(&mut self) {
+        if self.history_loading {
+            self.history_loading = false;
+            self.history_requested = self.history_loaded;
+        }
+        self.commit_changes
+            .take_if(|commit| commit.result.is_none());
+    }
+
     /// Marks the panel as re-reading Git. The rows already on screen stay:
     /// a refresh replaces them when it lands rather than blanking the surface
     /// while it runs.
