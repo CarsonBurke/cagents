@@ -954,7 +954,7 @@ class Day:
                 # The runtime directory is a tmpfs, which a boot begins empty.
                 shutil.rmtree(self.root / "run")
                 (self.root / "run").mkdir(mode=0o700)
-        self.wait("the daemon ends", lambda: not self.running(), 30)
+        self.wait("the daemon ends", lambda: not self.running() and is_over(self.daemon), 30)
 
     def restart(self):
         self.before = self.told(self.look())
@@ -1670,7 +1670,7 @@ class Stewarded(Day):
             for row in events:
                 if row["at"] > at:
                     break
-                if row["event"] in ("done", "broke", "asked"):
+                if row["event"] == "asked":
                     others.discard(row["thing"])
                 elif row["event"] in ("turn", "answered"):
                     others |= holding & {row["thing"]}
