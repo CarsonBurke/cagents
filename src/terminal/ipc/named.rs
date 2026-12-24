@@ -614,6 +614,20 @@ impl Operation for AgentSettings {
     type Reply = crate::agent_execution::AppliedSettings;
 }
 
+/// Interrupts an agent `authority` owns, as `Control` does, and says which
+/// waiting prompts that withdrew and what runs next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterruptAgent {
+    pub authority: crate::agent_execution::Authority,
+    pub agent: crate::model::AgentId,
+    pub including_subagents: bool,
+}
+
+impl Operation for InterruptAgent {
+    const CAPABILITY: Capability = Capability::InterruptAgent;
+    type Reply = crate::agent_execution::Interrupted;
+}
+
 /// Starts a new agent as `Submit` does, on the defaults the person set for
 /// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
 /// names no model, reasoning effort or permission mode, and says what stood
@@ -3478,6 +3492,32 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn interrupt_agent_frames_match_the_recording() {
+        use crate::agent_execution::{Authority, Interrupted};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let run = |id| crate::model::RunId::from_uuid(uuid::Uuid::from_u128(id));
+        let feature = InterruptAgent::CAPABILITY;
+        let request = InterruptAgent {
+            authority: Authority::session("00000000-0000-0000-0000-000000000000".into()),
+            agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
+            including_subagents: true,
+        };
+        let framed = NamedEnvelope::new(311, 41, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<InterruptAgent>().unwrap(), request);
+        let reply = Interrupted {
+            withdrawn: vec![run(2)],
+            next: Some(run(3)),
+        };
+        let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<Interrupted>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
     }
 
     #[test]

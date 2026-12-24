@@ -4050,13 +4050,7 @@ fn delayed_interactive_stop_only_targets_a_named_parent_turn() {
             mode: PromptMode::Send,
         })
         .unwrap();
-    assert!(
-        adapter
-            .interrupt_interactive_turn()
-            .unwrap()
-            .writes
-            .is_empty()
-    );
+    assert!(adapter.interrupt_interactive_turn().is_err());
     assert_eq!(adapter.held_stop(), HeldStop::None);
 
     let started = adapter

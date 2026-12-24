@@ -13410,6 +13410,35 @@ fn notification_callback_sees_the_failed_result_diagnosis() {
     assert_eq!(content.preview, "The provider rejected this request");
 }
 
+/// A follow-up that interrupts stops a turn no run started, but not while a
+/// message the person queued could be what Claude Code's stop reaches.
+#[test]
+fn a_follow_up_stops_the_turn_under_way_unless_the_person_queued_a_message() {
+    let mut adapter = Claude {
+        ready: true,
+        async_input: true,
+        ..Claude::default()
+    };
+    assert!(adapter.interrupt_interactive_turn().is_err());
+    let prompt = adapter
+        .send_prompt("begin".into(), Vec::new(), PromptMode::Send)
+        .unwrap();
+    let id = prompt.writes[0]["uuid"].clone();
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"started"}))
+        .unwrap();
+    adapter
+        .send_prompt("and then".into(), Vec::new(), PromptMode::Queue)
+        .unwrap();
+    assert_eq!(
+        adapter.interrupt_interactive_turn().unwrap_err(),
+        crate::chat::protocol::PERSON_QUEUED
+    );
+    adapter.queued.clear();
+    let stop = adapter.interrupt_interactive_turn().unwrap();
+    assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+}
+
 #[test]
 fn interrupt_result_before_ack_cannot_cancel_the_following_turn() {
     for accepted in [false, true] {

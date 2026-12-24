@@ -10,15 +10,15 @@ use crate::terminal_ipc::named::{
     ChatAutomations, ChatChildren, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply,
     ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
     ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
-    ChatStopReply, ChatUnfinished, ChatUnfinishedReply, CheckoutChannel, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, SessionListing,
-    SessionListingV2, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UsageReport, UsageReportReply, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ChatStopReply, ChatUnfinished, ChatUnfinishedReply, CheckoutChannel, InterruptAgent,
+    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
+    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage,
+    SessionListing, SessionListingV2, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
+    UsageReportReply, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow,
+    WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 mod accounts;
@@ -205,6 +205,7 @@ fn dispatch(
         }
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
+        Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
             agents::start_attached(host, client_id, stream, frame, proof)

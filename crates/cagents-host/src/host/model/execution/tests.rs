@@ -1661,6 +1661,66 @@ pub(super) fn follow_up(agent: AgentId, key: &str) -> Submit {
     }
 }
 
+/// A follow-up that interrupts goes next. What waited unsent keeps its order
+/// behind it, for a daemon that starts later too, and the run the provider
+/// has keeps its place.
+#[test]
+fn an_interrupting_follow_up_goes_ahead_of_what_waits() {
+    let (mut registry, directory, spawn) = fixture();
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let agent = head.agent.id;
+    let (_, message) = message_run(&mut registry, &head.agent, &source, 5);
+    let prompt = registry
+        .submit_agent(&Origin::User, &follow_up(agent, "waiting"), 6)
+        .unwrap();
+    let request = follow_up(agent, "correction");
+    let correction = registry
+        .submit_agent_next(&Origin::User, &request, 7)
+        .unwrap();
+    let order = |registry: &Registry| -> Vec<_> {
+        registry
+            .unfinished_agent_runs(agent)
+            .unwrap()
+            .iter()
+            .map(|run| run.id)
+            .collect()
+    };
+    let expected = [
+        head.run.id,
+        correction.run.id,
+        message.run.id,
+        prompt.run.id,
+    ];
+    assert_eq!(order(&registry), expected);
+    assert_eq!(
+        registry.run_ahead_of(correction.run.id).unwrap(),
+        Some(head.run.id)
+    );
+    // The same request again is the same run, in the same place.
+    let again = registry
+        .submit_agent_next(&Origin::User, &request, 8)
+        .unwrap();
+    assert_eq!((again.run.id, again.created), (correction.run.id, false));
+    assert_eq!(order(&registry), expected);
+
+    // Of two that interrupt, the later was meant to be read first.
+    let later = registry
+        .submit_agent_next(&Origin::User, &follow_up(agent, "later"), 9)
+        .unwrap();
+    drop(registry);
+    let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    assert_eq!(
+        order(&registry),
+        [
+            head.run.id,
+            later.run.id,
+            correction.run.id,
+            message.run.id,
+            prompt.run.id,
+        ]
+    );
+}
+
 #[test]
 fn messages_and_follow_ups_become_runs_in_the_order_they_were_accepted() {
     use crate::agent_execution::mailbox::State as Mail;
