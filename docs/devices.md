@@ -109,7 +109,9 @@ worktree where its own `managed_worktree_directory` setting says, and runs the
 daemon and its journal, so it carries on when the window or the connection goes:
 its row says the connection was lost, follows it again once the device answers,
 and shows how it ended. A creation another window started on the device appears as
-a row here too. **Check out pull request** in a device window's review makes or
+a row here too, within a minute or so of the project next being read. If the window
+that started a creation closes first, the next one that sees it finish runs the
+worktree setup, once. **Check out pull request** in a device window's review makes or
 opens the pull request's worktree on the device the same way. A device too old for
 this opens its own simpler worktree tools instead, and says to run
 `cagents device update NAME`.

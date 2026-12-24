@@ -1,11 +1,13 @@
 //! Serves [`crate::worktree_creation::Request`] to a window on another
 //! computer.
 
+use super::super::agent_execution::terminals::{Guardrail, admit_person_only};
 use super::*;
 use crate::{
     device_service::{self, GitOperation},
     process::CancellationToken,
     worktree_creation::{self, FOLLOW, Reply, Request},
+    worktree_setup::SetupPreparation,
 };
 use std::path::Path;
 
@@ -36,7 +38,9 @@ fn root(request: &Request) -> &Path {
         Request::PreparePullRequest(target) => &target.repository,
         Request::ReconcilePullRequest(plan) => &plan.request().repository,
         // Names a creation rather than a repository.
-        Request::Follow { .. } | Request::Cancel { .. } | Request::Operations => Path::new("/"),
+        Request::Follow { .. } | Request::Cancel { .. } | Request::Operations { .. } => {
+            Path::new("/")
+        }
     }
 }
 
@@ -55,6 +59,9 @@ pub(super) fn answer(
         let _shared = gate.shared();
         admit_shared_request(host, client_id, &baseline)?;
     }
+    if matches!(request, Request::Trust { .. }) {
+        admit_person_only(host, client_id, Guardrail::WorktreeSetup)?;
+    }
     // Git can take minutes, which must not hold the fence that shutdown and
     // upgrades take. A running creation refuses those itself.
     let creations = host.services().worktree_creations();
@@ -66,16 +73,31 @@ pub(super) fn answer(
             let gate = control_gate(host);
             let _shared = gate.shared();
             admit_shared_request(host, client_id, &baseline)?;
+            // One that was held up on a stalled link and given up on since.
+            if request_abandoned(stream, true) {
+                return Err(refused("The window that asked for it is gone.".into()));
+            }
             creations.start(*request, consent).map(Reply::Progress)
         }
-        Request::Follow { operation, seen } => creations
-            .follow(operation, seen, Instant::now() + FOLLOW)
-            .map(Reply::Progress),
+        Request::Follow { operation, seen } => abandonment::while_connected(stream, |cancel| {
+            creations.follow(operation, seen, Instant::now() + FOLLOW, cancel)
+        })
+        .map(Reply::Progress),
         Request::Cancel { operation } => creations.cancel(operation).map(Reply::Progress),
-        Request::Operations => creations.operations().map(Reply::Operations),
+        Request::Operations { settled } => creations.operations(settled).map(Reply::Operations),
+        Request::PrepareSetup { operation, .. } => {
+            if creations.take_setup(operation) {
+                carry_out(request, &CancellationToken::new())
+            } else {
+                Ok(Reply::SetupPrepared(Box::new(SetupPreparation {
+                    skipped: true,
+                    ..Default::default()
+                })))
+            }
+        }
         // Runs to its end without its window, since half of it would be left
         // for a person to sort out.
-        Request::Trust { .. } | Request::PrepareSetup { .. } | Request::ReconcilePullRequest(_) => {
+        Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
             carry_out(request, &CancellationToken::new())
         }
         Request::Project { .. } | Request::Resolve { .. } | Request::PreparePullRequest(_) => {
@@ -105,6 +127,7 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
             primary,
             worktree,
             plan,
+            operation: _,
         } => worktree_creation::prepare_setup(&primary, &worktree, &plan, cancel)
             .map(|prepared| Reply::SetupPrepared(Box::new(prepared))),
         Request::PreparePullRequest(target) => {
@@ -118,7 +141,7 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
         Request::Start { .. }
         | Request::Follow { .. }
         | Request::Cancel { .. }
-        | Request::Operations => unreachable!("answered from the journal"),
+        | Request::Operations { .. } => unreachable!("answered from the journal"),
     }
 }
 

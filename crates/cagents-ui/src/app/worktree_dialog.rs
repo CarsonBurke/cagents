@@ -209,6 +209,9 @@ pub enum WorktreeSetupView {
 
 #[derive(Debug, Clone)]
 pub struct WorktreeDialog {
+    /// Names this opening of the dialog, so that an answer to an earlier one
+    /// about the same repository isn't taken for its own.
+    pub(super) id: uuid::Uuid,
     project_id: ProjectId,
     repository: PathBuf,
     pub(super) draft: WorktreeDraft,
@@ -243,6 +246,7 @@ impl WorktreeDialog {
 
     pub fn new(project_id: ProjectId, repository: PathBuf, draft: WorktreeDraft) -> Self {
         Self {
+            id: uuid::Uuid::new_v4(),
             project_id,
             repository,
             // A recreated worktree's folder is shown beneath the title, so
@@ -496,18 +500,16 @@ impl Cagents {
         };
         let token = CancellationToken::new();
         dialog.setup_probe = Some(token.clone());
-        let (project_id, repository) = (dialog.project_id, dialog.repository.clone());
-        let asked = repository.clone();
+        let (dialog, repository) = (dialog.id, dialog.repository.clone());
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                worktree_creation::load_project(&asked, managed_directory, &token)
+                worktree_creation::load_project(&repository, managed_directory, &token)
             })
             .await
             .map_err(|error| Unanswered::Unreached(error.to_string()))
             .and_then(|result| result);
             Message::WorktreeProjectLoaded {
-                project_id,
-                repository,
+                dialog,
                 result: result.map(Box::new),
             }
         })
@@ -515,14 +517,14 @@ impl Cagents {
 
     pub(super) fn finish_worktree_project_load(
         &mut self,
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<worktree_creation::Project, Unanswered>,
     ) -> Task<Message> {
-        let Some(dialog) =
-            self.dialogs.worktree.as_mut().filter(|dialog| {
-                dialog.project_id == project_id && dialog.repository == repository
-            })
+        let Some(dialog) = self
+            .dialogs
+            .worktree
+            .as_mut()
+            .filter(|open| open.id == dialog)
         else {
             return Task::none();
         };
@@ -532,7 +534,7 @@ impl Cagents {
             Ok(project) => project,
             // An older device still creates worktrees, with less to choose.
             Err(Unanswered::Outdated(notice)) => {
-                let draft = dialog.draft.clone();
+                let (project_id, draft) = (dialog.project_id, dialog.draft.clone());
                 self.dialogs.worktree = None;
                 return self.open_outdated_device_worktrees(project_id, &draft, notice);
             }
@@ -567,7 +569,7 @@ impl Cagents {
         if dialog.busy() {
             return Task::none();
         }
-        let project_id = dialog.project_id;
+        let id = dialog.id;
         let WorktreeSetupView::Ready {
             primary,
             plan,
@@ -597,7 +599,7 @@ impl Cagents {
             .map_err(|error| error.to_string())
             .and_then(|result| result);
             Message::WorktreeSetupTrusted {
-                project_id,
+                dialog: id,
                 fingerprint,
                 result,
             }
@@ -606,7 +608,7 @@ impl Cagents {
 
     pub(super) fn finish_worktree_setup_trust(
         &mut self,
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     ) {
@@ -614,7 +616,7 @@ impl Cagents {
             .dialogs
             .worktree
             .as_mut()
-            .filter(|dialog| dialog.project_id == project_id)
+            .filter(|open| open.id == dialog)
         else {
             return;
         };
@@ -645,8 +647,10 @@ impl Cagents {
 
     pub(super) fn prepare_worktree_setup_task(
         &self,
+        operation: crate::model::OperationId,
         worktree: PathBuf,
         intent: &crate::repository::WorktreeSetupIntent,
+        delay: Duration,
     ) -> Task<Message> {
         if intent.skip {
             return Task::none();
@@ -655,9 +659,10 @@ impl Cagents {
             return Task::none();
         };
         cosmic::task::future(async move {
+            tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
-                worktree_creation::prepare_created_setup(primary, target, plan)
+                worktree_creation::prepare_created_setup(operation, primary, target, plan)
             })
             .await
             .map_err(|error| error.to_string())
@@ -1455,7 +1460,10 @@ fn worktree_setup_section<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::{WorktreeCreationOutcome, WorktreeOperationState};
+    use crate::repository::{
+        WorktreeCreationOutcome, WorktreeOperationState, WorktreeProgressEvent,
+        WorktreeProgressStage,
+    };
     use crate::worktree_creation::{Project, Setup};
 
     struct Fixture {
@@ -2767,8 +2775,7 @@ mod tests {
             "Copies 2 paths · Runs 2 commands"
         );
         let _ = fixture.app.update(Message::WorktreeProjectLoaded {
-            project_id: fixture.project,
-            repository: repo.clone(),
+            dialog: dialog(&fixture.app).id,
             result: Ok(Box::new(Project {
                 managed_directory: ".worktrees".into(),
                 setup: Ok(Some(Setup {
@@ -2806,7 +2813,7 @@ mod tests {
 
         // Trusting clears skip and marks the setup trusted.
         let _ = fixture.app.update(Message::WorktreeSetupTrusted {
-            project_id: fixture.project,
+            dialog: dialog(&fixture.app).id,
             fingerprint: "abc123".into(),
             result: Ok(()),
         });
@@ -2886,18 +2893,21 @@ mod tests {
         // A device window needs no journal of its own for this.
         app.session = None;
         let repository = PathBuf::from("/repo");
-        let loaded = |result| Message::WorktreeProjectLoaded {
-            project_id: project,
-            repository: repository.clone(),
-            result,
-        };
+        let opened = dialog(&app).id;
+        let loaded = |dialog, result| Message::WorktreeProjectLoaded { dialog, result };
 
         drop(app.update(Message::WorktreeBranchChanged("topic/one".into())));
         drop(app.update(Message::SubmitWorktree));
         assert!(dialog(&app).busy());
         assert!(dialog(&app).resolving.is_none(), "waits for the device");
+        // The answer to a dialog that has been closed isn't this one's.
+        drop(app.update(loaded(
+            uuid::Uuid::new_v4(),
+            Err(Unanswered::Unreached("cancelled".into())),
+        )));
+        assert!(dialog(&app).busy());
         // The device didn't answer: the dialog says so, and Create asks again.
-        drop(app.update(loaded(Err(Unanswered::Unreached("offline".into())))));
+        drop(app.update(loaded(opened, Err(Unanswered::Unreached("offline".into())))));
         assert!(!dialog(&app).busy());
         assert!(
             dialog(&app)
@@ -2906,10 +2916,13 @@ mod tests {
                 .is_some_and(|error| error.message.contains("offline"))
         );
         drop(app.update(Message::SubmitWorktree));
-        drop(app.update(loaded(Ok(Box::new(Project {
-            managed_directory: "/srv/trees".into(),
-            setup: Ok(None),
-        })))));
+        drop(app.update(loaded(
+            opened,
+            Ok(Box::new(Project {
+                managed_directory: "/srv/trees".into(),
+                setup: Ok(None),
+            })),
+        )));
         assert_eq!(dialog(&app).default_parent.as_deref(), Some("/srv/trees"));
         let operation = resolution(&app);
 
@@ -2952,6 +2965,19 @@ mod tests {
             generation,
             reason: "broken pipe".into(),
         }));
+        // It may not even have heard of it.
+        assert!(!row(&app).detail.contains("carries on"));
+        drop(app.catch_up_device_creations(false));
+        drop(app.update(Message::WorktreeProgress(WorktreeProgressEvent {
+            operation_id: operation,
+            generation,
+            stage: WorktreeProgressStage::RunningGit,
+        })));
+        drop(app.update(Message::DeviceWorktreeLost {
+            operation,
+            generation,
+            reason: "broken pipe".into(),
+        }));
         assert!(row(&app).detail.contains("studio carries on"));
         assert_eq!(
             row(&app).phase,
@@ -2963,7 +2989,7 @@ mod tests {
             ))),
         );
         assert!(row(&app).detail.contains("cancelled once studio answers"));
-        drop(app.catch_up_device_creations());
+        drop(app.catch_up_device_creations(false));
         assert!(row(&app).detail.contains("Cancelling"));
 
         // It was finished before the cancellation reached it.
@@ -3007,8 +3033,7 @@ mod tests {
             None,
         );
         let _ = fixture.app.update(Message::WorktreeProjectLoaded {
-            project_id: fixture.project,
-            repository: repo,
+            dialog: dialog(&fixture.app).id,
             result: Ok(Box::new(Project {
                 managed_directory: ".worktrees".into(),
                 setup: Err("invalid TOML".into()),

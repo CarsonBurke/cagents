@@ -3317,12 +3317,11 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
 
     // New worktree asks in the same dialog as on this computer. A device
     // too old for it offers its own worktree tools, at the main checkout.
-    let outdated = |app: &mut Cagents, repository: PathBuf, project_id| {
+    let outdated = |app: &mut Cagents| {
         assert!(!app.device_ui.open);
-        assert!(app.dialogs.worktree.is_some());
+        let dialog = app.dialogs.worktree.as_ref().unwrap().id;
         drop(app.update(Message::WorktreeProjectLoaded {
-            project_id,
-            repository,
+            dialog,
             result: Err(crate::device_service::Unanswered::Outdated(
                 "demo runs an older cagents.".into(),
             )),
@@ -3338,7 +3337,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id,
         repository: main.join(".git"),
     })));
-    outdated(&mut app, main.join(".git"), project_id);
+    outdated(&mut app);
     assert_eq!(app.device_ui.panel, Panel::Worktrees);
     assert_eq!(app.device_ui.path, main.display().to_string());
     settle(&mut app);
@@ -3350,7 +3349,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: Some(linked_id),
         command: sidebar::ProjectCommand::NewWorktreeFromBranch,
     })));
-    outdated(&mut app, main.join(".git"), project_id);
+    outdated(&mut app);
     app.device_ui.directory = PathBuf::from("/unrelated");
     assert!(app.device_ui.open);
     drop(app.update_device(Action::WorktreeBranch("topic/derived".into())));
@@ -3426,7 +3425,12 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         worktree_id: None,
         command: sidebar::ProjectCommand::NewWorktree,
     })));
-    outdated(&mut app, main.join(".git"), project_id);
+    // The menu command asks for what the row's own button does.
+    drop(app.update(Message::Sidebar(SidebarAction::NewWorktree {
+        project_id,
+        repository: main.join(".git"),
+    })));
+    outdated(&mut app);
     assert!(app.device_ui.worktree_name.is_empty());
     settle(&mut app);
 
@@ -3488,7 +3492,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         project_id: unloaded,
         repository: "/srv/device-only/other/.git".into(),
     })));
-    outdated(&mut app, "/srv/device-only/other/.git".into(), unloaded);
+    outdated(&mut app);
     assert_eq!(app.device_ui.path, "/srv/device-only/other");
     settle(&mut app);
 

@@ -6,7 +6,7 @@
 //! is settled when it opens. A daemon upgrade or shutdown is refused while a
 //! creation runs, as for a removal.
 //!
-//! Lock order: `journal`, then `creations`. The journal lock is held while a
+//! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
 //! creation is admitted and while leftovers are settled, never while one
 //! runs, so settling can't touch a journal entry whose creation is under way.
 
@@ -19,12 +19,15 @@ use crate::{
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
         WorktreeProgressStage, release_vanished_worktree_creations,
     },
-    worktree_creation::{MAX_OPERATIONS, Operation, Progress},
+    worktree_creation::{MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        mpsc::{self, SyncSender},
+    },
     time::Instant,
 };
 
@@ -34,6 +37,9 @@ const FILE_NAME: &str = "worktree-creations.sqlite3";
 /// others down.
 const MAX_RUNNING: usize = 8;
 
+/// Far more than the requests a stalled link can still deliver.
+const MAX_UNHEARD: usize = 1024;
+
 /// A device creation is never retried under its own identity.
 const GENERATION: u64 = 1;
 
@@ -42,7 +48,10 @@ pub(in crate::host) struct Creations {
     /// Opened by the first request that needs it: most daemons serve none.
     journal: Mutex<Option<Arc<StateStore>>>,
     creations: Mutex<HashMap<OperationId, Creation>>,
-    changed: Condvar,
+    /// Creations that a window was told never arrived, so that a request for
+    /// one still on its way to here starts nothing. The oldest go first.
+    unheard: Mutex<VecDeque<OperationId>>,
+    followers: Mutex<BTreeMap<uuid::Uuid, SyncSender<()>>>,
     /// The journal's file, or this instance's own.
     #[cfg(test)]
     path: Option<PathBuf>,
@@ -54,20 +63,41 @@ enum Creation {
         stage: Option<WorktreeProgressStage>,
         token: CancellationToken,
     },
-    Finished(Box<WorktreeOperationReport>),
+    Finished {
+        report: Box<WorktreeOperationReport>,
+        /// No window has begun its setup. An earlier daemon's creation may
+        /// have been set up, and its commands are never run twice.
+        setup_waits: bool,
+    },
 }
 
 impl Creation {
+    /// One an earlier daemon left, or that needs no setup.
+    fn finished(report: WorktreeOperationReport) -> Self {
+        Self::Finished {
+            report: Box::new(report),
+            setup_waits: false,
+        }
+    }
+
+    /// Whether a window that lists the running and the unsettled is told.
+    fn needs_someone(&self) -> bool {
+        match self {
+            Self::Running { .. } => true,
+            Self::Finished { setup_waits, .. } => *setup_waits || self.unsettled(),
+        }
+    }
+
     fn progress(&self) -> Progress {
         match self {
             Self::Running { stage, .. } => Progress::Running(*stage),
-            Self::Finished(report) => Progress::Finished(report.clone()),
+            Self::Finished { report, .. } => Progress::Finished(report.clone()),
         }
     }
 
     /// Whether evidence may since have settled how it ended.
     fn unsettled(&self) -> bool {
-        matches!(self, Self::Finished(report) if !matches!(
+        matches!(self, Self::Finished { report, .. } if !matches!(
             report.state,
             WorktreeOperationState::Created | WorktreeOperationState::NotCreated
         ))
@@ -127,7 +157,7 @@ impl Creations {
         lock(&self.creations).extend(
             reports
                 .into_iter()
-                .map(|report| (report.operation_id, Creation::Finished(Box::new(report)))),
+                .map(|report| (report.operation_id, Creation::finished(report))),
         );
         Ok(())
     }
@@ -162,14 +192,20 @@ impl Creations {
         release_vanished_worktree_creations(store.as_ref(), &request.destination)
             .map_err(|error| error.to_string())?;
         let token = CancellationToken::new();
-        lock(&self.creations).insert(
-            operation,
-            Creation::Running {
-                request: Box::new(request.clone()),
-                stage: None,
-                token: token.clone(),
-            },
-        );
+        {
+            let mut creations = lock(&self.creations);
+            if lock(&self.unheard).contains(&operation) {
+                return Err("It arrived too late, so nothing was created.".into());
+            }
+            creations.insert(
+                operation,
+                Creation::Running {
+                    request: Box::new(request.clone()),
+                    stage: None,
+                    token: token.clone(),
+                },
+            );
+        }
         let creations = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("cagents-worktree-creation".into())
@@ -204,50 +240,92 @@ impl Creations {
             detail: "The creation stopped unexpectedly.".into(),
             created_at_unix_ms: 0,
         });
-        lock(&self.creations).insert(request.operation_id, Creation::Finished(Box::new(report)));
-        self.changed.notify_all();
+        let setup_waits = report.state == WorktreeOperationState::Created
+            && request
+                .setup_intent
+                .as_ref()
+                .is_some_and(|intent| !intent.skip && intent.plan.is_some());
+        lock(&self.creations).insert(
+            request.operation_id,
+            Creation::Finished {
+                report: Box::new(report),
+                setup_waits,
+            },
+        );
+        self.tell_followers();
     }
 
-    /// Answers once `operation` is past `seen`, has finished, or `until`
-    /// passed.
+    fn tell_followers(&self) {
+        for follower in lock(&self.followers).values() {
+            // A full channel already holds a wake.
+            let _ = follower.try_send(());
+        }
+    }
+
+    /// Whether the caller is the first to set up what `operation` created.
+    pub(in crate::host) fn take_setup(&self, operation: OperationId) -> bool {
+        match lock(&self.creations).get_mut(&operation) {
+            Some(Creation::Finished { setup_waits, .. }) => std::mem::take(setup_waits),
+            _ => false,
+        }
+    }
+
+    /// How `operation` is going. A window that asks about one that isn't here
+    /// is told so, and it stays that way.
+    fn progress(&self, operation: OperationId) -> Progress {
+        let creations = lock(&self.creations);
+        if let Some(creation) = creations.get(&operation) {
+            return creation.progress();
+        }
+        let mut unheard = lock(&self.unheard);
+        if !unheard.contains(&operation) {
+            if unheard.len() >= MAX_UNHEARD {
+                unheard.pop_front();
+            }
+            unheard.push_back(operation);
+        }
+        Progress::Unknown
+    }
+
+    /// Answers once `operation` is past `seen`, has finished, `until` passed
+    /// or `cancel` says that nobody waits any more.
     pub(in crate::host) fn follow(
         &self,
         operation: OperationId,
         seen: Option<WorktreeProgressStage>,
         until: Instant,
+        cancel: &CancellationToken,
     ) -> Result<Progress, String> {
         self.open()?;
-        let mut creations = lock(&self.creations);
-        loop {
-            let progress = creations
-                .get(&operation)
-                .map_or(Progress::Unknown, Creation::progress);
+        let (wake, woken) = mpsc::sync_channel(1);
+        let _cancelled = cancel.register_signal(wake.clone());
+        let id = uuid::Uuid::new_v4();
+        lock(&self.followers).insert(id, wake);
+        let progress = loop {
+            let progress = self.progress(operation);
             let left = until.saturating_duration_since(Instant::now());
             match progress {
-                Progress::Running(stage) if stage <= seen && !left.is_zero() => {}
-                progress => return Ok(progress),
+                Progress::Running(stage)
+                    if stage <= seen && !left.is_zero() && !cancel.is_cancelled() => {}
+                progress => break progress,
             }
-            creations = self
-                .changed
-                .wait_timeout(creations, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
+            let _ = woken.recv_timeout(left);
+        };
+        lock(&self.followers).remove(&id);
+        Ok(progress)
     }
 
     pub(in crate::host) fn cancel(&self, operation: OperationId) -> Result<Progress, String> {
         self.open()?;
-        let creations = lock(&self.creations);
-        let Some(creation) = creations.get(&operation) else {
-            return Ok(Progress::Unknown);
-        };
-        if let Creation::Running { token, .. } = creation {
+        if let Some(Creation::Running { token, .. }) = lock(&self.creations).get(&operation) {
             token.cancel();
         }
-        Ok(creation.progress())
+        Ok(self.progress(operation))
     }
 
-    pub(in crate::host) fn operations(&self) -> Result<Vec<Operation>, String> {
+    /// The creations that need a window or a person, and with `settled` the
+    /// others too, those that need someone first.
+    pub(in crate::host) fn operations(&self, settled: bool) -> Result<Vec<Operation>, String> {
         {
             let mut journal = lock(&self.journal);
             let store = self.opened(&mut journal)?;
@@ -258,15 +336,19 @@ impl Creations {
             }
         }
         let creations = lock(&self.creations);
-        let mut listed: Vec<_> = creations.values().collect();
+        let mut listed: Vec<_> = creations
+            .values()
+            .filter(|creation| settled || creation.needs_someone())
+            .collect();
         listed.sort_by_key(|creation| match creation {
             Creation::Running { .. } => (0, 0),
-            Creation::Finished(report) => (
-                if creation.unsettled() { 1 } else { 2 },
+            Creation::Finished { report, .. } => (
+                if creation.needs_someone() { 1 } else { 2 },
                 report.created_at_unix_ms.saturating_neg(),
             ),
         });
         listed.truncate(MAX_OPERATIONS);
+        let mut bytes = 0;
         Ok(listed
             .into_iter()
             .map(|creation| match creation {
@@ -275,7 +357,17 @@ impl Creations {
                     generation: GENERATION,
                     stage: *stage,
                 },
-                Creation::Finished(report) => Operation::Finished(report.clone()),
+                Creation::Finished {
+                    report,
+                    setup_waits,
+                } => Operation::Finished {
+                    report: report.clone(),
+                    setup_waits: *setup_waits,
+                },
+            })
+            .take_while(|operation| {
+                bytes += serde_json::to_vec(operation).map_or(0, |text| text.len());
+                bytes <= MAX_OPERATIONS_BYTES
             })
             .collect())
     }
@@ -288,7 +380,7 @@ impl WorktreeProgress for Creations {
         {
             *stage = Some(event.stage);
         }
-        self.changed.notify_all();
+        self.tell_followers();
     }
 }
 
@@ -319,7 +411,7 @@ impl Creations {
         };
         creations.insert(
             operation,
-            Creation::Finished(Box::new(WorktreeOperationReport {
+            Creation::finished(WorktreeOperationReport {
                 operation_id: operation,
                 generation: GENERATION,
                 request: Some(*request),
@@ -327,10 +419,10 @@ impl Creations {
                 outcome: None,
                 detail: "Cancelled.".into(),
                 created_at_unix_ms: 1,
-            })),
+            }),
         );
         drop(creations);
-        self.changed.notify_all();
+        self.tell_followers();
     }
 }
 
@@ -366,7 +458,12 @@ mod tests {
         let git = Some(WorktreeProgressStage::RunningGit);
         let follow = |seen| {
             creations
-                .follow(operation, seen, Instant::now() + Duration::from_secs(30))
+                .follow(
+                    operation,
+                    seen,
+                    Instant::now() + Duration::from_secs(30),
+                    &CancellationToken::new(),
+                )
                 .unwrap()
         };
         std::thread::scope(|scope| {
@@ -395,7 +492,9 @@ mod tests {
         let operation = request.operation_id;
         creations.run_for_test(request);
         assert_eq!(
-            creations.follow(operation, None, Instant::now()).unwrap(),
+            creations
+                .follow(operation, None, Instant::now(), &CancellationToken::new())
+                .unwrap(),
             Progress::Running(None)
         );
         assert_eq!(
@@ -403,11 +502,75 @@ mod tests {
                 .follow(
                     OperationId::new(),
                     None,
-                    Instant::now() + Duration::from_secs(30)
+                    Instant::now() + Duration::from_secs(30),
+                    &CancellationToken::new(),
                 )
                 .unwrap(),
             Progress::Unknown
         );
+        // Nobody waits for the answer any more.
+        let gone = CancellationToken::new();
+        gone.cancel();
+        let asked = Instant::now();
+        creations
+            .follow(operation, None, asked + Duration::from_secs(30), &gone)
+            .unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(20));
+        assert!(lock(&creations.followers).is_empty());
+    }
+
+    /// A window that was told its request never arrived says that nothing was
+    /// created, so the request must not come true later.
+    #[test]
+    fn a_request_that_arrives_after_its_window_gave_up_starts_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Arc::new(Creations::at(directory.path().join(FILE_NAME)));
+        let late = request("feature");
+        assert_eq!(
+            creations.cancel(late.operation_id).unwrap(),
+            Progress::Unknown
+        );
+        let refused = creations.start(late, None).unwrap_err();
+        assert!(refused.contains("too late"), "{refused}");
+        assert!(creations.operations(true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_setup_is_handed_to_one_window_and_listed_until_then() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Creations::at(directory.path().join(FILE_NAME));
+        let settled = request("settled");
+        creations.run_for_test(settled.clone());
+        creations.finish_for_test(settled.operation_id);
+        let request = request("feature");
+        let operation = request.operation_id;
+        creations.run_for_test(request);
+        creations.finish_for_test(operation);
+        let waits = |creations: &Creations| {
+            creations
+                .operations(false)
+                .unwrap()
+                .iter()
+                .map(|listed| match listed {
+                    Operation::Finished {
+                        report,
+                        setup_waits,
+                    } => (report.operation_id, *setup_waits),
+                    Operation::Running { .. } => panic!("nothing runs"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(waits(&creations).is_empty());
+        if let Some(Creation::Finished { setup_waits, .. }) =
+            lock(&creations.creations).get_mut(&operation)
+        {
+            *setup_waits = true;
+        }
+        assert_eq!(waits(&creations), [(operation, true)]);
+        assert!(creations.take_setup(operation));
+        assert!(!creations.take_setup(operation));
+        assert!(waits(&creations).is_empty());
+        assert_eq!(creations.operations(true).unwrap().len(), 2);
     }
 
     #[test]
@@ -419,6 +582,6 @@ mod tests {
         }
         let refused = creations.start(request("one-more"), None).unwrap_err();
         assert!(refused.contains("already creating"), "{refused}");
-        assert_eq!(creations.operations().unwrap().len(), MAX_RUNNING);
+        assert_eq!(creations.operations(true).unwrap().len(), MAX_RUNNING);
     }
 }

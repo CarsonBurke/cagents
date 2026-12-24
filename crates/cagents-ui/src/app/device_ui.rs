@@ -190,8 +190,8 @@ pub(super) struct State {
     /// they come back by themselves within seconds of the connection.
     pub(super) disconnected: HashSet<ProjectId>,
     pub(super) probe: LostProbe,
-    /// Whether the device has been asked which worktrees it is creating.
-    pub(super) creations_listed: bool,
+    /// What the device has said about the worktrees it is creating.
+    pub(super) creations: worktree_operations::DeviceCreations,
 }
 
 impl State {
@@ -659,7 +659,7 @@ impl Default for State {
             repositories_read: HashSet::new(),
             disconnected: HashSet::new(),
             probe: LostProbe::default(),
-            creations_listed: false,
+            creations: worktree_operations::DeviceCreations::default(),
         }
     }
 }
@@ -1244,7 +1244,7 @@ impl Cagents {
         };
         self.refresh_sidebar_channels();
         let reconciled = self.reconcile_shared_views();
-        let creations = self.catch_up_device_creations();
+        let creations = self.catch_up_device_creations(was_disconnected);
         Task::batch([
             reconciled,
             creations,

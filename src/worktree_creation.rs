@@ -65,10 +65,15 @@ pub enum Request {
     },
     /// The creations this computer's journal remembers, the running ones and
     /// those that need a person first.
-    Operations,
-    /// Copies the files a plan names into a created worktree, and answers with
-    /// its commands to run if the plan is trusted.
+    Operations {
+        /// Also those that are over and need nobody.
+        settled: bool,
+    },
+    /// Copies the files a plan names into the worktree `operation`
+    /// created. Whoever asks first gets to run a trusted plan's commands: later
+    /// ones are told that the setup was skipped.
     PrepareSetup {
+        operation: OperationId,
         primary: PathBuf,
         worktree: PathBuf,
         plan: SetupPlan,
@@ -97,8 +102,10 @@ pub enum Reply {
 /// died without saying so.
 pub const FOLLOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The most creations [`Request::Operations`] answers with.
+/// The most creations [`Request::Operations`] answers with, and about how
+/// many bytes of them.
 pub const MAX_OPERATIONS: usize = 256;
+pub const MAX_OPERATIONS_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Progress {
@@ -116,7 +123,12 @@ pub enum Operation {
         generation: u64,
         stage: Option<WorktreeProgressStage>,
     },
-    Finished(Box<WorktreeOperationReport>),
+    Finished {
+        report: Box<WorktreeOperationReport>,
+        /// The setup its request asks for has not begun: the window that
+        /// started it went away.
+        setup_waits: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +196,7 @@ impl Request {
             Self::Project { .. }
             | Self::Resolve { .. }
             | Self::Follow { .. }
-            | Self::Operations => false,
+            | Self::Operations { .. } => false,
             Self::Trust { .. }
             | Self::Start { .. }
             | Self::Cancel { .. }

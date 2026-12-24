@@ -677,18 +677,18 @@ pub enum Message {
         generation: u64,
         reason: String,
     },
-    DeviceWorktreesListed(
-        Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
-    ),
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
     WorktreeProjectLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },

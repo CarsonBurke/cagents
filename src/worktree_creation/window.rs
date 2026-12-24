@@ -19,7 +19,7 @@ fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswere
         Request::Resolve { .. } => (Duration::from_secs(3 * 60), CANNOT_CREATE),
         Request::Follow { .. } => (FOLLOW + Duration::from_secs(30), CANNOT_CREATE),
         // The first one after a restart settles what the last daemon left.
-        Request::Operations => (Duration::from_secs(2 * 60), CANNOT_CREATE),
+        Request::Operations { .. } => (Duration::from_secs(2 * 60), CANNOT_CREATE),
         // Copies up to ten thousand files.
         Request::PrepareSetup { .. } => (Duration::from_secs(10 * 60), CANNOT_CREATE),
         // Fetch from the forge.
@@ -93,7 +93,10 @@ pub fn resolve_input(
     }
 }
 
+/// Sets up the worktree `operation` created, unless a device says that
+/// another window has.
 pub fn prepare_created_setup(
+    operation: OperationId,
     primary: PathBuf,
     worktree: PathBuf,
     plan: SetupPlan,
@@ -104,6 +107,7 @@ pub fn prepare_created_setup(
     }
     match ask(
         &Request::PrepareSetup {
+            operation,
             primary,
             worktree,
             plan,
@@ -151,9 +155,10 @@ pub fn reconcile_confirmed_pull_request(
     }
 }
 
-/// The creations the selected device's journal remembers.
-pub fn device_operations() -> Result<Vec<Operation>, Unanswered> {
-    match ask(&Request::Operations, &CancellationToken::new())? {
+/// The creations the selected device's journal remembers; without `settled`,
+/// only those that still need a window or a person.
+pub fn device_operations(settled: bool) -> Result<Vec<Operation>, Unanswered> {
+    match ask(&Request::Operations { settled }, &CancellationToken::new())? {
         Reply::Operations(operations) => Ok(operations),
         reply => unexpected(reply),
     }

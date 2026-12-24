@@ -150,17 +150,18 @@ fn a_window_creates_a_worktree_and_any_window_finds_it_in_the_journal() {
 
         let listed = |operations: Vec<Operation>| {
             operations.iter().any(|operation| {
-                matches!(operation, Operation::Finished(finished)
+                matches!(operation, Operation::Finished { report: finished, .. }
                     if finished.operation_id == request.operation_id
                         && finished.state == WorktreeOperationState::Created)
             })
         };
-        let Reply::Operations(operations) = window.ask(&Request::Operations) else {
+        let Reply::Operations(operations) = window.ask(&Request::Operations { settled: true })
+        else {
             panic!("expected operations");
         };
         assert!(listed(operations));
         // So does the daemon that replaces this one.
-        assert!(listed(Creations::default().operations().unwrap()));
+        assert!(listed(Creations::default().operations(true).unwrap()));
     });
 }
 
@@ -213,7 +214,7 @@ fn the_dialog_reads_and_trusts_the_devices_own_setup() {
             }) else {
                 panic!("expected the project");
             };
-            assert_eq!(project.managed_directory, ".worktrees");
+            assert_eq!(project.managed_directory, ".worktrees/");
             project.setup.unwrap().expect("the setup it defines")
         };
         let setup = project(window);
@@ -225,7 +226,38 @@ fn the_dialog_reads_and_trusts_the_devices_own_setup() {
             }),
             Reply::Trusted
         );
-        assert!(project(window).trusted);
+        let trusted = project(window);
+        assert!(trusted.trusted);
+
+        // The window that asks first sets the worktree up; one that finds the
+        // creation later is told that it is done.
+        let mut request = window.resolve("another", "").unwrap();
+        request.setup_intent = Some(crate::repository::WorktreeSetupIntent {
+            primary: Some(trusted.primary.clone()),
+            plan: Some(trusted.plan.clone()),
+            ..Default::default()
+        });
+        let path = created(&window.create(&request));
+        let prepare = Request::PrepareSetup {
+            operation: request.operation_id,
+            primary: trusted.primary,
+            worktree: path.clone(),
+            plan: trusted.plan,
+        };
+        let mut prepared = || {
+            let Reply::SetupPrepared(prepared) = window.ask(&prepare) else {
+                panic!("expected the setup");
+            };
+            prepared
+        };
+        let first = prepared();
+        assert_eq!(first.command.as_deref(), Some("/bin/sh -c 'true'"));
+        assert_eq!(
+            std::fs::read_to_string(path.join("local.env")).unwrap(),
+            "KEY=1\n"
+        );
+        let second = prepared();
+        assert!(second.skipped && second.command.is_none());
     });
 }
 
@@ -246,7 +278,7 @@ fn an_agent_cannot_create_a_worktree_for_a_window() {
                 request: request.clone(),
                 consent: None,
             },
-            Request::Operations,
+            Request::Operations { settled: true },
         ] {
             let denied = ask(&mut agent, &step).unwrap_err();
             assert!(

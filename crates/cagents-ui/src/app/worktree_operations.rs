@@ -10,6 +10,8 @@ use crate::{
 
 mod device;
 
+pub(super) use device::DeviceCreations;
+
 pub(super) struct ActiveWorktreeOperation {
     project: ProjectId,
     generation: u64,
@@ -34,6 +36,10 @@ pub(super) struct ActiveWorktreeOperation {
     /// The device running it stopped answering. It is followed again once
     /// the device answers.
     lost: bool,
+    /// How often in a row it was, without a word in between.
+    losses: u32,
+    /// The device is known to have taken it on.
+    taken_on: bool,
     /// Another window, or this one before it was reopened, started it on the
     /// device. That window opens what it makes; this one only shows it.
     elsewhere: bool,
@@ -246,6 +252,8 @@ impl Cagents {
                 state: None,
                 draft,
                 lost: false,
+                losses: 0,
+                taken_on: false,
                 elsewhere: false,
             },
         );
@@ -297,6 +305,8 @@ impl Cagents {
             return Task::none();
         }
         operation.stage = Some(event.stage);
+        operation.losses = 0;
+        operation.taken_on = true;
         operation.detail = stage_label(event.stage).into();
         self.sync_worktree_operation_rows();
         Task::none()
@@ -311,6 +321,7 @@ impl Cagents {
             .is_some_and(|operation| operation.finished && operation.created_worktree.is_none())
         {
             self.worktree_operations.remove(&id);
+            self.device_ui.creations.forget(id);
             self.sync_worktree_operation_rows();
         }
         Task::none()
@@ -319,12 +330,17 @@ impl Cagents {
     /// Its row waits for the checkout to list the worktree, which it never
     /// will again.
     pub(super) fn forget_worktree_creation(&mut self, path: &Path) {
-        self.worktree_operations.retain(|_, operation| {
-            !(operation.finished
+        let creations = &mut self.device_ui.creations;
+        self.worktree_operations.retain(|&id, operation| {
+            let forgotten = operation.finished
                 && operation
                     .created_worktree
                     .as_ref()
-                    .is_some_and(|(created, _)| created == path))
+                    .is_some_and(|(created, _)| created == path);
+            if forgotten {
+                creations.forget(id);
+            }
+            !forgotten
         });
         self.sync_worktree_operation_rows();
     }
@@ -342,7 +358,7 @@ impl Cagents {
         } else if operation.lost {
             // Passed on once the device answers and it is followed again.
             operation.termination_requested = true;
-            operation.detail = device::lost_detail(true);
+            operation.detail = device::lost_detail(operation.taken_on, true);
         }
         self.sync_worktree_operation_rows();
         Task::none()
@@ -402,21 +418,42 @@ impl Cagents {
         self.sync_worktree_operation_rows();
         let close = self.complete_closed_projects();
         if elsewhere {
-            // Lists it, or shows that nothing was made.
-            return match repository {
-                Some(repository) => Task::batch([
-                    close,
-                    self.repository_load_task(repository, Some(project_id), false),
-                ]),
-                None => close,
-            };
+            // Lists it, or shows that nothing was made. The request may have
+            // named another checkout of the project than the listed one.
+            let listed = self
+                .sidebar_model
+                .project(project_id)
+                .map(|project| project.repository.clone())
+                .or(repository);
+            let mut tasks = vec![close];
+            if let Some(repository) = listed {
+                tasks.push(self.repository_load_task(repository, Some(project_id), false));
+            }
+            if let (Some(WorktreeCreationOutcome::Created { worktree, .. }), Some(intent)) =
+                (&outcome, &setup_intent)
+            {
+                tasks.push(self.prepare_worktree_setup_task(
+                    id,
+                    worktree.path.clone(),
+                    intent,
+                    device::SETUP_GRACE,
+                ));
+            }
+            return Task::batch(tasks);
         }
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
             let setup = setup_intent
                 .as_ref()
-                .map(|intent| self.prepare_worktree_setup_task(worktree.path.clone(), intent))
+                .map(|intent| {
+                    self.prepare_worktree_setup_task(
+                        id,
+                        worktree.path.clone(),
+                        intent,
+                        Duration::ZERO,
+                    )
+                })
                 .unwrap_or_else(Task::none);
             if let Some(origin) = origin {
                 return Task::batch([
@@ -525,6 +562,8 @@ impl Cagents {
                             state: Some(report.state),
                             draft: None,
                             lost: false,
+                            losses: 0,
+                            taken_on: true,
                             elsewhere: false,
                         },
                     );
@@ -713,6 +752,8 @@ mod tests {
                     state: None,
                     draft: None,
                     lost: false,
+                    losses: 0,
+                    taken_on: false,
                     elsewhere: false,
                 },
             );
@@ -784,6 +825,8 @@ mod tests {
             state: Some(WorktreeOperationState::Created),
             draft: None,
             lost: false,
+            losses: 0,
+            taken_on: false,
             elsewhere: false,
         };
         let deleted = OperationId::new();
