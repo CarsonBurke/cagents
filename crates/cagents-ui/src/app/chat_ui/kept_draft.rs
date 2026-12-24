@@ -214,18 +214,23 @@ impl Cagents {
     pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
         self.checkpoint_card_recovered_prompts(card);
         let draft = self.draft_to_keep(card, None);
-        self.forget_saved_chat_draft(card);
-        self.chat_ui.held_for_start.remove(&card);
-        self.chat_ui.held_for_update.remove(&card);
-        self.chat_ui.waiting.remove(&card);
-        self.chat_ui.restored_queues.remove(&card);
-        self.chat_ui.restored_draft_queues.remove(&card);
+        self.forget_archived_work(card);
         if self.record_kept_draft(card, draft) {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
                 "Unsent chat work was saved. Open the automation agent again to recover it.",
             ));
         }
+    }
+
+    /// Lets go of what `card` held apart from a runtime, once collected.
+    fn forget_archived_work(&mut self, card: CardId) {
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
     }
 
     fn record_kept_draft(&mut self, card: CardId, mut draft: KeptChatDraft) -> bool {
@@ -343,9 +348,19 @@ impl Cagents {
     pub(in crate::app) fn keep_chat_on_shared_terminal(
         &mut self,
         card: CardId,
-        terminal: TerminalId,
+        terminal: &TerminalSession,
     ) {
-        if self.keep_chat_on_terminal_return(card, terminal, None) {
+        // A message written in a draft goes with the conversation that was
+        // started from it, though this window never saw it as a chat.
+        let started = self
+            .chat_return_session(card)
+            .filter(chat::Session::is_unstarted)
+            .and_then(|_| conversion(terminal).ok())
+            .filter(|chat| chat.launch.session_id.is_some());
+        if self.keep_chat_on_terminal_return(card, terminal.id, started) {
+            // A chat that wasn't connected here held it for its pane, which
+            // would hand it to whatever chat the pane shows next.
+            self.forget_archived_work(card);
             self.report_notice(TransientNotice::success(
                 Raised::Background,
                 "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again.",

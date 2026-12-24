@@ -433,7 +433,21 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
 #[test]
 fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
     const FILE: &str = "/tmp/notes.txt";
-    for same in [true, false] {
+    enum Here {
+        Connected,
+        /// The chat isn't connected yet, so its text waits for the pane.
+        Connecting,
+        /// This window still shows the draft the chat was started from.
+        Draft,
+    }
+    for (here, same) in [
+        (Here::Connected, true),
+        (Here::Connected, false),
+        (Here::Connecting, true),
+        (Here::Connecting, false),
+        (Here::Draft, true),
+        (Here::Draft, false),
+    ] {
         let mut peer = peer();
         let mut open = started(&peer.draft);
         open.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -446,22 +460,36 @@ fn a_peers_switch_to_the_terminal_and_back_keeps_this_windows_unsent_draft() {
             },
         );
         open.proof = handle.proof();
-        drop(project(
-            &mut peer.app,
-            peer.channel,
-            peer.card,
-            CardKind::Chat(open.clone()),
-        ));
-        let attach = attempt_target(&peer);
-        drop(peer.app.handle_chat_ui(Action::Ready(
-            attach,
-            Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
-        )));
-        write(&mut peer.app, peer.card, "Keep this unsent note");
-        let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
-            unreachable!()
-        };
-        runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        if !matches!(here, Here::Draft) {
+            drop(project(
+                &mut peer.app,
+                peer.channel,
+                peer.card,
+                CardKind::Chat(open.clone()),
+            ));
+        }
+        if matches!(here, Here::Connected) {
+            let attach = attempt_target(&peer);
+            drop(peer.app.handle_chat_ui(Action::Ready(
+                attach,
+                Ready(Arc::new(Mutex::new(Some(Ok(Arc::new(handle)))))),
+            )));
+        }
+        if matches!(here, Here::Connecting) {
+            let waiting = &mut peer.app.chat_ui;
+            waiting
+                .drafts
+                .insert(peer.card, "Keep this unsent note".into());
+            waiting
+                .draft_attachments
+                .insert(peer.card, vec![Attachment::file(FILE)]);
+        } else {
+            write(&mut peer.app, peer.card, "Keep this unsent note");
+            let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+                unreachable!()
+            };
+            runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        }
 
         let CardKind::Terminal(mut terminal) = crate::app::tests::terminal_card_state().kind else {
             unreachable!()
