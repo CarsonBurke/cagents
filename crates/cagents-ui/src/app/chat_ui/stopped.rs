@@ -335,6 +335,20 @@ impl Runtime {
         }
     }
 
+    /// Whether the notice over the composer says that the window is bringing
+    /// this chat back, so its connecting isn't said again above it.
+    pub(super) fn says_reconnecting(&self) -> bool {
+        self.disconnected
+            && self.rejoin.follows()
+            && self.start_blocked.is_none()
+            && !self.resumes_in_place()
+            && !self.closed_elsewhere
+            && self.view_refused.is_none()
+            && !self.capacity_refused()
+            && !self.identity_refused()
+            && self.auth_error().is_none()
+    }
+
     /// What a card whose connection is lost offers while the window brings
     /// it back as `rejoin` says. `enabled`: its button can be pressed now.
     fn disconnected_offer(&self, rejoin: reattach::Rejoin, enabled: bool) -> Stopped {
