@@ -568,6 +568,9 @@ pub enum Action {
         Arc<[patch_view::PatchModel]>,
         crate::settings::SyntaxTheme,
     ),
+    /// The colours of an opened step's texts, which opened plain while the
+    /// grammars loaded.
+    DetailColoured(Target, String, Arc<[tool_text::Coloured]>),
     /// The shown page's patches, coloured again in a changed syntax theme.
     ChangesRecoloured(
         Target,
@@ -863,6 +866,7 @@ impl Action {
             | Self::LogicalProseRead(target, ..)
             | Self::LogicalProsePrefix(target, ..)
             | Self::MarkdownPrepared(target, ..)
+            | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
             | Self::ThumbnailLoaded(target, ..)
@@ -1151,6 +1155,7 @@ impl Action {
             Self::UnfoldEdits(..) => "UnfoldEdits",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
+            Self::DetailColoured(..) => "DetailColoured",
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
@@ -1315,6 +1320,8 @@ impl Action {
                 | Self::AskDeliveringAgain(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
+                // A step stays plain until its colours arrive.
+                | Self::DetailColoured(..)
                 | Self::ChangesRecoloured(..)
                 | Self::RequestRead(..)
                 | Self::RequestsSettled(..)
