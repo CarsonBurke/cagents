@@ -2680,18 +2680,39 @@ impl<E: ProcessExecutor> GitHubService<E> {
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
-        let _permit = GH_PERMITS
-            .acquire(cancellation)
-            .ok_or_else(|| ProcessFailure {
-                kind: ProcessFailureKind::Cancelled,
-                program: command.program.clone(),
-                exit_code: None,
-                signal: None,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                message: "operation was cancelled before launch".into(),
-                started: false,
-            })?;
+        self.execute_by(command, None, cancellation)
+    }
+
+    /// As [`Self::execute`], starting nothing from `start_by` on: the wait for
+    /// a permit has no bound of its own.
+    fn execute_by(
+        &self,
+        command: &CommandSpec,
+        start_by: Option<Instant>,
+        cancellation: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        let not_started = |kind, message: &str| ProcessFailure {
+            kind,
+            program: command.program.clone(),
+            exit_code: None,
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: message.into(),
+            started: false,
+        };
+        let _permit = GH_PERMITS.acquire(cancellation).ok_or_else(|| {
+            not_started(
+                ProcessFailureKind::Cancelled,
+                "operation was cancelled before launch",
+            )
+        })?;
+        if start_by.is_some_and(|start_by| Instant::now() >= start_by) {
+            return Err(not_started(
+                ProcessFailureKind::Refused,
+                "It wasn't sent: GitHub took too long to answer what came before it. Try again.",
+            ));
+        }
         let output = self.executor.execute(command, cancellation)?;
         // The installed coordinator can refuse before it execs the real gh.
         // This reserved exit/protocol is proof a mutation was not submitted;
@@ -2838,14 +2859,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
         self.mutate_within(repository, mutation, variables, payload, None, cancellation)
     }
 
-    /// As [`Self::mutate`], taking at most `timeout` rather than the default.
+    /// As [`Self::mutate`], sent before the first of `bounds` or not at all,
+    /// and taking at most the second rather than the default.
     fn mutate_within(
         &self,
         repository: &GitHubRepoKey,
         mutation: &str,
         variables: Vec<(&str, GraphQlValue)>,
         payload: &str,
-        timeout: Option<Duration>,
+        bounds: Option<(Instant, Duration)>,
         cancellation: &CancellationToken,
     ) -> Result<ReviewMutationOutcome<serde_json::Value>, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
@@ -2854,10 +2876,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 return Err(GitHubError::RateLimited { limit });
             }
             let mut command = self.graphql_command(repository, mutation, variables);
-            if let Some(timeout) = timeout {
+            if let Some((_, timeout)) = bounds {
                 command = command.timeout(timeout);
             }
-            let output = match self.execute(&command, cancellation) {
+            let send_by = bounds.map(|(send_by, _)| send_by);
+            let output = match self.execute_by(&command, send_by, cancellation) {
                 Ok(output) => output,
                 Err(failure) if failure.started => {
                     return Ok(ReviewMutationOutcome::OutcomeUnknown { failure });

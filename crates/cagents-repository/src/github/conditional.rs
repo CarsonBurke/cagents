@@ -136,10 +136,8 @@ impl PullRequest {
                     .as_ref()
                     .is_some_and(|state| matches!(state.0.as_str(), "PENDING" | "EXPECTED")))
             || (checks.is_empty()
-                && self.updated_at.parse::<jiff::Timestamp>().is_ok_and(|updated| {
-                    jiff::Timestamp::now().duration_since(updated)
-                        < jiff::SignedDuration::try_from(crate::work::CHECKS_START_WITHIN)
-                            .unwrap_or_default()
+                && crate::work::github_time_unix_ms(&self.updated_at).is_some_and(|updated| {
+                    crate::work::checks_may_start(Some(updated), super::sidebar::unix_ms())
                 }))
     }
 }
