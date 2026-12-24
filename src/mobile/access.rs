@@ -33,16 +33,19 @@ pub enum Ability {
     /// To send work out as the person: commit a branch's changes, push them
     /// and open its pull request.
     Publish,
+    /// To merge pull requests as the person.
+    Merge,
 }
 
 impl Ability {
-    pub const ALL: &[Self] = &[Self::StartWork, Self::Publish];
+    pub const ALL: &[Self] = &[Self::StartWork, Self::Publish, Self::Merge];
 
     /// What it is called in the daemon's record and requests, for good.
     pub fn name(self) -> &'static str {
         match self {
             Self::StartWork => "start_work",
             Self::Publish => "publish",
+            Self::Merge => "merge",
         }
     }
 }
@@ -341,19 +344,21 @@ mod tests {
         )
         .unwrap();
         assert!(allowed.allows(Ability::StartWork) && !allowed.allows(Ability::Publish));
+        assert!(!allowed.allows(Ability::Merge));
         assert!(!allowed.includes(&Allowed::asked()));
     }
 
     #[test]
     fn an_ability_this_cagents_does_not_know_is_kept_and_allows_nothing() {
-        let newer: Allowed = serde_json::from_str(r#"["fly","publish","start_work"]"#).unwrap();
+        let newer: Allowed =
+            serde_json::from_str(r#"["fly","merge","publish","start_work"]"#).unwrap();
         assert!(newer.is_well_formed() && newer.includes(&Allowed::asked()));
         for ability in Ability::ALL {
             assert_eq!(newer.allows(*ability), Allowed::asked().allows(*ability));
         }
         assert_eq!(
             serde_json::to_string(&newer).unwrap(),
-            r#"["fly","publish","start_work"]"#
+            r#"["fly","merge","publish","start_work"]"#
         );
         // What it isn't said to allow, it doesn't.
         let other: Allowed = serde_json::from_str(r#"["fly"]"#).unwrap();

@@ -36,7 +36,7 @@ pub(super) fn numbered(project: &str, number: u64) -> String {
 }
 
 /// `branch` of `project`.
-pub(super) fn branch(project: &str, branch: &str) -> String {
+pub(in super::super) fn branch(project: &str, branch: &str) -> String {
     format!("{project}:{branch}")
 }
 

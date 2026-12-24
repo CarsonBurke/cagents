@@ -692,6 +692,10 @@ stores, so an old copy can never feed a later upgrade or seed.
   puts back. A prompt not yet sent to an agent without a session ends as
   cancelled, with the reason. Daemons at schema 68 read the variant, so between
   them there is nothing to convert.
+- `agent_runs.request` also keeps what a new agent's first message carries, in
+  an `attachments` field beside the request's own. An older daemon ignores it,
+  so a first message still waiting when the person goes back to one is sent
+  without its files.
 - Schema 69 marks runs that were cut off with their process
   (`agent_run_limits.cut`) and those someone asked to stop
   (`agent_runs.stop_asked`), and keeps the permission mode an agent had when

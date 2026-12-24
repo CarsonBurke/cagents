@@ -2433,6 +2433,92 @@ fn primary_paste_resolves_once_and_cannot_follow_a_replaced_buffer() {
     assert!(update(&mut editor, &mut tree, &node, &mut clipboard, &redraw()).is_empty());
 }
 
+/// #3551: a selection made with the keyboard becomes the primary selection
+/// when its key comes up, and only from the editor that made it (#3420).
+#[test]
+fn a_keyboard_selection_becomes_the_primary_selection() {
+    use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+
+    #[derive(Default)]
+    struct Recorder(Vec<(clipboard::Kind, String)>);
+    impl Clipboard for Recorder {
+        fn read_text(&self, _: clipboard::Kind, _: Box<dyn FnOnce(Option<String>) + Send>) {}
+        fn write(&mut self, kind: clipboard::Kind, text: String) {
+            self.0.push((kind, text));
+        }
+    }
+
+    let renderer = headless_renderer();
+    let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+    let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let mut content = Content::with_text("first\nsecond\n");
+    let mut clipboard = Recorder::default();
+    let mut tree = None;
+    let mut send = |content: &Content<cosmic::Renderer>, focused: bool, event: Event| {
+        let mut editor = wheel_editor(content, Wrapping::None);
+        let tree = tree.get_or_insert_with(|| {
+            widget::Tree::new(&editor as &dyn Widget<Action, cosmic::Theme, cosmic::Renderer>)
+        });
+        let state = tree
+            .state
+            .downcast_mut::<State<highlighter::PlainText, cosmic::Theme>>();
+        state.focus = focused.then(Focus::now);
+        let node = editor.layout(tree, &renderer, &limits);
+        let mut actions = Vec::new();
+        editor.update(
+            tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut actions),
+            &viewport,
+        );
+        (actions, std::mem::take(&mut clipboard.0))
+    };
+    let select_all = |modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("a".into()),
+            modified_key: Key::Character("a".into()),
+            physical_key: key::Physical::Code(key::Code::KeyA),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+    let released = || {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: Key::Character("a".into()),
+            modified_key: Key::Character("a".into()),
+            physical_key: key::Physical::Code(key::Code::KeyA),
+            location: Location::Standard,
+            modifiers: Modifiers::empty(),
+        })
+    };
+
+    let (actions, written) = send(&content, true, select_all(Modifiers::COMMAND));
+    assert!(matches!(actions.as_slice(), [Action::SelectAll]));
+    assert!(
+        written.is_empty(),
+        "nothing is selected until the app applies it"
+    );
+    content.perform(Action::SelectAll);
+    let (_, written) = send(&content, true, released());
+    assert!(matches!(
+        written.as_slice(),
+        [(clipboard::Kind::Primary, text)] if text == "first\nsecond\n"
+    ));
+    // Later keys leave another program's primary selection alone.
+    assert!(send(&content, true, released()).1.is_empty());
+
+    // An editor that lost the keyboard keeps its selection to itself.
+    send(&content, true, select_all(Modifiers::COMMAND));
+    assert!(send(&content, false, released()).1.is_empty());
+    assert!(send(&content, true, released()).1.is_empty());
+}
+
 #[test]
 fn explicit_focus_operation_still_requests_selection_clearing() {
     let renderer = headless_renderer();

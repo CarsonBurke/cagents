@@ -3,6 +3,7 @@ package dev.cagents.mobile.android
 import android.speech.SpeechRecognizer
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import dev.cagents.mobile.android.ui.ConversationView
 import dev.cagents.mobile.android.ui.DictationSplice
 import dev.cagents.mobile.android.ui.SessionHeading
 import dev.cagents.mobile.android.ui.dictationError
@@ -11,7 +12,9 @@ import dev.cagents.mobile.android.ui.heardSoFar
 import dev.cagents.mobile.android.ui.photoLimitNote
 import dev.cagents.mobile.android.ui.planProgress
 import dev.cagents.mobile.android.ui.subagentsLabel
+import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Session
@@ -49,6 +52,28 @@ class ConversationChromeTest {
         val working = SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, failed = true)
         assertFalse(working.failed)
         assertEquals("Working", working.status)
+    }
+
+    @Test
+    fun aChatOutOfUsageSaysUntilWhenAndHasNotFailed() {
+        val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
+        val view = ConversationView.of(RemoteState(sessions = listOf(idle)), "desk", "s")
+        val limit = "Out of usage until 18:00"
+        for (heading in listOf(
+            SessionHeading.of(idle, worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Idle), worktree = null, limit = limit),
+        )) {
+            assertEquals(limit, heading.status)
+            assertTrue(heading.limited)
+            assertFalse(heading.failed)
+        }
+        for (heading in listOf(
+            SessionHeading.of(idle.copy(activity = Activity.Working), worktree = null, limit = limit),
+            SessionHeading.of(view, ConversationState(activity = Activity.Working), worktree = null, limit = limit),
+        )) {
+            assertEquals("Working", heading.status)
+            assertFalse(heading.limited)
+        }
     }
 
     @Test

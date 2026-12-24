@@ -100,6 +100,11 @@ fn stands_alone(text: &str, at: usize, line: &str) -> bool {
         || !joins(text[..at].chars().next_back()) && !joins(text[at + line.len()..].chars().next())
 }
 
+/// Said of a Stop for a turn that ended before the Stop arrived, while the
+/// agent's next one runs on.
+pub(super) const STOP_CAME_LATE: &str =
+    "That turn had already ended. Press Stop again to stop the next one.";
+
 impl Runtime {
     /// What the composer says now, if anything.
     pub(super) fn composer_note(&self) -> Option<&str> {
@@ -163,6 +168,23 @@ impl Runtime {
     pub(super) fn note_still_stopping(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Stopping));
         self.composer_notes.insert = None;
+    }
+
+    /// Says that a Stop stopped nothing, until the draft changes or Stop is
+    /// pressed again.
+    pub(super) fn note_stop_came_late(&mut self) {
+        self.note_attempt(STOP_CAME_LATE);
+    }
+
+    /// Puts away what an earlier Stop had to say, now that another goes.
+    pub(super) fn forget_late_stop(&mut self) {
+        let attempt = &mut self.composer_notes.attempt;
+        if attempt
+            .as_ref()
+            .is_some_and(|(note, _)| note == STOP_CAME_LATE)
+        {
+            *attempt = None;
+        }
     }
 
     /// [`Self::note_attempt`] for a try that also started attachment
