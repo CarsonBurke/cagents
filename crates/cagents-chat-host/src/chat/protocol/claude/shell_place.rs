@@ -57,7 +57,8 @@ impl ShellPlace {
 }
 
 /// Whether `command` opens by going to a folder it names in full, and runs
-/// the rest only once there.
+/// all the rest only once there: after `;`, `||`, `&` or a line break, a
+/// part would run even if going there failed.
 fn says_where(command: &str) -> bool {
     let Some(rest) = command.trim_start().strip_prefix("cd /") else {
         return false;
@@ -67,7 +68,13 @@ fn says_where(command: &str) -> bool {
     let literal = |character: char| {
         character.is_alphanumeric() || matches!(character, '/' | '.' | '_' | '-' | '+' | '@')
     };
-    folder.chars().all(literal) && then.trim_start().starts_with("&&")
+    let Some(then) = then.trim_start().strip_prefix("&&") else {
+        return false;
+    };
+    // Read as characters, so one in quotes counts too.
+    let gated = !then.trim_end().replace("&&", " ").contains([';', '&', '\n'])
+        && !then.contains("||");
+    folder.chars().all(literal) && gated
 }
 
 /// Whether `command` may leave the shell in a folder other than `own`. It is
@@ -102,7 +109,12 @@ fn may_move(command: &str, own: &Path) -> bool {
         || rest
             .split([';', '&', '|', '\n', '(', '{'])
             .map(str::trim_start)
-            .any(|part| part.starts_with(". ") || part.starts_with('$'))
+            .any(|part| {
+                part.starts_with(". ")
+                    || part
+                        .trim_start_matches(['"', '\'', '\\'])
+                        .starts_with(['$', '`'])
+            })
 }
 
 #[cfg(test)]
@@ -124,6 +136,8 @@ mod tests {
             ". ./env.sh",
             "make && source env.sh",
             "$GO build",
+            "\"$GO\" build",
+            "make && `next`",
         ] {
             assert!(may_move(moves, own), "{moves}");
         }
@@ -144,7 +158,12 @@ mod tests {
     #[test]
     fn a_command_says_where_it_runs_only_by_going_there_first() {
         assert!(says_where("cd /work/other && rm -rf build"));
+        assert!(says_where("cd /work/other && make && make install | tail"));
         for unsaid in [
+            "cd /work/other && make; rm -rf build",
+            "cd /work/other && make || rm -rf build",
+            "cd /work/other && make & rm -rf build",
+            "cd /work/other && make\nrm -rf build",
             "rm -rf build",
             "cd build && rm -rf x",
             "cd /work/other; rm -rf build",

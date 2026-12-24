@@ -434,7 +434,11 @@ fn stated(line: &ApprovalLine, directory: Option<&Path>) -> Read {
 /// only the adapter says that, in an [`ApprovalLine`].
 fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read {
     let title = heading(&request.title);
-    let title = title.strip_prefix("Claude: ").unwrap_or(&title).trim();
+    let named = title.strip_prefix("Claude: ");
+    // Any other title is the agent's own wording, which can name another act
+    // than the call it stands over.
+    let own_words = named.is_none();
+    let title = named.unwrap_or(&title).trim();
     // Codex titles the request, not the tool; a child agent's keeps the name
     // of the agent asking.
     let codex_command = title.strip_suffix("Command approval");
@@ -455,6 +459,8 @@ fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read
         && codex_files.is_none()
         && (folder.is_some() || title == "Bash" || !subject.changes.is_empty());
 
+    // Whether the call has arguments the line doesn't show.
+    let mut dropped = false;
     let mut read = if command {
         let tool = match codex_command {
             Some(asker) => format!("{asker}Run"),
@@ -469,6 +475,8 @@ fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read
         // An agent often titles the call with the command itself.
         let text = if tool == first || tool == format!("Run {first}") {
             tool
+        } else if own_words && codex_command.is_none() {
+            under_tool(&tool, &format!("run {first}"))
         } else {
             under_tool(&tool, &first)
         };
@@ -485,35 +493,40 @@ fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read
             relative(&root, directory)
         };
         let mut read = Read::part(format!("{asker}Write anywhere in {place}"), 0);
+        let deleted = subject
+            .changes
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Deleted)
+            .count();
         match subject.changes.len() {
             0 => {}
+            1 if deleted == 1 => read.besides.push("deletes 1 file now".into()),
+            count if deleted > 0 => read
+                .besides
+                .push(format!("changes {count} files now, deletes {deleted}")),
             1 => read.besides.push("changes 1 file now".into()),
             count => read.besides.push(format!("changes {count} files now")),
         }
         read
     } else if !subject.changes.is_empty() {
-        changed(title, codex_files, subject, directory)
+        changed(title, own_words, codex_files, subject, directory)
     } else if let (Some(asker), Some(network)) = (codex_command, detail(NETWORK)) {
         Read::part(format!("{asker}Use the network: {network}"), 0)
     } else {
-        let mut files = files.into_iter().flat_map(str::lines);
-        let target = match files.next() {
-            Some(file) => relative(file.trim(), directory),
-            None => relative(&argument(literal), directory),
-        };
-        let act = ["delete", "move"].into_iter().find(|act| {
-            subject
-                .heading
-                .ends_with(&format!(" wants to {act} a file"))
-        });
-        let target = match act {
-            Some(act) => format!("{act} {target}").trim_end().to_owned(),
-            None => target,
-        };
+        let mut files = files.into_iter().flat_map(str::lines).map(str::trim);
+        let file = files.next();
+        let shown = file.map_or_else(|| argument(literal), str::to_owned);
+        dropped = literal.len() < subject.literal.len() || says_more(literal, &shown);
+        let target = relative(&shown, directory);
+        let act = act(&subject.heading);
         let titled = relative_within(title, directory);
-        let text = if names(&titled, &target) {
+        let text = if names(&titled, &target) && act.is_none_or(|act| opens_with(&titled, act)) {
             titled
         } else {
+            let target = match act {
+                Some(act) => format!("{act} {target}").trim_end().to_owned(),
+                None => target,
+            };
             under_tool(&titled, &target)
         };
         Read::part(text, files.count())
@@ -527,7 +540,7 @@ fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read
             format!("{what} {value}")
         }
     };
-    let mut others = !subject.is_whole();
+    let mut others = dropped || !subject.is_whole();
     for detail in &subject.details {
         let value = detail.value.trim();
         match detail.label.as_str() {
@@ -558,9 +571,55 @@ fn apart(request: &Request, subject: &Subject, directory: Option<&Path>) -> Read
 /// The longest value named after a summary's line.
 const BESIDE_CHARS: usize = 48;
 
+/// What a call does by its adapter's reading, where the heading says: an
+/// agent's own title can say something milder.
+fn act(heading: &str) -> Option<&'static str> {
+    [
+        (" wants to run a command", "run a command"),
+        (" wants to edit a file", "edit"),
+        (" wants to delete a file", "delete"),
+        (" wants to move a file", "move"),
+        (" wants to read a file", "read"),
+        (" wants to search files", "search"),
+        (" wants to fetch from the web", "fetch"),
+    ]
+    .into_iter()
+    .find_map(|(ending, act)| heading.ends_with(ending).then_some(act))
+}
+
+/// Whether `title` begins with the word or words of `act`.
+fn opens_with(title: &str, act: &str) -> bool {
+    title
+        .to_lowercase()
+        .strip_prefix(act)
+        .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+}
+
+/// Whether a call's `arguments`, one to a line, say more than `shown`.
+fn says_more(arguments: &str, shown: &str) -> bool {
+    arguments
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .any(|line| {
+            let value = line
+                .split_once(':')
+                .filter(|(key, _)| is_key(key))
+                .map_or(line, |(_, value)| value);
+            // A key alone, with its value on the lines below it.
+            !value.trim().is_empty() && value.trim() != shown.trim()
+        })
+}
+
 /// The files an approval changes: `Edit src/lib.rs`. One it deletes is named
-/// first, and what becomes of a deleted or moved file is always said.
-fn changed(title: &str, codex: Option<&str>, subject: &Subject, directory: Option<&Path>) -> Read {
+/// first, and what becomes of a deleted or moved file is always said, as is
+/// what becomes of any the agent titles in its `own_words`.
+fn changed(
+    title: &str,
+    own_words: bool,
+    codex: Option<&str>,
+    subject: &Subject,
+    directory: Option<&Path>,
+) -> Read {
     let deleted = |change: &&super::FileChange| change.kind == ChangeKind::Deleted;
     let Some(change) = subject
         .changes
@@ -588,12 +647,13 @@ fn changed(title: &str, codex: Option<&str>, subject: &Subject, directory: Optio
         change.kind,
         ChangeKind::Deleted | ChangeKind::Renamed { .. }
     );
-    let target = if moves {
-        format!("{} {target}", verb.to_lowercase())
+    let titled = relative_within(title, directory);
+    let verb = verb.to_lowercase();
+    let target = if moves || (own_words && !opens_with(&titled, &verb)) {
+        format!("{verb} {target}")
     } else {
         target
     };
-    let titled = relative_within(title, directory);
     let text = if names(&titled, &target) {
         titled
     } else if titled.contains(char::is_whitespace) {

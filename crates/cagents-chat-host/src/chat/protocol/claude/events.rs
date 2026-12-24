@@ -259,6 +259,7 @@ impl Claude {
                 restore_settings,
                 reported_permission_mode,
                 resumed,
+                shell_place,
                 cwd,
                 ready,
                 async_input,

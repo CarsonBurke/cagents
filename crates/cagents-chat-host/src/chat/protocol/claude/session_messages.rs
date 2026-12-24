@@ -803,8 +803,10 @@ impl Claude {
                         } = call;
                         // The call is whole now, however its stream ends.
                         self.streams.carried(child.unwrap_or(""), &tool_id);
-                        // A replayed call ran in an earlier process's shell.
-                        if !history && child.is_none_or(str::is_empty) {
+                        // A replayed command ran in an earlier process's
+                        // shell, but a worktree entered may last beyond it.
+                        let lasts = !history || matches!(name, "EnterWorktree" | "ExitWorktree");
+                        if lasts && child.is_none_or(str::is_empty) {
                             self.shell_place.saw(&tool_id, name, input, &self.cwd);
                         }
                         let item = Item {

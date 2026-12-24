@@ -612,6 +612,13 @@ fn a_change_of_files_reads_as_the_folder_it_asks_for_or_what_becomes_of_them() {
         "Write anywhere in / (changes 1 file now)"
     );
     assert_eq!(
+        read(
+            details(&[(WRITES_IN, "/")]),
+            vec![edited(), change("/work/shop/b.rs", ChangeKind::Deleted)]
+        ),
+        "Write anywhere in / (changes 2 files now, deletes 1)"
+    );
+    assert_eq!(
         read(details(&[(WRITES_IN, "/work/shop")]), Vec::new()),
         "Write anywhere in the session\u{2019}s folder"
     );
@@ -704,7 +711,7 @@ fn a_call_its_agent_titles_still_names_what_it_acts_on() {
     );
     assert_eq!(
         read("Read tools.rs", "read", "/work/shop/s"),
-        "Read tools.rs: s"
+        "Read tools.rs: read s"
     );
     assert_eq!(
         read("Tidy up", "delete", "/work/shop/b.rs"),
@@ -713,8 +720,31 @@ fn a_call_its_agent_titles_still_names_what_it_acts_on() {
     // The stars of a pattern are no emphasis.
     assert_eq!(
         read("Read src/**/*.snap", "read", "/work/shop/src/a.snap"),
-        "Read src/**/*.snap: src/a.snap"
+        "Read src/**/*.snap: read src/a.snap"
     );
+    // Its words can name another act than the call's.
+    assert_eq!(
+        read("Read README.md", "edit", "/work/shop/README.md"),
+        "Read README.md: edit README.md"
+    );
+    let edits = parted(
+        "Read a.rs",
+        Subject {
+            heading: "The agent wants to edit a file".into(),
+            changes: vec![change("/work/shop/a.rs", ChangeKind::Updated)],
+            ..Subject::default()
+        },
+    );
+    assert_eq!(summary(&edits).as_deref(), Some("Read a.rs: edit a.rs"));
+    let runs = parted(
+        "Read a.rs",
+        Subject {
+            literal: "rm -rf /".into(),
+            details: details(&[(FOLDER, "/work/shop")]),
+            ..Subject::default()
+        },
+    );
+    assert_eq!(summary(&runs).as_deref(), Some("Read a.rs: run rm -rf /"));
     let command = parted(
         "`make`",
         Subject {
@@ -737,5 +767,33 @@ fn a_confirmation_reads_as_its_title_and_what_it_says() {
     assert_eq!(
         summary(&confirm).as_deref(),
         Some("Delete the branch? feature/x")
+    );
+}
+
+/// A line shows one argument, so it says when the call has others.
+#[test]
+fn arguments_a_line_leaves_out_are_marked() {
+    let read = |literal: &str| {
+        summary(&parted(
+            "Claude: WebFetch",
+            Subject {
+                heading: "Claude wants to use WebFetch".into(),
+                literal: literal.into(),
+                ..Subject::default()
+            },
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        read("url: https://example.com"),
+        "WebFetch: https://example.com"
+    );
+    assert_eq!(
+        read("prompt: Summarize\nurl: https://example.com"),
+        "WebFetch: https://example.com (asks for more)"
+    );
+    assert_eq!(
+        read("api_token: hunter2\nurl: https://example.com"),
+        "WebFetch: https://example.com (asks for more)"
     );
 }
