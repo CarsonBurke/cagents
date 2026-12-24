@@ -94,9 +94,7 @@ impl Cagents {
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
-        if matches!(action, Action::Page(PageAction::DestinationMenu(true))) {
-            self.candidates_ui.set_unusable(self.unusable_providers());
-        }
+        self.candidates_ui.set_unusable(self.unusable_providers());
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();

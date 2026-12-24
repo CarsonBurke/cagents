@@ -695,7 +695,7 @@ impl Page {
                 ];
                 if let Some(session) = session {
                     parts.push(link(
-                        "Open",
+                        "Open chat",
                         self.gated(context, Action::OpenSession(*session)),
                     ));
                 }
@@ -845,11 +845,12 @@ impl Page {
             FeedbackDelivery::Sent { .. } | FeedbackDelivery::AuthorMailbox { state: Some(_), .. }
         ) && matches!(destination, FeedbackDestination::Author);
         let session = session.or_else(|| {
-            candidate
-                .author
-                .as_ref()
-                .filter(|_| to_author)
-                .map(|author| author.session)
+            let filed_by = candidate.author.as_ref().filter(|_| to_author)?;
+            // An author started again since goes on in another session.
+            Some(
+                super::super::author(candidate, &self.sessions)
+                    .map_or(filed_by.session, |author| author.id),
+            )
         });
         if let Some(session) = session {
             actions.push(link(
@@ -1052,6 +1053,11 @@ impl Page {
     ) -> (Element<'a, Action>, Option<Element<'a, Action>>) {
         let open = self.menu == Some(DESTINATION_CONTROL_ID);
         let destination = self.destination();
+        let mut label = self.destination_label(candidate, destination);
+        if matches!(destination, Destination::New(Some(provider)) if context.unusable.contains(&provider))
+        {
+            label.push_str(" · not ready to use");
+        }
         let anchor = widget::button::custom(
             widget::row::with_children(vec![
                 widget::icon(
@@ -1063,7 +1069,7 @@ impl Page {
                 )
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
-                design::body(self.destination_label(candidate, destination))
+                design::body(label)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
                 widget::icon(Icon::ChevronDown.handle())
