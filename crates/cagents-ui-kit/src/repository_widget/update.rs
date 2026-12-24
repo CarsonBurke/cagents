@@ -591,6 +591,7 @@ impl RepositoryRuntime {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
                         document.reload_undo = retained.reload_undo;
+                        document.recovered_edits = retained.recovered_edits;
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);

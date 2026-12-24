@@ -1482,6 +1482,10 @@ struct EditorDocument {
     /// the reader has chosen between them and the file. It outlasts
     /// `disk_version`, which follows the file as it changes, goes and returns.
     superseded: Option<blake3::Hash>,
+    /// Where the history holds edits recovered over a newer file, and that
+    /// file's version. Undoing them settles the choice, and redoing them asks
+    /// for it again.
+    recovered_edits: Option<RecoveredEdits>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,
     /// The reader saved this text to the file it came from although the link
@@ -1654,6 +1658,17 @@ struct DiskVersion {
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
     origin: DiskVersionOrigin,
+}
+
+/// Edits of an earlier version of a file, put over a newer one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveredEdits {
+    /// The history revision that holds them.
+    revision: u64,
+    /// The version they were made to.
+    base: blake3::Hash,
+    /// The version they were put over.
+    over: blake3::Hash,
 }
 
 /// How the buffer and the file on disk came to differ, with the reader asked
