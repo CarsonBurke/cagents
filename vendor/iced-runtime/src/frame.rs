@@ -22,8 +22,8 @@ pub struct Frame {
     /// Arrival times of key presses dispatched since the previous frame.
     pub key_presses: Vec<Instant>,
     /// Key presses that had arrived when the shell drew this frame but were
-    /// not dispatched yet, so the next one shows them. Each is counted in the
-    /// first frame it missed.
+    /// not dispatched yet, so a later one shows them. Each is counted in the
+    /// first frame it missed, on whichever surface.
     pub missed_key_presses: usize,
 }
 
