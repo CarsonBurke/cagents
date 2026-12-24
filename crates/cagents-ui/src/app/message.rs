@@ -672,6 +672,14 @@ pub enum Message {
     ToggleWorktreeAdvanced,
     /// Start the new worktree from this base instead.
     UseWorktreeBase(String),
+    /// Linear answered about the issue the new worktree's Branch field named
+    /// as `typed`, or `None` if it was edited since.
+    WorktreeIssueAnswered {
+        typed: String,
+        answer: Option<Box<worktree_dialog::IssueAnswer>>,
+    },
+    /// Name the new worktree's branch as typed, not as Linear names it.
+    DeclineWorktreeIssue,
     WorktreeRefsLoaded {
         project_id: ProjectId,
         repository: PathBuf,
