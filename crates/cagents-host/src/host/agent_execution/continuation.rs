@@ -42,7 +42,7 @@ use crate::{
     chat::{self, Command, runtime},
     host::{
         chat::Availability,
-        model::{HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
+        model::{Cause, HeldRun, KeptSettings as Kept, LimitWait, Registry, WaitPhase, WaitsFor},
         unfinished::{self, Who},
     },
     model::{AgentId, RunId, TerminalId},
@@ -55,7 +55,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod automation;
 mod waits;
+pub(in crate::host) use automation::route;
 use waits::{After, Begin, Followed};
 pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen};
 
@@ -101,7 +103,7 @@ const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
 
 #[derive(Default)]
-pub(super) struct Continuations {
+pub(in crate::host) struct Continuations {
     state: Mutex<State>,
 }
 
@@ -124,6 +126,8 @@ struct State {
     gone: BTreeMap<TerminalId, u64>,
     /// What is known here alone of each saved [`LimitWait`].
     waits: BTreeMap<Lineage, Followed>,
+    /// When the accounts that automations wait for were last read.
+    read: BTreeMap<AccountId, u64>,
     /// When each conversation was last asked to go on.
     asked: BTreeMap<Lineage, Asked>,
     /// When the next conversation that waited may start, so that those one
@@ -491,6 +495,11 @@ impl Continuations {
         }
         let mut due = self.settle_held(host, &mut held, &waits, limits, now);
         for (chat, stop) in open {
+            if held.get(&chat).is_some_and(HeldRun::is_automation) {
+                // Followed by what stopped the run.
+                self.settle(chat, stop.turn, Next::Settled);
+                continue;
+            }
             let run = held.get(&chat).map(|held| held.run);
             if run.is_none() && self.has_ended(chat, &stop.turn) {
                 // The run it was ended at the limit just now.
@@ -544,6 +553,19 @@ impl Continuations {
         let mut due: Option<u64> = None;
         held.retain(|chat, held| {
             if held.may_go_on && waits.iter().any(|wait| wait.run == Some(held.run)) {
+                return true;
+            }
+            if held.may_go_on && held.is_automation() {
+                let limited = limits.contains_key(chat);
+                let at = self
+                    .follow_held(host, *chat, held, limited, now)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%chat, %error, "cannot save that an automation's run is to go on");
+                        Some(after(now, RETRY))
+                    });
+                if let Some(at) = at {
+                    due = sooner(due, at);
+                }
                 return true;
             }
             let settled = self
@@ -1131,8 +1153,11 @@ impl<'a> Attempt<'a> {
             Go::Nowhere(waits_for) => {
                 self.wait.waits_for = Some(waits_for);
                 if !self.begin.pressed {
-                    return match self.save() {
-                        Ok(true) => Outcome::after(After::Waits),
+                    return match self.note_cause().and_then(|()| self.save()) {
+                        Ok(true) => {
+                            self.say();
+                            Outcome::after(After::Waits)
+                        }
                         Ok(false) => Outcome::after(After::Look),
                         Err(error) => {
                             tracing::warn!(%chat, %error, "cannot save what a limited conversation waits for");
@@ -1145,6 +1170,9 @@ impl<'a> Attempt<'a> {
             }
             go => go,
         };
+        if let Some(outcome) = self.waits_for_slot() {
+            return outcome;
+        }
         if !self.begin.original {
             let (session, handle, shown) = match self.open_as_it_was(open.take(), &kept) {
                 Ok(opened) => opened,
@@ -1204,10 +1232,15 @@ impl<'a> Attempt<'a> {
             // away from.
             let own = others.is_empty();
             let limit = self.begin.limit.as_ref();
-            let own_back = limit
-                .and_then(|limit| limit.resets_at)
-                .and_then(|at| u64::try_from(at).ok())
-                .map(|at| at.saturating_mul(1000))
+            let automation = self.wait.automation;
+            let own_back = automation
+                .and_then(|automation| automation.again_ms)
+                .or_else(|| {
+                    limit
+                        .and_then(|limit| limit.resets_at)
+                        .and_then(|at| u64::try_from(at).ok())
+                        .map(|at| at.saturating_mul(1000))
+                })
                 .or_else(|| accounts.back(current.as_ref()?, model, effort))
                 .filter(|at| *at > accounts.now());
             let mut left = with_registry(self.host, |registry| {
@@ -1228,6 +1261,7 @@ impl<'a> Attempt<'a> {
                     let notice = notice(
                         accounts.label(&account),
                         accounts.label(current),
+                        automation.map_or(Cause::Usage, |automation| automation.cause),
                         own_back.and_then(|at| i64::try_from(at / 1000).ok()),
                         &Calendar::now(),
                     );
@@ -1253,7 +1287,12 @@ impl<'a> Attempt<'a> {
                 let here = current
                     .as_ref()
                     .filter(|_| self.begin.reread || own_back.is_none())
-                    .and_then(|current| accounts.prepare_refresh_of(self.host, current));
+                    .and_then(|current| match automation {
+                        Some(automation) if automation.cause == Cause::SignIn => {
+                            accounts.prepare_login_refresh(self.host, current, self.wait.stopped_ms)
+                        }
+                        _ => accounts.prepare_refresh_of(self.host, current),
+                    });
                 let refreshes: Vec<_> = elsewhere.into_iter().chain(here).collect();
                 if !refreshes.is_empty() {
                     refreshed = Some(accounts.now());
@@ -1304,6 +1343,9 @@ impl<'a> Attempt<'a> {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> bool {
+        if let Some(passed) = self.wait.passed(accounts, current, model, effort) {
+            return passed;
+        }
         if accounts.now() < self.begin.not_before && !self.begin.pressed {
             return false;
         }
@@ -1396,7 +1438,12 @@ impl<'a> Attempt<'a> {
                 ..Outcome::after(After::Over)
             };
         }
-        let prompt = chat::continue_on_account(&choice.notice, ended_commands);
+        let why = if self.wait.waits_for_usage() {
+            chat::CONTINUE_ON_ACCOUNT
+        } else {
+            chat::CONTINUE_ELSEWHERE
+        };
+        let prompt = chat::continue_on_account(&choice.notice, why, ended_commands);
         self.wait.session = started.clone();
         self.wait.on = Some(choice.account.id());
         let after = match self.ask(&started, kept, prompt, false) {
@@ -1435,7 +1482,11 @@ impl<'a> Attempt<'a> {
     fn ask_here(&mut self, source: &chat::Session, kept: &Kept) -> Outcome {
         let chat = source.id;
         self.hold_mail(chat);
-        match self.ask(source, kept, chat::CONTINUE_PAST_LIMIT.into(), true) {
+        let prompt = self
+            .wait
+            .automation
+            .map_or(chat::CONTINUE_PAST_LIMIT, |automation| automation.prompt());
+        match self.ask(source, kept, prompt.into(), true) {
             Ok(after) => {
                 tracing::info!(%chat, ?after, "a limited conversation went on under its own account");
                 Outcome::after(after)
@@ -2413,9 +2464,22 @@ impl Drop for First<'_> {
 /// The line that says what happened: where the conversation goes on, and until
 /// when the account it left is out. The conversation's provider receives it,
 /// so it names accounts only as the reader named them, never by their e-mail.
-fn notice(to: Option<&str>, from: Option<&str>, back: Option<i64>, calendar: &Calendar) -> String {
+fn notice(
+    to: Option<&str>,
+    from: Option<&str>,
+    cause: Cause,
+    back: Option<i64>,
+    calendar: &Calendar,
+) -> String {
     let to = to.unwrap_or("another account");
     let from = from.unwrap_or("The last one");
+    match cause {
+        Cause::Usage => {}
+        Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
+        Cause::Capacity => {
+            return format!("Continued on {to}. {from} had no capacity for the model.");
+        }
+    }
     let until = back
         .and_then(|at| u64::try_from(at).ok())
         .and_then(|at| timestamp_ms(at.saturating_mul(1000)))

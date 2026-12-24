@@ -397,11 +397,11 @@ fn detail_human(
     lines.join("\n")
 }
 
-/// A firing just requested or changed: its state, and for a run waiting for
-/// an agent slot, what holds it.
+/// A firing just requested or changed: its state, and for one that waits, what
+/// holds it.
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
-    if firing.awaits_agent_slot() {
+    if firing.waits_for().is_some() {
         lines.extend(firing.diagnostic.clone());
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));

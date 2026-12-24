@@ -1095,10 +1095,8 @@ fn start_with_interrupt(
         return Err(fail("its conversation was reopened first".into()));
     }
     // A confirmed update holds it, unsent and durable, for whichever daemon
-    // serves after the update; that daemon's courier starts it in order. An
-    // automation's run is not the courier's to start, and the update waits
-    // for an accepted one, so it goes now rather than hold the update.
-    if mailbox::defers_for_update(host) && !matches!(agent.origin, Origin::Automation { .. }) {
+    // serves after the update; that daemon's courier starts it in order.
+    if mailbox::defers_for_update(host) {
         return Ok((Start::Queued { behind: None }, None));
     }
     let current = |agent| Accepted {
@@ -1133,6 +1131,15 @@ fn start_with_interrupt(
             Err(fail("its conversation's process has stopped".into()))
         }
         Some(Provider::Gone(source)) => {
+            // Nothing was ever sent to it, so there is nothing to reopen.
+            let unused = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_unused_conversation(&current(agent.clone()))?;
+            if let Some(agent) = unused {
+                dispatch_accepted(host, current(agent))?;
+                return Ok((Start::Sent { resumed: false }, None));
+            }
             // A process this daemon never had left no settings with it.
             let unseen = !host
                 .lock()
@@ -1443,7 +1450,7 @@ fn interrupt_ahead(
 /// confirmed update or a usage limit stopped. That needs the conversation that
 /// had it, and is the daemon's to do only while nobody else decides what the
 /// agent does: not once its owner interrupted it, a person took it over, or
-/// for an automation, whose scheduler decides.
+/// for an automation, whose scheduler decides after an update.
 fn continues_after_update(
     registry: &SharedRegistry,
     accepted: &Accepted,
@@ -1463,7 +1470,12 @@ fn continues_after_update(
         .map_err(failed)?
     {
         "a person took this agent over"
-    } else if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+    } else if matches!(accepted.agent.origin, Origin::Automation { .. })
+        && registry
+            .held_run_prompt(accepted.run.id)
+            .map_err(failed)?
+            .is_none()
+    {
         "its automation decides what it does next"
     } else {
         return Ok(());
@@ -1745,10 +1757,7 @@ fn await_provider_ready_until(
     let before = |message| (State::Failed, message);
     loop {
         if stopping() {
-            return Err((
-                State::Interrupted,
-                "Daemon shutdown cancelled the first prompt".into(),
-            ));
+            return Err((State::Interrupted, SHUT_DOWN.into()));
         }
         // A retained snapshot is a helper RPC, and one call can miss its
         // deadline on a busy host while the helper stays healthy. Reading a
@@ -1796,9 +1805,14 @@ fn provider_launch_snapshot(
 }
 
 /// A definitive busy refusal leaves the run queued with its original ID and
-/// position. Automation firings keep their own dispatch outcome.
-fn requeue_busy(registry: &SharedRegistry, accepted: &Accepted) -> Result<bool, String> {
-    if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+/// position. An automation's run is its scheduler's to try again, unless it
+/// already began and `resumes`.
+fn requeue_busy(
+    registry: &SharedRegistry,
+    accepted: &Accepted,
+    resumes: bool,
+) -> Result<bool, String> {
+    if matches!(accepted.agent.origin, Origin::Automation { .. }) && !resumes {
         return Ok(false);
     }
     registry
@@ -2140,10 +2154,10 @@ fn dispatch(
     };
     // A turn began after the run was judged startable, such as one a
     // background task woke. Nothing was sent, so the prompt waits again for
-    // that turn to end; an automation's run keeps its own refusal.
+    // that turn to end.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && requeue_busy(&registry, accepted).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes).map_err(before)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
@@ -2272,7 +2286,7 @@ fn dispatch(
     if submission
         .as_ref()
         .is_err_and(|rejection| rejection.run_busy())
-        && requeue_busy(&registry, accepted).map_err(before)?
+        && requeue_busy(&registry, accepted, resumes).map_err(before)?
     {
         drop(dispatch);
         wake_if_idle_after_requeue(host, &handle);
@@ -2441,6 +2455,9 @@ pub(super) fn persist_confirmed_identity(
     )
 }
 
+/// How a first prompt that a stopping daemon never sent ends.
+const SHUT_DOWN: &str = "Daemon shutdown cancelled the first prompt";
+
 fn finish_failure(host: &SharedHost, run: RunId, state: State, diagnostic: String) {
     match registry(host) {
         Ok(registry) if finish_failure_registry(&registry, run, state, diagnostic) => {
@@ -2451,7 +2468,8 @@ fn finish_failure(host: &SharedHost, run: RunId, state: State, diagnostic: Strin
 }
 
 /// Returns whether this call recorded the failure, so the caller announces
-/// only a real transition rather than a run that had already settled.
+/// only a real transition rather than a run that had already settled. A run of
+/// an automation that failed unsent is its scheduler's to try again instead.
 fn finish_failure_registry(
     registry: &SharedRegistry,
     run: RunId,
@@ -2462,6 +2480,13 @@ fn finish_failure_registry(
     let result = registry.agent_run(run).and_then(|current| {
         if current.state.is_terminal() {
             return Ok(false);
+        }
+        // Every failure of a run still accepted precedes its prompt.
+        let unsent = state == State::Failed || diagnostic == SHUT_DOWN;
+        if unsent
+            && registry.take_back_unsent_automation_run(&current, unsent_cause(&diagnostic))?
+        {
+            return Ok(true);
         }
         registry.update_agent_run(
             run,
@@ -2481,6 +2506,42 @@ fn finish_failure_registry(
         tracing::error!(%error, %run, "cannot persist failed agent dispatch");
         false
     })
+}
+
+/// Why a run that is tried again did not start, for the person who reads its
+/// firing.
+fn unsent_cause(diagnostic: &str) -> &str {
+    match diagnostic {
+        NOT_IDLE => CONVERSATION_BUSY,
+        SHUT_DOWN => "cagents was closed before it could start.",
+        diagnostic => diagnostic,
+    }
+}
+
+/// Why a run whose conversation has other work did not start yet.
+pub(super) const CONVERSATION_BUSY: &str = "its chat is still busy with other work.";
+
+/// Fails a run of an automation that could not start however often it was
+/// tried, for `why`. Its prompt was never sent.
+pub(super) fn give_up_unsent(host: &SharedHost, run: &Run, why: String) -> Result<(), String> {
+    let registry = registry(host)?;
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update_agent_run(
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: crate::agent_execution::ResultSummary {
+                    diagnostic: Some(why),
+                    ..Default::default()
+                },
+            },
+            now(),
+        )?;
+    announce(host, &registry);
+    Ok(())
 }
 
 pub(super) fn status(

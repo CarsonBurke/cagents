@@ -3923,11 +3923,17 @@ fn a_run_ends_at_the_limit_where_nothing_would_decide_how_it_goes_on() {
 fn the_notice_names_accounts_only_as_the_reader_does() {
     let calendar = Calendar::now();
     assert_eq!(
-        notice(Some("Work"), Some("Personal"), None, &calendar),
+        notice(
+            Some("Work"),
+            Some("Personal"),
+            Cause::Usage,
+            None,
+            &calendar
+        ),
         "Continued on Work. Personal is out."
     );
     assert_eq!(
-        notice(None, None, None, &calendar),
+        notice(None, None, Cause::Usage, None, &calendar),
         "Continued on another account. The last one is out."
     );
 }

@@ -358,12 +358,16 @@ pub(super) fn suppress_precheck(
 
 impl super::Registry {
     /// A newer durable management receipt supersedes older actionable
-    /// attention. Check the sequence so a new block survives a late read.
+    /// attention, and a sign-in ends the notice that asked for it. Check the
+    /// sequence so a new block survives a late read.
     pub(in crate::host) fn automation_attention_resolved(
         &self,
         automation: Uuid,
         sequence: u64,
     ) -> Result<bool, String> {
+        if super::automation_sign_ins::notice_is_over(&self.db, automation, sequence)? {
+            return Ok(true);
+        }
         self.db
             .query_row(
                 "SELECT EXISTS(
