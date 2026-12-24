@@ -2137,6 +2137,7 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                crate::worktree_cleanup::recover(&job.repository);
                 #[cfg(target_os = "linux")]
                 self.0
                     .dead_locks

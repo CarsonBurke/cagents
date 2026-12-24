@@ -8,12 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{CancellationToken, ContentError, GIT_REMOVE_TIMEOUT, analysis, branch};
+use super::{CancellationToken, ContentError, analysis, branch};
 use crate::{
     host::{
         client::{close_worktree_sessions, worktree_sessions},
         state::{ClientId, SharedHost},
-        worktree_removal::Reservation,
+        worktree_removal::{Reservation, ensure_left},
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
     worktree_cleanup::{FencedTarget, WORKTREE_CHANGED, remove_confirmed, running_windows},
@@ -411,7 +411,7 @@ pub(in crate::host) fn delete(
                 Ok(())
             })
         },
-        GIT_REMOVE_TIMEOUT,
+        |aside| ensure_left(aside, &windows),
     );
     let worktree = match removed {
         Ok(worktree) => worktree,

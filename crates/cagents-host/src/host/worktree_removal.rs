@@ -520,25 +520,7 @@ impl Scope {
         own: &[u32],
         grace: std::time::Duration,
     ) -> Result<(), String> {
-        let scan = || occupant(Path::new("/proc"), &self.path, own);
-        let mut found = scan();
-        // From here, so a scan slower than the grace still gets another.
-        let deadline = std::time::Instant::now() + grace;
-        // A short-lived Git child of the board's own scan is gone moments
-        // later; what still uses the worktree after a pause is no passerby.
-        while matches!(found, Ok(Some(_))) && std::time::Instant::now() < deadline {
-            std::thread::sleep(OCCUPANT_GRACE);
-            found = scan();
-        }
-        match found {
-            Ok(None) => Ok(()),
-            Ok(Some((pid, name))) => Err(format!(
-                "{name} (process {pid}) is using this worktree; close it and retry"
-            )),
-            Err(error) => Err(format!(
-                "Cannot check processes using the worktree: {error}"
-            )),
-        }
+        ensure_no_processes_in(&self.path, own, grace)
     }
 
     #[cfg(target_os = "macos")]
@@ -647,7 +629,7 @@ pub(super) fn admit(
     ) {
         let running = if !scopes(host).is_empty() {
             // Those nobody asked for give way, so that asking again works.
-            // One whose deletion Git has begun still finishes.
+            // One whose files already go still finishes.
             host.unattended_removals().cancel();
             "removal"
         } else if host.worktree_restores().running() {
@@ -777,6 +759,58 @@ fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u
         .copied()
         .filter(|pid| closing(*pid))
         .collect())
+}
+
+/// Refuses while a process uses the worktree in the folder `aside`, where its
+/// removal has taken it. One that got in since the last look is still in
+/// there, whatever the folder is called. `windows` only show the worktree.
+pub(super) fn ensure_left(
+    aside: &Path,
+    windows: &[crate::instance::VerifiedWindow],
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let own = windows
+            .iter()
+            .map(crate::instance::VerifiedWindow::pid)
+            .chain([std::process::id()])
+            .collect::<Vec<_>>();
+        ensure_no_processes_in(aside, &own, OCCUPANT_GRACE)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (aside, windows);
+        Ok(())
+    }
+}
+
+/// Refuses while a process besides `own` uses anything in `folder`, once it had
+/// `grace` to leave.
+#[cfg(target_os = "linux")]
+fn ensure_no_processes_in(
+    folder: &Path,
+    own: &[u32],
+    grace: std::time::Duration,
+) -> Result<(), String> {
+    let scan = || occupant(Path::new("/proc"), folder, own);
+    let mut found = scan();
+    // From here, so a scan slower than the grace still gets another.
+    let deadline = std::time::Instant::now() + grace;
+    // A short-lived Git child of the board's own scan is gone moments
+    // later; what still uses the worktree after a pause is no passerby.
+    while matches!(found, Ok(Some(_))) && std::time::Instant::now() < deadline {
+        std::thread::sleep(OCCUPANT_GRACE);
+        found = scan();
+    }
+    match found {
+        Ok(None) => Ok(()),
+        Ok(Some((pid, name))) => Err(format!(
+            "{name} (process {pid}) is using this worktree; close it and retry"
+        )),
+        Err(error) => Err(format!(
+            "Cannot check processes using the worktree: {error}"
+        )),
+    }
 }
 
 /// The first process under `proc` besides `own` with its working
