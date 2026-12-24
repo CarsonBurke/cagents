@@ -1886,6 +1886,8 @@ impl Cagents {
             && !draft.is_empty()
         {
             let mut composer = text_editor::Content::with_text(&draft);
+            // Whoever is still typing goes on after what is there.
+            composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
             if let Some(selection) = selection {
                 selection.restore_for_draft(&runtime.session, &draft, &mut composer);
             }
@@ -1922,6 +1924,11 @@ impl Cagents {
         // they are queued before anything can be.
         if let Some(held) = self.chat_ui.held_for_update.remove(&card) {
             runtime.hold_update_prompts(held);
+        }
+        if let Some(note) = self.chat_ui.move_notes.get(&card)
+            && note.is_recent()
+        {
+            runtime.note_attempt(note.text.clone());
         }
     }
 

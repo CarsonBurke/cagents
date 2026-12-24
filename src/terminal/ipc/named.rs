@@ -171,16 +171,45 @@ pub struct ChatContinueOn {
     pub account: crate::account::AccountId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatContinueOnReply {
     /// It moved and goes on.
     Continued,
-    /// It moved, but was not asked to go on: its provider never took the
-    /// message its account refused, or doesn't have the settings it had.
-    Moved,
+    /// It moved, but was not asked to go on: it may not have what its account
+    /// refused, which the person sends again.
+    Moved(Unsaved),
     /// The person stopped it, closed it or wrote to it meanwhile, and that
     /// was done instead.
-    Withdrawn,
+    Withdrawn {
+        /// Whether it is on the account they chose all the same.
+        moved: bool,
+    },
+    /// It is on the account it had, but in another process, which may not
+    /// have what its account refused.
+    Stayed {
+        unsaved: Unsaved,
+        /// Why it didn't move. None where the person did something else
+        /// about it meanwhile.
+        why: Option<String>,
+    },
+}
+
+/// The person's messages that a conversation may not have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsaved {
+    pub known: LastMessage,
+    /// Which they are, the oldest first, as `ResumePoint::message_id` names
+    /// them. Empty where the conversation never showed the one refused last.
+    pub messages: Vec<String>,
+}
+
+/// What is known of a message that a conversation may not have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LastMessage {
+    /// The conversation doesn't have it.
+    Missing,
+    /// What its provider saved doesn't tell.
+    Unknown,
 }
 
 impl Operation for ChatContinueOn {
@@ -2102,25 +2131,35 @@ mod tests {
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             bytes
         };
-        // The recording holds the first answer. The others differ in the
-        // last byte, which names which it is.
+        // The recording holds the first answer. The others differ in how
+        // they end, which names which it is.
         let answers = [
             ChatContinueOnReply::Continued,
-            ChatContinueOnReply::Moved,
-            ChatContinueOnReply::Withdrawn,
+            ChatContinueOnReply::Moved(Unsaved {
+                known: LastMessage::Missing,
+                messages: vec!["m".into()],
+            }),
+            ChatContinueOnReply::Withdrawn { moved: true },
+            ChatContinueOnReply::Stayed {
+                unsaved: Unsaved {
+                    known: LastMessage::Unknown,
+                    messages: Vec::new(),
+                },
+                why: None,
+            },
         ]
         .map(|reply| {
-            let response = NamedEnvelope::new(319, 41, proof.clone(), feature, reply).unwrap();
+            let response = NamedEnvelope::new(319, 41, proof.clone(), feature, &reply).unwrap();
             assert_eq!(
                 response.decode_payload::<ChatContinueOnReply>().unwrap(),
                 reply
             );
             bytes(response)
         });
-        assert_eq!(
-            answers.each_ref().map(|answer| *answer.last().unwrap()),
-            [0, 1, 2]
-        );
+        let ends: [&[u8]; 4] = [&[0], &[1, 0, 1, 1, b'm'], &[2, 1], &[3, 1, 0, 0]];
+        for (answer, end) in answers.iter().zip(ends) {
+            assert!(answer.ends_with(end), "{answer:?} ends with {end:?}");
+        }
         let current = serde_json::json!({
             "feature": feature.name(),
             "request": hex(&bytes(request)),

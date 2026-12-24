@@ -82,8 +82,9 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
 #[cfg(feature = "host")]
 fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     use super::{
-        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ON_ACCOUNT, DeliveryKind, Item, ItemContent,
-        Phase, Role, continue_on_account, internal_prompt,
+        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ELSEWHERE, CONTINUE_ON_ACCOUNT,
+        CONTINUE_SIGNED_OUT, DeliveryKind, Item, ItemContent, Phase, Role, continue_on_account,
+        internal_prompt,
     };
     let item = |text: &str| Item {
         id: "prompt".into(),
@@ -96,23 +97,37 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         started_at: None,
         at: None,
     };
-    let notice = "Continued on Work. Personal is out until Tuesday.";
-    for ended in 0..3 {
-        let sent = continue_on_account(notice, CONTINUE_ON_ACCOUNT, ended);
-        assert_eq!(sent.contains("in the background"), ended > 0);
-        let Some(ItemContent::Delivery {
-            kind,
-            summary,
-            body,
-            ..
-        }) = internal_prompt(&item(&sent))
-        else {
-            panic!("{sent:?} reads as the person's message");
-        };
-        assert_eq!(kind, DeliveryKind::Notice);
-        assert_eq!(summary, notice);
-        assert!(body.starts_with(CONTINUE_ON_ACCOUNT));
-        assert_eq!(super::OpeningTitle::from_text(&sent), None);
+    for (why, notice) in [
+        (
+            CONTINUE_ON_ACCOUNT,
+            "Continued on Work. Personal is out until Tuesday.",
+        ),
+        (
+            CONTINUE_SIGNED_OUT,
+            "Continued on Work. Personal is signed out.",
+        ),
+        (
+            CONTINUE_ELSEWHERE,
+            "Continued on Work. Personal had no capacity for the model.",
+        ),
+    ] {
+        for ended in 0..3 {
+            let sent = continue_on_account(notice, why, ended);
+            assert_eq!(sent.contains("in the background"), ended > 0);
+            let Some(ItemContent::Delivery {
+                kind,
+                summary,
+                body,
+                ..
+            }) = internal_prompt(&item(&sent))
+            else {
+                panic!("{sent:?} reads as the person's message");
+            };
+            assert_eq!(kind, DeliveryKind::Notice);
+            assert_eq!(summary, notice);
+            assert!(body.starts_with(why));
+            assert_eq!(super::OpeningTitle::from_text(&sent), None);
+        }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
@@ -124,6 +139,7 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     // An encoded read is searched for one sentence before it is opened.
     assert!(CONTINUE_AFTER_UPDATE.contains(CARRY_ON));
     assert!(CONTINUE_ON_ACCOUNT.contains(CARRY_ON));
+    assert!(CONTINUE_SIGNED_OUT.contains(CARRY_ON));
     assert!(super::CONTINUE_PAST_LIMIT.contains(CARRY_ON));
     // A provider's own queue has messages refused after the stop.
     let asked_before = super::CONTINUE_PAST_LIMIT

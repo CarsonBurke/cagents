@@ -271,6 +271,17 @@ while IFS= read -r frame; do
           printf 'stopped\n' >> "$HOME/../stopped-tasks"
           printf '{"type":"system","subtype":"task_notification","uuid":"courier-child-stopped","task_id":"courier-agent","tool_use_id":"courier-child","status":"stopped","summary":"Stopped"}\n'
           ;;
+        # Ends the subagent SIGNED_OUT_BEHIND_SUBAGENT left at work.
+        *'"subtype":"stop_task"'*'"signed-out-agent"'*|*'"signed-out-agent"'*'"subtype":"stop_task"'*)
+          printf 'stopped\n' >> "$HOME/../stopped-tasks"
+          printf '{"type":"system","subtype":"task_notification","uuid":"signed-out-child-stopped","task_id":"signed-out-agent","tool_use_id":"signed-out-child","status":"stopped","summary":"Stopped"}\n'
+          ;;
+        # Its login works once the person has signed in again.
+        *'"subtype":"get_usage"'*)
+          if [ -e "$HOME/../signed-in" ]; then
+            result='{"rate_limits_available":false}'
+          fi
+          ;;
         # Records each permission mode it is given.
         *'"subtype":"set_permission_mode"'*)
           mode=${frame#*'"mode":"'}
@@ -353,6 +364,21 @@ while IFS= read -r frame; do
       case "$frame" in
         # Ends the provider mid-turn, as a usage limit does.
         *EXIT_NOW*) exit 3 ;;
+        # Refuses the turn as Claude does when the login has run out.
+        *SIGNED_OUT*)
+          case "$frame" in
+            # A subagent stays listed as working until it is stopped.
+            *SIGNED_OUT_BEHIND_SUBAGENT*)
+              printf '{"type":"assistant","uuid":"launch-child","message":{"id":"launch-child","role":"assistant","content":[{"type":"tool_use","id":"signed-out-child","name":"Agent","input":{"run_in_background":true}}]}}\n'
+              printf '{"type":"user","uuid":"child-launch-result","tool_use_result":{"status":"async_launched","agentId":"signed-out-agent"},"message":{"content":[{"type":"tool_result","tool_use_id":"signed-out-child","content":"Launched"}]}}\n'
+              printf '{"type":"system","subtype":"task_started","task_id":"signed-out-agent","tool_use_id":"signed-out-child","task_type":"local_agent"}\n'
+              ;;
+          esac
+          refused='Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again'
+          printf '{"type":"assistant","uuid":"refused-%s","error":"authentication_failed","message":{"id":"refused-%s","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"%s"}]}}\n' "$n" "$n" "$refused"
+          printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "$refused" "$session"
+          continue
+          ;;
         # Refuses the turn as Claude does when the account is out of usage.
         *USAGE_LIMIT*)
           case "$frame" in

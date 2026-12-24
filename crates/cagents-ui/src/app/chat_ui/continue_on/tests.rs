@@ -12,6 +12,14 @@ fn keep_account(app: &mut Cagents, target: Target) {
     Hold::Pinned.record(recipe);
 }
 
+/// The daemon's refusal, which leaves the chat as it was.
+fn refused(why: &str) -> NoAnswer {
+    NoAnswer {
+        why: why.into(),
+        may_have_moved: false,
+    }
+}
+
 /// The names of the buttons in `element`.
 fn buttons(mut element: Element<'_, Message>) -> Vec<String> {
     let renderer = crate::app::tests::headless_renderer();
@@ -70,16 +78,95 @@ fn a_chat_that_keeps_its_account_can_continue_on_another() {
         "only what is offered is asked for"
     );
     drop(app.handle_chat_ui(Action::ContinueOn(target, other.clone())));
-    assert_eq!(app.chat_ui.continuing_on.get(&card), Some(&other));
+    let going = app.chat_ui.continuing_on.get(&card);
+    assert_eq!(going.map(|going| &going.account), Some(&other));
     assert_eq!(labels(&app, target), [format!("Continuing on {label}…")]);
 
     let refusal = "That account has no usage left right now.";
-    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refusal.into()))));
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Err(refused(refusal)))));
     assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
     assert_eq!(labels(&app, target), offered, "it can be asked for again");
 
-    app.chat_ui.continuing_on.insert(card, other.clone());
-    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(ChatContinueOnReply::Moved))));
+    // The process the chat came back in can be replaced once more, in a pane
+    // that starts anew.
+    let session = chat_runtime(&app, card).session.clone();
+    app.await_shared_chat_admission(card, session.clone());
+    app.settle_composer_notes();
+    assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+    app.chat_runtime_mut(chat_runtime(&app, card).target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("Something else"));
+    app.settle_composer_notes();
+    assert!(app.chat_ui.move_notes.is_empty(), "answered");
+    app.await_shared_chat_admission(card, session);
+    assert_eq!(chat_runtime(&app, card).composer_note(), None);
+}
+
+/// A move that something else came before says that the chat stays, unless the
+/// person took it back.
+#[test]
+fn a_move_that_did_not_begin_says_so_unless_it_was_cancelled() {
+    for cancelling in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "");
+        keep_account(&mut app, target);
+        let (other, _) = others(&app).remove(0);
+        drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+        app.chat_ui.continuing_on.get_mut(&card).unwrap().cancelling = cancelling;
+        let reply = ChatContinueOnReply::Withdrawn { moved: false };
+        drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
+        assert_eq!(
+            chat_runtime(&app, card).composer_note(),
+            (!cancelling).then_some(STAYS)
+        );
+    }
+}
+
+/// A chat between two processes has no composer to say it at. It waits for
+/// one, rather than being said of whichever chat is in front.
+#[test]
+fn how_a_move_ended_waits_for_its_own_chat() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "");
+    keep_account(&mut app, target);
+    let (other, label) = others(&app).remove(0);
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+    let session = chat_runtime(&app, card).session.clone();
+    app.cards.insert(card, CardRuntime::Loading);
+    let reply = ChatContinueOnReply::Withdrawn { moved: true };
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
+    assert!(app.status.is_none());
+
+    app.await_shared_chat_admission(card, session);
+    app.settle_composer_notes();
+    let moved = format!("This chat is on {label} now. It wasn't asked to go on.");
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(moved.as_str())
+    );
+}
+
+/// A chat that did move says so where it doesn't have the message to go on
+/// with.
+#[test]
+fn a_chat_that_moved_without_its_message_asks_for_it_again() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "");
+    keep_account(&mut app, target);
+    let (other, label) = others(&app).remove(0);
+    app.chat_ui.continuing_on.insert(
+        card,
+        Continuing {
+            account: other.clone(),
+            refused: Refused::default(),
+            cancelling: false,
+        },
+    );
+    let reply = ChatContinueOnReply::Moved(Unsaved {
+        known: LastMessage::Missing,
+        messages: Vec::new(),
+    });
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
     let moved = format!("This chat is on {label} now. Send your message again to go on.");
     assert_eq!(
         chat_runtime(&app, card).composer_note(),

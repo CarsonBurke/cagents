@@ -38859,6 +38859,14 @@ fn ended_acp_queue_returns_to_the_existing_draft_once() {
             "Then run the tests\nAnd summarize\ntyped after"
         );
         assert_eq!(
+            runtime.composer.cursor().position,
+            text_editor::Position {
+                line: 2,
+                column: "typed after".len(),
+            },
+            "typing goes on after the text"
+        );
+        assert_eq!(
             runtime.attachments,
             [Attachment::file("/project/notes.txt")]
         );

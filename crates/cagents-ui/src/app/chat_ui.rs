@@ -1127,7 +1127,13 @@ pub(super) struct State {
     routing_sends: HashMap<Target, RoutingSend>,
     /// The account each stopped chat is being continued on, as the person
     /// asked, until the daemon answers.
-    pub(super) continuing_on: HashMap<CardId, AccountId>,
+    continuing_on: HashMap<CardId, continue_on::Continuing>,
+    /// The messages chats may have lost on such a move, until each is back in
+    /// its composer.
+    kept_messages: HashMap<CardId, continue_on::Kept>,
+    /// How such a move ended, for as long as the chat may still get another
+    /// process because of it, whose pane then says so again.
+    move_notes: HashMap<CardId, continue_on::MoveNote>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1304,6 +1310,8 @@ impl Default for State {
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
             continuing_on: HashMap::new(),
+            kept_messages: HashMap::new(),
+            move_notes: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
@@ -1433,6 +1441,8 @@ impl State {
             folded_queues,
             removed_accounts,
             restorable_accounts,
+            kept_messages,
+            move_notes,
             choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
@@ -1510,6 +1520,8 @@ impl State {
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
+        kept_messages.remove(&card);
+        move_notes.remove(&card);
         choosing_continue.remove(&card);
     }
 
@@ -4282,6 +4294,9 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Whether the person was having the conversation continue on another
+    /// account when the pane was last drawn, which sends nothing again.
+    continuing: std::cell::Cell<bool>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
