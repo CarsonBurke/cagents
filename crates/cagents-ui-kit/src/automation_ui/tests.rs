@@ -2210,8 +2210,8 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
             .iter()
             .any(|(text, _)| text.starts_with(start))
     };
-    let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
-    assert!(facts(" · Waiting since ") && !facts("Started "));
+    // "Started by hand" is what asked for it, not when it began.
+    assert!(says("Started by hand · Waiting since "));
     assert!(!says("The agent") && !says("The automation is paused"));
 }
 

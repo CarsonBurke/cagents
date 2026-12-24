@@ -5693,6 +5693,12 @@ fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
     };
     let feature = PathBuf::from("/srv/demo-feature");
 
+    // A read of the repository can list the worktree before it is announced.
+    let (mut app, _) = app_with(RepositoryRuntime::dirty_fixture);
+    drop(app.update(created(&feature)));
+    drop(app.update(created(&feature)));
+    assert_eq!(app.sidebar_model.projects[0].worktrees.len(), 1);
+
     // Under a dialog the open waits, and the window stays where it is.
     let (mut app, card) = app_with(RepositoryRuntime::dirty_fixture);
     let workspace_before = app.active_workspace.clone();
@@ -17742,6 +17748,11 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
     assert!(
         attention_lists(&app, card_row),
         "the working pane is in progress"
+    );
+    assert_eq!(
+        app.sidebar_row_heading(card_row),
+        Some(sidebar::in_progress_focus_id()),
+        "Left goes to the section's heading, not to a project above it"
     );
 
     for (focus, refocus) in [(Some(card_row), true), (None, false)] {

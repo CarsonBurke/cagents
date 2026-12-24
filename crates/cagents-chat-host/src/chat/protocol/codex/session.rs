@@ -2404,6 +2404,19 @@ impl Codex {
                 }
                 .into();
                 for question in array(params, "questions")? {
+                    // Answers go back by question id, so two with one id can't
+                    // both be answered. Refusing them keeps the session.
+                    let asked = string(question, "id")?;
+                    if fields.iter().any(|field| field.id == asked) {
+                        step.writes.push(json!({"id":frame["id"],"error":{
+                            "code":-32602,"message":"Two questions have the same id"
+                        }}));
+                        step.events.push(Event::Error {
+                            message: "Codex asked two questions under one name, so they can't be answered.".into(),
+                            fatal: false,
+                        });
+                        return Ok(());
+                    }
                     fields.push(Field {
                         id: string(question, "id")?.into(),
                         label: string(question, "header")?.into(),

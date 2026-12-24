@@ -3806,6 +3806,41 @@ fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
     });
 }
 
+/// The editor begins a line at a carriage return on its own, so what comes
+/// back holding one leaves the caret where typing goes on.
+#[test]
+fn typing_goes_on_after_text_that_came_back_with_a_lone_carriage_return() {
+    let exclaim = |runtime: &mut Runtime| {
+        runtime
+            .composer
+            .perform(text_editor::Action::Edit(text_editor::Edit::Insert('!')));
+        runtime.composer.text()
+    };
+    for (draft, expected) in [("", "100%\rDone!"), ("later", "100%\rDone!\nlater")] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, draft);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.prepend_to_draft("100%\rDone", Vec::new());
+        assert_eq!(exclaim(runtime), expected);
+    }
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "100%\rDone"),
+            provider_message("b", "beta"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..2 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(exclaim(runtime), "100%\rDone!");
+}
+
 /// A Send that waits for a picture was for the draft as it stood: whatever
 /// comes back meanwhile, even without words of its own, asks for another.
 #[test]
@@ -15949,6 +15984,18 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Pasting…")
     );
+    // Send pressed meanwhile says the message waits, on this computer too.
+    assert!(
+        runtime
+            .attachment_inserts
+            .admission
+            .defer_send(PromptMode::Send, 0)
+    );
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting… Your message sends when it's done.")
+    );
+    runtime.attachment_inserts.admission.cancel_send();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(ticket.id(), 1 << 20, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(

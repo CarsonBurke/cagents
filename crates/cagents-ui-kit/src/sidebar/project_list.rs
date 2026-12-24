@@ -352,7 +352,14 @@ pub(super) fn view_inner<'a>(
     let bar = state.decision_bar();
     let list_region: Element<'a, SidebarAction> = if bar.shown() {
         widget::column::with_children(vec![
-            decision_strip(state.decisions, bar, compact, modal_open),
+            // Down goes on to the rows, as it does from the search field.
+            crate::interaction::focused_unclaimed_key(
+                decision_strip(state.decisions, bar, compact, modal_open),
+                |event| {
+                    crate::interaction::is_plain_down(event)
+                        .then_some(SidebarAction::FocusFirstSearchResult)
+                },
+            ),
             project_area,
         ])
         .width(Length::Fill)
@@ -5168,7 +5175,7 @@ pub(super) fn worktree_view(
     let inert = modal_open || deleting;
     let action = grid
         .control(content, selected)
-        .id(chrome.open_id.clone())
+        .id(worktree_row_id("worktree.open", project_id, worktree.id))
         .name(with_deletion_name(
             worktree_accessible_name(worktree, &row_state),
             "worktree",
@@ -5208,7 +5215,7 @@ pub(super) fn worktree_view(
                 },
                 inert,
             ),
-            chrome.delete_id.clone(),
+            worktree_row_id("worktree.delete", project_id, worktree.id),
             grid,
             selected,
             status_width,
@@ -5246,7 +5253,7 @@ pub(super) fn worktree_view(
                 },
                 modal_open,
             ),
-            retry_id: entity_id("worktree.retry-delete", worktree.id),
+            retry_id: worktree_row_id("worktree.retry-delete", project_id, worktree.id),
             dismiss: gated(
                 SidebarAction::DismissWorktreeDeletion {
                     project_id,
@@ -5254,7 +5261,7 @@ pub(super) fn worktree_view(
                 },
                 modal_open,
             ),
-            dismiss_id: entity_id("worktree.dismiss-delete", worktree.id),
+            dismiss_id: worktree_row_id("worktree.dismiss-delete", project_id, worktree.id),
         },
     ))
 }

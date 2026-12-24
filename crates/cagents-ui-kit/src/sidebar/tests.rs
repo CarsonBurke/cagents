@@ -1931,6 +1931,25 @@ fn compact_search_mounts_matching_rows_without_open_panes_or_attention() {
 }
 
 #[test]
+fn a_worktree_two_projects_list_has_a_row_in_each() {
+    let worktree = WorktreeId::from_uuid(Uuid::from_u128(3));
+    assert_ne!(
+        selection_row_focus_id(SelectionRow::Worktree(project_id(1), worktree)),
+        selection_row_focus_id(SelectionRow::Worktree(project_id(2), worktree)),
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn changed_files_whose_names_read_alike_keep_their_own_controls() {
+    let key = |bytes: &[u8]| {
+        source_control_model::path_key(&crate::repository::RepoPath::from_bytes(bytes).unwrap())
+    };
+    assert_ne!(key(b"caf\xe8.txt"), key(b"caf\xe9.txt"));
+    assert_eq!(key("café.txt".as_bytes()), "café.txt");
+}
+
+#[test]
 fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths() {
     let mut entry = project();
     entry.worktrees = vec![
@@ -6542,7 +6561,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         let delete = collect
             .controls
             .iter()
-            .find(|(id, _)| *id == worktree.chrome.delete_id)
+            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
             .expect("the row mounts its delete button")
             .1;
         // The fill behind the button: the narrowest box that ends with the

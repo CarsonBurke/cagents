@@ -138,6 +138,16 @@ fn editor_text(composer: &text_editor::Content) -> crate::editor_history::Excerp
     attachment_draft::excerpt(composer, 0, composer.line_count().saturating_sub(1))
 }
 
+/// Puts the caret at a byte of the text `composer` holds, on the line the
+/// editor has it on: a lone carriage return begins one too.
+pub(super) fn move_caret_to(composer: &mut text_editor::Content, offset: usize) {
+    let position = editor_text(composer).position(offset);
+    composer.move_to(text_editor::Cursor {
+        position,
+        selection: None,
+    });
+}
+
 /// Keeps placement on the original draft as an automatic queue receipt adds text.
 pub(super) fn keep_selection_after_insert(
     old: &text_editor::Content,
