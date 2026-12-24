@@ -2996,7 +2996,8 @@ pub(super) fn connect_registry(
     requests
 }
 
-/// Lists the new `channel`, which holds only `card`, and answers its seed.
+/// Lists the new `channel`, which holds only `card`, and its project, and
+/// answers its seed.
 pub(super) fn admit_new_channel(
     app: &mut Cagents,
     requests: &crate::app::workspace_model_sync::TestModelRequests,
@@ -3012,6 +3013,15 @@ pub(super) fn admit_new_channel(
         panic!("the channel holds a chat");
     };
     let repository = session.launch.recipe.working_directory.clone();
+    // The registry lets a pane go only from a channel and project it lists.
+    app.workspace_model
+        .projects
+        .push(crate::workspace_model::ModelProject {
+            repository: repository.clone(),
+            name: "acme-api".into(),
+            kind: Default::default(),
+            ordinal: 1,
+        });
     app.workspace_model
         .channels
         .push(crate::workspace_model::ModelChannel {
