@@ -2,6 +2,8 @@
 #[cfg(any(feature = "ui", feature = "host"))]
 use crate::model::ChannelId;
 use crate::model::{ProjectKind, TerminalId};
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::repository::{CancellationToken, RepositoryService};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -138,17 +140,15 @@ impl ProjectSessionScope {
 
 /// The directories whose sessions belong to the Git project kept under `key`:
 /// its repository's worktrees, or its folder once that has no `.git`.
+#[cfg(any(feature = "ui", feature = "host"))]
 pub fn project_worktrees(key: &Path) -> Result<Vec<PathBuf>, String> {
     let repository =
         crate::project_location::recorded_repository(key).map_err(|error| error.to_string())?;
     let Some(repository) = repository else {
         return Ok(vec![key.to_path_buf()]);
     };
-    crate::repository::RepositoryService::system("git")
-        .list_worktrees(
-            &repository,
-            &crate::repository::CancellationToken::default(),
-        )
+    RepositoryService::system("git")
+        .list_worktrees(&repository, &CancellationToken::default())
         .map(|records| records.into_iter().map(|record| record.path).collect())
         .map_err(|error| error.to_string())
 }
@@ -176,7 +176,7 @@ pub fn shared_project_session_scope(
     Ok(ProjectSessionScope::new(roots.to_vec(), protected))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "ui", feature = "host")))]
 mod tests {
     use super::*;
 
