@@ -75,6 +75,25 @@ impl Worker {
             })
             .map_err(|error| format!("register working directory effect: {error}"))?;
 
+        terminal
+            .on_clipboard_write({
+                let effects = Rc::clone(&effects);
+                move |_, clipboard, text| {
+                    if text.len() > PROGRAM_CLIPBOARD_BYTES {
+                        return false;
+                    }
+                    let clipboard = match clipboard {
+                        Clipboard::Standard => ProgramClipboard::Standard,
+                        Clipboard::Primary => ProgramClipboard::Primary,
+                    };
+                    effects
+                        .borrow_mut()
+                        .push(Effect::ClipboardWrite(clipboard, text.to_owned()));
+                    true
+                }
+            })
+            .map_err(|error| format!("register clipboard effect: {error}"))?;
+
         let execution = execution_recipe.unwrap_or_else(|| session.launch.clone());
         let mut command = match &config.execution_environment {
             Some(environment) => command_from_execution(&execution, environment),
@@ -590,12 +609,14 @@ impl Worker {
             mouse_encoder,
             effects,
             bell: Bell::default(),
+            program_copies: ProgramCopies::default(),
             visual,
             visibility,
             generation: 0,
             capture_dirty: false,
             viewport_cache: visual::ViewportCache::default(),
             viewport_anchors: ViewportAnchors::default(),
+            pruned_rows: pruned_rows::PrunedRows::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
@@ -953,6 +974,7 @@ impl Worker {
             }
             self.drain_effects();
             self.publish_bell();
+            self.publish_program_copies();
             let viewport_expiration = self.viewport_cache.expire_idle(Instant::now);
             // Output or a busy input queue must not keep resetting discovery's
             // timeout: an agent can start in an existing shell's process group.
@@ -998,6 +1020,7 @@ impl Worker {
                         self.synchronized_release_after()
                             .into_iter()
                             .chain(self.bell.release_after())
+                            .chain(self.program_copies.release_after())
                             .chain(
                                 (!deferred
                                     && (!self.pending_input.is_empty() || self.reply_pending()))
@@ -1061,6 +1084,9 @@ impl Worker {
         // teardown open for a timer.
         if std::mem::take(&mut self.bell.pending) {
             self.emit(TerminalEvent::Bell);
+        }
+        for (clipboard, text) in std::mem::take(&mut self.program_copies.pending) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
         }
 
         // The parser is about to disappear. Preserve its final grid even when
@@ -1197,9 +1223,10 @@ impl Worker {
                         .store(visibility == Visibility::Visible, Ordering::Release);
                 }
             }
+            let pruned = self.pruned_rows();
             let history = archive::History::capture(
                 &mut self.terminal,
-                &self.published.snapshot.load_full(),
+                pruned,
                 holder::MAX_SCREEN,
                 self.minimum_contrast,
             );
@@ -1514,10 +1541,14 @@ impl Worker {
                     // Nothing is captured until a reveal, so the read cannot
                     // wait for one. Hibernated or never shown, the published
                     // marker is the answer; hidden, the parser's screen is.
-                    let base = self.published.snapshot.load_full();
+                    let mut base = self.published.snapshot.load_full();
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
+                        let pruned = self.pruned_rows();
+                        if base.scroll.pruned != pruned {
+                            Arc::make_mut(&mut base).scroll.pruned = pruned;
+                        }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
                             .resolve(&self.terminal, &position, rows)
@@ -1876,13 +1907,19 @@ impl Worker {
                 match search::search(&self.terminal, &query, case_sensitive, || {
                     latest.load(Ordering::Acquire) != request
                 }) {
-                    Ok(Some((matches, truncated))) => self.emit(TerminalEvent::SearchResults {
-                        owner,
-                        request,
-                        query,
-                        matches,
-                        truncated,
-                    }),
+                    Ok(Some((mut matches, truncated))) => {
+                        let pruned = self.pruned_rows();
+                        for found in &mut matches {
+                            *found = found.after(pruned);
+                        }
+                        self.emit(TerminalEvent::SearchResults {
+                            owner,
+                            request,
+                            query,
+                            matches,
+                            truncated,
+                        });
+                    }
                     Ok(None) => {}
                     Err(error) => self.error("search terminal", error.to_string()),
                 }
@@ -1896,7 +1933,11 @@ impl Worker {
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {
-                let result = search::selected_text(&self.terminal, selection);
+                let pruned = self.pruned_rows();
+                let result = selection
+                    .among_kept(pruned)
+                    .ok_or_else(search::unavailable)
+                    .and_then(|selection| search::selected_text(&self.terminal, selection));
                 if result.is_err() {
                     self.set_agent_activity(None);
                 }
@@ -2103,6 +2144,9 @@ impl Worker {
             }
         }
         self.current_size = size;
+        // Rows trade places between the screen and the history here, so the
+        // count must not wait for the next capture.
+        self.pruned_rows();
         if self.visibility == Visibility::Visible {
             self.publish_snapshot(true);
         }
@@ -2252,9 +2296,11 @@ impl Worker {
         if honor_synchronized_output && self.synchronized_output_holds() {
             return;
         }
+        let pruned = self.pruned_rows();
         let Some(visual) = self.visual.as_mut() else {
             return;
         };
+        visual.set_pruned(pruned);
         let next_generation = self.generation.saturating_add(1);
         let activity = *self
             .published
@@ -2292,6 +2338,21 @@ impl Worker {
             Err(error) => self.error("build terminal snapshot", error.to_string()),
         }
         self.finish_viewport_reads();
+    }
+
+    /// How many rows the history has dropped so far.
+    fn pruned_rows(&mut self) -> u64 {
+        match self.pruned_rows.measure(&self.terminal) {
+            Ok(pruned) => pruned,
+            Err(error) => {
+                tracing::debug!(
+                    terminal_id = %self.terminal_id,
+                    %error,
+                    "dropped scrollback rows could not be counted"
+                );
+                self.pruned_rows.last()
+            }
+        }
     }
 
     pub(super) fn finish_viewport_reads(&mut self) {
@@ -2396,6 +2457,10 @@ impl Worker {
                 Effect::Bell => {
                     self.bell.pending = true;
                     self.publish_bell();
+                }
+                Effect::ClipboardWrite(clipboard, text) => {
+                    self.program_copies.push(clipboard, text);
+                    self.publish_program_copies();
                 }
                 Effect::WorkingDirectoryChanged => {
                     let raw = self.terminal.pwd().unwrap_or_default();
@@ -2593,6 +2658,12 @@ impl Worker {
     pub(super) fn publish_bell(&mut self) {
         if self.bell.pending && self.bell.take_ready(std::time::Instant::now()) {
             self.emit(TerminalEvent::Bell);
+        }
+    }
+
+    pub(super) fn publish_program_copies(&mut self) {
+        for (clipboard, text) in self.program_copies.take_ready(Instant::now()) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
         }
     }
 

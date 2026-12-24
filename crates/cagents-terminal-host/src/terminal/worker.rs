@@ -15,6 +15,7 @@ mod input_queue;
 mod joins;
 mod last_agent;
 mod manager_environment;
+mod pruned_rows;
 mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
@@ -55,7 +56,7 @@ use ghostty_vt::{
     key::{self, Encoder as KeyEncoder},
     mouse::{self, Encoder as MouseEncoder},
     style::{PaletteIndex, RgbColor},
-    terminal::{ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
+    terminal::{Clipboard, ColorScheme, CompressionMode, CompressionResult, Mode, ScrollViewport},
 };
 use holder::CommandBuilder;
 use portable_pty::{ExitStatus, PtySize};
@@ -70,9 +71,10 @@ use crate::{
 };
 
 use super::{
-    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent, TerminalKey,
-    TerminalSendError, TerminalSize, TerminalTheme, TerminalWake, service_init::ServiceInit,
+    KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,
+    MouseInput, PasteOrigin, ProgramClipboard, RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER,
+    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalTheme,
+    TerminalWake, service_init::ServiceInit,
 };
 use visual::VisualResources;
 
@@ -92,6 +94,10 @@ pub enum TerminalStartError {
 }
 
 const PTY_READ_SIZE: usize = 16 * 1024;
+/// The most text a program may put on the clipboard at once. It is refused
+/// more, since cutting a copy short would lose the rest unseen.
+const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
+const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;
@@ -474,6 +480,7 @@ enum Effect {
     Bell,
     Title(String),
     WorkingDirectoryChanged,
+    ClipboardWrite(crate::terminal::ProgramClipboard, String),
 }
 
 /// Collapse parser metadata before it can allocate one effect per escape or
@@ -544,6 +551,38 @@ impl Bell {
         self.pending.then(|| {
             self.next.map_or(Duration::ZERO, |next| {
                 next.saturating_duration_since(std::time::Instant::now())
+            })
+        })
+    }
+}
+
+/// What programs copied, on its way to the clipboard. Only what a clipboard
+/// ends up holding matters, so a program that copies faster than
+/// `PROGRAM_CLIPBOARD_INTERVAL` has the copies in between left out.
+#[derive(Default)]
+struct ProgramCopies {
+    pending: Vec<(ProgramClipboard, String)>,
+    next: Option<Instant>,
+}
+
+impl ProgramCopies {
+    fn push(&mut self, clipboard: ProgramClipboard, text: String) {
+        self.pending.retain(|(waiting, _)| *waiting != clipboard);
+        self.pending.push((clipboard, text));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Vec<(ProgramClipboard, String)> {
+        if self.pending.is_empty() || self.next.is_some_and(|next| now < next) {
+            return Vec::new();
+        }
+        self.next = Some(now + PROGRAM_CLIPBOARD_INTERVAL);
+        std::mem::take(&mut self.pending)
+    }
+
+    fn release_after(&self) -> Option<Duration> {
+        (!self.pending.is_empty()).then(|| {
+            self.next.map_or(Duration::ZERO, |next| {
+                next.saturating_duration_since(Instant::now())
             })
         })
     }
@@ -1787,12 +1826,14 @@ struct Worker {
     mouse_encoder: MouseEncoder,
     effects: Rc<RefCell<Effects>>,
     bell: Bell,
+    program_copies: ProgramCopies,
     visual: Option<VisualResources>,
     visibility: Visibility,
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
     viewport_anchors: ViewportAnchors,
+    pruned_rows: pruned_rows::PrunedRows,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
@@ -2874,6 +2915,23 @@ fn encode_mouse_input(
     Ok(encoded)
 }
 
+/// The main keyboard's key that types what this keypad key does. The keypad's
+/// movement keys keep their modifiers as they are.
+fn main_key(keypad: KeypadKey) -> Option<TerminalKey> {
+    Some(match keypad {
+        KeypadKey::Enter => TerminalKey::Enter,
+        KeypadKey::Digit(digit) => TerminalKey::Character(char::from_digit(u32::from(digit), 10)?),
+        KeypadKey::Decimal => TerminalKey::Character('.'),
+        KeypadKey::Separator => TerminalKey::Character(','),
+        KeypadKey::Divide => TerminalKey::Character('/'),
+        KeypadKey::Multiply => TerminalKey::Character('*'),
+        KeypadKey::Subtract => TerminalKey::Character('-'),
+        KeypadKey::Add => TerminalKey::Character('+'),
+        KeypadKey::Equal => TerminalKey::Character('='),
+        _ => return None,
+    })
+}
+
 fn encode_key_input(
     terminal: &Terminal<'_>,
     encoder: &mut KeyEncoder,
@@ -2887,16 +2945,30 @@ fn encode_key_input(
     })?;
     // Legacy encodings have no repeat event type, so a repeated event must be
     // encoded as another press. Keep Repeat only when the child asked for it.
-    let report_events = terminal
-        .kitty_keyboard_flags()?
-        .contains(key::KittyKeyFlags::REPORT_EVENTS);
+    let kitty = terminal.kitty_keyboard_flags()?;
+    let report_events = kitty.contains(key::KittyKeyFlags::REPORT_EVENTS);
+    // The legacy encoding of the keys the keypad shares with the main keyboard
+    // drops their modifiers: Shift+Enter there would submit where the main one
+    // starts a line, and Alt+1 type a 1. Only the kitty protocol and the
+    // application keypad tell the two apart.
+    let application_keypad =
+        terminal.mode(Mode::KEYPAD_KEYS)? && !terminal.mode(Mode::NUMLOCK_KEYPAD)?;
+    let main = match input.key {
+        TerminalKey::Keypad(keypad) if kitty.is_empty() && !application_keypad => main_key(keypad),
+        _ => None,
+    };
+    let key = main.unwrap_or(input.key);
+    let unshifted_codepoint = match main {
+        Some(TerminalKey::Character(typed)) => Some(typed),
+        _ => input.unshifted_codepoint,
+    };
     let mut event = key::Event::new()?;
     event
         .set_action(map_key_action(input.action, report_events))
-        .set_key(map_key(input.key))
+        .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
         .set_utf8(input.text);
-    if let Some(codepoint) = input.unshifted_codepoint {
+    if let Some(codepoint) = unshifted_codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
@@ -3075,6 +3147,51 @@ fn map_key(input: TerminalKey) -> key::Key {
             24 => key::Key::F24,
             25 => key::Key::F25,
             _ => key::Key::Unidentified,
+        },
+        TerminalKey::Keypad(key) => match key {
+            KeypadKey::Digit(0) => key::Key::Numpad0,
+            KeypadKey::Digit(1) => key::Key::Numpad1,
+            KeypadKey::Digit(2) => key::Key::Numpad2,
+            KeypadKey::Digit(3) => key::Key::Numpad3,
+            KeypadKey::Digit(4) => key::Key::Numpad4,
+            KeypadKey::Digit(5) => key::Key::Numpad5,
+            KeypadKey::Digit(6) => key::Key::Numpad6,
+            KeypadKey::Digit(7) => key::Key::Numpad7,
+            KeypadKey::Digit(8) => key::Key::Numpad8,
+            KeypadKey::Digit(9) => key::Key::Numpad9,
+            KeypadKey::Digit(_) => key::Key::Unidentified,
+            KeypadKey::Decimal => key::Key::NumpadDecimal,
+            KeypadKey::Separator => key::Key::NumpadSeparator,
+            KeypadKey::Divide => key::Key::NumpadDivide,
+            KeypadKey::Multiply => key::Key::NumpadMultiply,
+            KeypadKey::Subtract => key::Key::NumpadSubtract,
+            KeypadKey::Add => key::Key::NumpadAdd,
+            KeypadKey::Equal => key::Key::NumpadEqual,
+            KeypadKey::Enter => key::Key::NumpadEnter,
+            KeypadKey::Insert => key::Key::NumpadInsert,
+            KeypadKey::Delete => key::Key::NumpadDelete,
+            KeypadKey::Home => key::Key::NumpadHome,
+            KeypadKey::End => key::Key::NumpadEnd,
+            KeypadKey::PageUp => key::Key::NumpadPageUp,
+            KeypadKey::PageDown => key::Key::NumpadPageDown,
+            KeypadKey::ArrowUp => key::Key::NumpadUp,
+            KeypadKey::ArrowDown => key::Key::NumpadDown,
+            KeypadKey::ArrowLeft => key::Key::NumpadLeft,
+            KeypadKey::ArrowRight => key::Key::NumpadRight,
+            KeypadKey::Begin => key::Key::NumpadBegin,
+        },
+        TerminalKey::Modifier(key) => match key {
+            ModifierKey::ShiftLeft => key::Key::ShiftLeft,
+            ModifierKey::ShiftRight => key::Key::ShiftRight,
+            ModifierKey::ControlLeft => key::Key::ControlLeft,
+            ModifierKey::ControlRight => key::Key::ControlRight,
+            ModifierKey::AltLeft => key::Key::AltLeft,
+            ModifierKey::AltRight => key::Key::AltRight,
+            ModifierKey::SuperLeft => key::Key::MetaLeft,
+            ModifierKey::SuperRight => key::Key::MetaRight,
+            ModifierKey::CapsLock => key::Key::CapsLock,
+            ModifierKey::NumLock => key::Key::NumLock,
+            ModifierKey::ScrollLock => key::Key::ScrollLock,
         },
     }
 }

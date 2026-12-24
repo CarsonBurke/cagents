@@ -633,7 +633,11 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 327 appends `checks_at_unix_ms` to `work::Read`, as GitHub confirms
 /// a list of pull requests without saying whether their checks ran again; see
 /// `CHECK_READS`.
-pub const PROTOCOL_VERSION: u16 = 327;
+/// Version 328 appends `Keypad` and `Modifier` to `TerminalKey`, `pruned` to
+/// `ScrollSnapshot`, which search results and `CopyTerminalSelection` count
+/// their rows by, and `ClipboardWrite` to `WireTerminalEvent`; see
+/// `TERMINAL_PRUNED_ROWS` and `TERMINAL_CLIPBOARD_WRITES`.
+pub const PROTOCOL_VERSION: u16 = 328;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -701,15 +705,16 @@ pub use peer_encoding::{
     PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN, PLAN_WAITS, PROJECT_ORDER,
     PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STEERS,
     READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, SAVED_CONVERSATIONS, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST,
-    TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS,
+    TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS, TERMINAL_SCHEDULED_RUNS,
+    UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_agent_names, before_background_work,
     before_browser_agents, before_check_reads, before_choices_only, before_compaction_status,
     before_conversation_issues, before_conversation_pull_request_files, before_conversation_taking,
     before_file_opens, before_history_extents, before_image_refusal, before_image_steers,
     before_kept_schedules, before_owned_schedules, before_plan_turn, before_project_order,
-    before_provider_parking, before_pull_request_reads, before_queue_holds,
+    before_provider_parking, before_pruned_rows, before_pull_request_reads, before_queue_holds,
     before_reader_stop_attribution, before_request_subjects, before_resumed_pane_moves,
     before_schedules, before_send_queued_now, before_side_questions,
     before_terminal_minimum_contrast, before_terminal_scheduled_runs, before_work_descriptions,
