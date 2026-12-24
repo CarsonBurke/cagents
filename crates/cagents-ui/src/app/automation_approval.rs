@@ -19,6 +19,9 @@ pub(super) struct State {
     request_cards: HashMap<uuid::Uuid, CardId>,
     /// The live sessions continuing each asking conversation, as last read.
     askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The definition each request to change a saved command would replace,
+    /// by request.
+    replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
     /// The sessions open panes held when requests were last matched to
     /// them after a read; see [`sessions_fingerprint`].
     sessions_read: Option<u64>,
@@ -166,6 +169,9 @@ pub struct Pending {
     /// The live sessions continuing each asking conversation, which a
     /// relaunch or recovery gives a new ID.
     askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The definition each request to change a saved command would replace,
+    /// by request, where it is still the revision the agent changed.
+    replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
 }
 
 impl From<Vec<Proposal>> for Pending {
@@ -328,6 +334,13 @@ fn pending_proposals(
         }
     }
     if !pending.commands_unread && !commands_denied {
+        for proposal in &command_proposals {
+            if let Proposal::Command(proposal) = proposal
+                && let Some(definition) = replaced_definition(client, proposal)?
+            {
+                pending.replaced.insert(proposal.id, definition);
+            }
+        }
         pending.proposals.extend(command_proposals);
     }
     let all_repos_refused = pending.unread.len() == repositories.len();
@@ -362,6 +375,29 @@ fn pending_proposals(
         }
     }
     Ok(pending)
+}
+
+/// The saved definition `proposal` would replace, unless it makes a new
+/// command or the command has changed or gone since. A refusal leaves the
+/// request to be reviewed without it.
+fn replaced_definition(
+    client: &mut transport::Connection,
+    proposal: &crate::commands::Proposal,
+) -> Result<Option<crate::commands::Definition>, ControlError> {
+    let crate::commands::Change::Edit { command, revision } = proposal.change else {
+        return Ok(None);
+    };
+    match client.command(crate::commands::Request::Show { id: command }) {
+        Ok(crate::commands::Response::Command(saved)) => {
+            Ok((saved.revision == revision).then_some(saved.definition))
+        }
+        Ok(crate::commands::Response::Refused(_)) | Err(ControlError::Remote { .. }) => Ok(None),
+        Ok(_) => Err(ControlError::UnexpectedResponse {
+            expected: "saved command",
+            actual: "another command response",
+        }),
+        Err(error) => Err(error),
+    }
 }
 
 /// Runs `read` on the connection `slot` holds, connecting first when it holds
@@ -548,27 +584,19 @@ fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
     )
 }
 
-fn command_approval_summary(
-    proposal: &crate::commands::Proposal,
-    accounts: &[crate::automation_ui::AccountChoice],
-) -> String {
-    let definition = &proposal.definition;
-    let mut lines = vec![
-        definition.name.clone(),
-        format!(
-            "Runs on: {}",
-            crate::command_ui::accepts_label(definition.accepts)
-        ),
-    ];
-    if let Some(label) = &definition.input_label {
-        lines.push(format!("Asks for: {label}"));
+/// `value`, with what it was if a change to a saved command replaces it.
+fn with_former(value: &str, former: Option<&str>) -> String {
+    match former {
+        Some(former) if former != value => format!("{value} (was {former})"),
+        _ => value.to_owned(),
     }
-    lines.push(match definition.session {
-        crate::commands::Session::Foreground => "Session: Opens as a pane in its project".into(),
-        crate::commands::Session::Background => {
-            "Session: Runs in the background and notifies when done".into()
-        }
-    });
+}
+
+/// How a saved command is set up, by label, in the order it is shown.
+fn command_settings(
+    definition: &crate::commands::Definition,
+    accounts: &[crate::automation_ui::AccountChoice],
+) -> [(&'static str, String); 4] {
     let account_label = match &definition.accounts {
         crate::commands::Accounts::Auto => "Automatic".to_owned(),
         crate::commands::Accounts::Pinned(ids) if ids.is_empty() => "No pinned accounts".to_owned(),
@@ -578,28 +606,165 @@ fn command_approval_summary(
             .collect::<Vec<_>>()
             .join(", "),
     };
-    lines.push(format!("Accounts: {account_label}"));
-    for (index, variant) in definition.variants.iter().enumerate() {
-        let prefix = if definition.variants.len() == 1 {
+    [
+        (
+            "Runs on",
+            crate::command_ui::accepts_label(definition.accepts).to_owned(),
+        ),
+        (
+            "Asks for",
+            definition
+                .input_label
+                .clone()
+                .unwrap_or_else(|| "Nothing".to_owned()),
+        ),
+        (
+            "Session",
+            match definition.session {
+                crate::commands::Session::Foreground => "Opens as a pane in its project",
+                crate::commands::Session::Background => {
+                    "Runs in the background and notifies when done"
+                }
+            }
+            .to_owned(),
+        ),
+        ("Accounts", account_label),
+    ]
+}
+
+/// One agent a saved command can run on, each part with what it was in
+/// `former` where that differs.
+fn command_variant(
+    variant: &crate::commands::Variant,
+    former: Option<&crate::commands::Variant>,
+) -> String {
+    let choice = |value: &Option<String>| {
+        value
+            .clone()
+            .unwrap_or_else(|| "The agent's default".to_owned())
+    };
+    let part = |label: &str, field: fn(&crate::commands::Variant) -> &Option<String>| {
+        let former = former.map(|former| choice(field(former)));
+        format!(
+            "{label}: {}",
+            with_former(&choice(field(variant)), former.as_deref())
+        )
+    };
+    [
+        with_former(
+            variant.provider.label(),
+            former.map(|former| former.provider.label()),
+        ),
+        part("Model", |variant| &variant.model),
+        part("Reasoning effort", |variant| &variant.reasoning_effort),
+        part("Permissions", |variant| &variant.permission_mode),
+    ]
+    .join(" · ")
+}
+
+/// What a saved command would be, and what it is now where `former`, the
+/// definition the request replaces, differs.
+fn command_approval_summary(
+    proposal: &crate::commands::Proposal,
+    former: Option<&crate::commands::Definition>,
+    accounts: &[crate::automation_ui::AccountChoice],
+) -> String {
+    let definition = &proposal.definition;
+    let mut lines = vec![with_former(
+        &definition.name,
+        former.map(|former| former.name.as_str()),
+    )];
+    let was = former.map(|former| command_settings(former, accounts));
+    for (index, (label, value)) in command_settings(definition, accounts)
+        .into_iter()
+        .enumerate()
+    {
+        let was = was.as_ref().map(|was| was[index].1.as_str());
+        // What a command doesn't ask for goes unsaid, unless it did.
+        if label == "Asks for"
+            && definition.input_label.is_none()
+            && was.is_none_or(|was| was == value)
+        {
+            continue;
+        }
+        lines.push(format!("{label}: {}", with_former(&value, was)));
+    }
+    let was = former.map_or(&[][..], |former| &former.variants);
+    let label = |index: usize| {
+        if definition.variants.len().max(was.len()) == 1 {
             "Agent".to_owned()
         } else {
             format!("Option {}", index + 1)
+        }
+    };
+    for (index, variant) in definition.variants.iter().enumerate() {
+        let new = if former.is_some() && index >= was.len() {
+            " (new)"
+        } else {
+            ""
         };
         lines.push(format!(
-            "{prefix}: {} · Model: {} · Reasoning effort: {} · Permissions: {}",
-            variant.provider.label(),
-            variant.model.as_deref().unwrap_or("The agent's default"),
-            variant
-                .reasoning_effort
-                .as_deref()
-                .unwrap_or("The agent's default"),
-            variant
-                .permission_mode
-                .as_deref()
-                .unwrap_or("The agent's default"),
+            "{}{new}: {}",
+            label(index),
+            command_variant(variant, was.get(index))
+        ));
+    }
+    for (index, variant) in was.iter().enumerate().skip(definition.variants.len()) {
+        lines.push(format!(
+            "{} (removed): {}",
+            label(index),
+            command_variant(variant, None)
         ));
     }
     lines.join("\n")
+}
+
+/// The runs of lines `after` keeps, adds and removes from `before`, each
+/// changed line marked, so that the change is not told by color alone.
+fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKind, String)> {
+    use crate::diff_view::DiffRowKind;
+
+    let diff = crate::diff_view::compare_text(before, after);
+    let mut runs: Vec<(DiffRowKind, String)> = Vec::new();
+    for row in &diff.inline_rows {
+        let marker = match row.kind {
+            DiffRowKind::Addition => "+ ",
+            DiffRowKind::Deletion => "− ",
+            DiffRowKind::Context | DiffRowKind::Modification => "",
+        };
+        let line = format!("{marker}{}", diff.inline_text(row));
+        match runs.last_mut() {
+            Some((kind, text)) if *kind == row.kind => {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            _ => runs.push((row.kind, line)),
+        }
+    }
+    runs
+}
+
+/// A saved command's instructions, against those a change replaces.
+fn prompt_changes_view<'a>(before: &str, after: &str) -> Element<'a, Message> {
+    let runs = prompt_changes(before, after)
+        .into_iter()
+        .map(|(kind, text)| {
+            widget::container(notice_body(text))
+                .padding([space::XXS, space::XS])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    widget::container::Style {
+                        background: (kind != crate::diff_view::DiffRowKind::Context).then(|| {
+                            iced::Background::Color(
+                                crate::diff_view::DiffPalette::new(theme).row_background(kind),
+                            )
+                        }),
+                        ..Default::default()
+                    }
+                }))
+                .into()
+        });
+    widget::column::with_children(runs.collect::<Vec<_>>()).into()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1289,6 +1454,9 @@ impl Cagents {
                     }
                 }
                 self.automation_approval.askers = askers;
+                if !pending.commands_unread {
+                    self.automation_approval.replaced = pending.replaced.clone();
+                }
                 available.sort_by_key(|proposal| (proposal.created_ms(), proposal.id()));
                 self.automation_approval.available = available;
                 self.automation_approval.sessions_read = None;
@@ -1579,8 +1747,25 @@ impl Cagents {
                     design::title("Approve saved command?").into(),
                     notice_body(asked),
                 ];
-                if !definition.description.is_empty() {
-                    rows.push(notice_body(&definition.description));
+                let former = state.replaced.get(&command.id);
+                match former {
+                    Some(former) if former.description != definition.description => {
+                        let said = |description: &str| match description {
+                            "" => "none".to_owned(),
+                            description => description.to_owned(),
+                        };
+                        rows.push(notice_body(format!(
+                            "Description: {}",
+                            with_former(
+                                &said(&definition.description),
+                                Some(&said(&former.description))
+                            )
+                        )));
+                    }
+                    _ if !definition.description.is_empty() => {
+                        rows.push(notice_body(&definition.description));
+                    }
+                    _ => {}
                 }
                 if command.requested.variants != definition.variants {
                     rows.push(
@@ -1591,8 +1776,15 @@ impl Cagents {
                         .into(),
                     );
                 }
-                rows.push(notice_body(command_approval_summary(command, &accounts)));
-                rows.push(notice_body(&definition.prompt));
+                rows.push(notice_body(command_approval_summary(
+                    command, former, &accounts,
+                )));
+                rows.push(match former {
+                    Some(former) if former.prompt != definition.prompt => {
+                        prompt_changes_view(&former.prompt, &definition.prompt)
+                    }
+                    _ => notice_body(&definition.prompt),
+                });
                 (
                     widget::column::with_children(rows).spacing(space::M),
                     "Approve and save",
@@ -2314,6 +2506,7 @@ mod tests {
                 unread: Vec::new(),
                 commands_unread: false,
                 askers: HashMap::from([(first, vec![current])]),
+                replaced: HashMap::new(),
             })),
         }));
         assert_eq!(
@@ -2337,6 +2530,7 @@ mod tests {
                 unread: vec!["/second".into()],
                 commands_unread: false,
                 askers: HashMap::from([(first, vec![current])]),
+                replaced: HashMap::new(),
             })),
         }));
         assert!(
@@ -2990,6 +3184,7 @@ mod tests {
                 unread: Vec::new(),
                 commands_unread: false,
                 askers: HashMap::new(),
+                replaced: HashMap::new(),
             })),
         }));
 
@@ -3023,6 +3218,7 @@ mod tests {
                 unread: Vec::new(),
                 commands_unread: true,
                 askers: HashMap::new(),
+                replaced: HashMap::new(),
             })),
         }));
         assert!(app.automation_approval_read_owed());
@@ -3117,7 +3313,7 @@ mod tests {
             provider: Provider::Codex,
             label: "Work Codex".into(),
         }];
-        let summary = command_approval_summary(&proposal, &accounts);
+        let summary = command_approval_summary(&proposal, None, &accounts);
         assert!(summary.contains("Ship checklist\n"), "{summary}");
         assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
         assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
@@ -3154,6 +3350,58 @@ mod tests {
         assert_eq!(
             command_change_summary(&edit, &[], true),
             "An agent asked to change a command that is gone."
+        );
+    }
+
+    /// A change to a saved command is reviewed with what it replaces, wherever
+    /// the two differ.
+    #[test]
+    fn a_change_to_a_saved_command_shows_what_it_replaces() {
+        use crate::diff_view::DiffRowKind::{Addition, Context, Deletion};
+
+        let owner = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let mut proposal = command_proposal(owner);
+        let former = proposal.definition.clone();
+        let unchanged = command_approval_summary(&proposal, Some(&former), &[]);
+        assert_eq!(unchanged, command_approval_summary(&proposal, None, &[]));
+
+        proposal.definition.name = "Ship it".into();
+        proposal.definition.input_label = Some("Version".into());
+        proposal.definition.variants[0].permission_mode = None;
+        let added = proposal.definition.variants[0].clone();
+        proposal.definition.variants.push(added);
+        let summary = command_approval_summary(&proposal, Some(&former), &[]);
+        for expected in [
+            "Ship it (was Ship checklist)\n",
+            "Asks for: Version (was Nothing)\n",
+            "Option 1: Codex · Model: offline · Reasoning effort: low · \
+             Permissions: The agent's default (was full-access)\n",
+            "Option 2 (new): Codex",
+        ] {
+            assert!(summary.contains(expected), "{expected} in {summary}");
+        }
+        assert!(summary.contains("Accounts: Automatic\n"), "{summary}");
+
+        // The other way round, what goes is said too.
+        let after = std::mem::replace(&mut proposal.definition, former);
+        let summary = command_approval_summary(&proposal, Some(&after), &[]);
+        assert!(
+            summary.contains("Asks for: Nothing (was Version)"),
+            "{summary}"
+        );
+        assert!(summary.contains("Option 2 (removed): Codex"), "{summary}");
+
+        assert_eq!(
+            prompt_changes(
+                "Check.\nRun the tests.\nTag.",
+                "Check.\nSkip the tests.\nTag."
+            ),
+            [
+                (Context, "Check.".to_owned()),
+                (Deletion, "− Run the tests.".to_owned()),
+                (Addition, "+ Skip the tests.".to_owned()),
+                (Context, "Tag.".to_owned()),
+            ]
         );
     }
 }
