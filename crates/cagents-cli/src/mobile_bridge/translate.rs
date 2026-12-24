@@ -253,6 +253,12 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .map(|message| api::QueuedMessage {
                 id: message.id.clone(),
                 text: message.text.clone(),
+                files: message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.reference.is_none())
+                    .map(chat::Attachment::label)
+                    .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
