@@ -3641,7 +3641,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         document
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("disk state is unknown"))
+            .is_some_and(|error| error.contains("can't tell whether this file was saved"))
     );
     assert!(runtime.blocks_navigation());
 }

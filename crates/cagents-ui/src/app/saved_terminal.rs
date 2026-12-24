@@ -994,7 +994,7 @@ impl Cagents {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
             }
-            Directory::Unknown => "cagents hasn't checked that the saved folder is still there.",
+            Directory::Unknown => "cagents hasn't confirmed that the saved folder is still there.",
             Directory::Available => {
                 "Opening another folder or terminal does not change this saved command."
             }

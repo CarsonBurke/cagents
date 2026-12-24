@@ -168,7 +168,7 @@ fn mutation_authority(
     match mutation {
         Mutation::Submit { .. } => same_authority(expected, current),
         Mutation::Comment { .. } | Mutation::FileComment { .. } if expected.head_oid != current.head_oid => {
-            Err(Outcome::Refused("The pull request changed. Your draft is kept; choose Find its line again before posting.".into()))
+            Err(Outcome::Refused("The pull request changed. Your draft is kept; bring it up to the latest changes before posting.".into()))
         }
         _ => Ok(()),
     }
@@ -255,7 +255,7 @@ fn verify_anchor_base(
             .as_ref()
             .is_none_or(|expected| expected.as_str() != merge_base)
         {
-            return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; choose Find its line again, then post it.".into()));
+            return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
         }
     }
     Ok(())
@@ -1051,7 +1051,7 @@ pub(super) fn reanchor(
                     new
                 };
                 side.text().map(str::to_owned).ok_or_else(|| {
-                    "The file is no longer text, so its line can't be found. Pick a new line beside the code.".to_owned()
+                    "The file was deleted or isn't text any more, so its line can't be found. Pick a new line beside the code.".to_owned()
                 })
             }
             _ => Err("Its line isn't in these changes. Pick a new line beside the code.".into()),
