@@ -2910,9 +2910,37 @@ impl Cagents {
         let reconnects = self
             .chat_runtime(target)
             .is_some_and(Runtime::sends_by_reconnecting);
-        let reconnect = self.handle_chat_ui(Action::Reconnect(target));
+        let saved = self
+            .chat_runtime(target)
+            .is_some_and(Runtime::sends_by_resuming_saved);
+        let reconnect = self.handle_chat_ui(if saved {
+            Action::ResumeSaved(target)
+        } else {
+            Action::Reconnect(target)
+        });
+        if saved
+            && let Some(Phase::SavingHistoryResume(checkpoint)) =
+                self.chat_ui.phases.get_mut(&target.card)
+        {
+            // It starts once this pane is saved, and the message goes then.
+            checkpoint.pending = Some(pending);
+        } else {
+            self.run_once_started(target, pending, reconnects || saved);
+        }
+        reconnect
+    }
+
+    /// Runs `pending` once the start now under way for `target` has its
+    /// provider up, or says that it won't. `starts` counts any start as this
+    /// one, rather than only a parked provider's.
+    pub(super) fn run_once_started(
+        &mut self,
+        target: Target,
+        pending: IdleResumeAction,
+        starts: bool,
+    ) {
         if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
-            && (attempt.intent == chat::Intent::Resume || reconnects)
+            && (attempt.intent == chat::Intent::Resume || starts)
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -2921,7 +2949,6 @@ impl Cagents {
         } else {
             self.say_wake_refused(target, &pending);
         }
-        reconnect
     }
 
     pub(super) fn dispatch_idle_resume(
@@ -3435,9 +3462,14 @@ impl Cagents {
         let Some(scope) = action.local_scope() else {
             return (self.handle_chat_ui(action), None);
         };
+        let card = scope.card(self).cloned();
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
-        let projection = before.projection(&ProjectionInputs::capture(self, scope));
+        let projection = before.projection(
+            &ProjectionInputs::capture(self, scope),
+            card.as_ref(),
+            scope.card(self),
+        );
         (task, Some(projection))
     }
 

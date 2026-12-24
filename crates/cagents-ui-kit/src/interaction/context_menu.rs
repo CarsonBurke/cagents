@@ -11,6 +11,11 @@
 //! for why that indirection is load-bearing.
 
 use super::*;
+use crate::ui_controls::{accessible_bounds::place, listbox::option_id};
+use iced_accessibility::{
+    A11yId, A11yNode, A11yTree,
+    accesskit::{HasPopup, Node, Rect, Role},
+};
 
 pub(super) fn surface<'a, Message: Clone + 'static>(
     menu: Vec<widget::menu::Tree<Message>>,
@@ -62,6 +67,9 @@ struct MenuItems {
     width: u16,
     anchor: Point,
     open: bool,
+    /// What the runtime last moved this surface's overlay by: minus every
+    /// scroll offset above it.
+    translation: Vector,
 }
 
 struct MenuSurface<'a, Message> {
@@ -137,6 +145,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             width: self.width,
             anchor: Point::ORIGIN,
             open: false,
+            translation: Vector::ZERO,
         })
     }
 
@@ -351,14 +360,34 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         );
     }
 
+    /// The open menu as assistive technologies read it. The window reads only
+    /// what its widgets say, never an overlay, so the widget that opens the
+    /// menu says it. The menu holds the reader's focus and names the
+    /// highlighted item, as a [`held_menu`](crate::ui_controls::listbox::held_menu)
+    /// does, while widget focus stays where it was to be returned to.
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
+        let state = tree.state.downcast_ref::<MenuItems>();
+        if !state.open {
+            return A11yTree::default();
+        }
+        let mut menu = menu_nodes(self.native.open_menus(&tree.children[0]));
+        // The menu is laid out in the window, but some ancestors, such as the
+        // sidebar's list and the pane strip, move what is in them by their own
+        // scroll offset, having taken it off the one this layout carries. Add
+        // that part back for them to remove, as COSMIC's popover does.
+        place(&mut menu, state.translation + layout.virtual_offset(), None);
+        menu
+    }
+
     fn overlay<'a>(
         &'a mut self,
         tree: &'a mut Tree,
         _layout: Layout<'a>,
         renderer: &Renderer,
         viewport: &Rectangle,
-        _translation: Vector,
+        translation: Vector,
     ) -> Option<overlay::Element<'a, Message, Theme, Renderer>> {
+        tree.state.downcast_mut::<MenuItems>().translation = translation;
         if self.builder.is_some() && self.items == 0 {
             return None;
         }
@@ -404,6 +433,60 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
         }
         native.map(|inner| overlay::Element::new(Box::new(PointerAwareMenu { inner, anchor })))
     }
+}
+
+/// `menus`, each a submenu of the highlighted item in the one before it.
+fn menu_nodes(menus: Vec<widget::context_menu::OpenMenu>) -> A11yTree {
+    // One such menu is open at a time, so a row's place names it.
+    let item_id = |depth: usize, index: usize| option_id(format!("context-menu.{depth}.{index}"));
+    let bounds = |bounds: Rectangle| {
+        Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        )
+    };
+    let active = menus.iter().enumerate().rev().find_map(|(depth, menu)| {
+        let item = menu.items.iter().find(|item| item.highlighted)?;
+        Some(item_id(depth, item.index))
+    });
+    let mut submenu = None;
+    for (depth, menu) in menus.into_iter().enumerate().rev() {
+        let items = A11yTree::join(menu.items.into_iter().map(|item| {
+            let mut node = Node::new(match item.checked {
+                Some(_) => Role::MenuItemCheckBox,
+                None => Role::MenuItem,
+            });
+            node.set_label(item.name.as_ref());
+            if let Some(checked) = item.checked {
+                node.set_toggled(checked.into());
+            }
+            if !item.enabled {
+                node.set_disabled();
+            }
+            node.set_bounds(bounds(item.bounds));
+            let opened = item.highlighted.then(|| submenu.take()).flatten();
+            if item.folder {
+                node.set_has_popup(HasPopup::Menu);
+                node.set_expanded(opened.is_some());
+            }
+            let node = A11yNode::new(node, item_id(depth, item.index));
+            A11yTree::node_with_child_tree(node, opened.unwrap_or_default())
+        }));
+        let mut node = Node::new(Role::Menu);
+        node.set_bounds(bounds(menu.bounds));
+        if depth == 0 {
+            node.set_label("Context menu");
+            node.set_modal();
+            if let Some(active) = &active {
+                node.set_active_descendant(A11yId::from(active.clone()).into());
+            }
+        }
+        let node = A11yNode::new(node, option_id(format!("context-menu.{depth}")));
+        submenu = Some(A11yTree::node_with_child_tree(node, items));
+    }
+    submenu.unwrap_or_default()
 }
 
 /// COSMIC dispatches presses only to its last hovered item. Wayland can update
@@ -1135,6 +1218,165 @@ mod tests {
                 "keyboard activation closes the menu"
             );
         }
+    }
+
+    /// A screen reader is given the open menu's items and told which one the
+    /// arrow keys are on, submenus included, and nothing once it closes.
+    #[test]
+    fn an_open_menu_reads_as_a_menu_of_its_items() {
+        use cosmic::iced::keyboard::{self, key::Named};
+        use iced_accessibility::accesskit::{NodeId, Toggled};
+        use widget::menu::Item;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let viewport = Rectangle::with_size(window);
+        let anchor = mouse::Cursor::Available(Point::new(20.0, 20.0));
+        let mut element = surface(widget::menu::items(
+            &std::collections::HashMap::new(),
+            vec![
+                Item::Button("Rename…", None, RowAction(0)),
+                Item::ButtonDisabled("Copy path", None, RowAction(1)),
+                Item::Divider,
+                Item::Folder(
+                    "Worktrees",
+                    vec![
+                        Item::CheckBox("Grouped", None, true, RowAction(2)),
+                        Item::CheckBox("Hidden", None, false, RowAction(3)),
+                    ],
+                ),
+            ],
+        ));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(window, window),
+        );
+        let read = |element: &Element<'_, usize>, tree: &Tree| {
+            let nodes: Vec<(NodeId, Node)> = element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable)
+                .into();
+            nodes
+        };
+        // What the menu names as its highlighted item, by that item's name.
+        let active = |nodes: &[(NodeId, Node)]| {
+            let id = nodes
+                .iter()
+                .find(|(_, node)| node.is_modal())
+                .expect("the menu holds the reader's focus")
+                .1
+                .active_descendant()?;
+            let (_, item) = nodes.iter().find(|(node, _)| *node == id)?;
+            item.label().map(str::to_owned)
+        };
+        let named = |nodes: &[(NodeId, Node)], name: &str| {
+            nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is in the tree"))
+                .1
+                .clone()
+        };
+        assert!(read(&element, &tree).is_empty());
+
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)),
+            Layout::new(&node),
+            anchor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        let send = |element: &mut Element<'_, usize>, tree: &mut Tree, event: Event| {
+            let mut popup = element
+                .as_widget_mut()
+                .overlay(tree, Layout::new(&node), &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open");
+            let measured = popup.as_overlay_mut().layout(&renderer, window);
+            popup.as_overlay_mut().update(
+                &event,
+                Layout::new(&measured),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+            );
+        };
+        let press = |named: Named| {
+            let key = keyboard::Key::Named(named);
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        send(
+            &mut element,
+            &mut tree,
+            Event::Window(window::Event::RedrawRequested(Instant::now())),
+        );
+        send(&mut element, &mut tree, press(Named::Home));
+        let nodes = read(&element, &tree);
+        assert_eq!(active(&nodes).as_deref(), Some("Rename…"));
+        assert_eq!(named(&nodes, "Context menu").children().len(), 3);
+        assert_eq!(named(&nodes, "Rename…").role(), Role::MenuItem);
+        assert!(!named(&nodes, "Rename…").is_disabled());
+        assert!(named(&nodes, "Copy path").is_disabled());
+        assert_eq!(named(&nodes, "Worktrees").is_expanded(), Some(false));
+
+        send(&mut element, &mut tree, press(Named::ArrowDown));
+        assert_eq!(
+            active(&read(&element, &tree)).as_deref(),
+            Some("Worktrees"),
+            "the arrow keys pass an item that can't be chosen"
+        );
+
+        send(&mut element, &mut tree, press(Named::ArrowRight));
+        let nodes = read(&element, &tree);
+        assert_eq!(active(&nodes).as_deref(), Some("Grouped"));
+        assert_eq!(named(&nodes, "Worktrees").is_expanded(), Some(true));
+        assert_eq!(named(&nodes, "Grouped").role(), Role::MenuItemCheckBox);
+        assert_eq!(named(&nodes, "Grouped").toggled(), Some(Toggled::True));
+        assert_eq!(named(&nodes, "Hidden").toggled(), Some(Toggled::False));
+
+        // An ancestor scrolled by 40 that moves its content itself takes 40
+        // off again, so the menu it has must read 40 further down.
+        let painted = named(&nodes, "Grouped").bounds().expect("it has bounds");
+        assert!(painted.y1 > painted.y0);
+        drop(element.as_widget_mut().overlay(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &viewport,
+            Vector::new(0.0, -40.0),
+        ));
+        let framed = named(&read(&element, &tree), "Grouped").bounds().unwrap();
+        assert_eq!(framed.y0, painted.y0 + 40.0);
+
+        send(&mut element, &mut tree, press(Named::ArrowLeft));
+        assert_eq!(active(&read(&element, &tree)).as_deref(), Some("Worktrees"));
+
+        element.as_widget_mut().update(
+            &mut tree,
+            &press(Named::Escape),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        assert!(read(&element, &tree).is_empty());
     }
 
     #[test]

@@ -9585,10 +9585,11 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
         background: true,
         ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
-    let (_, generation, _) = app
-        .automatic_chat_account(target, PromptMode::Send)
-        .expect("the limited account would be replaced");
-    assert!(generation.is_some(), "the chat is live");
+    assert!(
+        app.automatic_chat_account(target, PromptMode::Send)
+            .is_some(),
+        "the limited account would be replaced"
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let runtime = chat_runtime(&app, card);
     assert_eq!(
@@ -17756,7 +17757,7 @@ pub(super) fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
 }
 
 /// Waits up to ten seconds for `app`'s session writer to save what it holds.
-fn flush_session(app: &Cagents) {
+pub(super) fn flush_session(app: &Cagents) {
     app.session
         .as_ref()
         .unwrap()
@@ -17897,7 +17898,7 @@ fn an_open_chat_menu_holds_focus_against_the_hovering_pointer() {
     assert_eq!(app.workspace.focused(), Some(second));
 }
 
-fn account_commit_reply(task: Task<Message>) -> Message {
+pub(super) fn account_commit_reply(task: Task<Message>) -> Message {
     use cosmic::iced::futures::StreamExt;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -20091,7 +20092,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Saved history; no provider was started".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         // No floor record exists for this fixture's new allocation. The
@@ -20176,7 +20177,7 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
         let snapshot = Snapshot {
             session_id: runtime.session.launch.session_id.clone(),
             exited: true,
-            read_only_reason: Some("Working directory no longer exists".into()),
+            read_only_reason: Some(chat::ReadOnlyReason::FolderMissing("/work/shed".into()).into()),
             ..Default::default()
         };
         runtime.connection = Connection::Live(Arc::new(ClientHandle::fixture(
@@ -20277,9 +20278,13 @@ fn saved_history_snapshot(source: &chat::Session) -> Snapshot {
     }
 }
 
-/// Puts `card`, reading `source`'s saved history, in a folder that is gone,
-/// as a daemon that gives `reason` for it does.
-fn lose_folder(app: &mut Cagents, card: CardId, source: &chat::Session, reason: &str) -> Snapshot {
+/// Has `card`'s reader of `source` say it is read-only for `reason`.
+fn read_only_because(
+    app: &mut Cagents,
+    card: CardId,
+    source: &chat::Session,
+    reason: &str,
+) -> Snapshot {
     let snapshot = Snapshot {
         read_only_reason: Some(reason.into()),
         ..saved_history_snapshot(source)
@@ -20306,7 +20311,7 @@ fn a_missing_folder_is_named_with_the_way_to_continue() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = reading_saved_history(&mut app, card);
         assert!(app.chat_takes_resume(card));
-        lose_folder(&mut app, card, &source, &reason);
+        read_only_because(&mut app, card, &source, &reason);
         let runtime = chat_runtime(&app, card);
         assert_eq!(
             runtime.stopped(false, false).guidance,
@@ -20328,7 +20333,7 @@ fn resume_says_when_its_folder_is_still_missing() {
         "That folder still isn't there. Restore it, then press Resume chat again.";
     let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
-    let missing = lose_folder(
+    let missing = read_only_because(
         &mut app,
         card,
         &source,
@@ -20374,6 +20379,128 @@ fn ready_provider(source: &chat::Session) -> Arc<ClientHandle> {
             ..Default::default()
         },
     ))
+}
+
+/// A message sent to a saved chat starts its provider and goes once that is
+/// up, as one sent to a chat that stopped does.
+#[test]
+fn sending_to_a_saved_chat_resumes_it_and_delivers() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, chat::ReadOnlyReason::NOT_STARTED);
+    write(&mut app, card, "Look at the second one again");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.stopped(false, false).guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert!(runtime.composer_submit_available());
+    let target = runtime.target;
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(
+        chat_runtime(&app, card).stopped(true, false).guidance,
+        "Starting Claude Code again on this chat…"
+    );
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert_eq!(runtime.composer_note(), None);
+}
+
+/// A pane this window keeps as a reader is saved as resuming before anything
+/// starts. The message waits for that too.
+#[test]
+fn sending_to_a_saved_chat_waits_for_its_pane_to_be_saved() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let root = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.path().join("state.sqlite3"),
+        crate::model::BootId::new("history-resume-send"),
+    )
+    .unwrap();
+    app.session = Some(writer);
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable)
+        .history_chat_readers
+        .insert(card, crate::model::SavedHistoryChat::Reading(source.id));
+    write(&mut app, card, "Look at the second one again");
+    let target = chat_runtime(&app, card).target;
+
+    let save = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+    assert!(app.chat_ui.attempt(card).is_none(), "storage answers first");
+    drop(app.dispatch(crate::app::tests::task_app_message(save)));
+    let attempt = app.chat_ui.attempt(card).expect("a provider starts");
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    let started = attempt.target;
+    assert_eq!(sent(&app, card), None);
+
+    answer_start(&mut app, started, Ok(ready_provider(&source)));
+    assert_eq!(
+        sent(&app, card).as_deref(),
+        Some("Look at the second one again")
+    );
+}
+
+/// Nothing is sent, and the message stays, when the provider doesn't start or
+/// the folder turns out to be gone.
+#[test]
+fn a_message_to_a_saved_chat_that_does_not_resume_is_kept() {
+    let send = |app: &mut Cagents, card: CardId| {
+        write(app, card, "Look at the second one again");
+        let target = chat_runtime(app, card).target;
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    };
+    let kept = |app: &Cagents, card: CardId| {
+        assert_eq!(sent(app, card), None);
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.composer.text(), "Look at the second one again");
+        assert!(runtime.idle_resume.is_none());
+    };
+    let missing = String::from(chat::ReadOnlyReason::FolderMissing("/work/shed".into()));
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    answer_start(
+        &mut app,
+        started,
+        Err(chat::StartFailure::retry("Provider failed to start.")),
+    );
+    kept(&app, card);
+
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    send(&mut app, card);
+    let started = app.chat_ui.attempt(card).unwrap().target;
+    let gone = Snapshot {
+        read_only_reason: Some(missing.clone()),
+        ..saved_history_snapshot(&source)
+    };
+    answer_start(
+        &mut app,
+        started,
+        Ok(Arc::new(ClientHandle::fixture(source.clone(), gone))),
+    );
+    kept(&app, card);
+
+    // Known to be gone, it starts nothing.
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    read_only_because(&mut app, card, &source, &missing);
+    send(&mut app, card);
+    assert!(app.chat_ui.attempt(card).is_none());
+    kept(&app, card);
 }
 
 /// Resuming work an update stopped, in a tab reading saved history, starts
@@ -32986,7 +33113,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
     runtime
         .attachments
         .push(malformed_image("/tmp/unsent-attachment.png"));
-    let reason = "Send or remove the attached images before leaving the chat.";
+    let reason = "Send or remove the attached images first.";
     assert_eq!(app.chat_switch_blocker(card).as_deref(), Some(reason));
     assert!(!app.chat_switch_ready(card));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));

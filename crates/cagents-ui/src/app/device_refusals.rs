@@ -91,6 +91,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::AmendChanged { key, .. }
         | A::AmendedMessageRead { key, .. }
         | A::Commit { key, .. }
+        | A::CommitAll { key, .. }
         | A::Push { key, .. }
         | A::Fetch { key, .. }
         | A::TogglePullChoice { key }
@@ -171,6 +172,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::DragWindow
         | A::MaximizeWindow
         | A::WindowMenu
+        // The review is this window's own dialog.
+        | A::ReviewRequest { .. }
         // Worktree operations and unavailable projects are the primary's:
         // nothing on another device starts one or lists one.
         | A::CancelWorktreeOperation(_)
@@ -565,10 +568,26 @@ mod tests {
         ] {
             assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
         }
-        // Its heading folds on a click or Enter, as any project's does.
+        // With a channel under it, its heading folds on a click or Enter, as
+        // any project's does.
+        for project in &mut app.sidebar_model.projects {
+            project
+                .channels
+                .push(cagents_ui_kit::sidebar::SidebarChannel::new(
+                    crate::model::ChannelId::new(),
+                    "Fix the build".into(),
+                    false,
+                    None,
+                    true,
+                    1,
+                    true,
+                    1,
+                ));
+        }
         let heading = |app: &Cagents| {
             cagents_ui_kit::sidebar::navigation::Activation::project_heading(
                 app.sidebar_model.project(there).unwrap(),
+                true,
             )
             .unwrap()
         };
@@ -589,12 +608,14 @@ mod tests {
         assert_eq!(app.sidebar_state.project_expanded(there), !expanded);
         assert!(!refused(&app));
         // A folder's heading opens it, which reads it here.
-        app.sidebar_model
+        let folder = app
+            .sidebar_model
             .projects
             .iter_mut()
             .find(|project| project.id == there)
-            .unwrap()
-            .kind = crate::model::ProjectKind::Folder;
+            .unwrap();
+        folder.kind = crate::model::ProjectKind::Folder;
+        folder.channels.clear();
         let open = heading(&app);
         assert!(open.opens_workspace());
         assert!(app.refuse_sidebar_elsewhere(&SidebarAction::ActivateRow(open)));

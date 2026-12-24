@@ -119,7 +119,7 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _ -> WorkOptions().also { optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
+                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
             )
         }

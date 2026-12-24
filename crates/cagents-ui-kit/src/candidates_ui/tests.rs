@@ -125,6 +125,60 @@ fn shown(state: &State) -> Vec<String> {
         .collect()
 }
 
+/// What a step from an open pull request goes through: the ones listed, as
+/// they are filtered, around it or around where it was before it landed.
+#[test]
+fn pull_requests_are_listed_around_an_open_one() {
+    let with = |project: &str, name: &str, number, hours| {
+        let mut item = branch(project, name, name, hours);
+        let mut open = pull_request(number, name);
+        open.updated_at = String::new();
+        item.pull_request = Some(open);
+        item
+    };
+    let items = vec![
+        with("atlas", "a", 4, 1),
+        branch("atlas", "b", "No pull request", 2),
+        with("atlas", "c", 9, 3),
+        with("comet", "d", 4, 1),
+    ];
+    let mut state = viewing(board(&["atlas", "comet"], items.clone()), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::Any);
+    let beside = |state: &State, project: &str, number, forward| -> Vec<u64> {
+        let project = format!("/{project}/.git");
+        (state
+            .pull_requests_beside(Path::new(&project), number, forward)
+            .into_iter())
+        .map(|(_, number)| number)
+        .collect()
+    };
+    assert_eq!(beside(&state, "atlas", 4, true), [9, 4]);
+    assert!(beside(&state, "comet", 4, true).is_empty());
+    assert_eq!(beside(&state, "comet", 4, false), [9, 4]);
+
+    // The one in the middle lands while it is read: the next is still next.
+    state.go_on_from(CardRef::of(&items[2]));
+    let left = [&items[0], &items[1], &items[3]].map(Clone::clone);
+    state.show_board(Some(&Arc::new(board(&["atlas", "comet"], left.into()))));
+    assert_eq!(beside(&state, "atlas", 9, true), [4]);
+    assert_eq!(beside(&state, "atlas", 9, false), [4]);
+
+    // One branch checked out twice has two rows, and is passed over once.
+    let twice = vec![
+        with("atlas", "a", 5, 1),
+        with("atlas", "b", 6, 2),
+        with("atlas", "c", 5, 3),
+        with("atlas", "d", 7, 4),
+    ];
+    let mut state = viewing(board(&["atlas"], twice.clone()), Vec::new());
+    state.set_pull_request_filter(PullRequestFilter::Any);
+    state.go_on_from(CardRef::of(&twice[0]));
+    assert_eq!(beside(&state, "atlas", 5, true), [6, 7]);
+    state.go_on_from(CardRef::of(&twice[2]));
+    assert_eq!(beside(&state, "atlas", 5, true), [7]);
+    assert_eq!(beside(&state, "atlas", 5, false), [6]);
+}
+
 /// The line the keyboard is on.
 fn current(state: &State) -> Option<String> {
     state
@@ -2412,6 +2466,31 @@ fn scrolling_holds_the_rows() {
     assert!(!state.scrolled.get());
 }
 
+/// A comment makes its pull request the latest touched. The list keeps its
+/// order all the same while one opened from it is read, so that the next is
+/// one not read yet.
+#[test]
+fn reading_what_was_opened_holds_the_rows() {
+    let listing = |first: u64, second: u64| {
+        let items = vec![
+            branch("atlas", "a", "First", first),
+            branch("atlas", "b", "Second", second),
+        ];
+        Arc::new(board(&["atlas"], items))
+    };
+    let mut state = viewing(Board::clone(&listing(1, 2)), Vec::new());
+    state.go_on_from(state.shown[1].clone());
+    state.touched = None;
+    state.show_board(Some(&listing(2, 1)));
+    assert_eq!(shown(&state), ["First", "Second"]);
+    state.shown_again(false);
+    assert_eq!(shown(&state), ["First", "Second"]);
+
+    state.done_reading();
+    state.shown_again(false);
+    assert_eq!(shown(&state), ["Second", "First"]);
+}
+
 #[test]
 fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     let mut state = inbox();
@@ -3128,12 +3207,16 @@ fn the_selected_work_is_marked_for_the_steward_queue() {
 fn a_failed_change_of_the_queue_is_said_where_it_was_asked() {
     let mut state = page_on(candidate(1, "Filed", NOW), Vec::new());
     let visit = state.page_visit().unwrap();
-    let failed = || Action::Answer(visit, page::Action::StewardFailed("It is running.".into()));
+    let what = "The item couldn’t be taken off the queue.";
+    let failed = || {
+        let error = "It is running.".into();
+        Action::Answer(visit, page::Action::StewardFailed { what, error })
+    };
     assert!(failed().is_reply() && failed().answers_change());
     assert!(state.update(failed()).is_empty());
     state.update(Action::Back);
     assert!(matches!(
         &state.update(failed())[..],
-        [Effect::Notice { warning: true, .. }]
+        [Effect::Notice { text, warning: true, .. }] if text == what
     ));
 }

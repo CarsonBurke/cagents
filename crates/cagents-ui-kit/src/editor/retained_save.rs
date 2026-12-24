@@ -21,6 +21,9 @@ pub enum RetainedSaveError {
     /// Nothing is at the save target's path; see [`recreate_file_at`].
     #[error("{0}")]
     Missing(String),
+    /// The file's permissions let nobody write it; see [`write_protected`].
+    #[error("The file is read-only, so your text was not saved.")]
+    WriteProtected,
     #[error("{message}")]
     Recovery {
         message: String,
@@ -31,7 +34,7 @@ impl RetainedSaveError {
     pub fn recovery_authority(&self) -> Option<&RecoveryAuthority> {
         match self {
             Self::Recovery { authority, .. } => Some(authority),
-            Self::Io(_) | Self::Missing(_) => None,
+            Self::Io(_) | Self::Missing(_) | Self::WriteProtected => None,
         }
     }
 }
@@ -164,8 +167,17 @@ pub(crate) fn target_is_missing(root: &Root, relative_path: &Path) -> bool {
         && fs_safety::metadata_beneath(root, relative_path).is_err_and(|error| error.is_not_found())
 }
 
+/// Whether the save target's own permissions let nobody write it. A save
+/// replaces the file rather than writing into it, which those permissions
+/// would not stop, so the reader is asked first.
+pub(crate) fn write_protected(root: &Root, relative_path: &Path) -> bool {
+    fs_safety::metadata_beneath(root, relative_path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().readonly())
+}
+
 /// Creates the save target again after it was deleted, with the folders
-/// above it that went with it.
+/// above it that went with it. `executable` holds the bits of the mode it
+/// had that let it run; the rest are a new file's.
 ///
 /// Nothing is replaced, so there is no earlier content to take recovery
 /// custody of: a file that has appeared at the path meanwhile is a conflict,
@@ -174,6 +186,7 @@ pub(crate) fn recreate_file_at(
     root: &Root,
     relative_path: &Path,
     text: &str,
+    executable: u32,
 ) -> Result<RetainedSaveOutcome, RetainedSaveError> {
     let _protection = crate::worktree_cleanup::protect(root.path()).map_err(io_error)?;
     validate_repo_path(relative_path).map_err(io_error)?;
@@ -190,7 +203,8 @@ pub(crate) fn recreate_file_at(
         .file_name()
         .expect("a validated path has a final name");
     let (mut temporary, temporary_name) =
-        fs_safety::create_temporary_in(&parent, 0o666).map_err(resolve_error)?;
+        fs_safety::create_temporary_in(&parent, 0o666 | (executable & 0o111))
+            .map_err(resolve_error)?;
     let published = temporary
         .write_all(text.as_bytes())
         .and_then(|()| temporary.sync_all())

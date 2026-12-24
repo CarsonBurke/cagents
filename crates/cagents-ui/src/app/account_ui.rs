@@ -362,6 +362,16 @@ impl State {
         });
     }
 
+    /// Whether a sign-in to the CLI's own account may have finished elsewhere.
+    #[cfg(test)]
+    pub(in crate::app) fn awaits_login_for_test(&self, provider: Provider) -> bool {
+        let id = Account::system(provider).id();
+        self.accounts
+            .iter()
+            .find(|state| state.probe.account_id() == &id)
+            .is_some_and(|state| state.schedule().awaiting_login(now_ms()))
+    }
+
     /// Marks what discovery found as waiting for the shell's `PATH`.
     #[cfg(test)]
     pub(in crate::app) fn set_provisional_for_test(&mut self) {
@@ -1619,7 +1629,7 @@ impl LoginConflict {
                 "Added as {added_as}, but its home is now signed in to {now}. Sign it in to {added_as} again, or remove it."
             ),
             Self::SameHome { with } => {
-                format!("This is the same provider home as {with}, so both rows are one login.")
+                format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
                 "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
@@ -2849,26 +2859,40 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
 /// though naming the window it leads with, since the rows of different
 /// accounts may lead with different windows.
 fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -> Chip {
-    let mut summary = chip_with_window(
+    let (window, mut summary) = choice_figure(account, now, mode);
+    if let Some(window) = window {
+        summary.text = format!("{window}: {}", summary.text);
+    }
+    summary
+}
+
+/// What [`choice_chip`] says, with the name of the window apart from its
+/// figure, for a row that may have to cut the name short.
+fn choice_figure(
+    account: &AccountState,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> (Option<&str>, Chip) {
+    let summary = chip_with_window(
         account,
         account.name(),
         now,
         |snapshot| snapshot.lead_window(now),
         mode,
     );
-    if summary.usage_fraction.is_some()
-        && let Some(window) = account.headline(now)
+    let window = account
+        .headline(now)
+        .filter(|_| summary.usage_fraction.is_some())
         // An account that is out waits for all of its limits.
-        && (window.kind == account::WindowKind::Scoped
-            || !account
-                .usage()
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| is_out(snapshot, Some(window), now)))
-    {
-        summary.text = format!("{}: {}", window.label, summary.text);
-    }
-    summary
+        .filter(|window| {
+            window.kind == account::WindowKind::Scoped
+                || !account
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| is_out(snapshot, Some(*window), now))
+        });
+    (window.map(|window| window.label.as_str()), summary)
 }
 
 fn refilled_chip(account: &AccountState, name: &str, mode: AccountUsageDisplay) -> Chip {

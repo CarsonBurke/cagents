@@ -367,7 +367,7 @@ pub(in crate::host) fn hand(
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        let route = to_agent(host, &registry, &seal, message, limited)?;
+        let route = to_agent(host, &registry, &seal, message, limited, false)?;
         if !matches!(
             &route,
             AgentDelivery::Conversation(None) | AgentDelivery::Managed(None)
@@ -617,13 +617,15 @@ pub(super) fn run_stays_unsaid(
 
 /// Has an agent cagents hosts take this message as its next run. Only an
 /// agent a session or the user's CLI owns qualifies, and only until a
-/// person takes it over.
+/// person takes it over. `waits_for_slot` is whether it becomes a run that
+/// waits while every agent slot is taken, rather than stay a message.
 fn to_agent(
     host: &SharedHost,
     registry: &SharedRegistry,
     seal: &Seal,
     message: &Message,
     limited: bool,
+    waits_for_slot: bool,
 ) -> Result<AgentDelivery, String> {
     let Some(lineage) = message.to.lineage else {
         return Ok(AgentDelivery::Conversation(None));
@@ -697,6 +699,7 @@ fn to_agent(
             session.id,
             &agent.origin,
             &request,
+            waits_for_slot,
             super::now(),
         );
     let accepted = match handoff {
@@ -758,7 +761,7 @@ pub(super) fn hand_earlier(
         else {
             return Ok(());
         };
-        let why = match to_agent(host, registry, &seal, &message, limited)?.into_receipt() {
+        let why = match to_agent(host, registry, &seal, &message, limited, true)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
             None => {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2299,8 +2302,9 @@ impl Handle {
 
     /// Starts the prompts agents hold behind work that has since ended,
     /// except a message that would go before what the person wrote for its
-    /// conversation. Returns whether one failed to start, or the queue could
-    /// not be read, and when to look again for one that waits.
+    /// conversation. Returns whether to try again soon, as when one failed to
+    /// start, waits for an agent slot, or the queue could not be read, and when
+    /// to look again for one that waits.
     fn start_queued(&self, host: &SharedHost) -> (bool, Option<u64>) {
         let now = super::now();
         let mut due: Option<u64> = None;
@@ -2624,7 +2628,14 @@ impl Handle {
         waits: Waits,
     ) -> Result<Delivered, String> {
         let returned = if exact.is_none() {
-            match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
+            match to_agent(
+                host,
+                &self.0.registry,
+                &self.0.seal,
+                message,
+                limited,
+                false,
+            ) {
                 Ok(AgentDelivery::Conversation(_)) => false,
                 Ok(AgentDelivery::Returned(_)) => true,
                 Ok(AgentDelivery::Managed(receipt)) => {

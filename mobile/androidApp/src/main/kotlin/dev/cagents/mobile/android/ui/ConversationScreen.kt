@@ -648,6 +648,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             Text(it, style = MaterialTheme.typography.bodySmall, color = muted, modifier = Modifier.padding(bottom = 4.dp))
         }
         state.queued.forEach { queued ->
+            val said = (listOf(queued.text) + queued.files).filter(String::isNotBlank).joinToString(" · ")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
                 if (queued.withAgent) {
                     Icon(Icons.AutoMirrored.Outlined.Send, "With the agent", Modifier.size(14.dp), tint = muted)
@@ -656,7 +657,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    queued.text,
+                    said,
                     style = MaterialTheme.typography.bodySmall,
                     color = muted,
                     maxLines = 2,
@@ -665,7 +666,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 )
                 if (controls?.removeQueued == true && !queued.withAgent) {
                     IconButton(onClick = { vm.removeQueued(session, queued.id) }, enabled = connected) {
-                        Icon(Icons.Outlined.Close, "Remove “${queued.text.take(40)}” from the queue", Modifier.size(18.dp))
+                        Icon(Icons.Outlined.Close, "Remove “${said.take(40)}” from the queue", Modifier.size(18.dp))
                     }
                 }
             }

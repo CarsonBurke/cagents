@@ -134,6 +134,7 @@ impl SourceControlModel {
             error: None,
             staged_count: 0,
             operation: None,
+            untracked_overflow: false,
             upstream_replaced: 0,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
@@ -251,6 +252,7 @@ impl SourceControlModel {
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
+            untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
@@ -726,6 +728,52 @@ impl SourceControlModel {
         self.conflict_count() == 0 && (self.staged_count > 0 || self.concludes_operation())
     }
 
+    /// Everything a commit could take while nothing is staged: the unstaged
+    /// and untracked files, which "Commit all" stages and commits. Empty once
+    /// anything is staged, since that is then the choice of what to commit,
+    /// during an operation, whose steps are resolved file by file, and when
+    /// untracked files weren't read, so none is left out unsaid.
+    pub fn commit_all_selection(&self) -> Vec<PathSelection> {
+        if !self.commits_all() {
+            return Vec::new();
+        }
+        self.commit_all_rows().map(ChangeRow::selection).collect()
+    }
+
+    /// Whether [`Self::commit_all_selection`] has anything.
+    pub fn commits_all(&self) -> bool {
+        self.operation.is_none()
+            && self.staged_count == 0
+            // A file staged a moment ago isn't counted until the next read.
+            && self.settled_clicks.is_empty()
+            && self.conflict_count() == 0
+            && !self.totals.untracked_omitted
+            && self.commit_all_rows().next().is_some()
+    }
+
+    fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        [ChangeArea::Unstaged, ChangeArea::Untracked]
+            .into_iter()
+            .filter_map(|area| self.group(area))
+            .flat_map(|group| &group.rows)
+    }
+
+    /// The rows [`Self::commit_all_selection`] takes. A repository inside this
+    /// one isn't a file of it: committing one records a pointer nobody asked
+    /// for, so it is staged by hand.
+    fn commit_all_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        self.uncommitted_rows().filter(|row| !row.entry.submodule)
+    }
+
+    /// How many files [`Self::commit_all_selection`] takes, and whether it
+    /// leaves out a repository inside this one.
+    pub fn commit_all_extent(&self) -> (usize, bool) {
+        (
+            self.commit_all_rows().count(),
+            self.uncommitted_rows().any(|row| row.entry.submodule),
+        )
+    }
+
     /// Whether a commit with nothing staged concludes the operation's
     /// current step, which only a merge allows: Git calls such a cherry-pick
     /// or revert empty and refuses it, and [`Self::can_skip`] offers to drop
@@ -968,6 +1016,10 @@ impl IndexClicks {
         for path in paths {
             clicks.remove(path);
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.staging.is_empty() && self.unstaging.is_empty()
     }
 
     fn append(&mut self, later: &Self) {
