@@ -1261,7 +1261,7 @@ fn a_secret_beside_a_command_is_never_shown() {
         ),
         (
             "set: githubToken=sk_live_abc",
-            "mcp__ci__run: npm test (also set: githubToken=[redacted])",
+            "mcp__ci__run: npm test (also set: \u{2026})",
         ),
     ] {
         assert_eq!(read(&format!("command: npm test\n{arguments}")), expected);
