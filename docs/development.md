@@ -63,6 +63,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test only the focused vendored-crate contract packages, which `test:ui` also tests |
 | `test` | The three lane test suites, one after another |
+| `budget:ui` | Fail when opening, switching, typing or streaming takes the window's thread more work than its [budget](performance.md#the-windows-budget) |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
 | `test:scripts` | Verify and run every script contract suite CI runs, one `GROUP`, or a CI job's `--units` |
 | `fmt`, `fmt:check` | Format, or check the formatting of, Cargo roots and the Rust sources behind `include!` |
