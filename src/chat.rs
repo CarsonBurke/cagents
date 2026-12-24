@@ -1018,6 +1018,16 @@ impl Session {
         self.native_continuity = NativeContinuity::ReconnectOnly;
     }
 
+    /// Ask for a listener as every Codex chat does, with a bare `unix://`
+    /// remote. A Codex that a person ran by hand in a terminal names none, and
+    /// its thread could then only join a shared daemon that is already running.
+    pub fn request_codex_listener(&mut self) {
+        let arguments = &mut self.launch.recipe.arguments;
+        if self.launch.provider == Provider::Codex && codex_remote_argument(arguments).is_none() {
+            arguments.extend(["--remote".into(), "unix://".into()]);
+        }
+    }
+
     /// Whether `started` resolved this Codex pane's requested allocation.
     ///
     /// A new or resumed pane asks for a listener with a bare `unix://`

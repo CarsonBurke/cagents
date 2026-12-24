@@ -987,6 +987,7 @@ fn index(
 /// which runs under an identity of its own.
 fn unprepared_resume(mut source: chat::Session) -> chat::Session {
     source.reset_owned_codex_listener();
+    source.request_codex_listener();
     source.id = TerminalId::new();
     source.proof = None;
     source.terminal = None;

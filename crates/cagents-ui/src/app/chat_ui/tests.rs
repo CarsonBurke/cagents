@@ -24773,6 +24773,46 @@ fn an_ended_terminal_switched_to_chat_continues_its_conversation_in_its_place() 
     assert_eq!(writer.last_error(), None);
 }
 
+/// A Codex run by hand names no server. Continued in chat once it has ended,
+/// its thread asks for one as every Codex chat does. It used to ask only for
+/// the account's shared daemon, and failed to start wherever none was running.
+#[test]
+fn a_hand_run_codex_that_ended_asks_for_a_listener_in_chat() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let card = stopped_agent_terminal(&mut app, &["resume", KNOWN_THREAD], true);
+    let CardKind::Terminal(terminal) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    terminal.launch.program = "codex".into();
+    terminal.launch.working_directory = directory.path().to_path_buf();
+    terminal.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: terminal.launch.clone(),
+        last_exit: Some(crate::model::TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        }),
+    };
+
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    assert!(errors(&app).is_empty(), "{:?}", errors(&app));
+    let chat = app.workspace.focused().unwrap();
+    assert_ne!(chat, card);
+    let CardKind::Chat(session) = &app.card_state(chat).unwrap().kind else {
+        panic!("the conversation is a chat");
+    };
+    assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+    assert_eq!(
+        session.launch.recipe.arguments,
+        ["resume", KNOWN_THREAD, "--remote", "unix://"]
+    );
+    assert_eq!(app.terminal_close_state.completed_release, Some(card));
+}
+
 /// Switching an ended terminal whose conversation a chat already shows goes
 /// to that chat rather than starting a second agent on it.
 #[test]
