@@ -9348,7 +9348,7 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
 
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9388,7 +9388,7 @@ fn unopened_terminal_never_runs_its_recipe_when_the_registry_is_unavailable() {
     let (mut app, id, _) = restored_unopened_terminal();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_some());
@@ -9425,7 +9425,7 @@ fn terminal_that_cannot_restore_as_saved_only_attaches_when_the_registry_is_unav
     let session = session.clone();
     drop(app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Unavailable(
-            "daemon rejected the request (Internal): registry is unavailable".into(),
+            "registry is unavailable".into(),
         ),
     ));
     assert!(app.saved_terminal_current(id).is_none());

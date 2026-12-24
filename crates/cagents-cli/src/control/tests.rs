@@ -146,7 +146,7 @@ fn a_stopping_daemons_refusal_shows_only_its_sentence() {
     }
     assert_eq!(
         refused(ProtocolErrorCode::TerminalUnavailable, "gone".into()),
-        "daemon rejected the request (TerminalUnavailable): gone"
+        "gone"
     );
 }
 

@@ -187,17 +187,15 @@ pub enum ControlError {
         expected: &'static str,
         actual: &'static str,
     },
-    /// A busy refusal reads as the daemon's own sentence, without the
-    /// rejected-with-a-code framing that makes it look like a fault: it is
-    /// a wait-and-retry (`is_daemon_busy`), and nothing was admitted. A
-    /// stopping daemon's refusal likewise says all there is.
-    #[error("{}", remote_display(*.code, .message, *.retryable))]
+    /// The daemon's own words. A request's code means nothing to a person, and
+    /// beside a wait-and-retry sentence it looks like a fault.
+    #[error("{}", remote_display(*.code, .message))]
     Remote {
         code: ProtocolErrorCode,
         message: String,
         retryable: bool,
     },
-    #[error("the daemon is dropping the connection ({code:?}): {message}")]
+    #[error("The background service closed the connection: {message}")]
     ConnectionRejected {
         code: ProtocolErrorCode,
         message: String,
@@ -272,20 +270,24 @@ pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
 
-pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -> String {
-    if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
+/// Whether the daemon wrote this refusal for the person to act on. Its other
+/// answers may pass on a store, file or parse error in that error's own words.
+pub fn written_for_a_person(code: ProtocolErrorCode, message: &str, retryable: bool) -> bool {
+    Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
             .is_some()
         || code == ProtocolErrorCode::DaemonShutdownCommitted
         || is_daemon_stopping(code, message)
         || crate::terminal_ipc::says_disk_is_full(message)
-    {
-        message.to_owned()
+}
+
+/// What the daemon said when it refused a request. The code it came with is
+/// for programs: the CLI's JSON details carry it.
+pub fn remote_display(code: ProtocolErrorCode, message: &str) -> String {
+    if message.trim().is_empty() {
+        format!("The background service refused the request without saying why ({code:?}).")
     } else {
-        format!(
-            "daemon rejected the request ({:?}): {message}",
-            code.legacy_code()
-        )
+        message.to_owned()
     }
 }
 

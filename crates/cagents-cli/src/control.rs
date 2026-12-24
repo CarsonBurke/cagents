@@ -2727,11 +2727,9 @@ fn protocol_error(error: ControlError) -> AppError {
     AppError {
         kind,
         message: match error {
-            ControlError::Remote {
-                code,
-                message,
-                retryable,
-            } => remote_display(code, &format::daemon_diagnostic(&message), retryable),
+            ControlError::Remote { code, message, .. } => {
+                remote_display(code, &format::daemon_diagnostic(&message))
+            }
             error => error.to_string(),
         },
         details,
