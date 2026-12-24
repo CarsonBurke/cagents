@@ -262,6 +262,7 @@ pub(in crate::host) fn deliver_author(
         wait_ms: None,
     };
     outgoing.validate()?;
+    let stops = crate::host::unfinished::stops(host);
     let registry = registry(host)?;
     let message = Message {
         id: MessageId::from_uuid(feedback_id),
@@ -316,6 +317,7 @@ pub(in crate::host) fn deliver_author(
         store.post_message(&message)?;
     }
     drop(store);
+    crate::host::unfinished::wrote(host, session, crate::host::unfinished::Who::Person, stops);
     super::mailbox::wake(host);
     Ok(FeedbackDelivery::Sent {
         message: message.id,
@@ -505,8 +507,8 @@ fn choose_provider(
             })
     });
     let settings = super::starting::settings()?;
-    let defaults = Defaults::of(&settings);
-    let provider = if defaults.are_set() {
+    let defaults = Defaults::elsewhere(&settings);
+    let provider = if defaults.sets_start() {
         let computer = crate::device_service::computer(&settings);
         defaults
             .harness(None, |provider| computer.standing(provider))

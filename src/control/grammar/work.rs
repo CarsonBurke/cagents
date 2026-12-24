@@ -12,7 +12,7 @@ pub enum WorkCommand {
     List(WorkListArgs),
     /// Show one pull request or card: how it stands, who holds it and who else worked on it.
     #[command(
-        after_help = "The holder is the session that last opened the pull request, pushed to its branch or edited files there, itself or through a subagent."
+        after_help = "The holder is the chat or terminal that last opened the pull request, pushed to its branch or edited files there, itself or through a subagent."
     )]
     Show {
         /// A pull request's number in this project, its URL or OWNER/REPO#N;
@@ -48,7 +48,7 @@ pub enum WorkCommand {
     /// Remove a card's worktree, or every landed one, keeping the branch.
     #[command(
         visible_alias = "remove",
-        after_help = "Removal is refused while a session or process uses the worktree, and unless \
+        after_help = "Removal is refused while a chat, terminal or process uses the worktree, and unless \
             nothing unsaved would be lost or --snapshot or --discard says what happens to it. \
             --dry-run shows the plan. --landed leaves out every worktree that would lose \
             anything, ignored files such as .env included."
@@ -114,7 +114,7 @@ pub enum WorkCommentsCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkSetupCommand {
-    /// Generate a starter `.cagents/worktree.toml` in the repository's primary checkout.
+    /// Generate a starter `.cagents/worktree.toml` in the repository's main checkout.
     Init {
         /// Repository or worktree path (default: current directory).
         #[arg(long)]
@@ -151,7 +151,7 @@ pub enum WorkSetupCommand {
     Prepare {
         /// Path to the linked worktree to prepare.
         worktree: PathBuf,
-        /// Repository or primary checkout path (default: inferred from the worktree).
+        /// Repository or main checkout path (default: inferred from the worktree).
         #[arg(long)]
         project: Option<PathBuf>,
         /// Skip copying and command preparation without modifying the worktree.
@@ -162,7 +162,7 @@ pub enum WorkSetupCommand {
     Run {
         /// Path to the linked worktree to set up.
         worktree: PathBuf,
-        /// Repository or primary checkout path (default: inferred from the worktree).
+        /// Repository or main checkout path (default: inferred from the worktree).
         #[arg(long)]
         project: Option<PathBuf>,
         /// Skip copying and command execution without modifying the worktree.
@@ -224,7 +224,7 @@ pub struct WorkListArgs {
     #[arg(long)]
     pub column: Option<Column>,
     /// Rescan the projects and poll GitHub first instead of reading the
-    /// daemon's latest facts.
+    /// background service's latest facts.
     #[arg(long)]
     pub fresh: bool,
     /// The newest cards of each column to list, or 0 for all of them.

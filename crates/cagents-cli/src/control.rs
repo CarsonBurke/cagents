@@ -540,7 +540,7 @@ where
             &AppError::new(
                 "permission_denied",
                 format!(
-                    "{message}. Cagents terminals are hosted sessions. A person must run this command from a system terminal outside cagents."
+                    "{message}. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents."
                 ),
             ),
         );
@@ -1614,7 +1614,7 @@ fn upgrade_attention() -> Option<(Value, String)> {
             return Some((
                 json!({ "evidence": evidence, "error": error }),
                 format!(
-                    "cannot read retained-conversation upgrade evidence: {}",
+                    "cannot read the update's record of retained chats: {}",
                     printable(&error)
                 ),
             ));
@@ -2030,7 +2030,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             }
             if matches!(shutdown, Some(ShutdownState::CleanupFailed { .. })) {
                 human.push_str(
-                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that all session processes have closed.\n\
+                    "\nThe background service still holds the lock that keeps another background service from starting. It could not confirm that every process of its chats and terminals has closed.\n\
                      On the device that is shutting down, run `cagents terminal list` to find open terminals. To close one, run `cagents terminal close <terminal-id>`.\n\
                      The background service retries automatically. To retry now, run `cagents daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
@@ -2122,7 +2122,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             if !yes {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "full upgrade restarts the background service: terminals are carried across where supported; other sessions resume in new processes, stopping their active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
+                    "full upgrade restarts the background service: terminals are carried across where supported; everything else resumes in new processes, stopping its active turns and background subagents. Background work will not resume automatically; pass --yes to proceed",
                 ));
             }
             let relaunch_agents = if relaunch_agents || no_relaunch_agents {
@@ -2172,7 +2172,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 Some(identities) if identities.is_empty() => {}
                 Some(identities) => {
                     human.push_str(&format!(
-                        ".\nOnly the checkpoint records the provider chat of {} chat(s). The next background service start saves each to the agent and pane still showing it, and logs any it cannot:",
+                        ".\nOnly the checkpoint records which saved history {} chat(s) continue. The next background service start saves each to the agent and pane still showing it, and logs any it cannot:",
                         identities.len()
                     ));
                     for identity in identities {
@@ -2340,8 +2340,9 @@ fn stop_daemon_at(
                 eprintln!("{commands}.");
             }
             eprint!(
-                "Stop background service and terminate {} hosted terminal/chat sessions and all their background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
-                preflight.capability.live_terminals, preflight.capability.background_subagents
+                "Stop the background service and end {} with all background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
+                cagents::control::chats_and_terminals(preflight.capability.live_terminals),
+                preflight.capability.background_subagents
             );
             io::stderr()
                 .flush()
@@ -2483,7 +2484,7 @@ pub fn shutdown_outcome_message(outcome: &ShutdownOutcome) -> String {
         ),
         ShutdownOutcome::ConfirmationRequired { current_count } => format!(
             "Shutdown rejected: confirmation_required, current_count={current_count}, termination_requested=false; \
-             hosted sessions still own work — re-run with `cagents daemon stop --confirm`, or \
+             chats or terminals are still open — re-run with `cagents daemon stop --confirm`, or \
              `cagents daemon stop --confirm \"$(cagents daemon preflight)\"` when no terminal is attached"
         ),
         ShutdownOutcome::Expired => {

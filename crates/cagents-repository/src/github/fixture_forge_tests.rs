@@ -310,6 +310,25 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         .to_string(),
     )
     .unwrap();
+    // Where each stands, with the pull request whose body would close it.
+    let mut closing = seed.clone();
+    closing[0]["body"] = "Closes #9".into();
+    std::fs::write(&forge.seed, closing.to_string()).unwrap();
+    let standing = service
+        .issue_answers(&key, &[7, 8, 9], &cancellation)
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    assert_eq!(standing[0].status, issue_status::Status::Open);
+    assert_eq!(standing[1].status, issue_status::Status::NotFound);
+    assert_eq!(
+        standing[2].status,
+        issue_status::Status::Closed {
+            closed_as: Some(crate::work::IssueState::NotPlanned)
+        }
+    );
+    assert_eq!(standing[2].open_pull_requests[0].number, 7);
     // With checks, the same request lists each of them, however many.
     std::fs::write(&forge.seed, matrix.to_string()).unwrap();
     let (numbered, failure) =

@@ -28,12 +28,6 @@ use super::{
     shortcut_conflicts::{self, DraftShortcut},
 };
 
-mod new_chats;
-#[cfg(test)]
-mod new_chats_tests;
-
-pub use new_chats::{NewChats, NewChatsAction, NewChatsAgent, NewChatsChoice, NewChatsScope};
-
 #[derive(Debug, Clone)]
 pub enum Action {
     SelectSettingsCategory(SettingsCategory),
@@ -64,7 +58,6 @@ pub enum Action {
     InstallDictationModel(&'static str),
     FilterByKey,
     RecordShortcut(SettingsField),
-    NewChats(NewChatsAction),
 }
 
 /// One account the pane offers as a provider's default.
@@ -356,45 +349,6 @@ fn pane_width_setting<'a>(value: &str) -> Setting<'a, Action> {
     )
 }
 
-/// How long a hidden pane is kept before its memory is freed.
-fn hibernation_setting<'a>(value: &str) -> Setting<'a, Action> {
-    let current = value
-        .parse::<u64>()
-        .unwrap_or_else(|_| settings::AppSettings::default().hibernation_delay_ms);
-    let (options, selected) = with_current(
-        [0, 10_000, 30_000, 60_000, 300_000, 900_000, 3_600_000]
-            .map(|delay| (delay, delay_name(delay))),
-        current,
-        |a, b| a == b,
-        delay_name,
-    );
-    let (values, names): (Vec<_>, Vec<_>) = options.into_iter().unzip();
-    settings_widgets::choice(
-        SettingsField::HibernationDelayMs.label(),
-        "Showing it again then takes a moment. For any other time, set hibernation_delay_ms in settings.toml.",
-        names,
-        Some(selected),
-        move |index| Action::SettingsChanged {
-            field: SettingsField::HibernationDelayMs,
-            value: values[index].to_string(),
-        },
-    )
-    .keywords("hibernation delay hibernate suspend milliseconds hibernation_delay_ms")
-}
-
-/// A delay in milliseconds, in the largest unit that says it exactly.
-fn delay_name(milliseconds: u64) -> String {
-    let count =
-        |amount: u64, unit: &str| format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
-    match milliseconds {
-        0 => "Right away".to_owned(),
-        delay if delay.is_multiple_of(3_600_000) => count(delay / 3_600_000, "hour"),
-        delay if delay.is_multiple_of(60_000) => count(delay / 60_000, "minute"),
-        delay if delay.is_multiple_of(1_000) => count(delay / 1_000, "second"),
-        delay => format!("{} seconds", delay as f64 / 1_000.0),
-    }
-}
-
 const SAME_AS_TERMINAL: &str = "Same as the terminal";
 
 /// How many panes this window has room for whatever the setting, so a person
@@ -577,8 +531,6 @@ pub struct SettingsContext<'a> {
     /// How wide the workspace's panes are laid out, for saying how many fit
     /// side by side; zero before it is measured.
     pub workspace_width: f32,
-    /// What new chats start with.
-    pub new_chats: NewChats,
 }
 
 /// How the speech models stand, for the Dictation settings.
@@ -1078,12 +1030,8 @@ vec![settings_group("", "", fields),            settings_group(
             let composer_status_bar =
                 settings_group("Under the message box", "", status_bar_toggles)
                     .keywords("composer status bar");
-            [
-                new_chats::group(&context.new_chats),
-                messages,
-                composer_status_bar,
-            ]
-            .into_iter()
+            [messages, composer_status_bar]
+                .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -1249,6 +1197,18 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.show_worktree_changes_icons,
                     )
                     .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
+                    settings_choice(
+                        "",
+                        SettingsField::SidebarTitles,
+                        settings::SidebarTitles::ALL.map(|titles| {
+                            (
+                                titles.label(),
+                                titles.key(),
+                                draft.sidebar_titles == titles,
+                            )
+                        }),
+                    )
+                    .keywords("sidebar titles names wrap long two lines one line row height sidebar_titles"),
                 ],
             ),
             settings_group(
@@ -1278,22 +1238,6 @@ vec![settings_group("", "", fields),            settings_group(
                 ],
             )
             .keywords("workspace layout"),
-            settings_group(
-                "Hidden panes",
-                "",
-                vec![
-                    setting_amount(
-                        "More of them show at once, and use more memory.",
-                        &draft.max_hot_cards,
-                        "panes",
-                        SettingsField::MaxHotCards,
-                        invalid,
-                    )
-                    .keywords("maximum hot panes max_hot_cards"),
-                    hibernation_setting(&draft.hibernation_delay_ms),
-                ],
-            )
-            .keywords("general performance background"),
         ],
         SettingsCategory::Terminal => vec![
             settings_group(
@@ -1426,6 +1370,18 @@ vec![settings_group("", "", fields),            settings_group(
                         percent,
                     )
                     .keywords("terminal_scroll_speed"),
+                    toggle(
+                        SettingsField::TerminalScrollOnInput,
+                        "When you’ve scrolled up.",
+                        draft.terminal_scroll_on_input,
+                    )
+                    .keywords("scroll to bottom on keystroke typing terminal_scroll_on_input"),
+                    toggle(
+                        SettingsField::TerminalClipboardWrite,
+                        "Only the focused terminal can. Programs can never read the clipboard.",
+                        draft.terminal_clipboard_write,
+                    )
+                    .keywords("osc 52 tmux vim yank copy ssh terminal_clipboard_write"),
                     toggle(
                         SettingsField::ConfirmMultilinePaste,
                         "Only where each line would run as it arrives.",
@@ -3095,7 +3051,6 @@ mod keyboard_table_tests {
             testing_notification: false,
             dictation,
             workspace_width: 0.0,
-            new_chats: NewChats::default(),
         }
     }
 
@@ -3511,9 +3466,6 @@ mod keyboard_table_tests {
                 "Credit cagents in agents' commits",
                 SettingsField::CreditCagentsInCommits,
             ),
-            ("Maximum hot panes", SettingsField::MaxHotCards),
-            ("Hibernation delay", SettingsField::HibernationDelayMs),
-            ("Performance", SettingsField::HibernationDelayMs),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
             ("Show candidates", SettingsField::CandidatesEnabled),
             ("Confirmations", confirm(Confirmation::DeleteChannel)),
@@ -3627,6 +3579,19 @@ mod keyboard_table_tests {
         }
     }
 
+    #[test]
+    fn long_sidebar_titles_are_found_by_what_they_do() {
+        for query in ["Long titles", "sidebar titles", "wrap", "one line"] {
+            let found = announced(SettingsCategory::About, query, DictationSettings::default());
+            assert!(
+                found
+                    .iter()
+                    .any(|control| control.name.contains("Long titles in the sidebar")),
+                "{query:?} finds {found:#?}"
+            );
+        }
+    }
+
     /// "Closing & restarting" was "General" and held more. The old name still
     /// finds all it held, wherever it is now.
     #[test]
@@ -3638,8 +3603,6 @@ mod keyboard_table_tests {
             .chain([
                 SettingsField::ResumeSessionsAfterReboot.label(),
                 SettingsField::RelaunchAgentsOnUpgrade.label(),
-                SettingsField::MaxHotCards.label(),
-                SettingsField::HibernationDelayMs.label(),
                 "Reset all settings",
             ]);
         for query in ["General", "general"] {
@@ -3679,7 +3642,6 @@ mod keyboard_table_tests {
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
-            SettingsField::MaxHotCards,
             SettingsField::PanesSideBySide,
         ] {
             let page = announced_from(
@@ -3726,7 +3688,7 @@ mod keyboard_table_tests {
         for (category, shown) in [
             (
                 SettingsCategory::Appearance,
-                vec!["55% of the window", "Nord", "72", "12.345 seconds"],
+                vec!["55% of the window", "Nord"],
             ),
             (
                 SettingsCategory::Terminal,
@@ -3777,20 +3739,6 @@ mod keyboard_table_tests {
             (1.286, "1.286"),
         ] {
             assert_eq!(step_value(value), written);
-        }
-    }
-
-    #[test]
-    fn delays_are_named_in_the_largest_exact_unit() {
-        for (milliseconds, name) in [
-            (0, "Right away"),
-            (1_000, "1 second"),
-            (90_000, "90 seconds"),
-            (60_000, "1 minute"),
-            (7_200_000, "2 hours"),
-            (1_500, "1.5 seconds"),
-        ] {
-            assert_eq!(delay_name(milliseconds), name);
         }
     }
 

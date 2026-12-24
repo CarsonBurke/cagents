@@ -1093,29 +1093,43 @@ impl Cagents {
         let mut residency = Residency::Hydrating { epoch: 1 };
         match &mut card.kind {
             CardKind::Terminal(session) => {
-                if let Some(path) = self.terminal_ui.working_directories.get(&source_id) {
-                    session.launch.working_directory = path.clone();
-                }
-                if crate::agent::Provider::from_program(&session.launch.program).is_some() {
-                    let Some(recipe) = crate::model::agent_recovery::fresh_recipe(&session.launch)
-                    else {
-                        self.status = Some(TransientNotice::error(
-                            Raised::Asked,
-                            "Can't duplicate this agent: it was started with options that can't be used twice.",
-                        ));
-                        return Task::none();
-                    };
+                let resume_hint = if let Some((recipe, hint)) =
+                    reopening.then(|| reopened_agent(session)).flatten()
+                {
+                    // A conversation belongs to the directory it began in.
                     session.launch = recipe;
-                }
+                    hint
+                } else {
+                    if let Some(path) = self.terminal_ui.working_directories.get(&source_id) {
+                        session.launch.working_directory = path.clone();
+                    }
+                    if crate::agent::Provider::from_program(&session.launch.program).is_some() {
+                        let Some(recipe) =
+                            crate::model::agent_recovery::fresh_recipe(&session.launch)
+                        else {
+                            self.status = Some(TransientNotice::error(
+                                Raised::Asked,
+                                if reopening {
+                                    "Can't reopen this agent: cagents didn't learn its conversation, and starting its command again could repeat its work."
+                                } else {
+                                    "Can't duplicate this agent: it was started with options that can't be used twice."
+                                },
+                            ));
+                            return Task::none();
+                        };
+                        session.launch = recipe;
+                    }
+                    None
+                };
                 session.id = TerminalId::new();
-                // A clone is a conversation of its own, not a successor.
+                // A new pane of its own, not a successor.
                 session.recovery_origin = None;
                 session.predecessor = None;
                 session.continuity = TerminalContinuity::RelaunchAvailable {
                     recipe: session.launch.clone(),
                     last_exit: None,
                 };
-                session.resume_hint = None;
+                session.resume_hint = resume_hint;
                 session.transcript_path = transcript_path_for(&session.launch, session.id);
             }
             CardKind::Chat(session) => {
@@ -1276,6 +1290,7 @@ impl Cagents {
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
+            .with_pictures(Arc::new(pull_request_cards::read_picture))
             .with_cache(self.session.as_ref().map(|session| {
                 session.operation_store() as Arc<dyn pull_request_review::cache::Store>
             }));

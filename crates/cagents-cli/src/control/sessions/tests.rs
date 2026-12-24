@@ -241,7 +241,7 @@ fn a_large_state_lists_in_a_bounded_page() {
     assert!(!human.contains("00000095"), "{human}");
     assert!(
         human.contains(
-            "\n+131 more sessions (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
+            "\n+131 more chats and terminals (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
                  redact 22 and 2 more projects)\n\
                  (not run in an open project, so listing all of them)\n\n\
                  ACCOUNT              LEFT          RESETS\n\
@@ -279,7 +279,7 @@ fn a_large_state_lists_in_a_bounded_page() {
         .take_while(|line| !line.starts_with('('))
         .count();
     assert_eq!(listed, 151, "{all}");
-    assert!(!all.contains(" more session"), "{all}");
+    assert!(!all.contains(" more chat"), "{all}");
     assert!(
         all.lines()
             .all(|line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width),
@@ -386,11 +386,11 @@ fn whoami_and_a_channel_list_in_a_bounded_page() {
         "{lines} lines, {bytes} bytes:\n{who}"
     );
     assert!(
-        who.contains("\n+130 more sessions (idle 129, exited 1; "),
+        who.contains("\n+130 more chats and terminals (idle 129, exited 1; "),
         "{who}"
     );
     assert!(
-        who.contains("hint: `cagents ls --limit 0` lists every session here; "),
+        who.contains("hint: `cagents ls --limit 0` lists all of them here; "),
         "{who}"
     );
 
@@ -1188,7 +1188,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
     members.sessions.clear();
     assert_eq!(
         members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0),
-        format!("No sessions in channel {channel}")
+        format!("No chats or terminals in channel {channel}")
     );
 }
 
@@ -1205,8 +1205,8 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
     assert_eq!(
         members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
         format!(
-            "No sessions in channel {channel}\n\
-                 hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
+            "No chats or terminals in channel {channel}\n\
+                 hint: `cagents ls --channel --all` also lists 2 permission-answering agents"
         )
     );
     let directory = |scope| Sessions {
@@ -1228,14 +1228,14 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
         hint(human("cagents", Scope::All, 1, WIDE)),
         "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
              messages one; `cagents work show 123` says who holds pull request 123; \
-             `cagents ls --all` also lists 1 permission-answering session"
+             `cagents ls --all` also lists 1 permission-answering agent"
     );
     // The daemon serves a directory's listing as its project's, and the
     // count is that project's, not every project's.
     assert!(
         hint(human("cagents", Scope::Project("/fixture".into()), 3, WIDE)).contains(
             "`cagents ls --all` lists every project, and this project's 3 \
-                 permission-answering sessions"
+                 permission-answering agents"
         )
     );
     assert!(
@@ -1401,7 +1401,7 @@ fn listings_end_with_the_commands_that_follow_from_them() {
             "\nhint: `cagents --device fw16 transcript SESSION` reads one; \
                  `cagents --device fw16 send SESSION MESSAGE` messages one; \
                  `cagents --device fw16 work show 123` says who holds pull request 123; \
-                 `cagents --device fw16 ls --channel` lists your channel, including ended sessions"
+                 `cagents --device fw16 ls --channel` lists your channel, including chats that ended"
         ),
         "{who}"
     );
@@ -1424,11 +1424,11 @@ fn listings_end_with_the_commands_that_follow_from_them() {
     // With no one else listed, nothing follows but a wider listing.
     assert_eq!(
         whoami_human(&outside, &[], "cagents", WIDE, 0),
-        "Not running inside a cagents session"
+        "Not running inside a cagents chat or terminal"
     );
     assert_eq!(
         sessions_wide(&outside, &BTreeMap::new(), "cagents", 0),
-        "No live sessions"
+        "No live chats or terminals"
     );
     let alone = Sessions {
         scope: Scope::Project("/fixture/.git".into()),
@@ -1436,7 +1436,7 @@ fn listings_end_with_the_commands_that_follow_from_them() {
     };
     assert_eq!(
         sessions_wide(&alone, &BTreeMap::new(), "cagents", 0),
-        "No live sessions\nhint: `cagents ls --all` lists every project"
+        "No live chats or terminals\nhint: `cagents ls --all` lists every project"
     );
 }
 
@@ -1464,7 +1464,10 @@ fn shell(id: &str, relation: Relation) -> Entry {
 
 #[test]
 fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
-    assert_eq!(list_wide(std::iter::empty(), 0), "No live sessions");
+    assert_eq!(
+        list_wide(std::iter::empty(), 0),
+        "No live chats or terminals"
+    );
     // #5706: a terminal with no observed agent has no state, so a
     // listing of only the calling shell has no STATE column.
     let caller = live(shell(
@@ -1638,14 +1641,14 @@ fn topology_and_rollup_human_format_nested_sessions_and_usage() {
     let tree = topology_human(&cagents::agent_execution::topology::build_topology(
         &sessions,
     ));
-    assert!(
-        tree.contains("Sessions: 2 total (1 working, 1 waiting, 0 idle, 0 exited; 1 delegated)")
-    );
+    assert!(tree.contains(
+        "Chats and terminals: 2 total (1 working, 1 waiting, 0 idle, 0 exited; 1 delegated)"
+    ));
     assert!(tree.contains("Lead"));
     assert!(tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)"));
 
     let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
-    assert!(rollup.contains("Total: 2 sessions"));
+    assert!(rollup.contains("Total: 2 chats and terminals"));
     assert!(rollup.contains("ctx 90.0k (max 50%)"));
     assert!(rollup.contains("cagents"));
     assert!(rollup.contains("feat"));
@@ -1868,7 +1871,7 @@ fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
     let tty_out = String::from_utf8(tty_buf).unwrap();
     assert_eq!(sleeps.len(), 3);
     assert_eq!(tty_out.matches("\x1b[2J\x1b[H").count(), 2, "{tty_out:?}");
-    assert!(tty_out.contains("Watching sessions every 3s (Ctrl-C to stop)"));
+    assert!(tty_out.contains("Watching chats and terminals every 3s (Ctrl-C to stop)"));
     assert!(tty_out.contains("frame one"));
     assert!(tty_out.contains("frame two"));
 

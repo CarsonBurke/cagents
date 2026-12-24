@@ -88,21 +88,21 @@ fn whoami_human(
     );
     let human = match &directory.caller {
         Some(_) => listed.text,
-        None if peers.is_empty() => "Not running inside a cagents session".to_owned(),
-        None => format!("Not running inside a cagents session\n\n{}", listed.text),
+        None if peers.is_empty() => "Not running inside a cagents chat or terminal".to_owned(),
+        None => format!(
+            "Not running inside a cagents chat or terminal\n\n{}",
+            listed.text
+        ),
     };
     let mut steps = Vec::new();
     if left_out {
-        steps.push((
-            format!("{program} ls --limit 0"),
-            "lists every session here",
-        ));
+        steps.push((format!("{program} ls --limit 0"), "lists all of them here"));
     }
     steps.extend(conversing(program, peers.iter().copied()));
     if channel.is_some() {
         steps.push((
             format!("{program} ls --channel"),
-            "lists your channel, including ended sessions",
+            "lists your channel, including chats that ended",
         ));
     }
     with_hint(human, &steps, bounds.width)
@@ -211,7 +211,7 @@ fn watch_loop(
                 let secs = options.interval.as_secs();
                 writeln!(
                     writer,
-                    "\x1b[2J\x1b[HWatching sessions every {secs}s (Ctrl-C to stop)\n\n{frame}"
+                    "\x1b[2J\x1b[HWatching chats and terminals every {secs}s (Ctrl-C to stop)\n\n{frame}"
                 )
                 .and_then(|()| writer.flush())
             } else {
@@ -472,7 +472,7 @@ fn push_topology_node(
 
 fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> String {
     if topology.roots.is_empty() {
-        return "No sessions".to_owned();
+        return "No chats or terminals".to_owned();
     }
     let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
     if topology.pending_requests > 0 {
@@ -482,7 +482,7 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
         flags.push(format!("{} limited", topology.rate_limited_sessions));
     }
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
+        "Chats and terminals: {} total ({} working, {} waiting, {}{}{}{} idle, {} exited; {})",
         topology.total_sessions,
         topology.active_sessions,
         topology.waiting_sessions,
@@ -523,7 +523,9 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
 }
 
 fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup) -> String {
-    let mut parts = vec![format!("{} sessions", rollup.total_sessions)];
+    let mut parts = vec![cagents::control::chats_and_terminals(
+        rollup.total_sessions as u64,
+    )];
     let mut states = Vec::new();
     if rollup.active_sessions > 0 {
         states.push(format!("{} working", rollup.active_sessions));
@@ -587,7 +589,7 @@ fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
 
 fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
     if report.projects.is_empty() {
-        return "No sessions".to_owned();
+        return "No chats or terminals".to_owned();
     }
     let mut lines = vec![format!("Total: {}", format_scope_summary(&report.totals))];
     if !report.totals.providers.is_empty() {
@@ -655,8 +657,8 @@ struct Listing<'a> {
 /// permission prompts a listing left out; `None` when it left out none. It
 /// is short, since a hint breaks lines only between its steps.
 fn answerers_left_out(count: u32) -> Option<String> {
-    let sessions = if count == 1 { "session" } else { "sessions" };
-    (count > 0).then(|| format!("{count} permission-answering {sessions}"))
+    let agents = if count == 1 { "agent" } else { "agents" };
+    (count > 0).then(|| format!("{count} permission-answering {agents}"))
 }
 
 /// The sessions in scope that `bounds` has room for, those that need
@@ -727,7 +729,7 @@ fn sessions_human(
     {
         steps.push((
             format!("{program} channel move PANE --to CHANNEL"),
-            "moves a specific pane when several show a session",
+            "moves a specific pane when several show the same chat",
         ));
     }
     if let Some(everything) = &everything {
@@ -824,7 +826,7 @@ fn omitted_line(omitted: &[&Member]) -> Option<String> {
             "projects",
         ));
     }
-    super::budget::more(omitted.len(), ["session", "sessions"], &detail)
+    super::budget::more(omitted.len(), super::budget::CHATS_AND_TERMINALS, &detail)
 }
 
 /// A listed session as `--json` reports it: its directory entry, with its
@@ -1283,7 +1285,7 @@ fn members_human(
     let answerers = self::answerers_left_out(answerers_left_out)
         .map(|answerers| format!("also lists {answerers}"));
     if caller.is_none() && sessions.is_empty() {
-        let none = format!("No sessions in channel {channel}");
+        let none = format!("No chats or terminals in channel {channel}");
         return match &answerers {
             Some(answerers) => with_hint(
                 none,
@@ -1403,7 +1405,7 @@ pub(super) fn list_human<'a>(
     let rows: Vec<Row<'a>> = rows.into_iter().collect();
     let Some(first) = rows.first() else {
         return Listed {
-            text: "No live sessions".into(),
+            text: "No live chats or terminals".into(),
             accounts_left_out: false,
         };
     };
@@ -1501,7 +1503,7 @@ pub(super) fn list_human<'a>(
     for (cells, parts) in cells.iter_mut().zip(parts) {
         cells[4] = fitted(parts, room);
     }
-    let mut human = super::format::table_of(HEADERS, cells, kept, "No live sessions");
+    let mut human = super::format::table_of(HEADERS, cells, kept, "No live chats or terminals");
     if let Some(more) = more {
         human.push('\n');
         human.push_str(&more);
@@ -2005,7 +2007,7 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents background service predates listing a channel's permission-answering sessions. Restart cagents to update it.",
+            "The running cagents background service predates listing a channel's permission-answering agents. Restart cagents to update it.",
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 /// Said where nobody's work is known.
-const NOBODY: &str = "No session on this computer is known to have worked on it.";
+const NOBODY: &str = "No chat or terminal on this computer is known to have worked on it.";
 /// Said there instead when it could not be looked up by all of its names.
 const UNSURE: &str = "The lookup of who worked on it was incomplete, and found nobody.";
 
@@ -209,7 +209,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         width,
         nobody,
     );
-    if let Some(more) = budget::more(omitted, ["session", "sessions"], "") {
+    if let Some(more) = budget::more(omitted, budget::CHATS_AND_TERMINALS, "") {
         sessions.push('\n');
         sessions.push_str(&more);
     }
@@ -217,7 +217,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         Some(nobody.to_owned())
     } else {
         (shown.holder.is_none() && !unworked).then(|| {
-            "No session is known to have opened it, pushed to its branch or edited files there."
+            "No chat or terminal is known to have opened it, pushed to its branch or edited files there."
                 .to_owned()
         })
     };
@@ -230,7 +230,7 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
             .any(|occupant| occupant.state == Standing::Working))
     .then(|| "What an agent does shows here within a minute.".to_owned());
     let reading = shown.reading.then(|| {
-        "The background service is still reading what earlier sessions did, so someone may be missing."
+        "The background service is still reading what earlier chats did, so someone may be missing."
             .to_owned()
     });
     let unread = shown.forge_error.as_deref().map(|error| {

@@ -488,7 +488,7 @@ mod tests {
         let report = app.report.clone();
         let failure = app.detail.clone();
         let refused = format!(
-            "{failure}\n\nThe cagents daemon was busy finishing another operation, so the count was not refreshed. Try again in a moment."
+            "{failure}\n\nThe background service was busy finishing another operation, so the count was not refreshed. Try again in a moment."
         );
         for _ in 0..2 {
             let _unpolled = app.update(StopMessage::Refresh);
@@ -516,7 +516,7 @@ mod tests {
             termination_requested: true,
         };
         let _ = app.update(StopMessage::Finished(Ok(accepted.clone())));
-        assert_eq!(app.detail, "Stopping… 3 hosted sessions will close");
+        assert_eq!(app.detail, "Stopping… 3 chats and terminals will close");
         assert_eq!(app.report, Some(StopReport::Finished { outcome: accepted }));
         let line = serde_json::to_string(app.report.as_ref().unwrap()).unwrap();
         assert_eq!(

@@ -231,7 +231,9 @@ impl Staged {
             .and_then(serde_json::Value::as_u64)
             .and_then(|value| u16::try_from(value).ok())
             .filter(|value| *value > 0)
-            .ok_or_else(|| invalid("candidate did not report a valid daemon protocol"))?;
+            .ok_or_else(|| {
+                invalid("candidate did not report a valid background service protocol")
+            })?;
         Ok(Self {
             identity: impact::Candidate {
                 version,
@@ -252,22 +254,22 @@ impl Staged {
     pub fn daemon_running(&self, cancellation: &CancellationToken) -> Result<bool, UpdateError> {
         let envelope = self.executable.probe(
             &["--json", "daemon", "status"],
-            "candidate daemon handshake",
+            "candidate background service handshake",
             cancellation,
         )?;
         let data = envelope
             .get("data")
-            .ok_or_else(|| invalid("candidate did not return a valid daemon status"))?;
+            .ok_or_else(|| invalid("candidate did not return a valid background service status"))?;
         let running = data
             .get("running")
             .and_then(serde_json::Value::as_bool)
-            .ok_or_else(|| invalid("candidate did not return a valid daemon status"))?;
+            .ok_or_else(|| invalid("candidate did not return a valid background service status"))?;
         // Candidates predating the presence field report only whether they
         // can reach a serving daemon.
         let daemon_present = match data.get("daemon_present") {
-            Some(value) => value
-                .as_bool()
-                .ok_or_else(|| invalid("candidate did not return a valid daemon status"))?,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                invalid("candidate did not return a valid background service status")
+            })?,
             None => running,
         };
         if daemon_present && !running {

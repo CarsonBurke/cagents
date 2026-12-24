@@ -687,9 +687,7 @@ impl Cagents {
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
         let width = match shows {
-            Shows::Popup(Popup::NewTab | Popup::PutAway) => {
-                design::COMMAND_POPOVER_WIDTH + 2.0 * space::XS
-            }
+            Shows::Popup(Popup::NewTab) => design::COMMAND_POPOVER_WIDTH + 2.0 * space::XS,
             Shows::Popup(Popup::Notices | Popup::Update) => {
                 design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS
             }

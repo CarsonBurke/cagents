@@ -833,6 +833,8 @@ mod tests {
                 "chat_limit_waits",
                 "chat_owed_modes",
                 "chat_accounts_left",
+                "automation_sign_in_waits",
+                "automation_sign_in_notices",
                 "scope_retired_panes",
                 "detached_view_operations",
                 "project_close_sequences",

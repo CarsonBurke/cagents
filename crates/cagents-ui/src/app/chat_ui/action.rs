@@ -344,6 +344,14 @@ pub enum Action {
     /// walk starts again from it.
     SearchFocused(Target),
     ToggleFailure(Target, String),
+    /// Continues a chat its account stopped on the account the person chose.
+    ContinueOn(Target, crate::account::AccountId),
+    ContinuedOn(
+        CardId,
+        Result<crate::terminal_ipc::named::ChatContinueOnReply, String>,
+    ),
+    /// Opens or closes the list of accounts such a chat can continue on.
+    ToggleContinueOn(Target),
     CopyFailure(Target, String),
     FailureCopied(
         Target,
@@ -651,9 +659,9 @@ pub enum Action {
     /// Starts new chats with this one's choices, from the menu they were
     /// made in.
     MakeDefault(Target, DefaultPart),
-    UndoDefault(Target),
-    /// Opens Settings at what new chats start with.
-    OpenNewChatsSettings,
+    RemoveDefault(Target, DefaultPart),
+    /// Opens Settings where an agent is turned on and off.
+    OpenAgentSettings,
     PermissionRuleText(Target, String),
     PermissionBehavior(Target, chat::PermissionBehavior),
     PermissionEnvironmentText(Target, String),
@@ -1021,6 +1029,9 @@ impl Action {
             Self::SearchType(..) => "SearchType",
             Self::SearchFocused(..) => "SearchFocused",
             Self::ToggleFailure(..) => "ToggleFailure",
+            Self::ContinueOn(..) => "ContinueOn",
+            Self::ContinuedOn(..) => "ContinuedOn",
+            Self::ToggleContinueOn(..) => "ToggleContinueOn",
             Self::CopyFailure(..) => "CopyFailure",
             Self::FailureCopied(..) => "FailureCopied",
             Self::Unfold(..) => "Unfold",
@@ -1154,8 +1165,8 @@ impl Action {
             Self::PermissionDismiss(..) => "PermissionDismiss",
             Self::PermissionPage(..) => "PermissionPage",
             Self::MakeDefault(..) => "MakeDefault",
-            Self::UndoDefault(..) => "UndoDefault",
-            Self::OpenNewChatsSettings => "OpenNewChatsSettings",
+            Self::RemoveDefault(..) => "RemoveDefault",
+            Self::OpenAgentSettings => "OpenAgentSettings",
             Self::PermissionRuleText(..) => "PermissionRuleText",
             Self::PermissionBehavior(..) => "PermissionBehavior",
             Self::PermissionEnvironmentText(..) => "PermissionEnvironmentText",
@@ -1402,6 +1413,7 @@ impl Action {
             | Self::RetryEarlierHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
+            | Self::ContinueOn(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)
@@ -1421,7 +1433,7 @@ impl Action {
             | Self::PermissionDismiss(target, _)
             | Self::PermissionPage(target, _)
             | Self::MakeDefault(target, _)
-            | Self::UndoDefault(target)
+            | Self::RemoveDefault(target, _)
             | Self::PermissionRuleText(target, _)
             | Self::PermissionBehavior(target, _)
             | Self::PermissionEnvironmentText(target, _)

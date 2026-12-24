@@ -109,6 +109,8 @@ pub struct Effects {
     pub learned_identity: Option<Identity>,
     pub save_usage: bool,
     pub clear_login_terminal: bool,
+    /// The provider answered, rather than failing or being busy.
+    pub answered: bool,
 }
 
 #[derive(Default)]
@@ -465,7 +467,10 @@ impl ProbeOwner {
             });
         }
         match self.apply_reading(reading, &mut effects, now) {
-            Settlement::Observed(at) => self.schedule.succeed(at),
+            Settlement::Observed(at) => {
+                effects.answered = true;
+                self.schedule.succeed(at);
+            }
             Settlement::Failed => self.schedule.fail(now),
             Settlement::Abandoned => self.schedule.abandon(),
         }

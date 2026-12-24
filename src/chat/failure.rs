@@ -426,6 +426,8 @@ impl<'a> Failure<'a> {
         } else if contains(&[
             "overloaded_error",
             "provider is at capacity",
+            // "Selected model is at capacity. Please try a different model."
+            "model is at capacity",
             "server is overloaded",
             "temporarily overloaded",
         ]) {
@@ -887,7 +889,7 @@ fn limit_action(limit: &str) -> &'static str {
 }
 
 /// Whether a reached limit's `name` is a model's rather than an account's.
-pub(crate) fn model_limit(name: &str) -> bool {
+pub fn model_limit(name: &str) -> bool {
     name.starts_with(|character: char| character.is_ascii_uppercase())
 }
 
@@ -895,6 +897,14 @@ pub(crate) fn model_limit(name: &str) -> bool {
 /// account quota, without naming a model.
 pub fn account_wide_limit(summary: &str) -> bool {
     reached_limit_name(summary).is_some_and(|name| !model_limit(name))
+}
+
+/// The name of the limit a classified usage-limit `summary` says was reached,
+/// such as "weekly" or "Opus", where it says more than that usage ran out.
+/// The summary may go on with when it resets.
+pub fn named_limit(summary: &str) -> Option<&str> {
+    let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
+    reached_limit_name(reached).filter(|name| *name != "usage")
 }
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
@@ -1015,6 +1025,20 @@ macro_rules! delivery_notice {
 /// answer in time: the provider may still carry it out.
 pub const COMMAND_UNACKNOWLEDGED: &str =
     "Provider command acknowledgement timed out; do not retry blindly";
+
+/// A request other than a message that the background service took and did
+/// not answer in time.
+pub const REQUEST_UNACKNOWLEDGED: &str =
+    "Chat request acknowledgement timed out; do not retry blindly";
+
+/// Whether a command that failed with `reason` may have been carried out all
+/// the same: its answer was lost, rather than a refusal given.
+pub fn unacknowledged(reason: &str) -> bool {
+    [COMMAND_UNACKNOWLEDGED, REQUEST_UNACKNOWLEDGED]
+        .iter()
+        .any(|lost| reason.ends_with(lost))
+        || DeliveryOutcome::parse(reason).is_some_and(|outcome| outcome.unknown)
+}
 
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or
@@ -1656,6 +1680,23 @@ mod tests {
                 "Wait for the reported reset or choose another account.",
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn a_summary_names_the_limit_where_it_is_more_than_usage() {
+        for (summary, name, model) in [
+            (
+                "Claude weekly limit reached · resets Nov 8, 8am (America/Vancouver)",
+                Some("weekly"),
+                false,
+            ),
+            ("Claude Fable 5.2 limit reached", Some("Fable 5.2"), true),
+            ("Codex usage limit reached · resets 3pm", None, false),
+            ("Claude isn't signed in", None, false),
+        ] {
+            assert_eq!(named_limit(summary), name, "{summary}");
+            assert_eq!(name.is_some_and(model_limit), model, "{summary}");
         }
     }
 

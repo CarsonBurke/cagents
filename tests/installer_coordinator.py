@@ -712,7 +712,7 @@ esac
         self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
         self.assertFalse((self.prefix / 'current/.cagents-local-candidate-v1').exists())
         self.assertTrue((self.home / '.local/bin/cagents').is_file())
-        self.assertIn('The terminal service starts when you open cagents.', staged.stdout)
+        self.assertIn('The background service starts when you open cagents.', staged.stdout)
         self.assertNotIn('daemon upgrade', staged.stdout)
 
     def test_a_stale_private_stage_revalidates_before_it_binds_to_another_source(self):
@@ -1260,7 +1260,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment.update(FIXTURE_DAEMON_START_FAILS="1", FIXTURE_CHECKPOINT_BEFORE="a" * 64)
         failed = self.install("--restart-daemon")
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertIn("replacement daemon startup failed", failed.stderr)
+        self.assertIn("the new background service did not start", failed.stderr)
         self.assertEqual(self.managed_link("bin/ceditor").readlink(), before)
         self.assert_editor_launches("source")
         self.assertFalse((self.prefix / ".ceditor-launcher").exists())
@@ -1322,7 +1322,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment.update(FIXTURE_DAEMON_START_FAILS="1", FIXTURE_CHECKPOINT_BEFORE="a" * 64)
         failed = self.install("--restart-daemon")
         self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
-        self.assertIn("replacement daemon startup failed", failed.stderr)
+        self.assertIn("the new background service did not start", failed.stderr)
         self.assertEqual(managed.stat().st_ino, inode)
         self.assertEqual(managed.read_text(), v1)
         self.assert_editor_launches("old")
@@ -1420,7 +1420,8 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assert_adopted(result, member)
 
     def test_copy_of_the_generated_autostart_entry_becomes_the_managed_link(self):
-        # The workstation case: the entry install.sh generated, copied over its link.
+        # The workstation case: the entry an older install.sh generated, in its
+        # words, copied over its link.
         previous = self.installed_cli(guarded=True).parent
         member = "share/autostart/dev.cagents.Cagents.Daemon.desktop"
         self.write(previous / member, (
@@ -1432,7 +1433,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result = self.install()
         self.assert_installed(result, 'installed')
         self.assert_adopted(result, member)
-        self.assertEqual(self.managed_link(member).read_bytes(), (previous / member).read_bytes())
+        self.assertIn("\nName=cagents background service\n", self.managed_link(member).read_text())
 
     def test_changed_copy_is_refused_before_installation_changes(self):
         previous = self.installed_cli(guarded=True).parent
@@ -1472,7 +1473,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment["FIXTURE_CHECKPOINT_BEFORE"] = "a" * 64
         result = self.install("--restart-daemon")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("replacement daemon startup failed", result.stderr)
+        self.assertIn("the new background service did not start", result.stderr)
         self.assertIn(f"{copy} was an unchanged copy", result.stderr, "the copy was never replaced")
         self.assertIn(
             f"rolled back; restored the original file at {copy}",
@@ -1494,7 +1495,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.environment.update(FIXTURE_DAEMON_START_FAILS="1", FIXTURE_CHECKPOINT_BEFORE="a" * 64, **environment)
         result = self.install("--restart-daemon")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("replacement daemon startup failed", result.stderr)
+        self.assertIn("the new background service did not start", result.stderr)
         events = self.events()
         self.assertEqual(
             [e for e in events if e['event'] == 'unexpected'], [],
@@ -1523,7 +1524,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result = self.install()
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        self.assertIn("the installation did not prove that the background service", result.stderr)
         conversion = [(event["event"], event.get("source"), event.get("target")) for event in self.events()
                       if event["event"] in ("stored-schema", "daemon-start-fixture", "downgrade-store")]
         self.assertEqual(conversion, [("stored-schema", "candidate", None), ("daemon-start-fixture", None, None),
@@ -1539,7 +1540,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result = self.install()
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        self.assertIn("the installation did not prove that the background service", result.stderr)
         events = [event["event"] for event in self.events()]
         self.assertEqual(events.count("compatible-daemon-exited"), 1)
         self.assertNotIn("daemon-start-fixture", events)
@@ -1554,8 +1555,8 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result = self.install()
 
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('the installation did not prove that the terminal service', result.stderr)
-        self.assertIn('the original terminal service could not be verified', result.stderr)
+        self.assertIn('the installation did not prove that the background service', result.stderr)
+        self.assertIn('the original background service could not be verified', result.stderr)
         events = [event['event'] for event in self.events()]
         self.assertEqual(events.count('compatible-daemon-replaced'), 1)
         self.assertNotIn('daemon-start-fixture', events)
@@ -1623,8 +1624,8 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertTrue((self.prefix / "versions" / VERSION / "bin/cagents").exists())
         self.assertTrue((self.home / "config/autostart/dev.cagents.Cagents.Daemon.desktop").is_symlink())
         self.assertIn("will start at graphical login", result.stdout)
-        self.assertNotIn("your sessions are ready", result.stdout)
-        self.assertIn("daemon start command failed", result.stderr)
+        self.assertNotIn("your chats and terminals are ready", result.stdout)
+        self.assertIn("command that starts the background service failed", result.stderr)
         self.assertFalse(Path(self.environment["FIXTURE_DAEMON_STATE"]).exists())
         proofs = [e['state'] for e in self.events() if e['event'] == 'census-verify']
         self.assertIn('no_source', proofs)
@@ -1659,7 +1660,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         starts = [event for event in self.events() if event['event'] == 'daemon-start-fixture']
         self.assertEqual(len(starts), 1)
         self.assertIsNone(starts[0]['workspace_candidate'])
-        self.assertIn('managed daemon startup support check failed', result.stderr)
+        self.assertIn('the check for how to start the background service failed', result.stderr)
         self.assertIn('usable', [event['state'] for event in self.events()
                                  if event['event'] == 'census-verify'])
 
@@ -1692,7 +1693,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result, _ = self.failed_update(FIXTURE_DOWNGRADE_FAILS='1', FIXTURE_FAIL_FIRST_DAEMON_START='1',
                                        FIXTURE_CENSUS_VERIFICATION_FAILS='1')
         cli = self.prefix / 'versions' / VERSION / 'bin/cagents'
-        self.assertIn('daemon start command completed, but readiness and the original inventory remain unverified', result.stderr)
+        self.assertIn('command that starts the background service completed, but readiness and the original inventory remain unverified', result.stderr)
         self.assertIn(f"'{cli}' --no-start daemon status", result.stderr)
         self.assertIn(f"'{cli}' --no-start terminal list", result.stderr)
         self.assertNotIn('Start it with', result.stderr)
@@ -1715,7 +1716,7 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         result, _ = self.failed_update(FIXTURE_DOWNGRADE_FAILS='1', FIXTURE_FAIL_FIRST_DAEMON_START='1',
                                        FIXTURE_CENSUS_VERIFICATION_FAILS='1', FIXTURE_START_NONZERO_AFTER_READY='1')
         cli = self.prefix / 'versions' / VERSION / 'bin/cagents'
-        self.assertIn('daemon start command failed, but a stopped service was not proven', result.stderr)
+        self.assertIn('command that starts the background service failed, but a stopped service was not proven', result.stderr)
         self.assertIn(f"'{cli}' --no-start daemon status", result.stderr)
         self.assertIn(f"'{cli}' --no-start terminal list", result.stderr)
         self.assertNotIn('Start it with', result.stderr)
@@ -2050,7 +2051,7 @@ esac
 
         retried = run('--yes')
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
-        self.assertIn('The terminal service starts when you open cagents.', retried.stdout)
+        self.assertIn('The background service starts when you open cagents.', retried.stdout)
         self.assertEqual(current.readlink(), Path(f'versions/{version}'))
         self.assertEqual(public.resolve(), executable)
         self.assertTrue(os.path.samestat(original, executable.stat()))
@@ -2636,7 +2637,7 @@ esac
                 with self.subTest(uninstaller=uninstaller, reply=reply):
                     result = self.uninstall(uninstaller, environment=dict(self.environment, FIXTURE_STATUS_REPLY=reply))
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertIn("the daemon is starting or stopping; retry once it has settled", result.stderr)
+                    self.assertIn("the background service is starting or stopping; retry once it has settled", result.stderr)
                     self.assert_still_installed()
                     self.assertNotIn("daemon-stop", [e["event"] for e in self.events()])
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Write as _,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -212,6 +212,38 @@ impl PullRequestCopyFormat {
     }
 }
 
+/// How the Projects sidebar draws a channel's title that is longer than its
+/// row: over a second line, or on one line that fades at its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarTitles {
+    #[default]
+    TwoLines,
+    OneLine,
+}
+
+impl SidebarTitles {
+    pub const ALL: [Self; 2] = [Self::TwoLines, Self::OneLine];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::TwoLines => "two_lines",
+            Self::OneLine => "one_line",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TwoLines => "Two lines",
+            Self::OneLine => "One line",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|titles| titles.key() == key)
+    }
+}
+
 const fn default_ui_scale() -> f32 {
     1.0
 }
@@ -335,6 +367,14 @@ impl EditorWrap {
     pub fn wraps(self, prose: bool) -> bool {
         self.lines || (self.prose && prose)
     }
+}
+
+const fn default_terminal_scroll_on_input() -> bool {
+    true
+}
+
+const fn default_terminal_clipboard_write() -> bool {
+    true
 }
 
 const fn default_confirm_terminal_close() -> bool {
@@ -1010,6 +1050,14 @@ pub struct AppSettings {
     pub terminal_line_height: f32,
     #[serde(default = "default_terminal_scroll_speed")]
     pub terminal_scroll_speed: f32,
+    /// Whether typing in a terminal scrolled into its history returns it to
+    /// the prompt.
+    #[serde(default = "default_terminal_scroll_on_input")]
+    pub terminal_scroll_on_input: bool,
+    /// Whether a program in the focused terminal may put text on the
+    /// clipboard. None may read it, whatever this says.
+    #[serde(default = "default_terminal_clipboard_write")]
+    pub terminal_clipboard_write: bool,
     #[serde(default = "default_terminal_padding")]
     pub terminal_padding: f32,
     #[serde(default = "default_terminal_scroll_size")]
@@ -1144,6 +1192,9 @@ pub struct AppSettings {
     /// source-control data and agent activity indicators intact.
     #[serde(default = "default_show_worktree_changes_icons")]
     pub show_worktree_changes_icons: bool,
+    /// How many lines a long channel title takes in the Projects sidebar.
+    #[serde(default)]
+    pub sidebar_titles: SidebarTitles,
     /// Whether the inspector lists the pull requests a channel only
     /// mentioned, below those it worked on. Off, because a mention says
     /// little about what the channel did.
@@ -1297,21 +1348,22 @@ pub struct AppSettings {
     pub experiments: BTreeMap<String, bool>,
     /// The permission mode each provider's new agents start in, by
     /// [`Provider::executable`] key: the one last chosen in a conversation of
-    /// it, or the one chosen for new agents, as [`NewAgents::start_with`]
-    /// says. Read through [`AppSettings::chat_permission_mode`]. A table, like
-    /// `providers`, so windows that each choose for a different provider
-    /// merge by key, and a newer build's providers survive an older one.
+    /// it, unless [`NewAgents`] has a default. Read through
+    /// [`AppSettings::chat_permission_mode`]. A table, like `providers`, so
+    /// windows that each choose for a different provider merge by key, and a
+    /// newer build's providers survive an older one.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default)]
     pub chat_permission_modes: BTreeMap<String, String>,
     /// The model and effort each provider's new agents start with, by
-    /// executable name, chosen as for `chat_permission_modes`. Windows merge
-    /// this table by provider, with each model and its effort saved together.
+    /// executable name: the ones last chosen, or the default while
+    /// [`MadeDefault::models`] names the provider. Windows merge this table by
+    /// provider, with each model and its effort saved together.
     #[serde(default)]
     pub chat_model_preferences: BTreeMap<String, ChatModelPreference>,
-    /// Which harness new agents start on, and whether a choice made in a
-    /// conversation changes what they start with.
+    /// Which harness new agents start on, and which choices are defaults
+    /// that a choice made in a conversation doesn't change.
     #[serde(default)]
     pub new_agents: NewAgents,
     /// The widths chosen for inspectors where [`Self::inspector_width`] is
@@ -1380,38 +1432,52 @@ impl InspectorFit {
 /// [`AppSettings::chat_permission_modes`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAgents {
+    /// [`StartWith::Fixed`] while there is any default.
     #[serde(default)]
     pub start_with: StartWith,
     /// The harness new agents start on, by [`Provider::executable`] key: the
-    /// one last chosen, or the one chosen for them. A key this build doesn't
-    /// know reads as none and is kept on save.
+    /// one last chosen, or the default. A key this build doesn't know reads
+    /// as none and is kept on save.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    /// The permission modes chosen for new agents while [`Self::start_with`]
-    /// is [`StartWith::Fixed`], by [`Provider::executable`] key. A window from
-    /// before that choice writes every mode picked in a chat to
-    /// [`AppSettings::chat_permission_modes`], which the command line and the
-    /// phone would then start in, so the modes chosen for them are kept here
-    /// too, and read from here. `None` in a file from before this table.
+    /// The default permission modes that hold wherever an agent starts, by
+    /// [`Provider::executable`] key. They have a table of their own because a
+    /// window from before defaults writes every mode picked in a chat to
+    /// [`AppSettings::chat_permission_modes`]. A default that skips approvals
+    /// is only there, and so holds only for this computer's windows, unless
+    /// it was chosen in the settings of a build that had it reach further.
     ///
     /// [`Provider::executable`]: crate::agent::Provider::executable
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_modes: Option<BTreeMap<String, String>>,
+    /// Which choices are defaults. `None` under [`StartWith::Fixed`] is every
+    /// one, as in a file from before they were made one by one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<MadeDefault>,
 }
 
-/// Whether new agents start with what was last chosen in a conversation, or
-/// with what Settings chose for them.
+/// The providers with a default, by [`Provider::executable`] key.
+///
+/// [`Provider::executable`]: crate::agent::Provider::executable
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MadeDefault {
+    /// Those whose model and effort are. With any, so is
+    /// [`NewAgents::harness`].
+    #[serde(default)]
+    pub models: BTreeSet<String>,
+    #[serde(default)]
+    pub permission_modes: BTreeSet<String>,
+}
+
+/// Whether new agents start only with what was last chosen in a
+/// conversation, or some choice is a default that stays put.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartWith {
-    /// A choice made in any conversation becomes what new ones start with
-    /// (#6600).
     #[default]
     LastUsed,
-    /// Only Settings, or a conversation's "Make default", changes what new
-    /// agents start with.
     Fixed,
 }
 
@@ -1451,6 +1517,8 @@ impl Default for AppSettings {
             focus_follows_mouse: default_focus_follows_mouse(),
             app_theme: AppTheme::default(),
             terminal_scroll_speed: default_terminal_scroll_speed(),
+            terminal_scroll_on_input: default_terminal_scroll_on_input(),
+            terminal_clipboard_write: default_terminal_clipboard_write(),
             ui_scale: default_ui_scale(),
             terminal_line_height: default_terminal_line_height(),
             terminal_padding: default_terminal_padding(),
@@ -1499,6 +1567,7 @@ impl Default for AppSettings {
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
+            sidebar_titles: SidebarTitles::default(),
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
@@ -2526,80 +2595,156 @@ impl AppSettings {
         }
     }
 
-    /// The permission mode each provider's new agents start in: the one last
-    /// chosen in a conversation of it, or the one chosen for new agents.
-    pub fn new_agent_permission_modes(&self) -> &BTreeMap<String, String> {
-        self.new_agents
-            .permission_modes
-            .as_ref()
-            .filter(|_| self.new_agents.start_with == StartWith::Fixed)
-            .unwrap_or(&self.chat_permission_modes)
-    }
-
-    /// The permission mode a new conversation of `provider` starts in where
-    /// the provider still offers it; see [`Self::new_agent_permission_modes`].
+    /// The permission mode a new conversation of `provider` in one of this
+    /// computer's windows starts in, where the provider still offers it: the
+    /// default, or the one last chosen.
     pub fn chat_permission_mode(&self, provider: crate::agent::Provider) -> Option<&str> {
-        self.new_agent_permission_modes()
-            .get(provider.executable())
-            .map(String::as_str)
+        self.new_agent_permission_mode(provider.executable())
     }
 
-    /// Records `mode` as chosen for `provider`; whether that changed what
-    /// was recorded.
+    pub(crate) fn new_agent_permission_mode(&self, key: &str) -> Option<&str> {
+        let new_agents = &self.new_agents;
+        self.permission_mode_everywhere(key).or_else(|| {
+            let mode = self.chat_permission_modes.get(key)?;
+            let holds = match (new_agents.start_with, &new_agents.made) {
+                (StartWith::LastUsed, _) => true,
+                (StartWith::Fixed, None) => false,
+                (StartWith::Fixed, Some(made)) => {
+                    !made.permission_modes.contains(key)
+                        || crate::chat::permission_mode::skips_approvals(mode)
+                }
+            };
+            holds.then_some(mode)
+        })
+    }
+
+    /// The default permission mode of the provider named `key` that holds
+    /// wherever an agent of it starts.
+    pub(crate) fn permission_mode_everywhere(&self, key: &str) -> Option<&str> {
+        let new_agents = &self.new_agents;
+        if new_agents.start_with != StartWith::Fixed {
+            return None;
+        }
+        let modes = match (&new_agents.permission_modes, &new_agents.made) {
+            (Some(modes), _) => modes,
+            (None, None) => &self.chat_permission_modes,
+            (None, Some(_)) => return None,
+        };
+        modes.get(key).map(String::as_str)
+    }
+
+    /// Records `mode` as last chosen for `provider`; whether that changed
+    /// what was recorded.
     pub fn set_chat_permission_mode(
         &mut self,
         provider: crate::agent::Provider,
         mode: &str,
     ) -> bool {
-        if self.chat_permission_mode(provider) == Some(mode) {
-            return false;
-        }
-        self.keep_fixed_permission_modes();
-        let key = provider.executable();
-        if let Some(fixed) = &mut self.new_agents.permission_modes {
-            fixed.insert(key.to_owned(), mode.to_owned());
-        }
         self.chat_permission_modes
-            .insert(key.to_owned(), mode.to_owned());
-        true
+            .insert(provider.executable().to_owned(), mode.to_owned())
+            .as_deref()
+            != Some(mode)
     }
 
-    /// Leaves `provider`'s new agents to its own permission mode.
-    pub fn clear_chat_permission_mode(&mut self, provider: crate::agent::Provider) {
-        self.keep_fixed_permission_modes();
+    /// Starts new agents on `provider` with `model` at `reasoning`, or its
+    /// own default, whatever a conversation chooses. There is one such
+    /// default, so it takes the place of any other.
+    pub fn make_default_model(
+        &mut self,
+        provider: crate::agent::Provider,
+        model: Option<String>,
+        reasoning: Option<String>,
+    ) {
+        self.made().models = [provider.executable().to_owned()].into();
+        self.set_new_agent_harness(Some(provider));
+        self.set_chat_model_preference(provider, model, reasoning);
+    }
+
+    /// Starts new agents of `provider` in `mode`, whatever a conversation
+    /// chooses. One that skips approvals holds only for this computer's
+    /// windows; see [`NewAgents::permission_modes`].
+    pub fn make_default_permission_mode(&mut self, provider: crate::agent::Provider, mode: &str) {
         let key = provider.executable();
-        if let Some(fixed) = &mut self.new_agents.permission_modes {
-            fixed.remove(key);
+        self.made().permission_modes.insert(key.to_owned());
+        let everywhere = self.new_agents.permission_modes.get_or_insert_default();
+        if crate::chat::permission_mode::skips_approvals(mode) {
+            everywhere.remove(key);
+        } else {
+            everywhere.insert(key.to_owned(), mode.to_owned());
         }
-        self.chat_permission_modes.remove(key);
+        self.set_chat_permission_mode(provider, mode);
     }
 
-    /// Starts new agents with what was last chosen or with fixed choices.
-    /// Either begins from the permission modes the other had.
-    pub fn set_new_agents_start_with(&mut self, start_with: StartWith) {
-        if self.new_agents.start_with == start_with {
-            return;
+    /// Starts new agents on the harness, model and effort last used again,
+    /// from the default ones on.
+    pub fn remove_default_model(&mut self) {
+        self.made().models.clear();
+        self.leave_no_empty_defaults();
+    }
+
+    /// Starts new agents of `provider` in the permission mode last used
+    /// again, from the default one on.
+    pub fn remove_default_permission_mode(&mut self, provider: crate::agent::Provider) {
+        let key = provider.executable();
+        let mode = self.chat_permission_mode(provider).map(str::to_owned);
+        self.made().permission_modes.remove(key);
+        if let Some(everywhere) = &mut self.new_agents.permission_modes {
+            everywhere.remove(key);
         }
-        self.chat_permission_modes = self.new_agent_permission_modes().clone();
-        self.new_agents.permission_modes = None;
-        self.new_agents.start_with = start_with;
+        match mode {
+            Some(mode) => {
+                self.set_chat_permission_mode(provider, &mode);
+            }
+            None => {
+                self.chat_permission_modes.remove(key);
+            }
+        }
+        self.leave_no_empty_defaults();
+    }
+
+    /// Which choices are defaults, to change one by one.
+    fn made(&mut self) -> &mut MadeDefault {
+        if self.new_agents.start_with == StartWith::LastUsed {
+            self.new_agents = NewAgents {
+                start_with: StartWith::Fixed,
+                harness: self.new_agents.harness.take(),
+                // Never absent, which a build that knows no single defaults
+                // takes for every mode last used being one.
+                permission_modes: Some(BTreeMap::new()),
+                made: Some(MadeDefault::default()),
+            };
+        }
         self.keep_fixed_permission_modes();
+        self.new_agents.made.get_or_insert_with(|| {
+            let every: BTreeSet<_> = crate::agent::Provider::ALL
+                .into_iter()
+                .map(|provider| provider.executable().to_owned())
+                .collect();
+            MadeDefault {
+                models: every.clone(),
+                permission_modes: every,
+            }
+        })
     }
 
-    /// Keeps the modes chosen for new agents where only a window that knows
-    /// they are fixed changes them.
+    fn leave_no_empty_defaults(&mut self) {
+        if self.new_agents.made == Some(MadeDefault::default()) {
+            self.new_agents = NewAgents {
+                harness: self.new_agents.harness.take(),
+                ..NewAgents::default()
+            };
+        }
+    }
+
+    /// Keeps the modes fixed before they had a table of their own where only
+    /// a window that knows they are fixed changes them.
     fn keep_fixed_permission_modes(&mut self) {
         if self.new_agents.start_with == StartWith::Fixed
+            && self.new_agents.made.is_none()
             && self.new_agents.permission_modes.is_none()
         {
             self.new_agents.permission_modes = Some(self.chat_permission_modes.clone());
         }
-    }
-
-    /// Whether a choice made in a conversation changes what new agents
-    /// start with.
-    pub fn remembers_chat_choices(&self) -> bool {
-        self.new_agents.start_with == StartWith::LastUsed
     }
 
     /// The harness new agents start on, where one is named that this build
@@ -3059,6 +3204,9 @@ pub enum ChatPreference {
     PermissionMode(crate::agent::Provider),
     /// The harness new agents start on.
     Harness,
+    /// Which choices are defaults, with the harness and the permission modes
+    /// among them.
+    NewAgents,
 }
 
 /// Applies only fields this window changed since its last successful save.
@@ -3099,29 +3247,18 @@ pub fn save_merged_with_chat_preferences(
                 &desired.chat_model_preferences,
                 provider,
             ),
-            ChatPreference::PermissionMode(provider) => {
-                copy_chat_preference(
-                    &mut merged.chat_permission_modes,
-                    &desired.chat_permission_modes,
-                    provider,
-                );
-                if let Some(fixed) = &desired.new_agents.permission_modes {
-                    copy_chat_preference(
-                        merged
-                            .new_agents
-                            .permission_modes
-                            .get_or_insert_with(|| fixed.clone()),
-                        fixed,
-                        provider,
-                    );
-                }
-            }
+            ChatPreference::PermissionMode(provider) => copy_chat_preference(
+                &mut merged.chat_permission_modes,
+                &desired.chat_permission_modes,
+                provider,
+            ),
             ChatPreference::Harness => {
                 merged
                     .new_agents
                     .harness
                     .clone_from(&desired.new_agents.harness);
             }
+            ChatPreference::NewAgents => merged.new_agents.clone_from(&desired.new_agents),
         }
     }
     merged

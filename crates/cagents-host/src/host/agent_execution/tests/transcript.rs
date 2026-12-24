@@ -1480,12 +1480,16 @@ fn a_shell_keeps_a_conversation_its_agent_let_go_of_before_leaving() {
         eventually(|| shows(&conversation), "agy never showed its conversation");
 
         say("/release");
-        eventually(|| !shows(&conversation), "agy never let go");
-        // It still runs, and is not in it now.
+        // It still runs, and a look finds that it is not in it now.
         eventually(
-            || read(&host, &Authority::default(), query(&conversation, None, 10)).is_err(),
-            "the conversation agy let go of still names it",
+            || {
+                terminal.observe_conversation().unwrap();
+                read(&host, &Authority::default(), query(&conversation, None, 10)).is_err()
+            },
+            "agy never let go",
         );
+        // Resuming it never goes back to the one it was started with.
+        assert!(!shows(launched));
 
         say("/exit");
         for handle in [&session, &conversation] {

@@ -11089,6 +11089,91 @@ fn reopening_a_renamed_pane_keeps_its_title_override() {
 }
 
 #[test]
+fn reopening_an_agent_terminal_returns_to_its_conversation() {
+    use crate::model::agent_recovery::{
+        hint_from_launch, observed_hint_from_launch, picker_recipe,
+    };
+    let conversation = "a1b2c3d4-1111-4111-8111-123456789abc";
+    let agent = |arguments: &[&str]| {
+        let mut recipe = launch_recipe("/var/tmp");
+        recipe.program = "claude".into();
+        recipe.arguments = arguments.iter().map(|value| (*value).to_owned()).collect();
+        recipe
+    };
+    let named = agent(&["--resume", conversation]);
+    let prompted = agent(&["Fix the build"]);
+    let unnamed = agent(&["--model", "opus"]);
+    let shell = launch_recipe("/var/tmp");
+    for (launch, hint, expected, kept) in [
+        // Started afresh with a prompt, then observed in a conversation.
+        (&prompted, hint_from_launch(&named), named.clone(), true),
+        // The same, inside a shell.
+        (&shell, hint_from_launch(&named), named.clone(), true),
+        // Never observed in one: the person chooses.
+        (
+            &unnamed,
+            observed_hint_from_launch(&unnamed),
+            picker_recipe(&unnamed).unwrap(),
+            false,
+        ),
+        (&shell, None, shell.clone(), false),
+    ] {
+        let mut app = context_inspector_test_app(true);
+        let source = app.workspace.focused().unwrap();
+        // Where the shell had got to, which isn't where a conversation began.
+        if hint.is_some() {
+            app.terminal_ui
+                .working_directories
+                .insert(source, "/usr".into());
+        }
+        let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+            panic!("the fixture is a terminal");
+        };
+        session.launch = launch.clone();
+        session.resume_hint = hint.clone();
+        let closed = session.id;
+        app.recently_closed.push((
+            app.card_state(source).unwrap().clone(),
+            app.active_workspace_destination(),
+        ));
+        let _ = app.run_workspace_command(
+            workspace_widget::GlobalShortcut::ReopenPane,
+            keyboard::Modifiers::empty(),
+        );
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, source);
+        let CardKind::Terminal(session) = &app.card_state(reopened).unwrap().kind else {
+            panic!("a terminal reopens as one");
+        };
+        assert_ne!(session.id, closed);
+        assert_eq!(session.launch, expected);
+        assert_eq!(session.resume_hint, hint.filter(|_| kept));
+    }
+
+    // A prompt whose conversation was never observed isn't sent again.
+    let mut app = context_inspector_test_app(true);
+    let source = app.workspace.focused().unwrap();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(source).unwrap().kind else {
+        panic!("the fixture is a terminal");
+    };
+    session.launch = prompted;
+    app.recently_closed.push((
+        app.card_state(source).unwrap().clone(),
+        app.active_workspace_destination(),
+    ));
+    let _ = app.run_workspace_command(
+        workspace_widget::GlobalShortcut::ReopenPane,
+        keyboard::Modifiers::empty(),
+    );
+    assert_eq!(app.workspace.focused(), Some(source));
+    assert!(
+        app.status
+            .as_ref()
+            .is_some_and(|notice| notice.message.starts_with("Can't reopen this agent"))
+    );
+}
+
+#[test]
 fn saved_title_overrides_keep_durable_and_recent_panes_without_orphans() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(true);
@@ -18969,6 +19054,46 @@ pub(super) fn deletable_worktree_app() -> (Cagents, tempfile::TempDir, ProjectId
     (app, directory, project, worktree)
 }
 
+/// The question about a worktree says what stops: a terminal's program does,
+/// while a chat that is at rest only closes and isn't worth a line.
+#[test]
+fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
+    use crate::worktree_deletion::{Session, SessionKind};
+    use worktree_deletion::Answer;
+    let renderer = headless_renderer();
+    for (kind, line) in [
+        (SessionKind::Chat, None),
+        (
+            SessionKind::Terminal,
+            Some("This closes 1 terminal in this worktree."),
+        ),
+    ] {
+        let (mut app, _directory, project_id, worktree_id) = deletable_worktree_app();
+        let _ = app.update(Message::Sidebar(SidebarAction::ProjectCommand {
+            project_id,
+            worktree_id: Some(worktree_id),
+            command: sidebar::ProjectCommand::Delete,
+        }));
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = std::sync::Arc::unwrap_or_clone(review);
+        review.sessions = vec![Session {
+            id: crate::model::TerminalId::new(),
+            kind,
+            working: false,
+        }];
+        app.project_ui
+            .answer_deletion_check(worktree_id, Answer::Reviewed(std::sync::Arc::new(review)));
+        let labels = dialog_labels(&app, &renderer);
+        assert_eq!(
+            labels.iter().find(|label| label.starts_with("This closes")),
+            line.map(str::to_owned).as_ref(),
+            "{labels:?}"
+        );
+    }
+}
+
 /// "Delete worktree…" is a request for a confirmation, and a confirmation
 /// nobody can answer is the same as no command at all: the dialog the
 /// runtime mounts has to carry the question and its confirming button,
@@ -20159,6 +20284,7 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 &app.sidebar_model.external_editors,
                 None,
                 None,
+                false,
                 false,
                 &app.settings.keyboard_shortcuts,
             ),

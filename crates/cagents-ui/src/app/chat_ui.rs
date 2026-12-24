@@ -143,6 +143,7 @@ use cagents_ui_transcript::chat_ui::{
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
+mod ask_about_pull_request;
 mod asked_steps;
 mod attachment_inserts;
 mod auth_recovery;
@@ -175,6 +176,7 @@ use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
+mod continue_on;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -187,6 +189,7 @@ mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
 pub(in crate::app) mod limit_wait;
+mod reported_reset;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
@@ -196,7 +199,6 @@ mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
-mod new_chats_settings;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
@@ -217,6 +219,7 @@ mod pull_request_card;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod plan_text;
 mod reattach;
+mod refused;
 mod request_card;
 mod request_keys;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -1121,6 +1124,11 @@ pub(super) struct State {
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
     routing_sends: HashMap<Target, RoutingSend>,
+    /// The account each stopped chat is being continued on, as the person
+    /// asked, until the daemon answers.
+    pub(super) continuing_on: HashMap<CardId, AccountId>,
+    /// The stopped chats whose list of accounts to continue on is open.
+    choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
     capacity_routes: HashMap<Target, CapacityRoute>,
     /// Cards whose first message waits for its scope's admission. Each one's
@@ -1294,6 +1302,8 @@ impl Default for State {
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
             routing_sends: HashMap::new(),
+            continuing_on: HashMap::new(),
+            choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
@@ -1422,12 +1432,15 @@ impl State {
             folded_queues,
             removed_accounts,
             restorable_accounts,
+            choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
             reopening_checkpoints: _,
             draft_checkpoints: _,
             routing_sends: _,
+            // Ends with the daemon's answer, whatever the card shows by then.
+            continuing_on: _,
             capacity_routes: _,
             explicit_starts: _,
             first_send_rollbacks: _,
@@ -1496,6 +1509,7 @@ impl State {
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
         restorable_accounts.remove(&card);
+        choosing_continue.remove(&card);
     }
 
     #[cfg(test)]
@@ -3898,6 +3912,17 @@ impl Recall {
             None => format!("{label} couldn't {asked}, so it will still be sent."),
         }
     }
+
+    /// What the composer says when this version of the provider can't let go
+    /// of any waiting message, which asking again wouldn't change.
+    fn unsupported(&self, label: &str) -> String {
+        let asked = if self.returns {
+            "give queued messages back"
+        } else {
+            "remove queued messages"
+        };
+        format!("This version of {label} can't {asked}, so that one will still be sent.")
+    }
 }
 
 /// Which step of sending a queued first message a command is.
@@ -4210,8 +4235,6 @@ pub(super) struct Runtime {
     /// Whether the person picked this draft's permission mode, rather than
     /// new chats starting in it.
     draft_mode_chosen: bool,
-    /// What the open menu's "Make default" took the place of, for its Undo.
-    replaced_default: Option<make_default::Replaced>,
     /// The remembered model and effort this unchosen draft would start on, if
     /// its account listed the model. Kept so that a list that arrives later,
     /// or the account it came from, brings the choice back.
@@ -4255,6 +4278,9 @@ pub(super) struct Runtime {
     usage_limit: Option<crate::agent_execution::directory::UsageLimit>,
     /// What the conversation waits for since one stopped it.
     limit_wait: limit_wait::Waits,
+    /// Where the conversation can go on while its account is out, as it was
+    /// when the pane was last drawn.
+    limit_ways: std::cell::RefCell<limit_wait::Ways>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4271,6 +4297,10 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// The worktree that holds the folder, and whether lines can be asked
+    /// about, as [`Runtime::show_patches_of`] last had them.
+    worktree: std::cell::RefCell<Option<PathBuf>>,
+    quotable: std::cell::Cell<bool>,
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
@@ -4358,6 +4388,9 @@ pub(super) struct Runtime {
     /// the wakeup: its row says it is stopping while it is still scheduled
     /// and the turn that is to stop it has yet to end.
     schedule_stops: Vec<view::ScheduleStop>,
+    /// The turn a Stop pressed here was for, by its generation: it reads as
+    /// stopping until it ends, whatever its provider still says of it.
+    stopped_turn: Option<u64>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
     changes: changes::State,
@@ -4892,6 +4925,8 @@ fn bypasses_approvals(recipe: &LaunchRecipe) -> bool {
         .is_some_and(|mode| mode == "bypassPermissions")
 }
 
+const UNCONFIRMED_CONVERSION: &str = "Can't switch to chat yet: cagents couldn't confirm which chat this terminal is in now. Send Claude a message here, then switch again.";
+
 pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, String> {
     let recipe = session
         .agent_resume_recipe()
@@ -4904,6 +4939,17 @@ pub(super) fn conversion(session: &TerminalSession) -> Result<chat::Session, Str
         .ok_or("This terminal isn't running an agent that chat supports.")?;
     if !provider.has_native_chat() {
         return Err(provider.native_chat_refusal());
+    }
+    // The chat this command names is one the agent may have left, as by
+    // `/clear`, and Claude is in no other that cagents knows of. Once it has
+    // stopped, a new chat is all that is left to open.
+    if provider == Provider::Claude
+        && session.continuity.live_proof().is_some()
+        && session.resume_hint.as_deref().is_some_and(|hint| {
+            crate::model::agent_recovery::reopens_unconfirmed_conversation(hint, &recipe)
+        })
+    {
+        return Err(UNCONFIRMED_CONVERSION.into());
     }
     let identity_flag = provider.resume_flag();
     let session_id = session.agent_resume_recipe().and_then(|recipe| {

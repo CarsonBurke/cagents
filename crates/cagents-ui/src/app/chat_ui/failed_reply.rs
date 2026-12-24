@@ -154,7 +154,8 @@ impl Runtime {
     /// caption saying the turn finished with an error would say it twice.
     fn ends_with(&self, incident: &failure::Incident) -> bool {
         incident.child_scope.is_none()
-            && !incident.active_recovery
+            // The line above the composer says the limit, at the same end.
+            && (!incident.active_recovery || incident.limits())
             && self
                 .turns
                 .last()

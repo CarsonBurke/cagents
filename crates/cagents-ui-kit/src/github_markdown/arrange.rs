@@ -3,10 +3,11 @@
 //! it.
 
 use super::{
-    Document, Outline, Section,
+    Document, Outline, Section, Table,
     read::{Read, plain},
 };
 use cosmic::widget::markdown::{Bullet, Item, Text};
+use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How many characters of a first sentence are kept, more than fit on a line.
@@ -70,12 +71,14 @@ pub(super) fn arrange(read: Read) -> Document {
         .map(|(label, under)| {
             let line = first_line(&under).unwrap_or_default();
             let whole = is_all_of(&line, &under);
+            let pictured = under.iter().any(|item| is_pictured(item, &read.tables));
             let start = items.len();
             items.extend(under);
             Section {
                 label,
                 line,
                 whole,
+                pictured,
                 items: start..items.len(),
             }
         })
@@ -89,6 +92,7 @@ pub(super) fn arrange(read: Read) -> Document {
             tables: read.tables,
             leaves_out: read.leaves_out,
         },
+        pictures: read.pictures,
     }
 }
 
@@ -131,6 +135,21 @@ fn says_something(item: &Item) -> bool {
         | Item::Image { .. }
         | Item::Rule
         | Item::Table { .. } => false,
+    }
+}
+
+/// Whether `item` holds a picture that is shown.
+pub(super) fn is_pictured(item: &Item, tables: &HashMap<usize, Table>) -> bool {
+    match item {
+        Item::Image { .. } => true,
+        Item::List { bullets, .. } => bullets
+            .iter()
+            .any(|bullet| items(bullet).iter().any(|item| is_pictured(item, tables))),
+        Item::Quote(items) => items.iter().any(|item| is_pictured(item, tables)),
+        Item::Table { columns, .. } => tables
+            .get(&(columns.as_ptr() as usize))
+            .is_some_and(|table| table.pictured),
+        Item::Heading(..) | Item::Paragraph(_) | Item::CodeBlock { .. } | Item::Rule => false,
     }
 }
 
@@ -258,10 +277,11 @@ fn on_one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github_markdown::{read::read, tests::repository};
+    use crate::github_markdown::{Pictures, read::read, tests::repository};
+    use cosmic::iced::widget::image::Handle;
 
     fn document(source: &str) -> Document {
-        arrange(read(source, Some(&repository())))
+        arrange(read(source, Some(&repository()), &Pictures::new()))
     }
 
     /// Every section as `label | line`.
@@ -281,6 +301,25 @@ mod tests {
             .map(|item| first_line(std::slice::from_ref(item)).unwrap_or_default())
             .collect::<Vec<_>>()
             .join(" / ")
+    }
+
+    #[test]
+    fn a_section_is_known_to_hold_a_picture_wherever_it_is() {
+        let address = "https://example.com/a.png";
+        let shown = Pictures::from([(address.to_owned(), Handle::from_rgba(1, 1, vec![0; 4]))]);
+        for (under, pictured) in [
+            (format!("![]({address})"), true),
+            (
+                format!("| Before |\n| --- |\n| <img src=\"{address}\"> |"),
+                true,
+            ),
+            (format!("- One\n  > ![]({address})"), true),
+            ("![](https://example.com/b.png)".to_owned(), false),
+        ] {
+            let source = format!("Opens it.\n\n## Screenshots\n\n{under}");
+            let document = arrange(read(&source, None, &shown));
+            assert_eq!(document.outline.sections[0].pictured, pictured, "{under}");
+        }
     }
 
     #[test]

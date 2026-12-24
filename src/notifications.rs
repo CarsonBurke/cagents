@@ -462,11 +462,17 @@ impl Event {
             if id.is_nil()
                 || *sequence == 0
                 || *sequence > i64::MAX as u64
-                || !matches!(
-                    self.evidence.kind,
-                    Kind::AutomationPaused | Kind::AutomationBlocked
-                )
-                || self.evidence.key != format!("automation:{id}:lifecycle:{sequence}")
+                || !match self.evidence.kind {
+                    Kind::AutomationPaused | Kind::AutomationBlocked => {
+                        self.evidence.key == format!("automation:{id}:lifecycle:{sequence}")
+                    }
+                    // Its work waits for the reader to sign in to its account.
+                    Kind::Waiting => self
+                        .evidence
+                        .key
+                        .starts_with(&format!("automation:{id}:sign-in:")),
+                    _ => false,
+                }
                 || self.source_session.is_some()
                 || self.provider.is_some()
                 || self.directory.is_some()

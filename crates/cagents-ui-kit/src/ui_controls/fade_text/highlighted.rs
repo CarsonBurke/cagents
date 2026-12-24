@@ -109,7 +109,7 @@ pub(super) fn element<'a, Message: 'a>(text: FadeText<'a>) -> Element<'a, Messag
 /// `content` cut into stretches in order, each with the mark it is under,
 /// by index. A mark is kept only where it follows the last one and lies
 /// within the content on character boundaries.
-fn stretches(content: &str, marks: &[Mark]) -> Vec<(Range<usize>, Option<usize>)> {
+pub(super) fn stretches(content: &str, marks: &[Mark]) -> Vec<(Range<usize>, Option<usize>)> {
     let mut stretches = Vec::new();
     let mut start = 0;
     for (index, mark) in marks.iter().enumerate() {

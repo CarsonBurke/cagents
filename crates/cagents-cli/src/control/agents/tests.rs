@@ -177,7 +177,8 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(lines[3], format!("  {}  interrupted", handle(theirs)));
     assert_eq!(lines[4], "  and 1 more");
     assert!(lines[5].contains("agent close --interrupted"), "{text}");
-    assert!(lines[6].contains("agent limits --per-caller N"), "{text}");
+    // Nothing sends an agent to a person for a higher limit.
+    assert_eq!(lines.len(), 6, "{text}");
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
@@ -193,7 +194,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed across all callers"),
         "{text}"
     );
-    assert!(text.contains("agent limits --total N"), "{text}");
+    assert!(!text.contains("agent limits"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
@@ -2455,6 +2456,10 @@ fn a_shell_s_agent_starts_on_the_default_set_for_new_chats() {
         said.as_deref(),
         Some("Claude Code is signed out, so this chat starts on Codex.")
     );
+    // A default permission mode names no harness.
+    let mut mode = snapshot(json!({}));
+    mode["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(chosen_harness(&mode).unwrap_err().message, CHOOSE_PROVIDER);
     // What was used last is no default the person set for their commands, and
     // an older daemon doesn't say, so the provider has to be named.
     let mut last_used = snapshot(json!({}));
@@ -2506,6 +2511,15 @@ fn an_older_daemon_is_told_the_permission_mode_fixed_for_new_chats() {
             None
         );
     }
+    let mut one = snapshot("fixed", "yolo");
+    one["new_agents"]["made"] = json!({"permission_modes": ["claude"]});
+    assert_eq!(fixed_permission_mode(&one, Provider::Codex).unwrap(), None);
+    assert_eq!(
+        fixed_permission_mode(&one, Provider::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("manual")
+    );
     // One that can't be named is never left for the provider to choose.
     let refused = fixed_permission_mode(&snapshot("fixed", "future"), Provider::Codex).unwrap_err();
     assert!(refused.message.contains("Choose --permission-mode"));

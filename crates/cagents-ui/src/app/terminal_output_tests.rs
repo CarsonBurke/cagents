@@ -892,6 +892,26 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
 }
 
 #[test]
+fn a_program_copies_only_from_the_focused_terminal_of_the_window_in_use() {
+    use crate::terminal::ProgramClipboard::Standard;
+    use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
+    let _context = isolated_context();
+    let (mut app, card, _peer) = fixture();
+    let copy = |app: &Cagents, card| {
+        clipboard_writes(app.write_program_clipboard(card, Standard, "yanked".into()))
+    };
+    app.refresh_ui.focused = true;
+    assert_eq!(app.workspace.focused(), Some(card));
+    assert_eq!(copy(&app, card), ["yanked"]);
+    assert!(copy(&app, CardId::new()).is_empty());
+    app.refresh_ui.focused = false;
+    assert!(copy(&app, card).is_empty());
+    app.refresh_ui.focused = true;
+    app.settings.terminal_clipboard_write = false;
+    assert!(copy(&app, card).is_empty());
+}
+
+#[test]
 fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns() {
     use super::{
         pane_inspector::tests::{pane_input, pane_keyboard},
@@ -2279,6 +2299,33 @@ fn late_input_notice_cannot_replace_a_fatal_or_completed_original() {
                 || entry.notice.message.starts_with("Interrupting ")
         }));
     }
+}
+
+#[test]
+fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
+    let (mut app, card, mut peer) = fixture();
+    let generation = peer.publish(Some(WireTerminalEvent::Error {
+        operation: "wait for processes left running".into(),
+        message: "Terminal process cleanup remains unconfirmed".into(),
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(matches!(
+        app.cards.get(&card),
+        Some(CardRuntime::Terminal(_))
+    ));
+    assert!(app.notices.entries.iter().any(|entry| {
+        entry.notice.severity == NoticeSeverity::Warning
+            && entry.notice.message.contains("may still be running")
+    }));
+
+    // The end is reported once the process is gone.
+    let generation = peer.publish(Some(WireTerminalEvent::Completed {
+        exit_code: 0,
+        signal: None,
+        intentional: false,
+    }));
+    drop(app.update(Message::TerminalWake { card, generation }));
+    assert!(app.ended_terminal(card).is_some());
 }
 
 #[test]

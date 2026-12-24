@@ -950,6 +950,32 @@ fn a_waiting_conversation_is_tried_at_once_when_the_person_asks() {
     chat.assert_goes_on_where_it_is();
 }
 
+/// Either is the person's word to go on, so their earlier Stop stands no more.
+#[test]
+fn having_a_conversation_go_on_lifts_the_stop() {
+    if isolated(
+        "host::agent_execution::continuation::tests::having_a_conversation_go_on_lifts_the_stop",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::waiting();
+    let (chats, _writer) = unfinished::Handle::at(&chat.root.join("chats.sqlite3")).unwrap();
+    chat.host.services().set_unfinished(Some(chats));
+    let halted = || {
+        with_registry(&chat.host, |registry| {
+            unfinished::is_halted(&chat.host, registry, chat.chat.id)
+        })
+    };
+    for change in [LimitWaitChange::Again, LimitWaitChange::Start] {
+        chat.plan(Some(LimitWaitChange::Stop));
+        assert_eq!(halted(), Ok(Some(true)));
+        chat.plan(Some(change));
+        assert_eq!(halted(), Ok(Some(false)), "{change:?}");
+    }
+}
+
 /// Work whose usage has long been back would surprise the person, so they
 /// start it.
 #[test]
@@ -3854,6 +3880,27 @@ fn a_run_refused_before_it_began_moves_too() {
     assert_eq!(agent.chat.prompts().len(), 3);
 }
 
+/// A look reads the held runs before the limits, so it can see the limit of a
+/// run that was held in between. It must not take that stop for one with
+/// nothing to go on with.
+#[test]
+fn a_refused_run_that_is_yet_to_be_held_is_waited_for() {
+    if isolated("host::agent_execution::continuation::tests::a_refused_run_that_is_yet_to_be_held_is_waited_for").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.chat.hold(true);
+    let run = agent.submit("USAGE_LIMIT_BEFORE_TURN");
+    let (host, chat) = (&agent.chat.host, agent.chat.chat.id);
+    let handle = host.chat_presentation().handle(chat).unwrap();
+    eventually("the run being held and its turn over", || {
+        agent.is_held(run) && handle.finished_at().is_some()
+    });
+    let stop = Stop::new(Turn::of(host, chat).unwrap(), handle.finished_at().unwrap());
+    let judged = Continuations::default().judge(host, chat, stop, None, now());
+    assert!(matches!(judged, Ok(Verdict::Wait(_))));
+}
+
 #[test]
 fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
     if isolated("host::agent_execution::continuation::tests::a_held_run_ends_when_it_is_too_old_to_start_by_itself").is_some() {
@@ -3897,11 +3944,17 @@ fn a_run_ends_at_the_limit_where_nothing_would_decide_how_it_goes_on() {
 fn the_notice_names_accounts_only_as_the_reader_does() {
     let calendar = Calendar::now();
     assert_eq!(
-        notice(Some("Work"), Some("Personal"), None, &calendar),
+        notice(
+            Some("Work"),
+            Some("Personal"),
+            Cause::Usage,
+            None,
+            &calendar
+        ),
         "Continued on Work. Personal is out."
     );
     assert_eq!(
-        notice(None, None, None, &calendar),
+        notice(None, None, Cause::Usage, None, &calendar),
         "Continued on another account. The last one is out."
     );
 }

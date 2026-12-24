@@ -13,6 +13,10 @@ pub use cagents::review_cache::Anchor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mutation {
+    /// A comment on the pull request itself, outside any review.
+    OnPullRequest {
+        body: String,
+    },
     Comment {
         anchor: Anchor,
         body: String,
@@ -111,6 +115,9 @@ pub struct Authority {
 pub enum Outcome {
     Applied,
     Refused(String),
+    /// GitHub was never asked, because the draft couldn't first be saved as
+    /// being sent: another window may have sent it.
+    Unsent(String),
     /// A write may have crossed the process boundary. Never automatically
     /// resend it; the UI must reconcile the pending review first.
     Unknown(String),
@@ -310,6 +317,9 @@ fn execute_current(
         ));
     }
     mutation_authority(expected, current, mutation)?;
+    if let Mutation::OnPullRequest { body } = mutation {
+        return outcome(api.add_comment(repository, &current.pull_request_id, body, cancellation));
+    }
     if let Mutation::Discard { review_id } = mutation {
         if current.pending.as_ref().map(|p| &p.id) != Some(review_id)
             || expected.pending != current.pending
@@ -476,7 +486,8 @@ fn execute_current(
             }
             outcome(api.set_thread_resolved(repository, thread, *resolved, cancellation))
         }
-        Mutation::Comment { .. }
+        Mutation::OnPullRequest { .. }
+        | Mutation::Comment { .. }
         | Mutation::FileComment { .. }
         | Mutation::Submit { .. }
         | Mutation::Discard { .. } => {

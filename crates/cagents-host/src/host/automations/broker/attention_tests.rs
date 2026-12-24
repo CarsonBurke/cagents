@@ -456,7 +456,9 @@ fn withheld_journal_receipt_never_holds_control_host_or_registry_scope() {
         cleanup: Mutex::new(None),
         attention: Mutex::default(),
         notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
         slots: Mutex::default(),
+        unsent: Mutex::default(),
         unretired: Mutex::default(),
     }));
     let gate = host.lock().unwrap().control_gate.clone();

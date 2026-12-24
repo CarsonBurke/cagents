@@ -1220,6 +1220,10 @@ impl Runtime {
                     }
                     self.taken_back.push(recall.message.id);
                 }
+                // The same answer withdrew the offer to remove any.
+                Some(_) if listed && !snapshot.capabilities.queue_remove => {
+                    kept = Some(recall.unsupported(label));
+                }
                 Some(_) => kept = Some(recall.refused(label, listed, None)),
                 None if listed => self.recalling.push(recall),
                 // Gone without an answer: the agent started on it, unless
@@ -1228,9 +1232,8 @@ impl Runtime {
                 None => kept = Some(recall.refused(label, false, None)),
             }
         }
-        // Said of the draft as any message that did come back left it.
         if let Some(kept) = kept {
-            self.note_attempt(kept);
+            self.note_waiting_message(kept);
         }
         // Once every message of a batch has been answered, where the rest
         // would go no longer matters.
@@ -1858,7 +1861,6 @@ impl Runtime {
             draft_plan: None,
             draft_model_chosen: false,
             draft_mode_chosen: false,
-            replaced_default: None,
             unlisted_preference: None,
             moved_with_model: None,
             target,
@@ -1880,6 +1882,7 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            limit_ways: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -1887,6 +1890,8 @@ impl Runtime {
             signed_in_at: None,
             agent_addresses: Default::default(),
             agents_beside: std::cell::Cell::new(false),
+            worktree: std::cell::RefCell::new(None),
+            quotable: std::cell::Cell::new(false),
             helper_rows: std::cell::RefCell::new(None),
             queued: None,
             followups: Vec::new(),
@@ -1920,6 +1925,7 @@ impl Runtime {
             mode_to_remember: None,
             branch_picker: false,
             schedule_stops: Vec::new(),
+            stopped_turn: None,
             schedule_shown: None,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
@@ -2244,6 +2250,27 @@ impl Runtime {
     /// subagents beside the transcript about to be drawn.
     pub(in crate::app) fn show_agents_beside(&self, shown: bool) {
         self.agents_beside.set(shown);
+    }
+
+    /// Records what the menu of the diffs about to be drawn offers: patches
+    /// for `worktree`, which holds the conversation's folder, and asking
+    /// about lines where the message box is `quotable`.
+    pub(in crate::app) fn show_patches_of(&self, worktree: Option<PathBuf>, quotable: bool) {
+        self.worktree.replace(worktree);
+        self.quotable.set(quotable);
+    }
+
+    /// Whether a diff that [`Self::show_patches_of`] concerns can be on show.
+    pub(in crate::app) fn may_show_patches(&self) -> bool {
+        self.changes.open || !self.snapshot.requests.is_empty()
+    }
+
+    /// Where what is copied from a diff names its file from.
+    pub(super) fn patch_place(&self) -> patch_view::Place {
+        patch_view::Place {
+            folder: self.working_directory().to_owned(),
+            worktree: self.worktree.borrow().clone(),
+        }
     }
 
     /// Takes how the provider addresses this conversation's subagents now.

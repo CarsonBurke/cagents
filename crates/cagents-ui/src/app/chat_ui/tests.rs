@@ -2362,10 +2362,7 @@ fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
     assert_eq!(limited.working, 0);
     assert_eq!(
         chat_runtime(&app, card).conversation_status(false),
-        (
-            Some(Icon::UsageLimit),
-            "Out of usage · resets Nov 8, 8am (America/Vancouver)".to_owned()
-        )
+        (Some(Icon::UsageLimit), "Out of usage".to_owned())
     );
     // Once the reset passes, the failure is still the last outcome, but
     // nothing stops the conversation, and nothing says it failed.
@@ -3487,6 +3484,29 @@ fn provider_drops(
             });
         }
     });
+}
+
+/// A version of the provider with no way to give a message back says so with
+/// its refusal, which withdraws the offer.
+#[test]
+fn a_take_back_this_version_cannot_do_is_not_called_a_failed_try() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) =
+        provider_queue(&mut app, vec![provider_message("a", "Then the docs.")]);
+    let _ = app.handle_chat_ui(Action::TakeBackQueued(
+        target,
+        Some(QueueEntry::Provider("a".into())),
+    ));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = false;
+    });
+    provider_drops(&mut app, target, &handle, "a", Some(false));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "This version of Codex can't give queued messages back, so that one will still be sent."
+        )
+    );
 }
 
 /// A message already with the agent, as Antigravity lists one steered into
@@ -4733,6 +4753,93 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
         "the match is gone to once it is loaded"
     );
     assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
+fn a_match_that_earlier_messages_keep_moving_is_still_reached() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    let settle_find = |app: &mut Cagents| {
+        drop(find_navigation::settle_current_find_for_test(app, target));
+    };
+    drop(found_before_the_window(&mut app, target));
+    // A window searched since the answer is what later ones are placed by.
+    publish_live_history(&mut app, target, &handle);
+    settle_find(&mut app);
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    for arrived in 1..=5 {
+        // Ten more messages arrive before the window comes to the match.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.history.before += 10;
+        });
+        settle_find(&mut app);
+        settle(&mut app, card, Ok(()));
+        settle_find(&mut app);
+        let index = 100 + 10 * arrived;
+        assert!(
+            chat_runtime(&app, card)
+                .commands
+                .repeats(&Command::Seek { index }),
+            "it is asked for where it is now, {index}"
+        );
+    }
+    settle(&mut app, card, Ok(()));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 86;
+        snapshot.history.after = 164;
+        snapshot.items = (36..164)
+            .map(|index| {
+                presentation_text(
+                    &format!("old-{index}"),
+                    if index == 100 { "a needle" } else { "hay" },
+                )
+            })
+            .collect();
+    });
+    settle_find(&mut app);
+    let runtime = chat_runtime(&app, card);
+    assert!(find_navigation::lands_on_for_test(runtime, "old-100"));
+    assert_eq!(runtime.sought, None);
+}
+
+#[test]
+fn a_match_that_is_not_reached_says_so_until_it_is_tried_again() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "needle".into(),
+    ));
+    drop(found_before_the_window(&mut app, target));
+    drop(find_navigation::step_for_test(&mut app, target, true));
+    let note = |app: &Cagents| chat_runtime(app, card).find_note().map(|(says, _)| says);
+    let again = |app: &mut Cagents| {
+        settle(app, card, Err("busy".into()));
+        drop(find_navigation::settle_current_find_for_test(app, target));
+    };
+    again(&mut app);
+    again(&mut app);
+    assert!(!chat_runtime(&app, card).commands.is_idle());
+    assert_eq!(note(&app), None);
+    again(&mut app);
+    assert!(chat_runtime(&app, card).commands.is_idle());
+    assert_eq!(
+        note(&app).as_deref(),
+        Some("This match couldn't be brought into view.")
+    );
+    drop(app.handle_chat_ui(Action::FindTryAgain(target)));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::Seek { index: 100 })
+    );
+    assert_eq!(note(&app), None);
 }
 
 #[test]
@@ -10188,7 +10295,7 @@ pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
 }
 
 /// [`chat_runtime`], mutably.
-pub(super) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
+pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
     match app.cards.get_mut(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -31671,6 +31778,48 @@ fn codex_keeps_its_source_pty_even_when_the_daemon_record_is_not_marked_live() {
     );
 }
 
+/// After `/clear`, the chat Claude was started in is one it has left.
+#[test]
+fn a_cleared_claude_terminal_waits_for_its_new_chat_before_it_converts() {
+    let mut card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(terminal) = &mut card.kind else {
+        unreachable!();
+    };
+    terminal.launch.program = "claude".into();
+    terminal.launch.arguments = vec![
+        "--resume".into(),
+        "a1b2c3d4-1111-4111-8111-123456789abc".into(),
+    ];
+    let hint = |recipe: &LaunchRecipe| {
+        Some(serde_json::json!({"version": 2, "recipe": recipe}).to_string())
+    };
+    terminal.resume_hint = hint(&terminal.launch);
+    let stopped = terminal.continuity.clone();
+    assert!(stopped.live_proof().is_none());
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("host"),
+        boot_id: crate::model::BootId::new("boot"),
+        host_incarnation: crate::model::HostIncarnation::new("incarnation"),
+    };
+    assert_eq!(
+        conversion(terminal).unwrap_err(),
+        super::UNCONFIRMED_CONVERSION
+    );
+
+    // Once Claude has stopped, nobody can send it that message, so the switch
+    // stays available and opens a new chat.
+    let live = std::mem::replace(&mut terminal.continuity, stopped);
+    let converted = conversion(terminal).expect("a stopped Claude converts");
+    assert_eq!(converted.launch.session_id, None);
+    terminal.continuity = live;
+
+    // One that was started in no chat opens a new one.
+    terminal.launch.arguments.clear();
+    terminal.resume_hint = hint(&terminal.launch);
+    let fresh = conversion(terminal).expect("a new Claude converts");
+    assert_eq!(fresh.launch.session_id, None);
+}
+
 /// A message naming several skills goes out as one message, each skill
 /// in the provider's own spelling; only a draft that is a command as a
 /// whole is dispatched as one.
@@ -41333,7 +41482,7 @@ fn removing_a_message_that_has_left_the_queue_says_so() {
     drop(app.handle_chat_ui(Action::RemoveQueued(target, QueueEntry::Local(7))));
     assert_eq!(
         chat_runtime(&app, card).composer_note(),
-        Some("That message has already been sent, so it can't be removed.")
+        Some("That message has left the queue, so it can't be removed.")
     );
 }
 
@@ -41354,7 +41503,7 @@ fn a_picker_shortcut_the_pane_cannot_answer_says_why() {
         ),
         (
             GlobalShortcut::ChatAccount,
-            "This chat's account can't be changed from here.",
+            "To use another, start a new chat on it.",
         ),
     ] {
         drop(app.open_chat_control(shortcut));
