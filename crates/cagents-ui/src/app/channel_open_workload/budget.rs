@@ -48,6 +48,9 @@ const TURNS: usize = 24;
 
 const BUSY: usize = 20;
 const SIDE_BY_SIDE: usize = 3;
+/// Chats outside every channel, each in a worktree of its own, that the last
+/// scene adds.
+const LOOSE: usize = 10;
 const WINDOW: iced::Size = iced::Size::new(1600.0, 1000.0);
 
 /// One round of a scene.
@@ -492,6 +495,81 @@ fn the_window_stays_within_its_budget() {
             let before = places(window);
             window.event(event);
             assert_ne!(places(window), before, "the transcript scrolled");
+        },
+    ));
+
+    // The provider of every resting chat, and of some no channel holds, will
+    // run it again by itself, which the sidebar's rows say. Last, so that the
+    // other scenes go without them.
+    let project = &window.app.sidebar_model.projects[0];
+    let (rows, paths): (Vec<_>, Vec<_>) = project.worktrees[1..=LOOSE]
+        .iter()
+        .map(|worktree| {
+            let row = crate::sidebar::ChatRow::Worktree(project.id, worktree.id);
+            (row, worktree.path.clone())
+        })
+        .unzip();
+    for (index, path) in paths.into_iter().enumerate() {
+        let state = super::card(
+            format!("Watch CI {index}"),
+            super::chat(&path, index),
+            Existence::Open,
+        );
+        let CardKind::Chat(session) = state.kind.clone() else {
+            unreachable!("the card holds a chat");
+        };
+        let target = chat_ui::Target {
+            card: state.id,
+            generation: state.generation,
+        };
+        let durable = Arc::make_mut(&mut window.app.durable);
+        durable.cards.push(state);
+        durable.card_scopes.insert(target.card, path);
+        let handle =
+            chat_ui::open_long_chat_for_test(&mut window.app, target, session, TURNS, false);
+        chats.push(Answering {
+            target,
+            generation: handle.snapshot().generation,
+            handle,
+        });
+    }
+    let schedule = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: chat::now_ms().expect("a clock") + 30 * 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for chat in &chats[BUSY..] {
+        chat.handle.observe_activity_for_test(ActivityState::Idle);
+        window.update(chat.wake(chat::client::Wake::Activity));
+        // Later than any generation the connection observed.
+        assert!(
+            chat.handle
+                .observe_schedule_for_test(1 << 40, schedule.clone())
+        );
+        window.update(chat.wake(chat::client::Wake::Schedule));
+    }
+    window.settle();
+    results.push(window.scene(
+        "a chat starts or stops beside scheduled ones",
+        |_, _| {},
+        |window, round| {
+            // One no scene before had start.
+            let chat = &chats[SIDE_BY_SIDE + 1];
+            let state = if round % 2 == 0 {
+                ActivityState::Working
+            } else {
+                ActivityState::Idle
+            };
+            assert!(chat.handle.observe_activity_for_test(state));
+            window.update(chat.wake(chat::client::Wake::Activity));
+            window.settle();
+            assert!(
+                rows.iter()
+                    .all(|row| window.app.sidebar_state.row_schedule(*row).is_some()),
+                "each worktree's row says its chat runs again"
+            );
         },
     ));
 
