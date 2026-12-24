@@ -97,6 +97,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;

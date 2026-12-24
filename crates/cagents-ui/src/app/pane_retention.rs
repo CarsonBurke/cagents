@@ -171,7 +171,9 @@ pub(super) fn build_terminal_content(
     let drop_target = handle.clone();
     let mut heads = Vec::new();
     if let Some(notice) = &props.save_notice {
-        heads.push(terminal_save::terminal_save_notice_view(id, notice, None));
+        heads.push(terminal_save::terminal_save_notice_view(
+            id, notice, None, None,
+        ));
     }
     if let Some(find) = &props.find {
         heads.push(terminal_ui::terminal_find_strip_view(id, find));

@@ -1239,8 +1239,12 @@ impl Cagents {
             Message::MovedPane(action) => self.update_pane_follow(action),
             Message::PutAway(action) => self.update_put_away(action),
             Message::NoticeRow(action) => {
-                // The pointer coming and going changes nothing but the row.
-                if matches!(action, notice_row::Action::Attended(_))
+                // The pointer coming and going changes nothing but the row,
+                // and a notice's details nothing but the list.
+                if matches!(
+                    action,
+                    notice_row::Action::Attended(_) | notice_row::Action::ToggleDetails(_)
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -3556,6 +3560,7 @@ impl Cagents {
         self.retire_pane_follow_notice();
         self.settle_put_away();
         self.settle_notice_row();
+        self.settle_notice_details();
         // A canonical save can arrive before the retry reply. Restore input
         // after either path retires the focused Retry save control.
         let task = Task::batch([task, self.refocus_saved_terminal()]);
