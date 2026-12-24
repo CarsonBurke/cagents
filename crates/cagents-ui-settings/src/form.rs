@@ -101,8 +101,6 @@ pub enum SettingsField {
     TerminalCursorStyle,
     TerminalTheme,
     TerminalMinimumContrast,
-    MaxHotCards,
-    HibernationDelayMs,
     WorkStaleAfterDays,
     /// Whether the window offers candidates, as
     /// `AppSettings::candidates_enabled` reads it.
@@ -348,8 +346,6 @@ impl SettingsField {
             Self::TerminalCursorStyle => "Cursor shape",
             Self::TerminalTheme => "Color theme",
             Self::TerminalMinimumContrast => "Make faint text readable",
-            Self::MaxHotCards => "Panes kept ready",
-            Self::HibernationDelayMs => "Free a hidden pane’s memory after",
             Self::WorkStaleAfterDays => "Call work stale after",
             Self::CandidatesEnabled => "Candidates",
             Self::TerminalFontSize => "Font size",
@@ -488,9 +484,7 @@ impl SettingsField {
             | Self::ShowWorktreeChangesIcons
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
-            | Self::FocusFollowsMouse
-            | Self::MaxHotCards
-            | Self::HibernationDelayMs => SettingsCategory::Appearance,
+            | Self::FocusFollowsMouse => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
             | Self::TerminalScrollSize
@@ -771,8 +765,6 @@ pub struct SettingsDraft {
     pub(crate) terminal_theme: String,
     pub(crate) terminal_minimum_contrast: String,
     pub(crate) has_custom_terminal_theme: bool,
-    pub(crate) max_hot_cards: String,
-    pub(crate) hibernation_delay_ms: String,
     pub(crate) work_stale_after_days: String,
     pub(crate) terminal_font_size: String,
     pub(crate) terminal_font_family: String,
@@ -918,8 +910,6 @@ impl SettingsDraft {
             terminal_theme: settings.terminal_theme.id().into(),
             terminal_minimum_contrast: settings.terminal_minimum_contrast.key().into(),
             has_custom_terminal_theme: settings.custom_terminal_theme.is_some(),
-            max_hot_cards: settings.max_hot_cards.to_string(),
-            hibernation_delay_ms: settings.hibernation_delay_ms.to_string(),
             work_stale_after_days: settings.work_stale_after_days.to_string(),
             terminal_font_size: settings.terminal_font_size.to_string(),
             terminal_font_family: settings.terminal_font_family.clone(),
@@ -1005,8 +995,6 @@ impl SettingsDraft {
             SettingsField::TerminalTheme => self.terminal_theme = value,
             SettingsField::TerminalMinimumContrast => self.terminal_minimum_contrast = value,
             SettingsField::TerminalCursorStyle => self.terminal_cursor_style = value,
-            SettingsField::MaxHotCards => self.max_hot_cards = value,
-            SettingsField::HibernationDelayMs => self.hibernation_delay_ms = value,
             SettingsField::WorkStaleAfterDays => self.work_stale_after_days = value,
             SettingsField::TerminalFontSize => self.terminal_font_size = value,
             SettingsField::TerminalFontFamily => self.terminal_font_family = value,
@@ -1709,14 +1697,6 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|value| next.terminal_scroll_speed = value)
             .map_err(|_| format!("{} must be a number.", field.label())),
-        SettingsField::MaxHotCards => value
-            .parse::<usize>()
-            .map(|value| next.max_hot_cards = value)
-            .map_err(|_| format!("{} must be a whole number.", field.label())),
-        SettingsField::HibernationDelayMs => value
-            .parse::<u64>()
-            .map(|value| next.hibernation_delay_ms = value)
-            .map_err(|_| format!("{} must be a whole number of milliseconds.", field.label())),
         SettingsField::WorkStaleAfterDays => value
             .parse::<u16>()
             .map(|value| next.work_stale_after_days = value)
@@ -1890,15 +1870,11 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             "{label} must be 0–{} MB.",
             grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
         ),
-        SettingsField::MaxHotCards => format!("{label} must be a whole number, at least 1."),
         SettingsField::PanesSideBySide => format!(
             "{label} must be {}–{}.",
             settings::PANES_SIDE_BY_SIDE.start(),
             settings::PANES_SIDE_BY_SIDE.end()
         ),
-        SettingsField::HibernationDelayMs => {
-            format!("{label} must be a whole number of milliseconds.")
-        }
         SettingsField::WorkStaleAfterDays => {
             format!("{label} must be 1–{} days.", work::MAX_STALE_AFTER_DAYS)
         }
