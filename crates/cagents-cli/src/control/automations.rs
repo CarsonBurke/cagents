@@ -41,7 +41,10 @@ pub(super) fn execute_with_context(
     let (again, page) = again(&command, &super::format::program());
     let (name, request) = request(command)?;
     if !request.allowed_from_hosted_conversation() {
-        person_only(context)?;
+        person_only(
+            context,
+            "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
+        )?;
     }
     let mut client = context.connect()?;
     let mut reply = client
@@ -175,13 +178,10 @@ pub(super) fn execute_with_context(
     })
 }
 
-/// Refuses an agent what only the person may do.
-fn person_only(context: &ServiceRequestContext) -> Result<(), AppError> {
+/// Refuses an agent what only the person may do, saying `refusal`.
+fn person_only(context: &ServiceRequestContext, refusal: &str) -> Result<(), AppError> {
     if context.hosted_agent() {
-        return Err(AppError::new(
-            "automation_authority",
-            "An inherited agent capability cannot alter unattended schedules; use automation propose for user approval",
-        ));
+        return Err(AppError::new("automation_authority", refusal));
     }
     Ok(())
 }

@@ -5,7 +5,7 @@ use cagents::{
     agent_execution::{
         Lineage, Operation, Origin, Placement, Reply, Surface, directory::Scope as Sessions,
     },
-    automations::{MAX_HISTORY_PAGE, Proposal, ProposalState, SessionMode, When},
+    automations::{MAX_HISTORY_PAGE, Proposal, ProposalState, When, cadence},
     chat::permission_mode,
 };
 use uuid::Uuid;
@@ -84,14 +84,17 @@ impl Daemon for Connection {
     }
 }
 
+const PERSON_ONLY: &str = "Only the user can list or answer requests to schedule work";
+
 pub(super) fn list(context: &ServiceRequestContext) -> Result<CommandOutput, AppError> {
-    person_only(context)?;
+    person_only(context, PERSON_ONLY)?;
     list_from(&mut Connection::open(context)?)
 }
 
 /// An agent may read a request of its own; the daemon refuses it any other.
 pub(super) fn show(id: Uuid, context: &ServiceRequestContext) -> Result<CommandOutput, AppError> {
-    show_from(id, &mut Connection::open(context)?)
+    let by_agent = human_output() && context.hosted_agent();
+    show_from(id, by_agent, &mut Connection::open(context)?)
 }
 
 pub(super) fn resolve(
@@ -100,7 +103,7 @@ pub(super) fn resolve(
     approved: bool,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    person_only(context)?;
+    person_only(context, PERSON_ONLY)?;
     resolve_with(id, revision, approved, &mut Connection::open(context)?)
 }
 
@@ -133,7 +136,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
                 [
                     proposal.id.to_string(),
                     proposal.revision.to_string(),
-                    super::super::format::visible(&proposal.name),
+                    one_line(&proposal.name),
                     super::super::format::project_location(&proposal.repository),
                 ]
             })
@@ -154,7 +157,11 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
     })
 }
 
-fn show_from(id: Uuid, daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
+fn show_from(
+    id: Uuid,
+    by_agent: bool,
+    daemon: &mut impl Daemon,
+) -> Result<CommandOutput, AppError> {
     let Response::Proposal(proposal) = daemon
         .send(Request::Proposal { id })
         .map_err(protocol_error)?
@@ -172,9 +179,18 @@ fn show_from(id: Uuid, daemon: &mut impl Daemon) -> Result<CommandOutput, AppErr
     };
     let account = match &proposal.definition.agent.account {
         Some(id) => daemon.account(id).unwrap_or_else(|| id.to_string()),
-        None => "Chosen as each run starts".into(),
+        None => "Auto".into(),
     };
-    let human = proposal_human(&proposal, &asker, &account, now_ms());
+    let human = proposal_human(
+        &proposal,
+        &asker,
+        &account,
+        &View {
+            by_agent,
+            now_ms: now_ms(),
+            width: super::super::budget::line_width(),
+        },
+    );
     Ok(CommandOutput {
         command: "automation.proposals",
         data: json!({ "proposal": proposal }),
@@ -206,12 +222,12 @@ fn resolve_with(
         }
         Err(error) => return Err(protocol_error(error)),
     };
-    let name = super::super::format::visible(&proposal.definition.name);
+    let name = one_line(&proposal.definition.name);
     // An answered request keeps its first answer, which the daemon returns
     // whatever is asked for now.
     let human = match (approved, proposal.state) {
         (true, ProposalState::Approved { target, .. }) => format!(
-            "Approved. “{name}” is on as automation {target}.\n{}",
+            "Approved “{name}” as automation {target}.\n{}",
             super::super::format::hint(&[(command("show", target), "shows it")])
         ),
         (false, ProposalState::Declined) => {
@@ -277,27 +293,40 @@ fn decided(proposal: &Proposal, message: String) -> AppError {
     }
 }
 
+/// `text` an agent wrote, as one line that can't redraw the terminal or push
+/// its end out of sight.
+fn one_line(text: &str) -> String {
+    printable(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Who reads a request, when, and how many columns they have.
+struct View {
+    by_agent: bool,
+    now_ms: u64,
+    width: usize,
+}
+
 /// All that approving `proposal` would allow. An agent wrote most of it, so
-/// what could redraw the terminal is escaped rather than printed or dropped.
-fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) -> String {
+/// what could redraw the terminal is escaped rather than printed or dropped,
+/// and no line of it wraps to where a fact begins.
+fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) -> String {
     let definition = &proposal.definition;
     let agent = &definition.agent;
-    let fact = |label: &str, value: &str| format!("{label}: {}", printable(value));
+    let fact = |label: &str, value: &str| {
+        super::super::budget::folded(&format!("{label}: {}", one_line(value)), view.width)
+    };
     let state = match proposal.state {
-        ProposalState::Pending => "Waiting for your answer".to_owned(),
+        ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
+        ProposalState::Pending => "Waiting for your answer".into(),
         ProposalState::Approved { target, .. } => format!("Approved as automation {target}"),
         ProposalState::Declined => "Declined".into(),
     };
     let surface = match agent.surface {
         Surface::Chat => "a chat",
         Surface::Terminal => "a terminal",
-    };
-    let each_run = match (definition.session_mode, definition.reuse_minutes) {
-        (SessionMode::Fresh, _) => format!("Starts {surface} of its own"),
-        (SessionMode::Reuse, None) => "Continues the last run".into(),
-        (SessionMode::Reuse, Some(minutes)) => {
-            format!("Continues the last run, unless that ended over {minutes} min ago")
-        }
     };
     let place = match &agent.target.placement {
         Some(Placement::Worktree { path, .. }) => {
@@ -332,11 +361,11 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) 
             "Asked by",
             &format!(
                 "{asker}, {}",
-                super::super::format::relative_time(proposal.created_ms, now_ms)
+                super::super::format::relative_time(proposal.created_ms, view.now_ms)
             ),
         ),
         fact("Runs", &when_human(&definition.when)),
-        fact("Each run", &each_run),
+        fact("Each run", &definition.each_run()),
         fact(
             "Agent",
             &format!("{}, in {surface}", agent.provider.label()),
@@ -360,7 +389,9 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) 
     ];
     let mut quote = |heading: String, text: &str| {
         lines.push(heading);
-        lines.extend(text.lines().map(|line| format!("  {}", printable(line))));
+        lines.extend(text.lines().map(|line| {
+            super::super::budget::folded(&format!("  {}", printable(line)), view.width)
+        }));
     };
     if let Some(precheck) = &definition.precheck {
         quote(
@@ -372,7 +403,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) 
         );
     }
     quote("Instructions:".into(), &definition.prompt);
-    if proposal.state.is_pending() {
+    if proposal.state.is_pending() && !view.by_agent {
         let answer = |verb: &str| {
             format!(
                 "{} --revision {}",
@@ -383,9 +414,9 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) 
         lines.push(super::super::budget::hint(
             &[
                 (answer("approve"), "schedules it"),
-                (answer("decline"), "refuses it"),
+                (answer("decline"), "declines it"),
             ],
-            super::super::budget::line_width(),
+            view.width,
         ));
     }
     lines.join("\n")
@@ -395,14 +426,17 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, now_ms: u64) 
 fn when_human(when: &When) -> String {
     match when {
         When::Schedule(schedule) => {
-            let pattern = &schedule.pattern;
-            let phrase = pattern.phrase().unwrap_or_else(|| {
-                pattern.expression().map_or_else(
-                    |_| "Invalid schedule".into(),
-                    |expression| format!("Cron {expression}"),
-                )
-            });
-            format!("{phrase} ({})", schedule.timezone)
+            let zone = &schedule.timezone;
+            if let Some(phrase) = schedule.pattern.phrase() {
+                return format!("{phrase} ({zone})");
+            }
+            let Ok(cron) = schedule.pattern.expression() else {
+                return "Invalid schedule".into();
+            };
+            match cadence::words(&cron) {
+                Some(words) => format!("{words} ({zone}), cron {cron}"),
+                None => format!("Cron {cron} ({zone})"),
+            }
         }
         event => {
             let summary = event.event_summary().unwrap_or_default();

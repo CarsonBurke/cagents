@@ -502,16 +502,7 @@ fn approval_summary(
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
         },
-        match (definition.session_mode, definition.reuse_minutes) {
-            (crate::automations::SessionMode::Fresh, _) => "Starts a new chat".to_owned(),
-            (crate::automations::SessionMode::Reuse, None) => {
-                "Continues the same chat".to_owned()
-            }
-            (crate::automations::SessionMode::Reuse, minutes) => format!(
-                "Continues the same chat, starting a new one after {} idle",
-                crate::automation_ui::reuse_time_label(minutes)
-            ),
-        },
+        definition.each_run(),
         crate::automation_ui::when_description(&definition.when, calendar),
     )
 }

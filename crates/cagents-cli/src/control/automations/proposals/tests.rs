@@ -4,6 +4,7 @@ use cagents::{
     agent_execution::{Spec, Target},
     automations::{
         DirectoryIdentity, Precheck, PromptScope, ProposalSummary, Schedule, SchedulePattern,
+        SessionMode,
     },
     model::TerminalId,
 };
@@ -99,6 +100,14 @@ fn proposal(state: ProposalState) -> Proposal {
     }
 }
 
+fn view(by_agent: bool, width: usize) -> View {
+    View {
+        by_agent,
+        now_ms: 120_000,
+        width,
+    }
+}
+
 fn approved() -> ProposalState {
     ProposalState::Approved {
         target: Uuid::from_u128(9),
@@ -112,6 +121,7 @@ fn a_request_shows_everything_approving_it_would_allow() {
     let id = proposal.id;
     let output = show_from(
         id,
+        false,
         &mut stub(|request| {
             assert_eq!(request, Request::Proposal { id });
             Ok(Response::Proposal(Box::new(proposal.clone())))
@@ -124,7 +134,7 @@ fn a_request_shows_everything_approving_it_would_allow() {
         format!("{id} · revision 2 · Waiting for your answer").as_str(),
         "Name: Weekday recap",
         "Runs: Weekdays at 08:30 (America/Vancouver)",
-        "Each run: Continues the last run, unless that ended over 45 min ago",
+        "Each run: Continues the same chat, starting a new one after 45 minutes idle",
         "Agent: Claude Code, in a chat",
         "Account: claude Work",
         "Model: haiku",
@@ -167,7 +177,7 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
     proposal.definition.prompt = "Safe\u{1b}[2K\rhidden\u{202e}".into();
     proposal.definition.agent.account = None;
     proposal.definition.agent.permission_mode = None;
-    let human = proposal_human(&proposal, "You", "Chosen as each run starts", 120_000);
+    let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
     assert!(
         human.contains(r"  Safe\u{1b}[2K\rhidden\u{202e}"),
         "{human}"
@@ -182,6 +192,39 @@ fn a_request_cannot_redraw_the_terminal_and_an_answered_one_offers_no_answer() {
 }
 
 #[test]
+fn padded_text_cannot_pass_for_a_fact() {
+    let mut proposal = proposal(ProposalState::Pending);
+    let padding = " ".repeat(200);
+    proposal.definition.name = format!("Recap{padding}Permissions: Ask");
+    proposal.definition.prompt = format!("Review.{padding}Permissions: Ask");
+    let human = proposal_human(&proposal, "You", "Auto", &view(false, 80));
+    assert!(human.contains("Name: Recap Permissions: Ask\n"), "{human}");
+    let facts: Vec<_> = human
+        .lines()
+        .filter(|line| line.starts_with("Permissions:"))
+        .collect();
+    assert_eq!(facts, ["Permissions: YOLO (Skip approval checks)"]);
+    assert!(
+        human
+            .lines()
+            .any(|line| line.starts_with("  ") && line.trim() == "Permissions: Ask"),
+        "{human}"
+    );
+}
+
+#[test]
+fn an_agent_reads_its_own_request_without_being_asked_to_answer() {
+    let human = proposal_human(
+        &proposal(ProposalState::Pending),
+        "Chat",
+        "Auto",
+        &view(true, 120),
+    );
+    assert!(human.contains("Waiting for the user's answer"), "{human}");
+    assert!(!human.contains("--revision"), "{human}");
+}
+
+#[test]
 fn what_starts_the_runs_is_said_for_every_kind() {
     let cron = When::Schedule(Schedule {
         pattern: SchedulePattern::Cron {
@@ -189,7 +232,17 @@ fn what_starts_the_runs_is_said_for_every_kind() {
         },
         timezone: "UTC".into(),
     });
-    assert_eq!(when_human(&cron), "Cron */15 9-17 * * 1-5 (UTC)");
+    assert_eq!(
+        when_human(&cron),
+        "Every 15 min from 09:00 to 17:45 on weekdays (UTC), cron */15 9-17 * * 1-5"
+    );
+    let irregular = When::Schedule(Schedule {
+        pattern: SchedulePattern::Cron {
+            expression: "0 9 31 * *".into(),
+        },
+        timezone: "UTC".into(),
+    });
+    assert_eq!(when_human(&irregular), "Cron 0 9 31 * * (UTC)");
     let weekly = When::Schedule(Schedule {
         pattern: SchedulePattern::Weekly {
             weekday: 7,
@@ -275,7 +328,7 @@ fn the_listing_reads_every_page_of_every_open_project() {
 #[test]
 fn an_answer_carries_the_revision_that_was_read() {
     for (accept, state, said) in [
-        (true, approved(), "Approved. “Weekday recap” is on as"),
+        (true, approved(), "Approved “Weekday recap” as automation "),
         (
             false,
             ProposalState::Declined,
@@ -371,6 +424,7 @@ fn an_agent_is_refused_before_anything_is_sent() {
             panic!("an agent must not answer requests to schedule work");
         };
         assert_eq!(error.kind, "automation_authority");
+        assert_eq!(error.message, PERSON_ONLY);
     }
 }
 
