@@ -2,9 +2,11 @@
 //!
 //! The search read the file some time before the reader goes to the match,
 //! and the file, or the buffer it is open in, may have changed since. So a
-//! match is found again by its text, near where it was, and one that is no
-//! longer there is said to be gone rather than another line passed off as it.
+//! match is found again by its text and the lines around it. One that can't be
+//! told from others like it is said to be a guess, and one no longer there to
+//! be gone, rather than another line passed off as it.
 use super::*;
+use crate::project_search;
 use std::ops::Range;
 
 /// A match as the search read it.
@@ -17,42 +19,74 @@ pub struct MatchTarget {
     /// The text around it on that line, and the byte it starts at.
     pub text: String,
     pub text_start: usize,
+    /// Whether that text runs to the line's end.
+    pub to_line_end: bool,
+    /// The lines before and after it; see [`project_search::neighbours`].
+    pub neighbours: u64,
 }
 
-/// Why a match isn't what is on screen.
+/// Where a match is now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    At(usize),
+    /// The nearest line with its text, which may be another's: the lines
+    /// around it are not those it had.
+    Perhaps(usize),
+    Gone,
+}
+
+/// Why what is on screen may not be the match.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchMiss {
     /// Its text is no longer there; the line it was on is shown instead.
     Changed,
+    /// The file changed, and the nearest line with its text is shown.
+    Moved,
     /// A save or a comparison with the file on disk holds the view.
     Busy,
 }
 
 impl MatchTarget {
     fn is_on(&self, line: &str) -> bool {
-        line.get(self.text_start..)
-            .is_some_and(|rest| rest.starts_with(self.text.as_str()))
+        line.get(self.text_start..).is_some_and(|rest| {
+            if self.to_line_end {
+                rest == self.text
+            } else {
+                rest.starts_with(self.text.as_str())
+            }
+        })
     }
 
-    /// The line of `content` the match is on now, nearest where it was.
-    fn find(&self, content: &text_editor::Content) -> Option<usize> {
+    fn find(&self, content: &text_editor::Content) -> Found {
+        let text = |line: Option<usize>| {
+            line.and_then(|line| content.with_line(line, |text, _| text.to_owned()))
+                .unwrap_or_default()
+        };
         let is_on = |line: usize| {
             content
                 .with_line(line, |text, _| self.is_on(text))
                 .unwrap_or(false)
         };
-        let lines = content.line_count();
-        if self.line < lines && is_on(self.line) {
-            return Some(self.line);
+        let same_neighbours = |line: usize| {
+            project_search::neighbours(&text(line.checked_sub(1)), &text(Some(line + 1)))
+                == self.neighbours
+        };
+        if is_on(self.line) && same_neighbours(self.line) {
+            return Found::At(self.line);
         }
-        (1..lines.max(self.line + 1)).find_map(|away| {
-            let before = self.line.checked_sub(away);
-            let after = Some(self.line + away);
-            [before, after]
-                .into_iter()
-                .flatten()
-                .find(|&line| line < lines && is_on(line))
-        })
+        let mut alike: Vec<usize> = (0..content.line_count())
+            .filter(|&line| is_on(line))
+            .collect();
+        // Nearest first, and the one above of two as near.
+        alike.sort_by_key(|&line| line.abs_diff(self.line));
+        let mut unmoved = alike.iter().copied().filter(|&line| same_neighbours(line));
+        match (unmoved.next(), unmoved.next()) {
+            (Some(line), None) => Found::At(line),
+            (Some(line), Some(_)) => Found::Perhaps(line),
+            (None, _) => alike
+                .first()
+                .map_or(Found::Gone, |&line| Found::Perhaps(line)),
+        }
     }
 }
 
@@ -126,17 +160,30 @@ impl RepositoryRuntime {
             return Task::none();
         };
         let found = target.find(&document.content);
-        let line = found
-            .unwrap_or(target.line)
-            .min(document.content.line_count().saturating_sub(1));
-        let at = |column| text_editor::Position { line, column };
+        let last = document.content.line_count().saturating_sub(1);
         let cursor = match found {
-            Some(_) => text_editor::Cursor {
-                position: at(target.range.end),
-                selection: Some(at(target.range.start)),
-            },
-            None => text_editor::Cursor {
-                position: at(0),
+            Found::At(line) | Found::Perhaps(line) => {
+                // The line may go on differently past the text compared.
+                let within = |column| {
+                    document
+                        .content
+                        .with_line(line, |text, _| text.floor_char_boundary(column))
+                        .unwrap_or(0)
+                };
+                let at = |column| text_editor::Position {
+                    line,
+                    column: within(column),
+                };
+                text_editor::Cursor {
+                    position: at(target.range.end),
+                    selection: Some(at(target.range.start)),
+                }
+            }
+            Found::Gone => text_editor::Cursor {
+                position: text_editor::Position {
+                    line: target.line.min(last),
+                    column: 0,
+                },
                 selection: None,
             },
         };
@@ -148,8 +195,10 @@ impl RepositoryRuntime {
         if focus {
             tasks.push(self.focus_editor(card));
         }
-        if found.is_none() {
-            tasks.push(missed(MatchMiss::Changed));
+        match found {
+            Found::At(_) => {}
+            Found::Perhaps(_) => tasks.push(missed(MatchMiss::Moved)),
+            Found::Gone => tasks.push(missed(MatchMiss::Changed)),
         }
         Task::batch(tasks)
     }
@@ -159,24 +208,48 @@ impl RepositoryRuntime {
 mod tests {
     use super::*;
 
-    fn target(line: usize, text: &str, range: Range<usize>) -> MatchTarget {
+    /// The match of `range` on `line` of `text`, as a search reads it.
+    fn target(text: &str, line: usize, range: Range<usize>) -> MatchTarget {
+        let lines: Vec<&str> = text.split('\n').collect();
+        let around = |line: Option<usize>| {
+            line.and_then(|line| lines.get(line))
+                .copied()
+                .unwrap_or_default()
+        };
         MatchTarget {
             line,
             range,
-            text: text.into(),
+            text: lines[line].into(),
             text_start: 0,
+            to_line_end: true,
+            neighbours: project_search::neighbours(
+                around(line.checked_sub(1)),
+                around(Some(line + 1)),
+            ),
         }
     }
 
     #[test]
-    fn a_match_that_moved_is_found_nearest_where_it_was() {
-        let content = text_editor::Content::with_text("a\nneedle\nb\nc\nneedle\nd\n");
-        let needle = |line| target(line, "needle", 0..6).find(&content);
-        assert_eq!(needle(1), Some(1));
-        assert_eq!(needle(2), Some(1));
-        assert_eq!(needle(3), Some(4));
-        assert_eq!(needle(90), Some(4), "the file got shorter");
-        assert_eq!(target(1, "needles", 0..7).find(&content), None);
+    fn a_match_that_moved_is_found_and_a_guess_is_told_from_it() {
+        let searched = "a\n}\nb\nc\n}\nd\n";
+        let now = |text: &str, line| {
+            target(searched, line, 0..1).find(&text_editor::Content::with_text(text))
+        };
+        assert_eq!(now(searched, 1), Found::At(1));
+        assert_eq!(now(searched, 4), Found::At(4));
+        // Lines above it came or went, and the lines around it tell which.
+        assert_eq!(now("new\na\n}\nb\nc\n}\nd\n", 1), Found::At(2));
+        assert_eq!(now("b\nc\n}\nd\n", 4), Found::At(2));
+        // It is gone, and the other line like it is not passed off as it.
+        assert_eq!(now("a\nb\nc\n}\nd\n", 1), Found::Perhaps(3));
+        assert_eq!(now("a\n}\nb\na\n}\nb\n", 4), Found::Perhaps(4));
+        // A line that only starts the same is another line.
+        assert_eq!(now("a\n} else {\nb\n", 1), Found::Gone);
+        let empty = target("a\n\nb\n", 1, 0..0);
+        assert_eq!(
+            empty.find(&text_editor::Content::with_text("a\nx\nb")),
+            Found::Gone
+        );
     }
 
     #[test]
@@ -197,7 +270,10 @@ mod tests {
                 focus: false,
             })
         };
-        drop(open(&mut runtime, target(1, "two needle", 4..10)));
+        let searched = "one\ntwo needle\ngone\n";
+        let mut found = target(searched, 1, 4..10);
+        found.neighbours = project_search::neighbours("one", "three");
+        drop(open(&mut runtime, found));
         let cursor = |runtime: &RepositoryRuntime| match &runtime.document {
             DocumentState::Editable(document) => document.content.cursor(),
             _ => panic!("the buffer stays open"),
@@ -208,7 +284,7 @@ mod tests {
             selected.selection.map(|start| (start.line, start.column)),
             Some((1, 4))
         );
-        drop(open(&mut runtime, target(2, "gone", 0..4)));
+        drop(open(&mut runtime, target(searched, 2, 0..4)));
         let gone = cursor(&runtime);
         assert_eq!((gone.position.line, gone.position.column), (2, 0));
         assert!(gone.selection.is_none(), "another line isn't the match");

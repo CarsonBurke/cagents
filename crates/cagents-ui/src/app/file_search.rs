@@ -49,6 +49,8 @@ impl Drop for Search {
 #[derive(Default)]
 pub(super) struct Searches {
     panes: HashMap<CardId, Search>,
+    /// The editors a match was gone to in, and the pane it was found from.
+    went: HashMap<CardId, CardId>,
     /// What a pane that hasn't searched shows.
     blank: State,
 }
@@ -131,9 +133,17 @@ impl Cagents {
             else {
                 return None;
             };
-            runtime
+            let selected = runtime
                 .selected_text()
-                .filter(|text| !text.trim().is_empty() && !text.contains('\n'))
+                .filter(|text| !text.trim().is_empty() && !text.contains('\n'))?;
+            // The match the reader is coming back from: its search stays as
+            // it was, with the place in it.
+            let shown = self
+                .file_searches
+                .panes
+                .get(&card)
+                .is_some_and(|search| search.state.chose(&selected));
+            (!shown).then_some(selected)
         });
         let focus = if self.workspace.focused() == Some(card) {
             Task::none()
@@ -170,14 +180,15 @@ impl Cagents {
     /// worktree than it was.
     fn file_search_mut(&mut self, card: CardId) -> Option<&mut Search> {
         let key = self.file_search_key(card)?;
-        let cards = &self.cards;
-        let searches = &mut self.file_searches.panes;
-        searches.retain(|card, _| cards.contains_key(card));
-        let search = searches.entry(card).or_insert_with(|| Search {
-            key: key.clone(),
-            state: State::default(),
-            running: None,
-        });
+        let search = self
+            .file_searches
+            .panes
+            .entry(card)
+            .or_insert_with(|| Search {
+                key: key.clone(),
+                state: State::default(),
+                running: None,
+            });
         if search.key != key {
             *search = Search {
                 key,
@@ -186,6 +197,48 @@ impl Cagents {
             };
         }
         Some(search)
+    }
+
+    /// Ends the search of a pane that has closed.
+    pub(super) fn forget_file_search(&mut self, card: CardId) {
+        self.file_searches.panes.remove(&card);
+        self.file_searches
+            .went
+            .retain(|editor, from| *editor != card && *from != card);
+    }
+
+    /// Gives the keyboard back to the search the match in the editor in
+    /// front was gone to from. `None` once the reader has moved on from the
+    /// match, or its search is no longer shown.
+    pub(super) fn return_to_file_search(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let from = *self.file_searches.went.get(&card)?;
+        let CardRuntime::Repository(runtime) = self.cards.get(&card)? else {
+            return None;
+        };
+        let selected = runtime.selected_text()?;
+        // An inspector that stepped aside for the match comes back; one the
+        // person closed stays closed.
+        let aside = self.pane_inspectors.is_deferred(from) && !self.pane_inspectors.is_open(from);
+        if self.pane_content_inputs_blocked(card)
+            || !(aside || self.pane_inspectors.is_open(from))
+            || !self.workspace_open(from)
+            || self.workspace_view_for(from) != WorkspaceView::Search
+            || !self.file_searches.panes.get(&from)?.state.chose(&selected)
+        {
+            return None;
+        }
+        self.file_searches.went.remove(&card);
+        let focus = self.focus_pane(from);
+        let uncover = aside
+            .then(|| self.uncover_inspector(from))
+            .flatten()
+            .unwrap_or_else(Task::none);
+        Some(Task::batch([
+            focus,
+            uncover,
+            cosmic::task::message(Message::FileSearch(from, Action::Field { select: false })),
+        ]))
     }
 
     pub(super) fn handle_file_search(&mut self, card: CardId, action: Action) -> Task<Message> {
@@ -335,6 +388,8 @@ impl Cagents {
             range: found.range,
             text: found.snippet,
             text_start: found.snippet_start,
+            to_line_end: found.to_line_end,
+            neighbours: found.neighbours,
         });
         let mut path = found.path;
         let editing = self.repository_editing(&key.canonical_path, &path);
@@ -362,6 +417,7 @@ impl Cagents {
                 found: Some((target, focus)),
             });
             if focus {
+                self.file_searches.went.insert(card, from);
                 return opened;
             }
             // The pane opens beside the search, which keeps the keyboard.
@@ -395,6 +451,7 @@ impl Cagents {
         if !focus {
             return open;
         }
+        self.file_searches.went.insert(card, from);
         let reveal = self.reveal_repository_pane(card);
         Task::batch([reveal, open])
     }
@@ -414,6 +471,11 @@ impl Cagents {
             match miss {
                 MatchMiss::Changed => {
                     format!("{name} changed since the search, and this match is gone.")
+                }
+                MatchMiss::Moved => {
+                    format!(
+                        "{name} changed since the search. This is the nearest line with the same text."
+                    )
                 }
                 MatchMiss::Busy => {
                     format!("{name} is being saved or compared. Try again in a moment.")
@@ -472,13 +534,17 @@ mod tests {
         }
     }
 
-    fn found(path: &str, line: usize, text: &str) -> Match {
+    /// The match of "tide" on `line`, between empty lines or the file's ends
+    /// except for `before`.
+    fn found(path: &str, line: usize, before: &str, text: &str) -> Match {
         Match {
             path: path.into(),
             line,
             range: 0..4,
             snippet: text.into(),
             snippet_start: 0,
+            to_line_end: true,
+            neighbours: project_search::neighbours(before, ""),
         }
     }
 
@@ -508,13 +574,15 @@ mod tests {
         app.workspace.resize_viewport(1200.0);
         let from = app.workspace.focused().unwrap();
         let mut state = State::default();
-        state.search_for("tide".into());
+        let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
+            panic!("new words are searched for");
+        };
         state.update(Action::Found(
-            1,
+            ticket,
             vec![
-                found("one.txt", 0, "tide one"),
-                found("two.txt", 1, "tide two"),
-                found("three.txt", 0, "tide three"),
+                found("one.txt", 0, "", "tide one"),
+                found("two.txt", 1, "first", "tide two"),
+                found("three.txt", 0, "", "tide three"),
             ],
         ));
         app.file_searches.panes.insert(
@@ -563,6 +631,31 @@ mod tests {
         assert_eq!(app.workspace.order().count(), 3);
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
 
+        // Escape in a match gone to is back at the list, which stays as it
+        // is, and so does asking for the search with the match selected.
+        let index = app
+            .file_searches
+            .panes
+            .get_mut(&from)
+            .map(|search| search.state.update(Action::Open(2)))
+            .unwrap();
+        assert_eq!(
+            index,
+            [Effect::Show {
+                index: 2,
+                focus: true
+            }]
+        );
+        let task = app.show_file_match(from, 2, true);
+        settle(&mut app, task).await;
+        let went = app.workspace.focused().unwrap();
+        assert_ne!(went, from);
+        assert_eq!(runtime(&app, went).selected_text().as_deref(), Some("tide"));
+        drop(app.search_files(None));
+        let search = &app.file_searches.panes[&from].state;
+        assert_eq!(search.query(), "tide");
+        assert!(search.found(2).is_some() && !search.is_searching());
+
         // The match typed over is gone, and saying so moves nothing.
         app.status = None;
         let task = app.show_file_match(from, 1, false);
@@ -574,5 +667,25 @@ mod tests {
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
             "first\ntide two\n"
         );
+    }
+
+    /// A search ends with the pane it was made in.
+    #[test]
+    fn closing_a_pane_stops_its_search() {
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let running = CancellationToken::default();
+        app.file_searches.panes.insert(
+            card,
+            Search {
+                key: sidebar::test_support::main_key(),
+                state: State::default(),
+                running: Some(running.clone()),
+            },
+        );
+        app.file_searches.went.insert(CardId::new(), card);
+        app.teardown_removed_card(card);
+        assert!(running.is_cancelled());
+        assert!(app.file_searches.panes.is_empty() && app.file_searches.went.is_empty());
     }
 }

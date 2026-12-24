@@ -53,6 +53,19 @@ pub struct Match {
     pub snippet: String,
     /// UTF-8 byte offset of the snippet within the line.
     pub snippet_start: usize,
+    /// Whether the snippet runs to the line's end.
+    pub to_line_end: bool,
+    /// The lines before and after, as [`neighbours`] tells them apart.
+    pub neighbours: u64,
+}
+
+/// Tells one line's surroundings from another's with the same text, by the
+/// lines `before` and `after` it; empty past either end of the file.
+pub fn neighbours(before: &str, after: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (before, after).hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -343,11 +356,17 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
 
     fn scan(&mut self, path: &Path, text: &str) {
         let mut file_matches = 0;
-        for (line, (line_range, _)) in LineIter::new(text).enumerate() {
+        let mut lines = LineIter::new(text)
+            .map(|(range, _)| &text[range])
+            .enumerate()
+            .peekable();
+        let mut before = "";
+        while let Some((line, text)) = lines.next() {
             if self.stopped() {
                 return;
             }
-            let text = &text[line_range];
+            let after = lines.peek().map_or("", |(_, text)| *text);
+            let mut around = None;
             for matched in self.pattern.find_iter(text) {
                 if self.cancellation.is_cancelled() {
                     return;
@@ -373,6 +392,8 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
                     range: matched.range(),
                     snippet: text[start..end].to_owned(),
                     snippet_start: start,
+                    to_line_end: end == text.len(),
+                    neighbours: *around.get_or_insert_with(|| neighbours(before, after)),
                 })
                 .is_break()
                 {
@@ -380,6 +401,7 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
                     return;
                 }
             }
+            before = text;
         }
     }
 }
@@ -460,7 +482,8 @@ impl IgnoreRules {
         {
             return Ok(Gitignore::empty());
         }
-        let text = std::str::from_utf8(&bytes).map_err(|detail| error(&detail))?;
+        // Git reads bytes; a rule in another encoding is the only one lost.
+        let text = String::from_utf8_lossy(&bytes);
         let mut builder = GitignoreBuilder::new(directory.path());
         for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             if cancellation.is_cancelled() {

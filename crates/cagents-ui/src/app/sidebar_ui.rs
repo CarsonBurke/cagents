@@ -503,9 +503,16 @@ impl Cagents {
             ).map(cosmic::Action::App),
             SidebarAction::OpenFirstSearchResult => self
                 .first_sidebar_result()
-                .map_or_else(Task::none, |row| self.activate_focused_sidebar_row(row)),
+                .map(|row| self.activate_focused_sidebar_row(row))
+                .or_else(|| {
+                    // Nothing listed: the search of files is what is left.
+                    let words = self.sidebar_state.query().trim().to_owned();
+                    (self.sidebar_model.searches_files && !words.is_empty())
+                        .then(|| self.search_files(Some(words)))
+                })
+                .unwrap_or_else(Task::none),
             SidebarAction::FocusFirstSearchResult => self.first_sidebar_result().map_or_else(
-                Task::none,
+                || sidebar::focus_and_reveal(sidebar::search_files_id()).map(cosmic::Action::App),
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
             ),
             SidebarAction::NavigateRow { row, key } => {

@@ -1293,6 +1293,11 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     )
 }
 
+/// The row that takes a projects search to the files in front.
+pub fn search_files_id() -> widget::Id {
+    stable_id("search-files")
+}
+
 /// Looks for the words of a projects search in the files in front instead.
 fn search_files_row(words: &str, modal_open: bool) -> Element<'static, SidebarAction> {
     let label = format!("Search the text of files for “{words}”");
@@ -1306,7 +1311,7 @@ fn search_files_row(words: &str, modal_open: bool) -> Element<'static, SidebarAc
         .height(Length::Fill),
     )
     .name(label)
-    .id(stable_id("search-files"))
+    .id(search_files_id())
     .class(navigation_row_style(false))
     .padding([0.0, ROW_GUTTER])
     .height(design::DENSE_ROW_HEIGHT)
