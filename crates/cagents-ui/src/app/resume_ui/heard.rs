@@ -37,12 +37,20 @@ pub(super) struct Listening {
     conversations: HashMap<String, Heard>,
     /// Transcripts read so far and how many there are, while some are left.
     reading: Option<(usize, usize)>,
+    /// Whether some of what was said wasn't looked through, or why none was.
+    partly: bool,
     unheard: Option<Unheard>,
 }
 
 impl Listening {
     fn next(&mut self) -> u64 {
         self.latest.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The number of the latest question.
+    #[cfg(test)]
+    pub(super) fn question(&self) -> u64 {
+        self.latest.load(Ordering::Relaxed)
     }
 
     /// Forgets what was heard, and takes no more answers.
@@ -69,11 +77,14 @@ impl Listening {
         })
     }
 
-    /// Why what was said wasn't searched, in a sentence for the reader.
+    /// Why what was said wasn't all searched, for the reader.
     pub(super) fn unheard(&self) -> Option<String> {
+        if self.partly {
+            return Some("Some messages couldn't be searched, so chats may be missing.".into());
+        }
         let only = "Only titles and excerpts were searched.";
         Some(match self.unheard? {
-            Unheard::Failed => format!("{only} The rest of the messages couldn't be."),
+            Unheard::Failed => format!("{only} Search again to try the messages."),
             Unheard::Outdated => match crate::device::selected() {
                 Some(device) => format!(
                     "{only} Update cagents on {} to search every message.",
@@ -114,7 +125,8 @@ impl Listening {
         match answer {
             Ok(messages) => {
                 self.reading = messages.reading.then_some((messages.read, messages.total));
-                self.unheard = messages.failed.then_some(Unheard::Failed);
+                self.partly = messages.failed;
+                self.unheard = None;
                 self.conversations = messages
                     .heard
                     .into_iter()
@@ -123,6 +135,7 @@ impl Listening {
             }
             Err(unheard) => {
                 self.reading = None;
+                self.partly = false;
                 self.unheard = Some(unheard);
                 self.conversations.clear();
             }

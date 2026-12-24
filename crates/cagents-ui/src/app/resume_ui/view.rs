@@ -914,14 +914,14 @@ fn shown(excerpt: &str) -> String {
 }
 
 /// What the picker is searched for.
-struct Search<'a> {
+pub(super) struct Search<'a> {
     query: Query,
     text: &'a str,
     heard: &'a heard::Listening,
 }
 
 impl<'a> Search<'a> {
-    fn of(state: &'a State) -> Option<Self> {
+    pub(super) fn of(state: &'a State) -> Option<Self> {
         let text = state.query.trim();
         (!text.is_empty()).then(|| Self {
             query: Query::new(text),
@@ -937,7 +937,7 @@ impl<'a> Search<'a> {
 
     /// What was said in `row` that it was found by and the messages `beside`
     /// it in the preview don't show, and whether the reader said it.
-    fn said_beside(
+    pub(super) fn said_beside(
         &self,
         row: &Row,
         summary: &scan::Summary,
@@ -953,7 +953,7 @@ impl<'a> Search<'a> {
 
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
-    fn passage(&self, row: &Row) -> Option<String> {
+    pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
         let heard = self.heard.passages(row).iter();

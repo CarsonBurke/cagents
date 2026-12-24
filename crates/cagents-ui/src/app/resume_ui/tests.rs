@@ -1,5 +1,9 @@
 use super::*;
-use view::{resume_reaches, resume_warning};
+use cagents_conversation_history::{
+    remote::Unheard,
+    wire::{Heard, Messages, Passage},
+};
+use view::{Search, resume_reaches, resume_warning};
 
 /// As a scan finds conversations, the counts climb, and the segments
 /// keep their place rather than shuffling along the bar.
@@ -3796,6 +3800,172 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     let _ = app.update_resume(Action::Reach(Reach::Everywhere));
     assert_eq!(listed(&app), ["Open a prt file", "Read the prt file"]);
     assert_eq!(app.resume_ui.counts, [0, 1, 2]);
+}
+
+/// An open picker listing a chat for each of `titles`, the newest first.
+fn searching(directory: &Path, titles: &[&str]) -> Cagents {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.rows = titles
+        .iter()
+        .zip((1..=100).rev())
+        .map(|(title, at)| {
+            let found = found(directory, title, at);
+            Row::found(found, Provider::Claude, String::new(), "project".into())
+        })
+        .collect();
+    app.refilter_resume();
+    app
+}
+
+/// `line` as said by the agent in the chat titled `title`, which has all of a
+/// query of `words` words.
+fn said_in(app: &Cagents, title: &str, words: u32, line: &str) -> Heard {
+    let mut rows = app.resume_ui.rows.iter();
+    let row = rows.find(|row| row.title == title).unwrap();
+    Heard {
+        provider: row.provider,
+        conversation: row.conversation().unwrap().into(),
+        words: (1 << words) - 1,
+        whole: true,
+        passages: vec![Passage {
+            by_reader: false,
+            text: line.into(),
+        }],
+    }
+}
+
+fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
+    let messages = Messages {
+        heard,
+        read: 5,
+        total: 10,
+        reading,
+        failed: false,
+    };
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Ok(messages)));
+}
+
+fn listed(app: &Cagents) -> Vec<&str> {
+    let state = &app.resume_ui;
+    let rows = state.visible.iter().map(|&index| &state.rows[index]);
+    rows.map(|row| row.title.as_str()).collect()
+}
+
+/// The rows keep the start of what was asked and the last reply. The daemon
+/// tells of the rest a moment after the reader stops typing.
+#[test]
+fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("Marmalade".into()));
+    let earlier = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Query("Marmalade  clause".into()));
+    assert!(listed(&app).is_empty());
+    assert!(app.resume_ui.listening.pending());
+
+    let line = "It is the marmalade clause that fails";
+    let told = said_in(&app, "Port a rewrite", 2, line);
+    let late = Messages {
+        heard: vec![said_in(&app, "Sweep warnings", 2, "marmalade")],
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(earlier, Ok(late)));
+    assert!(listed(&app).is_empty(), "the reader has typed past it");
+
+    hears(&mut app, vec![told], false);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    assert!(!app.resume_ui.listening.pending());
+    let state = &app.resume_ui;
+    let row = state.selected_row().unwrap();
+    let search = Search::of(state).unwrap();
+    assert_eq!(search.passage(row).as_deref(), Some(line));
+    let summary = row.summary.as_deref().unwrap();
+    assert_eq!(
+        search.said_beside(row, summary, &[]),
+        Some((false, line.to_owned()))
+    );
+    assert_eq!(search.said_beside(row, summary, &[line]), None);
+
+    // Until the next answer, what was told answers for itself.
+    let _ = app.update_resume(Action::Query("clause that".into()));
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause that passes".into()));
+    assert!(listed(&app).is_empty());
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+}
+
+/// More is found while the daemon still reads, above the chat the reader has
+/// highlighted, which stays the one Enter opens.
+#[test]
+fn what_is_heard_later_does_not_move_the_choice() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings", "Port a rewrite"]);
+    let _ = app.update_resume(Action::Query("clause".into()));
+    let first = said_in(&app, "Port a rewrite", 1, "a clause");
+    let second = said_in(&app, "Sweep warnings", 1, "another clause");
+    hears(&mut app, vec![first.clone()], true);
+    assert_eq!(listed(&app), ["Port a rewrite"]);
+    let listening = &app.resume_ui.listening;
+    assert!(listening.pending());
+    assert_eq!(
+        listening.progress().as_deref(),
+        Some("reading messages, 50%")
+    );
+
+    hears(&mut app, vec![first, second.clone()], false);
+    assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+    let chosen = app.resume_ui.selected_row().unwrap();
+    assert_eq!(chosen.title, "Port a rewrite");
+    assert_eq!(app.resume_ui.listening.progress(), None);
+
+    let asked = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Close);
+    let late = Messages {
+        heard: vec![second],
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(asked, Ok(late)));
+    assert!(!app.resume_ui.open);
+    assert!(!app.resume_ui.listening.pending());
+}
+
+#[test]
+fn a_search_that_could_not_hear_everything_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Sweep warnings"]);
+    let _ = app.update_resume(Action::Query("sweep".into()));
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Outdated)));
+    assert_eq!(listed(&app), ["Sweep warnings"]);
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Only titles and excerpts were searched. Restart cagents to search every message."]
+    );
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert!(app.resume_unlisted().is_empty(), "nothing is searched");
+
+    let _ = app.update_resume(Action::Query("sweep".into()));
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(question, Err(Unheard::Failed)));
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Only titles and excerpts were searched. Search again to try the messages."]
+    );
+
+    let _ = app.update_resume(Action::Query("sweep warnings".into()));
+    let question = app.resume_ui.listening.question();
+    let failed = Messages {
+        failed: true,
+        ..Messages::default()
+    };
+    let _ = app.update_resume(Action::Heard(question, Ok(failed)));
+    assert_eq!(
+        app.resume_unlisted(),
+        ["Some messages couldn't be searched, so chats may be missing."]
+    );
 }
 
 #[test]
