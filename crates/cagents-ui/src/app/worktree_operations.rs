@@ -103,19 +103,14 @@ impl ActiveWorktreeOperation {
         if !self.finished || self.state == Some(WorktreeOperationState::Created) {
             return None;
         }
-        // Git's own words can run over several lines.
-        let reason = self
-            .failure()?
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let (reason, rest) = why(self.failure()?);
         let branch = self
             .request
             .as_ref()
             .map_or(self.label.as_str(), |request| request.branch.as_str());
         // Another window's creation is that window's to answer for.
         let raised = Raised::asked_if(!self.elsewhere);
-        let told = |what: String| match reason.as_str() {
+        let told = |what: String| match reason {
             "" => format!("{what}."),
             reason => format!("{what}: {}", super::worktree_dialog::punctuated(reason)),
         };
@@ -132,7 +127,12 @@ impl ActiveWorktreeOperation {
                 )),
             )
         };
-        Some(notice.with_key(NoticeKey::WorktreeCreate(id)))
+        let notice = notice.with_key(NoticeKey::WorktreeCreate(id));
+        Some(if rest.is_empty() {
+            notice
+        } else {
+            notice.with_details(rest)
+        })
     }
 
     /// How the sidebar shows this operation, if at all.
@@ -189,6 +189,25 @@ fn worktree_operation_label(request: Option<&CreateWorktreeRequest>) -> String {
             )
         },
     )
+}
+
+/// The line of `detail` that says why a creation failed, and the others: Git
+/// and its hooks can say much before they give the reason.
+fn why(detail: &str) -> (&str, String) {
+    let mut lines: Vec<_> = detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return ("", String::new());
+    }
+    let reason = lines
+        .iter()
+        .position(|line| line.contains("fatal: ") || line.contains("error: "))
+        .unwrap_or(0);
+    let reason = lines.remove(reason);
+    (reason, lines.join("\n"))
 }
 
 #[derive(Clone)]
@@ -334,7 +353,7 @@ impl Cagents {
             })
             .await
             .map_err(|error| {
-                format!("Worker unavailable; journal reconciliation required: {error}")
+                format!("cagents stopped working on it before it was finished: {error}")
             });
             Message::WorktreeOperationFinished {
                 operation: id,

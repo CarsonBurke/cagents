@@ -2213,14 +2213,21 @@ mod tests {
         let draft = WorktreeDraft::branch("feature/one");
         let _ = app.start_worktree_operation(project, request(id), Some(draft.clone()));
         assert_eq!(creation_notices(&app), 0);
-        not_created(&mut app, id, "fatal: the disk is full\nwhile writing");
+        not_created(
+            &mut app,
+            id,
+            "Preparing worktree\nfatal: the disk is full\n\nwhile writing",
+        );
 
         assert_eq!(
             answers(&app),
-            ["Couldn't create a worktree for feature/one: \
-                 fatal: the disk is full while writing."]
+            ["Couldn't create a worktree for feature/one: fatal: the disk is full."]
         );
         let entry = app.notices.answers().next().unwrap();
+        assert_eq!(
+            entry.notice.details.as_deref(),
+            Some("Preparing worktree\nwhile writing")
+        );
         assert_eq!(entry.notice.severity, NoticeSeverity::Error);
         assert_eq!(app.logged_actions(entry).len(), 1);
 
