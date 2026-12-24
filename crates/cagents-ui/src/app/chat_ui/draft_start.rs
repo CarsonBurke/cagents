@@ -3006,7 +3006,7 @@ impl Cagents {
         }
         if runtime.disconnected
             || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped() && !runtime.silently_parked())
+            || (permissions && runtime.provider_stopped() && !runtime.can_send_after_idle_resume())
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {

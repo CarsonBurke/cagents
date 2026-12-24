@@ -639,7 +639,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// `TERMINAL_PRUNED_ROWS` and `TERMINAL_CLIPBOARD_WRITES`.
 /// Version 329 appends `automations::Trigger::StewardQueue`; see
 /// `STEWARD_QUEUE`.
-pub const PROTOCOL_VERSION: u16 = 329;
+/// Version 330 appends `Prompts` to `TerminalScroll`.
+pub const PROTOCOL_VERSION: u16 = 330;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

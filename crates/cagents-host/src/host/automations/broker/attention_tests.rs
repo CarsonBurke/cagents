@@ -436,7 +436,13 @@ fn newer_waiting_edge_queues_after_the_original_and_old_ack_cannot_delete_it() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(journal.list().unwrap()[0].event, queued[1]);
+    let mut unnamed = queued[1].clone();
+    assert!(unnamed.content.take().is_some());
+    assert_eq!(
+        journal.list().unwrap()[0].event,
+        unnamed,
+        "with previews off, the automation's name goes no further"
+    );
 }
 
 #[test]

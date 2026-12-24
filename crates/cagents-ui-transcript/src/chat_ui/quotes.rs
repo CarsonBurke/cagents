@@ -6,6 +6,7 @@
 //! shows it. Only the message box and the message as shown take it apart, and
 //! [`Composer::text`] gives back exactly what [`split`] took.
 use super::{attachment_draft, syntax_fences::Highlight};
+use crate::editor_history::TextChange;
 use cosmic::iced::Color;
 use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
@@ -273,6 +274,13 @@ impl Composer {
         let at = text.len();
         text.push_str(&words);
         (text, at)
+    }
+
+    /// What putting `next` in this one's place does to the words, where text
+    /// was put in at byte `at` of [`Self::text`].
+    pub fn inserted_change(&self, next: &Self, at: usize) -> Option<TextChange> {
+        let at = at.saturating_sub(self.joined().1);
+        crate::editor_history::replacement(&excerpt(&self.content), &excerpt(&next.content), at)
     }
 
     /// The words alone.

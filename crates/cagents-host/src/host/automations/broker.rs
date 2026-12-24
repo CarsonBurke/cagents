@@ -21,7 +21,7 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Firing, FiringState, SessionMode, Trigger},
+    automations::{Automation, Firing, FiringState, SessionMode, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
@@ -820,6 +820,106 @@ impl Handle {
         }
     }
 
+    /// Starts what `automation`, whose time has come, is due, or records what
+    /// it missed.
+    fn start_due(
+        &self,
+        host: &SharedHost,
+        automation: &Automation,
+        now: u64,
+        checking: &mut bool,
+        slot_delay: &mut Option<Duration>,
+    ) -> Result<(), String> {
+        let Some(previous) = &automation.next else {
+            return Ok(());
+        };
+        let Some(schedule) = automation.definition.when.schedule() else {
+            return Ok(());
+        };
+        let plan = match Compiled::new(schedule).and_then(|schedule| schedule.due(previous, now)) {
+            Ok(plan) => plan,
+            // Its schedule can't be worked out, as when a system update took
+            // its time zone away. It never comes right by itself.
+            Err(error) => {
+                return self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pause_unschedulable_automation(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        error,
+                        now,
+                    );
+            }
+        };
+        if let Some(occurrence) = plan.fire {
+            let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .skip_automation_deadlines(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        occurrence.clone(),
+                        now,
+                    )?;
+                &occurrence
+            } else {
+                previous
+            };
+            let routed = self.route(host, automation.id);
+            let claim = {
+                let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                // One started just before it may have taken the last slot.
+                if registry.awaits_precheck_slot(automation.id, now)? {
+                    return Ok(());
+                }
+                registry.claim_automation_routed(
+                    automation.id,
+                    automation.execution_revision,
+                    Some(expected),
+                    Trigger::Scheduled {
+                        occurrence: occurrence.clone(),
+                    },
+                    Some(plan.next),
+                    false,
+                    None,
+                    &routed.route,
+                    now,
+                )?
+            };
+            routed.accepted(claim.accepted.as_ref());
+            *checking |= claim.created
+                && claim.firing.state == FiringState::Prechecking
+                && claim.definition.precheck.is_some();
+            if claim.created && claim.firing.awaits_start() {
+                // Refused just now: the next wake starts its timer.
+                *slot_delay = Some(
+                    slot_delay.map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
+                );
+            }
+            self.launch(host, claim)?;
+        } else {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .skip_automation_deadlines(
+                    automation.id,
+                    automation.execution_revision,
+                    previous,
+                    plan.next,
+                    now,
+                )?;
+        }
+        Ok(())
+    }
+
     fn history_retry_remaining(&self) -> Option<Duration> {
         let mut state = self.0.wake.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -1019,80 +1119,23 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .due_automations(now, 4)?;
+        // One that can't start leaves the others their turn.
+        let mut failed = None;
         for automation in due {
-            let Some(previous) = &automation.next else {
-                continue;
-            };
-            let Some(schedule) = automation.definition.when.schedule() else {
-                continue;
-            };
-            let plan = Compiled::new(schedule)?.due(previous, now)?;
-            if let Some(occurrence) = plan.fire {
-                let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
-                    self.0
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .skip_automation_deadlines(
-                            automation.id,
-                            automation.execution_revision,
-                            previous,
-                            occurrence.clone(),
-                            now,
-                        )?;
-                    &occurrence
-                } else {
-                    previous
-                };
-                let routed = self.route(host, automation.id);
-                let claim = self
-                    .0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_automation_routed(
-                        automation.id,
-                        automation.execution_revision,
-                        Some(expected),
-                        Trigger::Scheduled {
-                            occurrence: occurrence.clone(),
-                        },
-                        Some(plan.next),
-                        false,
-                        None,
-                        &routed.route,
-                        now,
-                    )?;
-                routed.accepted(claim.accepted.as_ref());
-                checking |= claim.created
-                    && claim.firing.state == FiringState::Prechecking
-                    && claim.definition.precheck.is_some();
-                if claim.created && claim.firing.awaits_start() {
-                    // Refused just now: the next wake starts its timer.
-                    slot_delay = Some(
-                        slot_delay
-                            .map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
-                    );
-                }
-                self.launch(host, claim)?;
-            } else {
-                self.0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .skip_automation_deadlines(
-                        automation.id,
-                        automation.execution_revision,
-                        previous,
-                        plan.next,
-                        now,
-                    )?;
+            if let Err(error) =
+                self.start_due(host, &automation, now, &mut checking, &mut slot_delay)
+            {
+                tracing::warn!(%error, automation = %automation.id, "a due automation could not start");
+                failed.get_or_insert(error);
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         let (automation_deadline, history_deadline) = {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             (
-                registry.next_automation_deadline()?,
+                registry.next_automation_deadline(now)?,
                 registry.next_removed_automation_history_deadline(),
             )
         };
