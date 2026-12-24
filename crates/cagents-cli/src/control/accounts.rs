@@ -322,7 +322,13 @@ fn human(
                     "  {}: {}% left; {}{}",
                     remaining.window.label,
                     cagents::account::percent_left(remaining.window.used),
-                    match remaining.window.resets_at.filter(|at| *at >= 0) {
+                    // A reset before the reading says nothing of the next.
+                    match remaining
+                        .window
+                        .resets_at
+                        .filter(|at| *at >= 0)
+                        .filter(|at| remaining.reset_elapsed || *at > now_secs)
+                    {
                         Some(at) => {
                             let moment = cagents::account::format_local_moment(at, now_secs);
                             format!(

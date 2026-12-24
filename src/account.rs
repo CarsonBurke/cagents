@@ -1417,8 +1417,32 @@ impl UsageSnapshot {
     /// model working. A window whose reset time has passed since its figure
     /// was read has been refilled, so its old figure does not lead; with
     /// every window refilled, none does.
+    ///
+    /// An account that is out leads with the window it waits for, the one
+    /// that [`Self::back_at`] dates.
     pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
-        lead(self.windows_with_resets(now))
+        summary(self.verdict(), self.windows_with_resets(now))
+    }
+
+    /// When this account, out as of `now`, can take work again, in Unix
+    /// milliseconds: what every surface says, for every kind of account.
+    /// None while it isn't out, or where nothing read says when.
+    pub fn back_at(&self, now: u64) -> Option<u64> {
+        if self.summary_status(now) != UsageStatus::Limited {
+            return None;
+        }
+        holding(self.windows_with_resets(now))?
+            .reset_ms()
+            .filter(|at| *at > now)
+    }
+
+    /// The provider's word that [`Self::summary_status`] goes by.
+    fn verdict(&self) -> Verdict {
+        Verdict {
+            status: self.status,
+            ordinary_usage_allowed: self.ordinary_usage_allowed,
+            observed_at: Some(self.observed_at),
+        }
     }
 
     /// When the figures a summary leads with as of `now` were supplied. A
@@ -1447,11 +1471,7 @@ impl UsageSnapshot {
     /// How the account stands as of `now`, given the windows that have reset
     /// since its status was read: see `standing`.
     pub fn summary_status(&self, now: u64) -> UsageStatus {
-        standing(
-            self.status,
-            self.ordinary_usage_allowed,
-            self.windows_with_resets(now),
-        )
+        standing(self.verdict(), self.windows_with_resets(now))
     }
 
     /// Whether, as of `now`, the account is limited in a way that `shown`,
@@ -1595,7 +1615,7 @@ fn leading<'a>(
     windows.filter(move |(window, _)| !account_wide || window.kind != WindowKind::Scoped)
 }
 
-/// The window a summary leads with: see [`UsageSnapshot::lead_window`].
+/// The fullest of the `windows` that can lead a summary and haven't reset.
 fn lead<'a>(
     windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
 ) -> Option<&'a UsageWindow> {
@@ -1606,62 +1626,103 @@ fn lead<'a>(
     )
 }
 
-/// How an account last read at `status` stands now that some of `windows`
-/// may have reset since, which each comes with. `allowed` is the provider's
-/// own word on ordinary use, where it gave one.
+/// The provider's own word on an account, as last read.
+#[derive(Debug, Clone, Copy)]
+pub struct Verdict {
+    pub status: UsageStatus,
+    /// Whether ordinary use is allowed, where the provider said.
+    pub ordinary_usage_allowed: Option<bool>,
+    /// Unix milliseconds of the reading, where known.
+    pub observed_at: Option<u64>,
+}
+
+/// How an account last read as `verdict` stands now that some of `windows`
+/// may have reset since, which each comes with.
 ///
-/// An account that was out stays out while a window it had used up is yet to
-/// reset. Otherwise a refill leaves the remaining figures to say how urgent
-/// it is, though only a used-up window's lifts an explicit denial.
+/// Routing turns such an account down until a used-up window has reset, and
+/// so must every summary: one that was out stays out while a window it had
+/// used up holds it, and until one that explains the verdict has reset. A
+/// reset from before an explicit word on ordinary use doesn't.
 fn standing<'a>(
-    status: UsageStatus,
-    allowed: Option<bool>,
+    verdict: Verdict,
     mut windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
 ) -> UsageStatus {
+    let status = verdict.status;
     if matches!(status, UsageStatus::NeedsLogin | UsageStatus::Unavailable) {
         return status;
     }
-    let denied = allowed == Some(false);
-    if (denied || status == UsageStatus::Limited) && still_spent(windows.clone()) {
-        return UsageStatus::Limited;
-    }
-    if denied {
-        let lifted = windows.any(|(window, reset)| {
-            reset && window.kind != WindowKind::Scoped && window.used >= 1.0
-        });
-        return if lifted {
+    let denied = verdict.ordinary_usage_allowed == Some(false);
+    if !denied && status != UsageStatus::Limited {
+        return if leading(windows).any(|(_, reset)| reset) {
             UsageStatus::Ok
         } else {
-            UsageStatus::Limited
+            status
         };
     }
-    if leading(windows).any(|(_, reset)| reset) {
+    if holding(windows.clone()).is_some() {
+        return UsageStatus::Limited;
+    }
+    let lifted = windows.any(|(window, reset)| {
+        reset
+            && window.used >= 1.0
+            && if window.kind == WindowKind::Scoped {
+                !denied && model_pool(window).is_some()
+            } else {
+                verdict.ordinary_usage_allowed.is_none()
+                    || window
+                        .reset_ms()
+                        .zip(verdict.observed_at)
+                        .is_none_or(|(reset, said_at)| reset > said_at)
+            }
+    });
+    if lifted {
         UsageStatus::Ok
     } else {
-        status
+        UsageStatus::Limited
     }
 }
 
-/// Whether a used-up window that has not reset still holds the account: any
-/// account-wide one, or, for an account of only its models' allowances, one
-/// for each of its models.
-fn still_spent<'a>(windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone) -> bool {
-    let spent = |(window, reset): (&UsageWindow, bool)| window.used >= 1.0 && !reset;
-    let mut leading = leading(windows).peekable();
-    if leading
-        .peek()
-        .is_some_and(|(window, _)| window.kind != WindowKind::Scoped)
-    {
-        return leading.any(spent);
+/// The used-up window whose reset gives an account that is out its usage
+/// back, or none while no such window holds it.
+///
+/// An account waits for the last of its account-wide windows. One of only
+/// its models' allowances is held while each model has used one up, and is
+/// back with the first model whose every window has reset. A reset nobody
+/// named counts as the last.
+fn holding<'a>(
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+) -> Option<&'a UsageWindow> {
+    fn back(window: &UsageWindow) -> u64 {
+        window.reset_ms().unwrap_or(u64::MAX)
     }
-    let others = leading.clone();
-    leading.peek().is_some()
-        && leading.all(|window| match model_pool(window.0) {
-            Some(pool) => others
-                .clone()
-                .any(|other| model_pool(other.0) == Some(pool) && spent(other)),
-            None => spent(window),
-        })
+    let mut models = std::collections::BTreeMap::<&str, Option<&UsageWindow>>::new();
+    for (window, reset) in leading(windows) {
+        let model = match window.kind {
+            WindowKind::Scoped => model_pool(window).unwrap_or(&window.key),
+            _ => "",
+        };
+        let last = models.entry(model).or_default();
+        if window.used >= 1.0 && !reset && last.is_none_or(|last| back(window) > back(last)) {
+            *last = Some(window);
+        }
+    }
+    models
+        .into_values()
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .min_by_key(|window| back(window))
+}
+
+/// The window that says how an account last read as `verdict` stands: see
+/// [`UsageSnapshot::lead_window`].
+fn summary<'a>(
+    verdict: Verdict,
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+) -> Option<&'a UsageWindow> {
+    (standing(verdict, windows.clone()) == UsageStatus::Limited)
+        .then(|| holding(windows.clone()))
+        .flatten()
+        .or_else(|| lead(windows))
 }
 
 /// How much of a window is gone, as the whole percentage every surface
@@ -1673,7 +1734,8 @@ pub fn percent_used(used: f32) -> u32 {
 }
 
 /// What is left of a window where the fraction `used` is gone: see
-/// [`percent_used`]. None left means all of it is gone.
+/// [`percent_used`]. Rounded down, so the last of a window reads as 0% while
+/// some of it is left.
 pub fn percent_left(used: f32) -> u32 {
     100_u32.saturating_sub(percent_used(used))
 }
@@ -2004,7 +2066,10 @@ mod tests {
         for allowed in [None, Some(false)] {
             usage.ordinary_usage_allowed = allowed;
             assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
-            assert_eq!(usage.lead_window(200_000).unwrap().key, "weekly");
+            for now in [0, 200_000] {
+                assert_eq!(usage.lead_window(now).unwrap().key, "weekly");
+                assert_eq!(usage.back_at(now), Some(500_000));
+            }
             assert_eq!(usage.summary_status(500_000), UsageStatus::Ok);
         }
         // A window with some left never held it.
@@ -2039,8 +2104,102 @@ mod tests {
             pool("Others", "weekly", 1.0, 400),
         ]);
         usage.status = UsageStatus::Limited;
+        assert_eq!(usage.summary_status(0), UsageStatus::Limited);
+        // Gemini is back only at 500, so the other models are first.
+        assert_eq!(usage.back_at(0), Some(400_000));
+        assert_eq!(usage.lead_window(0).unwrap().key, "agy:Others:weekly");
         assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
+        assert_eq!(usage.back_at(200_000), Some(400_000));
         assert_eq!(usage.summary_status(400_000), UsageStatus::Ok);
+        assert_eq!(usage.back_at(400_000), None);
+        // A pool whose reset nobody named isn't the first back.
+        usage.windows[3].resets_at = None;
+        assert_eq!(usage.back_at(0), Some(500_000));
+        usage.windows[0].resets_at = None;
+        assert_eq!(usage.back_at(0), None);
+        assert_eq!(usage.summary_status(0), UsageStatus::Limited);
+    }
+
+    /// No account that routing turns down may read as having usage, and both
+    /// date its return alike.
+    #[test]
+    fn a_summary_never_shows_usage_on_an_account_routing_refuses() {
+        let window = |kind, used, resets_at| {
+            let key = match kind {
+                WindowKind::Session => "codex:primary",
+                WindowKind::Weekly => "codex:secondary",
+                _ => "scoped:model",
+            };
+            window(key, kind, used, Some(resets_at))
+        };
+        let read = 1_000_000;
+        for used in [[0.5, 0.5], [1.0, 0.5], [0.5, 1.0], [1.0, 1.0]] {
+            for allowed in [None, Some(false), Some(true)] {
+                for status in [UsageStatus::Ok, UsageStatus::Warning, UsageStatus::Limited] {
+                    // A chat's refusal can be newer than the figures.
+                    for figures in [None, Some(read - 600_000)] {
+                        let mut usage = snapshot(vec![
+                            window(WindowKind::Session, used[0], 1_100),
+                            window(WindowKind::Weekly, used[1], 1_300),
+                            window(WindowKind::Scoped, 1.0, 1_050),
+                        ]);
+                        usage.status = status;
+                        usage.ordinary_usage_allowed = allowed;
+                        usage.observed_at = read;
+                        usage.codex_partial_observations.baseline = figures;
+                        // The session's reset can precede the refusal too.
+                        for session in [900, 1_100] {
+                            usage.windows[0].resets_at = Some(session);
+                            for now in [1_000_000, 1_060_000, 1_200_000, 1_400_000] {
+                                let case = format!("{usage:?} at {now}");
+                                let refused = routing::exhausted(&usage, now)
+                                    || allowed == Some(false)
+                                        && !usage.account_limit_has_reset(now);
+                                let out = usage.summary_status(now) == UsageStatus::Limited;
+                                assert!(out || !refused, "{case}");
+                                if out {
+                                    assert_eq!(
+                                        usage.back_at(now),
+                                        routing::back_at(&usage, now),
+                                        "{case}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_before_the_refusal_does_not_lift_it() {
+        use serde_json::json;
+        let mut usage = codex::parse_rate_limits(
+            &json!({"ordinaryUsageAllowed": true, "rateLimits": {
+                "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1_100},
+                "secondary": {"usedPercent": 40, "windowDurationMins": 10_080, "resetsAt": 9_000},
+            }}),
+            1_000_000,
+        );
+        let refusal = codex::parse_update(&json!({"rateLimits": {
+            "rateLimitReachedType": "primary",
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(refusal).apply(&mut usage, 1_200_000, 1_200_000));
+        assert_eq!(usage.ordinary_usage_allowed, Some(false));
+        assert_eq!(usage.summary_status(1_200_000), UsageStatus::Limited);
+        assert_eq!(usage.back_at(1_200_000), None);
+
+        // Nor does one of a window that had some left.
+        let mut usage = snapshot(vec![
+            window("session", WindowKind::Session, 0.5, Some(100)),
+            window("weekly", WindowKind::Weekly, 0.9, Some(500)),
+        ]);
+        usage.status = UsageStatus::Limited;
+        assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
+        usage.windows[0].used = 1.0;
+        assert_eq!(usage.summary_status(200_000), UsageStatus::Ok);
     }
 
     #[test]

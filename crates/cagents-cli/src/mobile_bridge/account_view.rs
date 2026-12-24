@@ -151,14 +151,18 @@ impl AccountView<'_> {
             };
         }
         let lead = usage.lead_window(self.now);
+        let limited = usage.summary_status(self.now) == UsageStatus::Limited;
+        let back_at = usage.back_at(self.now);
         Standing {
-            limited: usage.summary_status(self.now) == UsageStatus::Limited,
+            limited,
+            // A refused account's figures are shown only where they say when
+            // it is back.
             allowance: lead
-                .filter(|_| !usage.limited_beyond(lead, self.now))
+                .filter(|_| back_at.is_some() || !usage.limited_beyond(lead, self.now))
                 .map(|window| api::Allowance {
                     label: window.label.clone(),
                     left_percent: left_percent(window.used),
-                    resets_at: window.reset_ms(),
+                    resets_at: if limited { back_at } else { window.reset_ms() },
                 }),
             signed_out: false,
         }

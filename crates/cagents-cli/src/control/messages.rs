@@ -400,7 +400,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
         ));
     }
     let account = member.account.as_ref()?;
-    (account.status == Some(cagents::account::UsageStatus::Limited)).then(|| {
+    (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
             "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)

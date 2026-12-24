@@ -1725,6 +1725,26 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         binding: true,
     });
     assert_eq!(problem_of(&account).unwrap().text, used_up.text);
+
+    // Out of two limits of its own, it is back once both have reset.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    let weekly_resets_at = resets_at + 3 * 86_400;
+    snapshot.windows.push(UsageWindow {
+        key: "codex:secondary".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 1.0,
+        resets_at: Some(weekly_resets_at),
+        span_secs: None,
+        binding: false,
+    });
+    assert_eq!(
+        problem_of(&account).unwrap().text,
+        format!(
+            "Out of usage until {}",
+            account::format_local_moment(weekly_resets_at, unix_seconds(now))
+        )
+    );
 }
 
 #[test]

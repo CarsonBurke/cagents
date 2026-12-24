@@ -2343,12 +2343,20 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         "another window still spent"
     );
     let mut unspent = spent(false);
+    unspent.window.used = 0.1;
     unspent.remaining_fraction = 0.9;
     account.remaining = vec![spent(true), unspent];
     assert!(
         !account_needs_attention(account),
         "the other window has room"
     );
+    // Unless the refusal came after that reset.
+    account.remaining[0].window.resets_at = Some(100);
+    account.ordinary_usage_allowed = Some(false);
+    account.observed_at = Some(200_000);
+    assert!(account_needs_attention(account), "refused since the reset");
+    account.ordinary_usage_allowed = None;
+    account.observed_at = None;
     // A reading that is only old, with no window reset, is believed:
     // a provider's own Limited or Warning, or its refusal of ordinary
     // use, needs no spent window behind it.
@@ -2357,6 +2365,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     account.status = Some(cagents::account::UsageStatus::Warning);
     assert!(account_needs_attention(account), "provider warning, old");
     let mut healthy = spent(false);
+    healthy.window.used = 0.1;
     healthy.remaining_fraction = 0.9;
     account.remaining = vec![healthy];
     account.status = Some(cagents::account::UsageStatus::Ok);

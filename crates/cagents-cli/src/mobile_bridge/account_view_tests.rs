@@ -46,6 +46,19 @@ fn window(kind: WindowKind, label: &str, used: f32, resets_in: i64) -> UsageWind
     }
 }
 
+/// A used-up allowance of one of Antigravity's pools of models.
+fn pool(name: &str, period: &str, resets_in: i64) -> UsageWindow {
+    UsageWindow {
+        key: format!("agy:{name}:{period}"),
+        ..window(
+            WindowKind::Scoped,
+            &format!("{name} · {period}"),
+            1.0,
+            resets_in,
+        )
+    }
+}
+
 #[test]
 fn accounts_are_called_what_the_desktop_calls_them() {
     let mut registry = Registry::default();
@@ -147,6 +160,45 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
     });
     assert!(read.limited);
     assert_eq!(read.allowance.unwrap().left_percent, 0);
+    // Out of two limits, it waits for the one that resets last, also where
+    // the provider refuses it outright.
+    for allowed in [None, Some(false)] {
+        let read = standing(&|usage| {
+            usage.status = UsageStatus::Limited;
+            usage.ordinary_usage_allowed = allowed;
+            usage.windows = vec![
+                window(WindowKind::Session, "5-hour", 1.0, 7_200),
+                window(WindowKind::Weekly, "Weekly", 1.0, 259_200),
+            ];
+        });
+        assert_eq!(
+            read,
+            Standing {
+                limited: true,
+                allowance: Some(api::Allowance {
+                    label: "Weekly".into(),
+                    left_percent: 0,
+                    resets_at: Some(NOW + 259_200_000),
+                }),
+                ..Standing::default()
+            }
+        );
+    }
+    // Out of every model's allowance, it is back with the first model.
+    let read = standing(&|usage| {
+        usage.status = UsageStatus::Limited;
+        usage.windows = vec![
+            pool("Gemini", "5-hour", 7_200),
+            pool("Gemini", "Weekly", 259_200),
+            pool("Others", "Weekly", 172_800),
+        ];
+    });
+    assert!(read.limited);
+    let allowance = read.allowance.unwrap();
+    assert_eq!(
+        (allowance.label.as_str(), allowance.resets_at),
+        ("Others · Weekly", Some(NOW + 172_800_000))
+    );
     // As does a refusal that came without figures of its own.
     let read = standing(&|usage| {
         usage.status = UsageStatus::Limited;

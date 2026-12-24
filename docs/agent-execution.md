@@ -300,6 +300,7 @@ label, which any `--account` accepts; a provider's system login is marked as
 such. It also shows defaults, current caller selection, the plan, and the window
 that limits the account most: what is left of it and when it resets. That is an
 account-wide window, or one model's allowance where the account has no other.
+For an account that is out, it is the window whose reset gives it usage again.
 `LEFT` reads `limited` for an account refused while its figures showed some
 left. An ARCHIVED column appears when a listed account is archived. A stable ID is shown
 only with `--ids`, or where nothing else names the account or tells two of one

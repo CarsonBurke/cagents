@@ -14,8 +14,7 @@ use cagents_mobile_api as api;
 
 use cagents::{
     account::{
-        self, Account, UsageStatus, WindowKind, observations::Entry, preferences::DefaultSelection,
-        routing, schedule,
+        self, Account, UsageStatus, observations::Entry, preferences::DefaultSelection, schedule,
     },
     agent::Provider,
     control::{ControlClient, ControlError},
@@ -269,16 +268,10 @@ fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsa
     } else {
         (api::AccountState::Ok, None)
     };
-    let back_at = match lead {
-        // A limit of its own says when that resets; an account waits for
-        // every limit it has used up.
-        Some(window) if window.kind == WindowKind::Scoped => window.reset_ms(),
-        _ => routing::back_at(snapshot, now),
-    };
     api::AccountUsage {
         state,
         detail,
-        back_at: back_at.filter(|at| limited && *at > now),
+        back_at: snapshot.back_at(now),
         windows: snapshot
             .windows
             .iter()

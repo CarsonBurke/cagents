@@ -111,7 +111,7 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
             let (mut left, resets) = super::super::sessions::allowance(
                 info.tightest(),
                 &info.remaining,
-                info.usage.as_ref().map(|usage| usage.status),
+                info.standing(),
                 report.sampled_at,
             );
             if account.left.is_some() && account.stale {
@@ -534,6 +534,81 @@ mod tests {
             .find(|line| line.ends_with(" (limits this account)"))
             .unwrap();
         assert!(limiting.starts_with("  Weekly: 10% left"), "{info}");
+    }
+
+    /// An account that is out names the limit it waits for, as the app and
+    /// the phone do, and one refused since its session reset is still out.
+    #[test]
+    fn account_list_dates_an_accounts_return_as_the_app_does() {
+        use cagents::account::{UsageSnapshot, UsageStatus, UsageWindow, WindowKind};
+        const HOUR: i64 = 3_600;
+        let now_secs = 1_800_000_000;
+        let now = now_secs as u64 * 1_000;
+        let window = |key: &str, kind, label: &str, used, resets_in: i64| UsageWindow {
+            key: key.into(),
+            kind,
+            label: label.into(),
+            used,
+            resets_at: Some(now_secs + resets_in),
+            span_secs: None,
+            binding: false,
+        };
+        let session =
+            |used, resets_in| window("session", WindowKind::Session, "Session", used, resets_in);
+        let weekly = |used| window("weekly", WindowKind::Weekly, "Weekly", used, 73 * HOUR);
+        let pool = |label: &str, resets_in| {
+            let key = format!("agy:{label}");
+            window(&key, WindowKind::Scoped, label, 1.0, resets_in)
+        };
+        let pools = vec![
+            pool("Gemini · 5-hour", 2 * HOUR),
+            pool("Gemini · Weekly", 73 * HOUR),
+            pool("Others · Weekly", 49 * HOUR),
+        ];
+        for (windows, allowed, left, resets) in [
+            (
+                vec![session(1.0, 2 * HOUR), weekly(1.0)],
+                None,
+                "0% of Weekly",
+                "in 3 days",
+            ),
+            (pools, None, "0% of Others · Weekly", "in 2 days"),
+            // Refused a minute ago, after its session reset.
+            (vec![session(0.9, -HOUR), weekly(0.5)], None, "limited", "-"),
+            (
+                vec![session(1.0, -HOUR), weekly(0.5)],
+                Some(false),
+                "0% of Session",
+                "-",
+            ),
+        ] {
+            let mut usage = UsageSnapshot::state(UsageStatus::Limited, "", now - 60_000);
+            usage.windows = windows;
+            usage.ordinary_usage_allowed = allowed;
+            let back_at = usage.back_at(now);
+            let mut info = super::super::account_info("claude/system");
+            info.set_usage(usage, now);
+            let report = Report {
+                sampled_at: now,
+                caller: None,
+                accounts: vec![info],
+                diagnostics: vec![],
+            };
+            let listed = output(&report, None, false);
+            let row = listed.human.lines().nth(1).unwrap();
+            let cells: Vec<_> = row
+                .split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect();
+            assert_eq!(cells[cells.len() - 2..], [left, resets], "{row}");
+            if let Some(back_at) = back_at {
+                assert_eq!(
+                    listed.data["accounts"][0]["left"]["resets_at"],
+                    back_at / 1_000
+                );
+            }
+        }
     }
 
     /// The question an agent asks of `account list`: which plan is each

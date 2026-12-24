@@ -36,9 +36,11 @@ archived ones, each marked as such. A row has the account's plan, what is left
 of the window that limits it most, and when that window resets. As in the app,
 that is a window of the whole account; one model's own allowance is shown only
 where the account has no other, since the account still runs every other model
-without it. An account the provider refused while its figures showed some left
-reads `limited`. `account info` gives every window, reset inventory and extra
-usage. Both read account registry metadata and the usage observations the
+without it. An account that is out shows the window whose reset gives it usage
+again: the last of the windows it used up, or, where each model has its own
+allowance, that of the first model to be back. An account the provider refused
+while its figures showed some left reads `limited`. `account info` gives every
+window, reset inventory and extra usage. Both read account registry metadata and the usage observations the
 selected daemon already has. Neither signs in, inspects credential files, starts a provider chat, or probes
 providers by default. OMP allowances come from its bounded, read-only
 `usage_history` query. The human output gives times relative to now, with the

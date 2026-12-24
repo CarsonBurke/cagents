@@ -2739,16 +2739,22 @@ impl Chip {
 }
 
 /// What an account that is out of usage says wherever it is named: until
-/// when, where that is known. One with a limit of its own names when that
-/// limit resets; an account waits for every limit it has used up.
+/// when, where that is known.
 ///
-/// `shown` is the window its summary leads with.
+/// `shown` is the window its summary leads with, or one the reader chose for
+/// the bar: a model's own there says when that model is back.
 fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
     let back = match shown {
-        Some(window) if window.kind == account::WindowKind::Scoped && window.used >= 1.0 => {
+        Some(window)
+            if window.kind == account::WindowKind::Scoped
+                && window.used >= 1.0
+                && !snapshot
+                    .lead_window(now)
+                    .is_some_and(|lead| std::ptr::eq(lead, window)) =>
+        {
             window.reset_ms()
         }
-        _ => account::routing::back_at(snapshot, now),
+        _ => snapshot.back_at(now),
     };
     match back.filter(|at| *at > now) {
         Some(at) => format!(

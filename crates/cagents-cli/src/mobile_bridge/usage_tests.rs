@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use cagents::account::{Identity, UsageSnapshot, UsageWindow, registry::Registry};
+use cagents::account::{Identity, UsageSnapshot, UsageWindow, WindowKind, registry::Registry};
 use serde_json::json;
 
 use super::*;
@@ -167,6 +167,30 @@ fn a_refused_account_is_out_and_stays_so_until_every_spent_limit_resets() {
     assert_eq!(
         (spent.state, spent.back_at),
         (api::AccountState::Limited, Some(NOW + HOUR))
+    );
+    // Out of every model's allowance, it is back with the first model whose
+    // every limit has reset.
+    let pool = |name: &str, period: &str, resets_at| UsageWindow {
+        key: format!("agy:{name}:{period}"),
+        ..window(
+            WindowKind::Scoped,
+            &format!("{name} · {period}"),
+            1.0,
+            resets_at,
+        )
+    };
+    let pools = reading(
+        UsageStatus::Limited,
+        vec![
+            pool("Gemini", "5-hour", NOW + HOUR),
+            pool("Gemini", "Weekly", NOW + 72 * HOUR),
+            pool("Others", "Weekly", NOW + 48 * HOUR),
+        ],
+    );
+    let pools = usage(Provider::Antigravity, Some(&pools), NOW);
+    assert_eq!(
+        (pools.state, pools.back_at),
+        (api::AccountState::Limited, Some(NOW + 48 * HOUR))
     );
 }
 

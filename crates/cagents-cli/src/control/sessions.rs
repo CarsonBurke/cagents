@@ -1143,7 +1143,7 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     let tightest = account.tightest();
     match (
         tightest,
-        allowance(tightest, &account.remaining, account.status, now),
+        allowance(tightest, &account.remaining, account.standing(), now),
     ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
@@ -1162,23 +1162,23 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
 /// What is left of `tightest`, the window that limits an account most, as a
 /// whole percentage, such as "17% of Weekly", or why none of its `remaining`
 /// windows says; and when the window resets, such as "in 3 days". A listing
-/// marks a stale reading after the percentage. `status` is how the account
-/// stands, where known.
+/// marks a stale reading after the percentage. `standing` is how the account
+/// stands now, where known.
 pub(super) fn allowance(
     tightest: Option<&cagents::account::info::RemainingWindow>,
     remaining: &[cagents::account::info::RemainingWindow],
-    status: Option<cagents::account::UsageStatus>,
+    standing: Option<cagents::account::UsageStatus>,
     now: u64,
 ) -> (String, Option<String>) {
     use cagents::account::{UsageStatus, info::RemainingWindow};
     let Some(window) = tightest else {
         return (
-            match status {
+            match standing {
                 Some(UsageStatus::NeedsLogin) => "needs sign-in",
+                Some(UsageStatus::Limited) => "limited",
                 // Every window it read has reset since, so what is left now
                 // is not known until it is read again.
                 _ if RemainingWindow::refilled(remaining) => "reset since last read",
-                Some(UsageStatus::Limited) => "limited",
                 _ => "allowance unknown",
             }
             .into(),
@@ -1192,9 +1192,9 @@ pub(super) fn allowance(
     );
     let resets = window
         .window
-        .resets_at
-        .filter(|at| *at >= 0)
-        .map(|at| super::format::relative_time((at as u64).saturating_mul(1000), now));
+        .reset_ms()
+        .filter(|at| *at > now)
+        .map(|at| super::format::relative_time(at, now));
     (left, resets)
 }
 
@@ -1539,8 +1539,12 @@ pub(super) fn list_human<'a>(
             pressing
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) =
-                        allowance(account.tightest(), &account.remaining, account.status, now);
+                    let (mut left, resets) = allowance(
+                        account.tightest(),
+                        &account.remaining,
+                        account.standing(),
+                        now,
+                    );
                     if account.stale {
                         left.push_str(" (stale)");
                     }

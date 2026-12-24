@@ -1051,6 +1051,77 @@ fn a_refused_account_is_out_of_usage_wherever_it_is_named() {
     assert_eq!(choice.usage_fraction, None);
 }
 
+/// The bar, the ring and the pickers all give the time an account is back, not
+/// that of the first of its limits to reset.
+#[test]
+fn an_account_that_is_out_says_everywhere_when_it_is_back() {
+    let now = unix_seconds(NOW);
+    let limit = |key: &str, kind, label: &str, resets_in: i64| UsageWindow {
+        key: key.into(),
+        kind,
+        label: label.into(),
+        ..window(1.0, Some(now + resets_in))
+    };
+    let (session, weekly) = (WindowKind::Session, WindowKind::Weekly);
+    let pool = |label: &str, resets_in| {
+        limit(
+            &format!("agy:{label}"),
+            WindowKind::Scoped,
+            label,
+            resets_in,
+        )
+    };
+    for (provider, windows, lead, back) in [
+        (
+            Provider::Claude,
+            vec![
+                limit("session", session, "Session", 7_200),
+                limit("weekly", weekly, "Weekly", 259_200),
+            ],
+            "Weekly",
+            259_200,
+        ),
+        (
+            Provider::Antigravity,
+            vec![
+                pool("Gemini · 5-hour", 7_200),
+                pool("Gemini · Weekly", 259_200),
+                pool("Others · Weekly", 172_800),
+            ],
+            "Others · Weekly",
+            172_800,
+        ),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.now_ms = NOW;
+        let id = app.account_ui.add_managed_fixture(provider, 6);
+        let mut reading = snapshot(windows, NOW);
+        reading.status = UsageStatus::Limited;
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(reading);
+        let account = app.account_ui.account(&id).unwrap();
+        let mode = AccountUsageDisplay::Left;
+        let until = format!(
+            "Out of usage until {}",
+            account::format_local_moment(now + back, now)
+        );
+        assert_eq!(account.headline(NOW).unwrap().label, lead);
+        let bar = chip(account, "Fixture", NOW, mode);
+        assert!(bar.text.ends_with(&until), "{}", bar.text);
+        let gauge = account_gauge(account, NOW, mode).unwrap();
+        assert!(gauge.label.contains(&until), "{}", gauge.label);
+        let choice = app.account_ui.choices(mode).0[&provider]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        assert!(choice.detail.ends_with(&until), "{}", choice.detail);
+    }
+}
+
 #[test]
 fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
     let mut app = context_inspector_test_app(false);

@@ -144,7 +144,7 @@ impl State {
             };
         }
         if probe::confirms_login(usage.identity.as_ref(), snapshot.status) && !never_set_up {
-            return match snapshot.status {
+            return match snapshot.summary_status(now) {
                 _ if !current || usage.failure.is_some() => {
                     // A quiet retry of a check that failed changes nothing
                     // the person can use, so it doesn't flicker.
