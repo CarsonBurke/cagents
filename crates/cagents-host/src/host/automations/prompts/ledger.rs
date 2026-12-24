@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 use crate::{
-    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
+    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef, details_bytes},
     chat,
     model::TerminalId,
 };
@@ -233,7 +233,7 @@ impl Ledger {
                         .iter()
                         .take_while(|(_, tracked)| {
                             let first = details == 0;
-                            details += tracked.request.description.len().max(1);
+                            details += details_bytes(&tracked.request).max(1);
                             first || details <= MAX_DETAILS_BYTES
                         })
                         .count();

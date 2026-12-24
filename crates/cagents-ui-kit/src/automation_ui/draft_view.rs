@@ -319,7 +319,7 @@ impl Draft {
             .collect::<Vec<_>>();
         let mut column = widget::column::with_children(vec![
             crate::design::caption(
-                "Each run works on one item you marked, in its worktree if it has one. Your instructions are sent as written, with these filled in for the item:",
+                "Each run works on one item you marked, in its worktree if it has one. Your instructions are sent as written, with these filled in for the item. The names of its folder and branch follow them, marked as data:",
             )
             .into(),
             widget::row::with_children(names)

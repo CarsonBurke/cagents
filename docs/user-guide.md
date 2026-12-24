@@ -1863,7 +1863,7 @@ merge counts when the pull request's branch is checked out in a worktree other
 than the project's main checkout, and that worktree is still at the commit that
 merged, so the merge has everything it committed. Each run is told the pull
 request, its worktree and branch, and whether it had uncommitted changes, after
-the automation's prompt.
+the automation's prompt and marked as data.
 
 Each merge starts an automation once, and only a merge from after you turned it
 on counts, so turning one on doesn't start it on worktrees that merged before.
@@ -1893,7 +1893,7 @@ the steward queue has items** under **Starts** in its editor and turn it on.
 
 Each run takes one item, in the order you queued them, and works in that item's
 worktree. What stewarding means is up to your prompt, which is sent as you wrote
-it. cagents adds nothing to it, and only fills in these:
+it, with these filled in:
 
 | In your prompt | In the run |
 | --- | --- |
@@ -1903,7 +1903,10 @@ it. cagents adds nothing to it, and only fills in these:
 | `{mode}` | `soft` or `merge` |
 
 One that an item has nothing for reads `none`, such as `{pull_request}` before
-one is opened. An item without a worktree is worked on in the automation's own
+one is opened. The folder and the branch are given after your prompt, marked as
+data, and your prompt names them there as `<worktree>` and `<branch>`. To hand an
+item to a slash command, give it `{pull_request}`, which is filled in where it
+stands. An item without a worktree is worked on in the automation's own
 folder, or for one of another project, in that project's main checkout. No two
 runs work in the same folder at a time.
 

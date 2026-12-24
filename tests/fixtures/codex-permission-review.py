@@ -215,7 +215,11 @@ def verdicts(text):
     prompts = []
     for section in sections:
         reference = section.split("\n", 1)[0].strip()
+        # Versions from before prompts were given as JSON listed their actions.
         offered = set(re.findall(r"^- `([^`]+)`", section, flags=re.MULTILINE))
+        data = re.search(r"^```json\n(.*?)\n```", section, flags=re.MULTILINE | re.DOTALL)
+        if data:
+            offered |= {action["id"] for action in json.loads(data[1])["actions"]}
         marker, decision, action, reason = next(
             verdict for verdict in VERDICTS if verdict[0] in section)
         if decision == "answer" and action not in offered:

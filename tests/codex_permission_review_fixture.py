@@ -33,13 +33,14 @@ def instructions():
 
 
 def section(reference, command):
-    """One prompt as review_prompt describes a Codex command approval."""
-    return (f"\n\n## Prompt {reference}\nSession: Fix the tests\nProvider: Codex\n"
-            f"Worktree: /work\nPermission mode: on-request\n"
-            f"Task (written by the person):\n```\nFix the failing tests\n```\n"
-            f"Kind: permission request\nTitle: Command approval\n"
-            f"Details:\n```\nRun it\n{command}\nWorking directory: /work\n```\n"
-            "Actions (choose one id):\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
+    """One prompt as the run is given a Codex command approval."""
+    data = {"kind": "permission request", "title": "Command approval",
+            "details": f"Run it\n{command}\nWorking directory: /work", "details_complete": True,
+            "actions": [{"id": id, "label": id, "description": ""} for id in ("accept", "decline", "cancel")],
+            "fields": [], "session": "Fix the tests", "provider": "Codex", "worktree": "/work",
+            "permission_mode": "on-request", "task_by": "the person", "task": "Fix the failing tests"}
+    values = ",\n".join(f"  {json.dumps(name)}: {json.dumps(value)}" for name, value in data.items())
+    return f"\n\n## Prompt {reference}\n\n```json\n{{\n{values}\n}}\n```"
 
 
 class PermissionReviewPeer(unittest.TestCase):
