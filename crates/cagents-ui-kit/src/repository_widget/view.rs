@@ -815,6 +815,7 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
             )
             .padding([0.0, crate::design::TOOLBAR_INSET])
             .height(crate::design::HEADER_CONTENT_HEIGHT)
+            .align_y(Alignment::Center)
             .width(Length::Fill)
             .into()
         };
