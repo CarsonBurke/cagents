@@ -948,6 +948,14 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Whether this window takes `pane` to be in the registry's view of `scope`.
+    #[cfg(test)]
+    pub(super) fn holds_as_shared(&self, scope: &Scope, pane: CardId) -> bool {
+        self.baseline
+            .get(scope)
+            .is_some_and(|panes| panes.iter().any(|held| held.id == pane))
+    }
+
     /// Holds saved channel `scope` in this window, for `refusal`, which
     /// decides how the channel explains itself.
     pub(super) fn refuse_saved_checkout(

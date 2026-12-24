@@ -729,6 +729,32 @@ fn a_signed_out_account_makes_one_notice() {
     fixture.handle.tick(&fixture.host).unwrap();
     assert_eq!(fixture.untold(), None);
 
+    // Going back a release forgets who was told of what, and the runs still
+    // say the same: they are told of again.
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute_batch(
+            "DELETE FROM automation_sign_in_waits; DELETE FROM automation_sign_in_notices;",
+        )
+        .unwrap();
+    by_hand(&fixture.host, &fixture.root)
+        .tick(&fixture.host)
+        .unwrap();
+    let told = fixture.untold().expect("the reader is told again");
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .told_of_wait(&told)
+        .unwrap();
+
     // Both go on once it is signed in, and it is said again if it is signed
     // out another time.
     fixture.has_room(default);
@@ -1007,7 +1033,18 @@ fn a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one() {
         let registry = fixture.handle.0.registry.lock().unwrap();
         registry.agent(agent).unwrap().channel().unwrap()
     };
+    let shown_in = || {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry
+            .pane_view(crate::model::CardId::from_uuid(agent.as_uuid()))
+            .unwrap()
+            .map(|view| view.scope)
+    };
     let deleted = channel();
+    assert_eq!(
+        shown_in(),
+        Some(crate::agent_execution::Placement::Channel(deleted))
+    );
     fixture
         .handle
         .0
@@ -1016,11 +1053,17 @@ fn a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one() {
         .unwrap()
         .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: deleted })
         .unwrap();
+    assert_eq!(shown_in(), None);
 
     fixture.due();
     fixture.assert_went_on(&firing);
     let replacement = channel();
     assert_ne!(replacement, deleted);
+    // Its conversation is there too, not an empty channel.
+    assert_eq!(
+        shown_in(),
+        Some(crate::agent_execution::Placement::Channel(replacement))
+    );
     let registry = fixture.handle.0.registry.lock().unwrap();
     assert_eq!(
         registry.automation(fixture.automation.id).unwrap().channel,

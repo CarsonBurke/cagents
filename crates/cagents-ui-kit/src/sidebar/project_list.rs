@@ -1047,10 +1047,11 @@ fn utility_controls<'a>(
 }
 
 /// The Automations control's name, with the count its badge shows.
-fn automations_label(paused: usize) -> String {
-    match paused {
+fn automations_label(attention: usize) -> String {
+    match attention {
         0 => "Automations".to_owned(),
-        count => format!("Automations, {count} paused until you act"),
+        1 => "Automations, 1 needs a look".to_owned(),
+        count => format!("Automations, {count} need a look"),
     }
 }
 
