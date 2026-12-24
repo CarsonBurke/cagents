@@ -48,10 +48,11 @@ cagents leaves the sign-in to `gh` and never stores a GitHub token. If cagents s
 your `gh` is too old, install the current one from the same page; some
 distributions ship one that signs in but can't report it.
 
-**Libraries, on Linux.** A desktop system usually has what cagents needs. If a
-library is missing, `cagents ui` in a terminal says which. The Debian package
-installs them for you. Text uses your desktop's fonts; Open Sans and Noto Sans
-Mono look best.
+**Libraries, on Linux.** Most desktops have what cagents needs, and the Debian package
+installs it for you. Otherwise look for Fontconfig, FreeType, the Wayland client,
+xkbcommon, EGL and ALSA (for dictation). The built-in browser also needs what Chromium
+does, such as NSS, GBM, CUPS and AT-SPI. Text uses your desktop's fonts; Open Sans and
+Noto Sans Mono look best.
 
 ## Linux AppImage
 
@@ -88,7 +89,9 @@ again.
 ## Debian packages
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
-doesn't update inside the app: run the same command for each new release.
+doesn't update inside the app: run the same command for each new release. If APT says
+the upgrade is deferred, finish your chats and terminals, run
+`cagents daemon stop --require-empty`, and try again.
 
 ```sh
 (
@@ -168,9 +171,10 @@ Use the application menu, or `~/.local/bin/cagents ui`.
 
 Unpack `cagents-VERSION-x86_64-unknown-linux-gnu.tar.gz` from
 [Releases](https://github.com/CarsonBurke/cagents/releases/latest) and run it in
-place:
+place. Download `SHA256SUMS` beside it to check it first:
 
 ```sh
+sha256sum --ignore-missing --strict --check SHA256SUMS
 tar -xzf cagents-VERSION-x86_64-unknown-linux-gnu.tar.gz
 ./cagents-VERSION/bin/cagents ui
 ```
@@ -294,15 +298,15 @@ copy to the Trash as well.
 cagents looks for a new release when it starts, every six hours, and when you open
 About. When there is one, a notice appears above the workspace. Choosing it downloads
 the release, checks its [signature](releasing.md#signing), and shows what the update
-does to each running chat and terminal before anything is installed. Closing the notice keeps the update
-in the notices list.
+does to each running chat and terminal before anything is installed. Closing the notice
+keeps the update in the notices list.
 
-Terminals and Codex chats that support it keep running through an update. Other
-chats wait until they are idle, or you can choose to interrupt and resume them.
-Windows save and reopen. Unsaved files, unsent messages or work in progress on a
+Terminals and Codex chats that support it keep running through an update. If other
+chats are working, choose **Update when idle** to let them finish, or **Update now** to
+stop them and resume them afterwards. Windows save and reopen. Unsaved files, unsent messages or work in progress on a
 repository hold the update until you deal with them.
 
-If an update fails, the notice says why and offers **Retry update**, and About offers
+If an update fails, the notice says why and offers **Try again**, and About offers
 **Open update log**. A build that can't update itself, such as a Debian package, says
 so in About.
 
@@ -314,12 +318,20 @@ cagents daemon upgrade --version 0.2.19
 
 Name the [release](https://github.com/CarsonBurke/cagents/releases) you want. This
 shows the same review as the app, asks you to confirm, and waits until it is done.
-`--yes` skips the question and `--wait-for-idle` lets agents finish first. Without
-`--version`, it finishes an update that is already downloaded.
+Agents that are working stop and carry on after the update; `--wait-for-idle` lets them
+finish first. `--yes` skips the question. Without `--version`, it finishes an update
+that is already downloaded.
 
-Running the installer again also updates. Your daemon and terminals keep running. If
-the new version needs a new daemon, the installer says so and leaves the running one
-until you use `cagents daemon upgrade` or the update notice.
+On Linux, running the installer again also updates. Your background service and
+terminals keep running. If the new version needs a new service, the installer says so
+and leaves the running one until you use `cagents daemon upgrade` or the update notice.
+
+On a Mac, the installer doesn't replace a running installation. Finish or close every
+chat and terminal, quit cagents, and stop the background service before you run it:
+
+```sh
+cagents --no-start daemon stop --require-empty
+```
 
 ## Uninstall or purge
 
@@ -336,9 +348,10 @@ too ([which folders](configuration.md#files-and-directories)). With a custom
 It refuses while terminals or agents are running, or while an update is in progress.
 Finish them, or end them all with `cagents daemon stop --confirm`.
 
-For the Debian package:
+For the Debian package, finish or close every chat and terminal, then:
 
 ```sh
+cagents daemon stop --require-empty
 sudo apt remove cagents
 ```
 
