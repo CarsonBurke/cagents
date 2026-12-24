@@ -397,6 +397,7 @@ impl Continuations {
             }
             wait.phase = WaitPhase::Ended;
             with_registry(host, |registry| registry.change_limit_wait(&mut wait))?;
+            self.stops_giving_way(wait.lineage);
             courier.plan_changed(sessions(host, &wait)?);
             return Ok(Look::At(None));
         }
@@ -737,6 +738,9 @@ impl Continuations {
             Ok(Some(wait))
         })?;
         if let Some(wait) = changed {
+            if wait.phase != WaitPhase::Waiting {
+                self.stops_giving_way(lineage);
+            }
             courier.plan_changed(sessions(host, &wait)?);
         }
         Ok(())
@@ -788,17 +792,26 @@ impl Continuations {
     }
 
     /// Until when the conversation of `lineage` may give way to what the person
-    /// lined up, where it does.
+    /// lined up, where it does. It is asked to go on just before that, unless
+    /// they came first.
     pub(in crate::host::agent_execution) fn giving_way(
         &self,
         lineage: Lineage,
         now: u64,
     ) -> Option<u64> {
         let since = self.state().waits.get(&lineage)?.gave_way?;
-        Some(after(since, FOLLOW_UP_FIRST)).filter(|until| now < *until)
+        Some(after(since, FOLLOW_UP_FIRST + SETTLING)).filter(|until| now < *until)
     }
 
-    /// The same for a run held in `chat` since `stopped_ms` that no wait is
+    /// The conversation of `lineage` no longer goes on by itself, so nothing
+    /// waits for what the person lined up any more.
+    fn stops_giving_way(&self, lineage: Lineage) {
+        if let Some(followed) = self.state().waits.get_mut(&lineage) {
+            followed.gave_way = None;
+        }
+    }
+
+    /// As [`Self::gives_way`] for a run held in `chat` since `stopped_ms` that no wait is
     /// saved for. What the person wrote since then goes first however long
     /// their window keeps it, until the run is given up.
     pub(super) fn run_gives_way(
@@ -1574,6 +1587,13 @@ impl Continuations {
         // One asked after it stopped may have yet to begin its turn.
         if stopped.is_none_or(|stopped| asked.is_some_and(|asked| asked >= stopped)) {
             return Ok(false);
+        }
+        {
+            // Before the wait is saved, or a look in between would end it for
+            // what they wrote.
+            let mut state = self.state();
+            state.ended.remove(&chat);
+            state.written.remove(&chat);
         }
         self.follow_stopped(host, chat)
     }

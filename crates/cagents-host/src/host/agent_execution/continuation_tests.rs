@@ -16,6 +16,7 @@ use crate::{
     agent_execution::{
         Accepted, Authority, Control, Destination, Operation, Reply, Run, Start, State as RunState,
         Submit,
+        mailbox::{Outgoing, To},
     },
     host::{
         chat::{
@@ -1965,6 +1966,21 @@ fn a_message_lined_up_before_the_limit_goes_ahead_of_the_old_task() {
         return;
     }
     let (chat, successor) = Limited::moved_with_a_follow_up();
+    // Another session's message doesn't come between, though no window says
+    // yet that it holds anything.
+    let Reply::Sent(mail) = super::super::process(
+        &chat.host,
+        Authority::default(),
+        Operation::SendMessage(Outgoing {
+            to: To::Session(successor.to_string()),
+            body: "from another session".into(),
+            wait_ms: None,
+        }),
+    )
+    .unwrap() else {
+        panic!("sent receipt");
+    };
+    chat.assert_rests();
     chat.show(successor);
     chat.window_holds_for(successor, true);
     chat.assert_rests();
@@ -1977,14 +1993,19 @@ fn a_message_lined_up_before_the_limit_goes_ahead_of_the_old_task() {
         chat.scan();
         chat.wait().is_none()
     });
+    eventually("the other session's message following", || {
+        chat.scan();
+        chat.prompts().len() == 3
+    });
     let handle = chat.handle(successor);
-    eventually("the message's turn ending", || handle.is_idle());
+    eventually("its turn ending", || handle.is_idle());
     for _ in 0..3 {
         chat.scan();
     }
     let prompts = chat.prompts();
-    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[1].contains("the lined up message"), "{prompts:?}");
+    assert!(prompts[2].contains(&mail.message.body), "{prompts:?}");
 }
 
 /// A window that closed during the move never says what it held, so the old

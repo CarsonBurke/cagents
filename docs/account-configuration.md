@@ -299,12 +299,12 @@ Sending a message or closing the chat keeps it from being asked to finish, and
 once it works again Stop stops it as usual. The message goes to an account with
 usage left, and takes the chat there. With none left it stays in the composer,
 and the chat waits for you to send it. A message you lined up before the account
-ran out goes first too, and the chat is asked to finish the stopped turn after
-it. If the window holding that message hasn't sent it within five minutes, or no
-window is open, the stopped turn goes first. If the chat's process has already
-ended by then, the chat still arrives under the other account and waits for you
-there, or is closed there; a message sent in that moment is refused and stays in
-the composer. The chat does not return to an account before that account's usage
+ran out comes instead of the stopped turn too. If the window holding that
+message hasn't sent it within five minutes, or no window is open, the chat is
+asked to finish the stopped turn first. If the chat's process has already ended
+by then, the chat still arrives under the other account and waits for you there,
+or is closed there; a message sent in that moment is refused and stays in the
+composer. The chat does not return to an account before that account's usage
 does.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
