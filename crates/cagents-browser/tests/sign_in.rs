@@ -48,6 +48,9 @@ fn serve() -> String {
                 if path == "/private/late" && opens && !known {
                     std::thread::sleep(Duration::from_secs(2));
                 }
+                if path == "/private/cut" && known {
+                    return;
+                }
                 let (status, page) = match path {
                     "/" => (
                         "200 OK",
@@ -87,6 +90,9 @@ fn serve() -> String {
                         "<title>denied</title>",
                     ),
                     "/private/data" => ("200 OK", ""),
+                    "/private/broken" => ("500 Internal Server Error", ""),
+                    // Refused after all, with nothing asked.
+                    "/private/closed" => ("401 Unauthorized", "<title>closed</title>"),
                     "/private/file" => (
                         "200 OK\r\nContent-Disposition: attachment; filename=\"a.bin\"",
                         "a file",
@@ -247,6 +253,56 @@ fn an_answer_that_is_refused_is_forgotten() {
     sign_in(&host, &dialog, "engine");
     assert_eq!(asked(&host).kind, asks(true));
     // Neither signed in nor cancelled: going on alone forgets nothing.
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
+}
+
+/// Signs in at `path`, whose server then opens no page or refuses without
+/// asking, and expects to be asked anew elsewhere there.
+fn forgotten_after(name: &str, path: &str) {
+    let base = serve();
+    let host = Host::start(name);
+    host.open(format!("{base}{path}"), None);
+    sign_in(&host, &asked(&host), "engine");
+    let again = host.within(Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            Event::Dialog {
+                dialog: Some(_),
+                ..
+            }
+        )
+        .then_some(())
+    });
+    assert_eq!(again, None);
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
+}
+
+#[test]
+fn a_sign_in_for_a_page_that_then_fails_is_forgotten() {
+    forgotten_after("sign-in-broken", "/private/broken");
+}
+
+#[test]
+fn a_sign_in_for_a_page_that_never_comes_is_forgotten() {
+    forgotten_after("sign-in-cut", "/private/cut");
+}
+
+#[test]
+fn an_answer_refused_without_asking_again_is_forgotten() {
+    forgotten_after("sign-in-closed", "/private/closed");
+}
+
+#[test]
+fn a_sign_in_ends_with_its_pages_process() {
+    let base = serve();
+    let host = Host::start("sign-in-page-killed");
+    host.open(format!("{base}/private/"), None);
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "inside 200");
+    host.kill_pages();
+    host.until(|event| matches!(event, Event::Terminated { .. }).then_some(()));
     go(&host, format!("{base}/private/"));
     assert_eq!(asked(&host).kind, asks(false));
 }
@@ -439,11 +495,13 @@ fn an_agent_never_gets_what_the_person_gave() {
     host.open_in(AGENTS, format!("{base}/plain"), Some(profile));
     reaches(AGENTS, "plain");
 
-    // While the person's answer waits for the server to ask for it, the agent
-    // opens that very address.
+    // The agent opens the very address the person's answer is for, and its
+    // server, which keeps both waiting, asks it first.
     host.open(late.clone(), None);
-    sign_in(&host, &asked(&host), "engine");
+    let dialog = asked(&host);
     agent_goes(late.clone());
+    std::thread::sleep(Duration::from_millis(500));
+    sign_in(&host, &dialog, "engine");
     let (mut inside, mut denied) = (false, false);
     host.until(|event| {
         match event {

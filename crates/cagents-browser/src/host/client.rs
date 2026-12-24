@@ -633,6 +633,9 @@ wrap_load_handler! {
             );
             if main {
                 host::committed(self.pane.0);
+                if browser.as_deref().and_then(page_status) != Some(401) {
+                    host::sign_in_taken(self.pane.0);
+                }
                 let arrival = arrival(transition_type);
                 let unverified = !self.pane.1
                     && browser.as_deref().is_some_and(|browser| host::unverified(self.pane.0, browser));
@@ -676,17 +679,21 @@ wrap_load_handler! {
                 }
                 // Any refusal or fault without a page, so the page's own
                 // status tells which.
-                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE {
-                    let status = browser
-                        .host()
-                        .and_then(|host| host.visible_navigation_entry())
-                        .map(|entry| entry.http_status_code());
-                    host::answered(self.pane.0, browser, &url, status == Some(401));
+                if error_code == Errorcode::HTTP_RESPONSE_CODE_FAILURE
+                    && page_status(browser) == Some(401)
+                {
+                    host::answered(self.pane.0, browser, &url, true);
                 }
                 host::load_failed(self.pane.0, &url);
             }
         }
     }
+}
+
+/// The status the server gave the page `browser` shows.
+fn page_status(browser: &Browser) -> Option<::std::os::raw::c_int> {
+    let entry = browser.host()?.visible_navigation_entry()?;
+    Some(entry.http_status_code())
 }
 
 /// How a main frame's new document came, from the navigation's transition.

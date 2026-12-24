@@ -1901,24 +1901,27 @@ pub fn challenged(pane: PaneId, url: &str, callback: &AuthCallback) {
 /// HTTP's own means and loading the page again sends no form twice.
 pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
     let asked = without_fragment(url);
-    let ask_again = with_host(|host| {
+    let told = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let tried = state.tried.take_if(|tried| tried == asked).is_some();
         let before = state.challenges.len();
         state.challenges.retain(|challenge| challenge != asked);
-        (refused
-            && state.challenges.len() < before
+        let asks = state.challenges.len() < before
             && state.profile.is_none()
             && !state.driven
-            && !state.closing)
-            .then_some(tried)
+            && !state.closing;
+        Some((tried, asks))
     });
-    let (Some(refused), Some(origin)) = (ask_again, page_origin(url)) else {
+    let Some((tried, asks)) = told.filter(|_| refused) else {
         return;
     };
-    if refused {
+    // Whether or not it asks again.
+    if tried {
         forget_sign_in(pane);
     }
+    let Some(origin) = page_origin(url).filter(|_| asks) else {
+        return;
+    };
     let posted = browser
         .host()
         .and_then(|host| host.visible_navigation_entry())
@@ -1932,7 +1935,7 @@ pub fn answered(pane: PaneId, browser: &Browser, url: &str, refused: bool) {
             reply: Reply::SignIn(asked.to_owned()),
             kind: wire::DialogKind::SignIn {
                 encrypted: origin.starts_with("https://"),
-                refused,
+                refused: tried,
             },
             origin: Some(origin),
             embedder: None,
@@ -1992,6 +1995,16 @@ fn forget_sign_ins() {
     if let Some(context) = request_context_get_global_context() {
         context.clear_http_auth_credentials(Some(&mut SignInsForgottenBuilder::new()));
     }
+}
+
+/// The page `pane` opened isn't a refusal, so its server took what the person
+/// may have signed in with for it. Stopping the rest of it changes nothing.
+pub fn sign_in_taken(pane: PaneId) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.tried = None;
+        }
+    });
 }
 
 /// `pane`'s main frame goes to `url`. An answer is for the address it was
