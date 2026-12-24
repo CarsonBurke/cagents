@@ -26,6 +26,7 @@ use std::{
 
 mod adapter;
 mod events;
+mod goal;
 mod hooks;
 mod images;
 mod reports;
@@ -829,6 +830,7 @@ fn create_inner(
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
             idle_retirement: IdleRetirement::default(),
+            goals: goal::Goals::default(),
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -959,6 +961,16 @@ enum Pending {
     Initialize,
     IdleGoal {
         revision: u64,
+    },
+    /// A typed `/goal`, whose answer settles what the composer sent.
+    Goal(goal::Request),
+    /// The pause that goes with an interrupt, or Codex would start the goal's
+    /// next turn.
+    GoalStop {
+        /// The turn that interrupt named.
+        turn: Option<String>,
+        /// The interrupt waits for a `turn/start` to name its turn.
+        held: bool,
     },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
@@ -1230,6 +1242,7 @@ impl IdleRetirement {
 #[derive(Default)]
 struct Codex {
     idle_retirement: IdleRetirement,
+    goals: goal::Goals,
     /// The thread's permission mode, as [`permission_mode`] names it.
     permission_mode: Option<String>,
     /// The total input of the latest usage reading, which tells a new

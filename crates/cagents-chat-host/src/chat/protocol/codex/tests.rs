@@ -2961,6 +2961,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
+        goals: Default::default(),
         permission_mode: None,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),

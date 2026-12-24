@@ -117,6 +117,17 @@ impl Codex {
                 }
                 return Ok(step);
             }
+            let pending = match pending {
+                Pending::Goal(request) => {
+                    self.goal_answered(request, &frame, &mut step)?;
+                    return Ok(step);
+                }
+                Pending::GoalStop { turn, held } => {
+                    self.goal_stop_answered(turn.as_deref(), held, &frame, &mut step)?;
+                    return Ok(step);
+                }
+                pending => pending,
+            };
             if matches!(pending, Pending::RetiredChild) {
                 return Ok(step);
             }
@@ -397,8 +408,8 @@ impl Codex {
                 .get("result")
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
-                Pending::IdleGoal { .. } => {
-                    unreachable!("idle evidence handled before provider outcomes")
+                Pending::IdleGoal { .. } | Pending::Goal(_) | Pending::GoalStop { .. } => {
+                    unreachable!("goal answers handled before provider outcomes")
                 }
                 Pending::LoginRecovery {
                     failure,
@@ -501,6 +512,7 @@ impl Codex {
                         self.cursor = None;
                         self.history_initialized = false;
                         self.received_live_plan = false;
+                        self.goals.fresh();
                     }
                     self.thread = Some(id.into());
                     self.attached = true;
@@ -547,7 +559,9 @@ impl Codex {
                         busy: self.activity.is_busy(),
                         detail: "Connected to Codex".into(),
                     });
-                    step.events.push(Event::Commands(Vec::new()));
+                    let commands = self.direct_input.then(goal::listed);
+                    step.events
+                        .push(Event::Commands(commands.into_iter().collect()));
                     self.model_events(&mut step);
                     self.listing_generation += 1;
                     self.list_children(&mut step, None, 0, Vec::new())?;
@@ -1475,6 +1489,7 @@ impl Codex {
                     self.idle_retirement.goal_revision.wrapping_add(1);
                 self.idle_retirement.goal_finished =
                     method == "thread/goal/cleared" || params["goal"]["status"] == "complete";
+                self.goal_reported(&params["goal"], &mut step);
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];

@@ -58,11 +58,33 @@ impl Adapter for Codex {
         Ok(Some(step))
     }
 
+    fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+        let stopped = self.command(Command::Interrupt);
+        self.stop_with_goal(stopped, "user")
+    }
+
+    fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
+        let stopped = self.command(Command::Interrupt);
+        self.stop_with_goal(stopped, "automatic")
+    }
+
+    fn interrupt_by_owner(
+        &mut self,
+        run: Option<crate::model::RunId>,
+        _subagents: bool,
+    ) -> Result<Step, String> {
+        match run {
+            Some(run) => self.interrupt_run(run),
+            None => self.interrupt_by_reader(),
+        }
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // Only interrupt a named turn. The ordinary stop can wait for a
         // provider turn ID, which could name the next queued prompt.
         if self.confirmed_turn().is_some() {
-            self.command(Command::Interrupt)
+            let stopped = self.command(Command::Interrupt);
+            self.stop_with_goal(stopped, "user")
         } else {
             Err("Codex is only starting its turn".into())
         }
@@ -87,7 +109,7 @@ impl Adapter for Codex {
         } else {
             return Err(inactive.into());
         }
-        Ok(step)
+        self.stop_with_goal(Ok(step), "automatic")
     }
 
     fn needs_private_temp(&self) -> bool {
@@ -341,9 +363,16 @@ impl Adapter for Codex {
         // the compaction turn. Preserve that input and relinquish the claim.
         let competing_input = matches!(
             command,
-            Command::Prompt { .. } | Command::StartQueued { .. } | Command::ResumeAfterLogin { .. }
+            Command::Prompt { .. }
+                | Command::Slash { .. }
+                | Command::StartQueued { .. }
+                | Command::ResumeAfterLogin { .. }
         );
         match command {
+            // While Codex works, what the composer sends steers or queues, so a
+            // command typed then arrives as a message.
+            Command::Prompt { text, attachments, mode: PromptMode::Steer | PromptMode::Queue }
+                if goal::arguments(&text).is_some() => self.goal_command(&text, &attachments, &mut step)?,
             Command::Prompt { text, attachments, mode } => {
                 if !self.direct_input { return Err("This Codex thread does not advertise direct input support".into()); }
                 let input = self.input(text, attachments.clone())?;
@@ -528,6 +557,7 @@ impl Adapter for Codex {
                 let cursor = self.cursor.clone().ok_or("No earlier Codex history is available")?;
                 self.history(&mut step, Some(cursor))?;
             }
+            Command::Slash { command } if goal::arguments(&command).is_some() => self.goal_command(&command, &[], &mut step)?,
             Command::Slash { .. } => return Err("Codex app-server has no TUI slash-command dispatcher; use the native model, compact, interrupt and prompt controls".into()),
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),

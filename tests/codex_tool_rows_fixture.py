@@ -1040,6 +1040,74 @@ class CodexToolRowsFixture(unittest.TestCase):
         self.assertEqual(scenario.latest["status"], "inProgress")
         self.assertEqual(scenario.child_latest["status"], "inProgress")
 
+    @contextmanager
+    def goals(self):
+        with tempfile.TemporaryDirectory(prefix="codex-goals-", dir="/var/tmp") as home:
+            for marker in ("fixture-goals", "fixture-web-rows"):
+                Path(home, marker).touch()
+            scenario = PEER["Scenario"]()
+
+            def ask(method, **params):
+                return self.publish(scenario, scenario.request({"id": 1, "method": f"thread/{method}", "params": {
+                    "threadId": scenario.thread, **params}}, home))
+            yield scenario, home, ask
+
+    def carry_on(self, scenario, home):
+        """Plays what a goal starts by itself up to its pause; returns the rest."""
+        frames = scenario.carry_on(home)
+        generations = scenario.playback(frames)
+        pause = next(index for index, frame in enumerate(frames) if "_sleep" in frame)
+        self.publish(scenario, frames[:pause], generations)
+        return frames[pause + 1:], generations
+
+    def test_goal_calls_answer_before_they_report_and_first_repeat_the_old_status(self):
+        with self.goals() as (scenario, _, ask):
+            def told(sent):
+                return [frame["params"]["goal"]["status"] for frame in sent[1:]]
+
+            self.assertEqual(ask("goal/get"), [{"id": 1, "result": {"goal": None}}])
+            self.assertEqual(ask("goal/clear"), [{"id": 1, "result": {"cleared": False}}])
+            self.assertTrue(ask("goal/set", status="paused")[0]["error"]["message"].endswith("no goal exists"))
+            for refused in ("", "x" * 4001):
+                self.assertIn("error", ask("goal/set", objective=refused)[0])
+            sent = ask("goal/set", objective="Fix the build", status="active")
+            self.assertEqual(sent[0]["result"]["goal"]["objective"], "Fix the build")
+            self.assertEqual(told(sent), ["active"])
+            self.assertEqual(told(ask("goal/set", status="paused")), ["active", "paused"])
+            self.assertEqual(ask("goal/get")[0]["result"]["goal"]["status"], "paused")
+            self.assertEqual(ask("resume")[1]["params"]["goal"]["status"], "paused")
+            sent = ask("goal/clear")
+            self.assertEqual(sent[0]["result"], {"cleared": True})
+            self.assertEqual(sent[1]["method"], "thread/goal/cleared")
+            self.assertEqual(ask("resume")[1]["method"], "thread/goal/cleared")
+
+    def test_an_active_goal_goes_on_after_an_interrupt_until_paused_and_ends_after_its_turns(self):
+        with self.goals() as (scenario, home, ask):
+            ask("goal/set", objective="Fix the build", status="active")
+            self.carry_on(scenario, home)
+            first = scenario.latest["id"]
+            self.assertEqual(scenario.carry_on(home), [])
+            self.publish(scenario, self.interrupt(scenario, scenario.thread, first))
+            self.carry_on(scenario, home)
+            self.assertNotEqual(scenario.latest["id"], first)
+            ask("goal/set", status="paused")
+            self.publish(scenario, self.interrupt(scenario, scenario.thread, scenario.latest["id"]))
+            self.assertEqual(scenario.carry_on(home), [])
+            ask("goal/set", status="active")
+            for _ in range(PEER["GOAL_TURNS"]):
+                self.publish(scenario, *self.carry_on(scenario, home))
+                self.assertEqual(scenario.latest["status"], "completed")
+            [report] = scenario.carry_on(home)
+            self.assertEqual(report["params"]["goal"]["status"], "complete")
+            self.assertEqual(scenario.carry_on(home), [])
+
+    def test_a_home_without_goals_answers_as_an_older_codex(self):
+        scenario = PEER["Scenario"]()
+        for method in ("set", "get", "clear"):
+            [reply] = scenario.request({"id": 1, "method": f"thread/goal/{method}", "params": {
+                "threadId": scenario.thread, "objective": "Fix the build"}}, "/private/codex")
+            self.assertEqual(reply["error"]["code"], -32601)
+
     def test_optional_prediction_has_successful_response_and_correlated_absence(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 4, "method": "thread/prediction/request", "params": {

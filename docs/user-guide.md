@@ -2759,6 +2759,14 @@ Unsupported controls are not offered, and are never imitated with terminal
 keystrokes.
 Usage and cost come from provider reports.
 
+In a Codex chat, `/goal` followed by what to finish gives Codex a goal, which it
+keeps working on turn after turn until it is done. `/goal` alone shows the goal,
+and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
+it; each also works while Codex is busy. A new goal replaces the old one.
+Stopping Codex pauses its goal too, as does an update that interrupts it or a
+message that does, until you send `/goal resume`. Closing the chat doesn't.
+Goals need a Codex version that has them, and the chat says so when it doesn't.
+
 ### Files and images in an agent's answers
 
 When asking for feedback on generated artifacts, agents should provide one
