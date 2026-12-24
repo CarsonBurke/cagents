@@ -12202,7 +12202,9 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         elsewhere.description
     );
     assert!(
-        unknown.description.ends_with("\nsandbox: none"),
+        unknown.description.ends_with(
+            "\nsandbox: none\nCodex also sent something this version of cagents doesn\u{2019}t know."
+        ),
         "{}",
         unknown.description
     );
