@@ -6,7 +6,7 @@ use crate::{
     workspace_model::ModelEdit,
 };
 
-fn host() -> SharedHost {
+pub(in crate::host) fn host() -> SharedHost {
     Arc::new(super::super::state::HostLock::new(
         super::super::state::HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("worktree-removal"),

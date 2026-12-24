@@ -835,4 +835,4 @@ fn skippable(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

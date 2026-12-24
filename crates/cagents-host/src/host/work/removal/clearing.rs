@@ -50,7 +50,7 @@ impl Handle {
             .or_else(
                 || match repository.disposable_ignored_directories(path, cancellation) {
                     Ok(disposable) => holds_ignored(&plan, &disposable).map(Stays::Lasting),
-                    Err(error) => Some(Stays::Passing(format!(
+                    Err(error) => Some(Stays::Lasting(format!(
                         "the project's list of disposable folders can't be read: {error}"
                     ))),
                 },

@@ -181,3 +181,19 @@ fn a_worktree_that_holds_work_is_read_ever_less_often() {
     assert_eq!(busy.length, USED);
     assert_eq!(after(&holds, "a", Some(&busy)).length, STAYS);
 }
+
+#[test]
+fn a_look_is_skipped_after_a_refused_stop_and_never_begins_once_stopped() {
+    let host = crate::host::worktree_removal::tests::host();
+    let inner = Inner {
+        host: Arc::downgrade(&host),
+        wake: Wake::default(),
+    };
+    let look = inner.begin(&host).unwrap();
+    host.unattended_removals().cancel();
+    assert!(look.is_cancelled());
+    assert!(inner.begin(&host).is_none());
+    assert!(!inner.begin(&host).unwrap().is_cancelled());
+    inner.wake.stop();
+    assert!(inner.begin(&host).is_none());
+}
