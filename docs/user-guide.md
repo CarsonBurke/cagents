@@ -36,8 +36,10 @@ window to a first finished piece of work.
 Until a project is open, the window has the two steps to a first
 chat: **Open folder…**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
-row has what gets it there: **Sign in**, **Check again**, or **How to
-install**, which shows the command to run and updates once the agent is found.
+row has what gets it there: **Sign in**, **Check again**, or **Install**, which
+runs its maker's own command in a terminal you can watch, then looks for the
+agent. When it is found, the terminal closes and the row says what is left,
+usually **Sign in**. Otherwise the terminal stays open and offers **Try again**.
 Opening a folder with an agent ready starts a chat in it; without one,
 the chat opens as soon as an agent is. The latest saved chats
 are listed there too, if there are any.
@@ -408,9 +410,10 @@ closes to its rail.
 
 ### Stage, commit and push
 
-To commit, click the line that counts the changed files. Point at **Unstaged**, or at
-one file, and click the **+** that appears to stage it. Then write a **Commit
-subject** and choose **Commit**.
+To commit, click the line that counts the changed files, write a **Commit
+subject** and choose the commit button. With nothing staged it commits every
+change. To commit only some, point at each of those files first and click the
+**+** that appears to stage it.
 
 To undo a file's changes instead, point at it and click the undo arrow,
 **Discard**. It asks first, and it also removes a file that was untracked. To take a
@@ -476,7 +479,7 @@ The Source control, Files and Search views:
   that it is stopped, and a rebase or merge left half done is undone, unless
   tracked files changed during a rebase, which undoing would reset. If only a
   hook that runs after a merge was left, the commits stay.
-  `Ctrl+Enter` commits when either field is focused and staged changes are ready.
+  `Ctrl+Enter` in either field does what the commit button says.
   With a changed file focused, `Space` stages or unstages it and `Delete` asks
   whether to discard its changes. The focus stays on that file while others come
   and go, and moves to the next one when it leaves the list, from **Unstaged** on
