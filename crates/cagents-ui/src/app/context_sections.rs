@@ -1761,8 +1761,8 @@ impl Cagents {
             let mut copy_branch = panel.copy_branch;
             let mut arrange = if listed { panel.controls } else { Vec::new() };
             // Beside the chevron. A header short of room gives up copying the
-            // branch, then half its switch, then how the list is arranged;
-            // what acts on the branch stays.
+            // branch, some of its title, then how the list is arranged, and
+            // the switch only when what acts on the branch leaves no room.
             let mut wanted = 1
                 + leading.len()
                 + usize::from(copy_branch.is_some())
@@ -1772,13 +1772,12 @@ impl Cagents {
             if wanted > slots && copy_branch.take().is_some() {
                 wanted -= 1;
             }
-            whole_switch = wanted <= slots;
-            if !whole_switch && choice {
-                wanted -= views.len() - 1;
-            }
-            if wanted > slots {
+            let squeezed = slots + 1;
+            if wanted > squeezed {
+                wanted -= arrange.len();
                 arrange.clear();
             }
+            whole_switch = wanted <= squeezed;
             leading.extend(
                 copy_branch
                     .into_iter()

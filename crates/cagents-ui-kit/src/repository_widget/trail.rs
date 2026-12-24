@@ -192,6 +192,13 @@ impl RepositoryRuntime {
                     Ok(task) => Some(task),
                     // A save or a comparison with the disk holds the view.
                     Err(RevealRefusal::Busy) => return Task::none(),
+                    // Its text is on the way. The place waits for it, as one
+                    // passed over by a held key would be lost.
+                    Err(RevealRefusal::NotInBuffer)
+                        if matches!(self.document, DocumentState::Loading { .. }) =>
+                    {
+                        return Task::none();
+                    }
                     Err(RevealRefusal::NotInBuffer) => None,
                 }
             } else if self.blocks_navigation() {

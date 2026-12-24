@@ -857,6 +857,9 @@ impl Cagents {
             if let Some(task) = self.return_to_review_row() {
                 return (task, Projection::Full);
             }
+            if let Some(task) = self.return_to_file_search() {
+                return (task, Projection::Full);
+            }
         }
         if let Some(backwards) = is_tab_press(&event)
             && self.dialogs.dirty_repository_close.is_some()

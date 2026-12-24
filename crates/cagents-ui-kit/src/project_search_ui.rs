@@ -8,7 +8,10 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use cosmic::{
@@ -74,6 +77,13 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// Whether the editor may show a match for it.
+    pub fn shows_match(&self) -> bool {
+        matches!(self, Self::Settled(_) | Self::Submit | Self::Open(_))
+    }
+}
+
 /// What the application does for an [`Action`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
@@ -115,6 +125,14 @@ enum Row {
     Match { file: usize, index: usize },
 }
 
+/// Tells a search, or a step through one, from any other's in this window: a
+/// pane whose worktree changes begins a search afresh, and what the last one
+/// still had on the way is not for it.
+fn next_ticket() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 /// One worktree's search.
 #[derive(Debug, Default)]
 pub struct State {
@@ -132,8 +150,8 @@ pub struct State {
     rows: Vec<Row>,
     folded: HashSet<PathBuf>,
     chosen: Option<usize>,
-    /// Counts the steps, so only the last of several shows its match.
-    steps: u64,
+    /// The last step, the only one of several that shows its match.
+    step: u64,
     scroll: ListScroll,
 }
 
@@ -155,17 +173,35 @@ impl State {
         self.matches.get(index)
     }
 
-    /// Searches for `query`, as typed elsewhere.
-    pub fn search_for(&mut self, query: String) -> Vec<Effect> {
-        if self.query == query {
+    /// Whether `text` is what the chosen match found: selected in the editor
+    /// it was shown in, it is not something else to search for.
+    pub fn chose(&self, text: &str) -> bool {
+        self.chosen
+            .and_then(|index| self.matches.get(index))
+            .is_some_and(|found| {
+                !text.is_empty()
+                    && text.len() == found.range.len()
+                    && found
+                        .range
+                        .start
+                        .checked_sub(found.snippet_start)
+                        .and_then(|start| found.snippet.get(start..))
+                        .is_some_and(|shown| shown.starts_with(text) || text.starts_with(shown))
+            })
+    }
+
+    /// Searches for `words` as they are, chosen or typed elsewhere.
+    pub fn search_for(&mut self, words: String) -> Vec<Effect> {
+        if self.query == words && !self.options.find.regex {
             return Vec::new();
         }
-        self.query = query;
+        self.query = words;
+        self.options.find.regex = false;
         self.start()
     }
 
     fn start(&mut self) -> Vec<Effect> {
-        self.ticket += 1;
+        self.ticket = next_ticket();
         if self.query.is_empty() {
             self.clear();
             self.progress = Progress::Idle;
@@ -179,7 +215,7 @@ impl State {
     /// Searches once the reader has stopped typing. What runs meanwhile is
     /// for something no longer asked, so it is stopped at once.
     fn start_soon(&mut self) -> Vec<Effect> {
-        self.ticket += 1;
+        self.ticket = next_ticket();
         if self.query.is_empty() {
             return self.start();
         }
@@ -346,7 +382,7 @@ impl State {
                     return Vec::new();
                 }
                 self.chosen = Some(index);
-                self.steps += 1;
+                self.step = next_ticket();
                 let row = self.row_of(index).unwrap_or_default();
                 // The first match shows the file it is in above it.
                 let row = if first { row.saturating_sub(1) } else { row };
@@ -354,11 +390,11 @@ impl State {
                 self.scroll.scroll_to(offset);
                 vec![Effect::Reveal {
                     offset,
-                    settle: self.steps,
+                    settle: self.step,
                 }]
             }
             Action::Settled(step) => match self.chosen {
-                Some(index) if step == self.steps => {
+                Some(index) if step == self.step => {
                     vec![Effect::Show {
                         index,
                         focus: false,
@@ -398,7 +434,7 @@ impl State {
             return Vec::new();
         }
         self.chosen = Some(index);
-        self.steps += 1;
+        self.step = next_ticket();
         vec![Effect::Show { index, focus: true }]
     }
 
@@ -904,6 +940,8 @@ mod tests {
             range: 4..10,
             snippet: "let needle = 1;".into(),
             snippet_start: 0,
+            to_line_end: true,
+            neighbours: 0,
         }
     }
 
@@ -943,6 +981,24 @@ mod tests {
     }
 
     #[test]
+    fn words_from_elsewhere_are_not_a_pattern_and_a_shown_match_is_not_words() {
+        let mut state = searched(vec![found("a.rs", 0)], Summary::default());
+        assert!(!state.chose("needle"), "no match was shown yet");
+        state.update(Action::Open(0));
+        assert!(state.chose("needle"));
+        assert!(!state.chose("needl") && !state.chose("let") && !state.chose(""));
+        state.update(Action::Option(FindOption::Regex, true));
+        assert_eq!(
+            state.search_for("f(x)".into()),
+            [Effect::Search(state.ticket)]
+        );
+        assert!(!state.options.find.regex);
+        // Another search's answers are never taken for this one's.
+        let other = State::default().search_for("f(x)".into());
+        assert_ne!(other, [Effect::Search(state.ticket)]);
+    }
+
+    #[test]
     fn the_keyboard_steps_over_files_and_folded_matches() {
         let mut state = searched(
             vec![
@@ -967,8 +1023,8 @@ mod tests {
         state.update(Action::Fold("a.rs".into()));
         assert_eq!(step(&mut state, 1), 3);
         // Only the last of several steps shows its match.
-        let last = state.steps;
-        assert!(state.update(Action::Settled(last - 1)).is_empty());
+        let last = state.step;
+        assert!(state.update(Action::Settled(0)).is_empty());
         assert_eq!(
             state.update(Action::Settled(last)),
             [Effect::Show {
@@ -1029,6 +1085,8 @@ mod tests {
             range: start..start + 6,
             snippet: line,
             snippet_start: 0,
+            to_line_end: true,
+            neighbours: 0,
         });
         assert_eq!(before, format!("…{}", "x".repeat(LEAD)));
         assert_eq!((text.as_str(), after.as_str()), ("needle", ";"));
@@ -1038,6 +1096,8 @@ mod tests {
             range: 2..8,
             snippet: "\t\tneedle(\t)".into(),
             snippet_start: 0,
+            to_line_end: true,
+            neighbours: 0,
         });
         assert_eq!(near, (String::new(), "needle".into(), "( )".into()));
         // A match longer than the snippet, or one part-way through a line.
@@ -1047,6 +1107,8 @@ mod tests {
             range: 90..400,
             snippet: "é needle".into(),
             snippet_start: 87,
+            to_line_end: true,
+            neighbours: 0,
         });
         assert_eq!(cut, ("…é ".into(), "needle".into(), String::new()));
     }
