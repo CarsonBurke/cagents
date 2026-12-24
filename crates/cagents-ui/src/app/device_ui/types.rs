@@ -85,7 +85,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NextDecision
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker
-        | SidebarAction::SearchFiles(_)
         | SidebarAction::NewChannel { .. }
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)

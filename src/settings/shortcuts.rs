@@ -133,8 +133,8 @@ pub struct KeyboardShortcuts {
     pub go_forward: Vec<String>,
     /// Asks for a line of the focused editor's file to go to.
     pub go_to_line: Vec<String>,
-    /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the chord
-    /// people try for it, opens the project search, whose last row leads here.
+    /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the usual
+    /// chord for it, was already the project search's.
     pub search_files: Vec<String>,
 }
 

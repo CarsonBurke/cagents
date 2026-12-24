@@ -10982,7 +10982,6 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     file_management: false,
                     device: None,
                     beside_start_page: false,
-                    searches_files: false,
                 };
                 for selection in &selections {
                     for controls_expanded in [false, true] {

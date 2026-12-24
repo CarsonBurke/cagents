@@ -839,9 +839,6 @@ impl Application for Editor {
                 Message::Repository(RepositoryAction::Review { card, action }) => {
                     self.handle_review(card, action)
                 }
-                // The window keeps one trail through all its tabs, and hears
-                // the mouse's back and forward buttons itself.
-                Message::Repository(RepositoryAction::Travel { .. }) => Task::none(),
                 Message::Repository(RepositoryAction::ToggleTabFocus { .. })
                 | Message::ToggleTabFocus => {
                     self.tab_moves_focus = !self.tab_moves_focus;

@@ -680,7 +680,6 @@ where
     popup_at: Option<Position>,
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_definition: Option<Box<dyn Fn(Position) -> Message + 'a>>,
-    on_travel: Option<Box<dyn Fn(bool) -> Message + 'a>>,
     on_context_menu: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_focus: Option<Box<dyn Fn(FocusChange) -> Message + 'a>>,
     /// Whether the owner takes the editor to hold focus.
@@ -728,7 +727,6 @@ where
             popup_at: None,
             on_hover: None,
             on_definition: None,
-            on_travel: None,
             on_context_menu: None,
             on_focus: None,
             assumed_focus: false,
@@ -813,12 +811,6 @@ where
 
     pub fn on_definition(mut self, on_definition: impl Fn(Position) -> Message + 'a) -> Self {
         self.on_definition = Some(Box::new(on_definition));
-        self
-    }
-
-    /// Publishes the mouse's back button, and its forward button as `true`.
-    pub fn on_travel(mut self, on_travel: impl Fn(bool) -> Message + 'a) -> Self {
-        self.on_travel = Some(Box::new(on_travel));
         self
     }
 
@@ -915,7 +907,6 @@ where
             popup_at: self.popup_at,
             on_hover: self.on_hover,
             on_definition: self.on_definition,
-            on_travel: self.on_travel,
             on_context_menu: self.on_context_menu,
             on_focus: self.on_focus,
             assumed_focus: self.assumed_focus,
@@ -2740,16 +2731,6 @@ where
         };
         if self.popup.is_none() {
             state.popup_bounds = None;
-        }
-        if let Event::Mouse(mouse::Event::ButtonPressed(
-            button @ (mouse::Button::Back | mouse::Button::Forward),
-        )) = event
-            && visible_cursor.is_over(layout.bounds())
-            && let Some(on_travel) = &self.on_travel
-        {
-            shell.publish(on_travel(*button == mouse::Button::Forward));
-            shell.capture_event();
-            return;
         }
         if self.on_hover.is_some() || self.on_definition.is_some() {
             let text_bounds = layout.bounds().shrink(self.text_padding());

@@ -85,16 +85,6 @@ impl Cagents {
             .copied()
     }
 
-    /// What the row under a projects search would look for in files, while it
-    /// is drawn. With no project listed, it is the search's one result.
-    fn words_to_search_files_for(&self) -> Option<String> {
-        let words = self.sidebar_state.query().trim();
-        (self.sidebar_model.searches_files
-            && !words.is_empty()
-            && self.projects_sidebar_mode() != SidebarMode::Compact)
-            .then(|| words.to_owned())
-    }
-
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
             Some(Current::Project(project)) => Activation::project_heading(project),
@@ -521,19 +511,9 @@ impl Cagents {
             ).map(cosmic::Action::App),
             SidebarAction::OpenFirstSearchResult => self
                 .first_sidebar_result()
-                .map(|row| self.activate_focused_sidebar_row(row))
-                .or_else(|| {
-                    let words = self.words_to_search_files_for()?;
-                    Some(self.search_files(Some(words)))
-                })
-                .unwrap_or_else(Task::none),
+                .map_or_else(Task::none, |row| self.activate_focused_sidebar_row(row)),
             SidebarAction::FocusFirstSearchResult => self.first_sidebar_result().map_or_else(
-                || {
-                    self.words_to_search_files_for().map_or_else(Task::none, |_| {
-                        sidebar::focus_and_reveal(sidebar::search_files_id())
-                            .map(cosmic::Action::App)
-                    })
-                },
+                Task::none,
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
             ),
             SidebarAction::NavigateRow { row, key } => {
@@ -600,7 +580,6 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App),
             ]),
-            SidebarAction::SearchFiles(words) => self.search_files(Some(words)),
             SidebarAction::OpenRepositoryPicker => {
                 cosmic::task::message(Message::OpenRepository)
             }

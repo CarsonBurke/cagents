@@ -3497,7 +3497,7 @@ impl Cagents {
             Command::GoBack => self.travel(repository_widget::Travel::Back),
             Command::GoForward => self.travel(repository_widget::Travel::Forward),
             Command::GoToLine => self.update_palette(Action::OpenGoToLine),
-            Command::SearchFiles => self.search_files(None),
+            Command::SearchFiles => self.search_files(),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3

@@ -129,27 +129,27 @@ impl Cagents {
     }
 
     /// Opens the search of files with the keyboard in its field, looking for
-    /// `words`, or for what is selected in the editor in front.
-    pub(super) fn search_files(&mut self, words: Option<String>) -> Task<Message> {
+    /// what is selected in the editor in front.
+    pub(super) fn search_files(&mut self) -> Task<Message> {
         let Some(card) = self.file_search_pane() else {
             return Task::none();
         };
-        let words = words.or_else(|| {
-            let CardRuntime::Repository(runtime) = self.cards.get(&self.workspace.focused()?)?
-            else {
-                return None;
-            };
-            let selected = runtime
-                .selected_text()
-                .filter(|text| !text.trim().is_empty() && !text.contains('\n'))?;
-            // The match the reader is coming back from: its search stays as
-            // it was, with the place in it.
-            let shown = self
+        let selected = self
+            .workspace
+            .focused()
+            .and_then(|card| match self.cards.get(&card)? {
+                CardRuntime::Repository(runtime) => runtime.selected_text(),
+                _ => None,
+            })
+            .filter(|text| !text.trim().is_empty() && !text.contains('\n'));
+        // The match the reader is coming back from: its search stays as it
+        // was, with the place in it.
+        let words = selected.filter(|text| {
+            !self
                 .file_searches
                 .panes
                 .get(&card)
-                .is_some_and(|search| search.state.chose(&selected));
-            (!shown).then_some(selected)
+                .is_some_and(|search| search.state.chose(text))
         });
         let focus = if self.workspace.focused() == Some(card) {
             Task::none()

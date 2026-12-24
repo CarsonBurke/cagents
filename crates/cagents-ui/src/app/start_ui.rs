@@ -301,7 +301,6 @@ impl Cagents {
         self.start_ui.lists_agents = lists_agents;
         // The page has the button that opens a first folder.
         self.sidebar_model.beside_start_page = matches!(page, Some(Page::First | Page::Device));
-        self.sidebar_model.searches_files = self.file_search_pane().is_some();
         if let Some(installing) = self.start_ui.installing
             && (!lists_agents || self.account_ui.cli_installed(installing) == Some(true))
         {

@@ -10889,7 +10889,9 @@ mod repository_clone_navigation {
         assert_eq!(app.sidebar_state.active_worktree(), Some(&key));
         std::fs::write(fixture.root.join("tide.txt"), "low tide\nhigh tide\n").unwrap();
 
-        let task = app.update(Message::Sidebar(SidebarAction::SearchFiles("tide".into())));
+        let task = app.search_files();
+        settle(&mut app, task).await;
+        let task = app.update(Message::FileSearch(from, Action::Query("tide".into())));
         settle(&mut app, task).await;
         let search = app.file_search_state(from);
         assert_eq!(search.query(), "tide");
@@ -10906,7 +10908,7 @@ mod repository_clone_navigation {
             assert_eq!(shown.selected_text().as_deref(), Some("tide"));
 
             let task = if asked {
-                app.search_files(None)
+                app.search_files()
             } else {
                 app.update(escape())
             };
