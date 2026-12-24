@@ -3938,7 +3938,8 @@ impl Cagents {
                 Err(error) => {
                     self.status = Some(
                         TransientNotice::error(Raised::Asked, "Could not copy the image")
-                            .with_details(error),
+                            .with_details(error)
+                            .with_key(NoticeKey::ClipboardWrite),
                     );
                 }
             },
@@ -3946,12 +3947,14 @@ impl Cagents {
             Action::ImageWritten(intent, _) | Action::TextWritten(intent, ..)
                 if !intent.is_current() => {}
             Action::ImageWritten(_, result) => {
-                self.status = Some(match result {
+                let notice = match result {
                     Ok(()) => TransientNotice::success(Raised::Asked, "Copied image"),
                     Err(error) => TransientNotice::error(Raised::Asked, not_copied("image", error)),
-                });
+                };
+                self.status = Some(notice.with_key(NoticeKey::ClipboardWrite));
             }
             Action::TextWritten(_, target, key, Ok(())) => {
+                self.resolve_notice(NoticeKey::ClipboardWrite);
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     return runtime.tell_copy(key, None);
                 }
@@ -3959,10 +3962,10 @@ impl Cagents {
             // A notice waits for a reader who is in another window; what a
             // copy control says soon goes.
             Action::TextWritten(.., Err(error)) => {
-                self.status = Some(TransientNotice::error(
-                    Raised::Asked,
-                    not_copied("text", error),
-                ));
+                self.status = Some(
+                    TransientNotice::error(Raised::Asked, not_copied("text", error))
+                        .with_key(NoticeKey::ClipboardWrite),
+                );
             }
             Action::DismissRestoredWaiting(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

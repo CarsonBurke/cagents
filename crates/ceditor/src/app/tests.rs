@@ -9451,7 +9451,7 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
     drop(app.update(Message::ImageWritten(copy, unfocused)));
     assert_eq!(
         app.notice.as_deref(),
-        Some("The image wasn't copied because you left this window first. Copy it again.")
+        Some("The image wasn't copied because this window lost focus first. Copy it again.")
     );
 
     app.notice = None;

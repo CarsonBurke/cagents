@@ -713,12 +713,19 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         notice(&app),
         (
             NoticeSeverity::Error,
-            "The image wasn't copied because you left this window first. Copy it again.".into()
+            "The image wasn't copied because this window lost focus first. Copy it again.".into()
         )
     );
     let effects = run(app.image_command(preview, images::ImageCommand::Copy));
     assert_eq!(copied(&mut app, effects, Ok(())), ["image/png"]);
     assert_eq!(notice(&app).1, "Copied image");
+    assert!(
+        !app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.severity == NoticeSeverity::Error),
+        "copying again withdraws the refusal"
+    );
 
     // A preview reduced to its tile is copied whole from its file, read
     // again; this one's file is gone, so it says so rather than copying the
@@ -36601,7 +36608,7 @@ fn text_the_clipboard_did_not_take_is_not_said_to_be_copied() {
         assert_eq!(notice.severity, NoticeSeverity::Error);
         assert_eq!(
             notice.message,
-            "The text wasn't copied because you left this window first. Copy it again."
+            "The text wasn't copied because this window lost focus first. Copy it again."
         );
         assert!(!shows_copied(app.chat_runtime_mut(target).unwrap()));
     }
@@ -36612,11 +36619,24 @@ fn text_the_clipboard_did_not_take_is_not_said_to_be_copied() {
     let task = app.handle_chat_ui(Action::MessageCopied(
         target,
         "last-part".into(),
-        Box::new(request),
+        Box::new(request.clone()),
         Ok(body.clone()),
     ));
     assert_eq!(answer_text_write(&mut app, task, unfocused), body);
     assert_refusal_told(&mut app, target);
+    let task = app.handle_chat_ui(Action::MessageCopied(
+        target,
+        "last-part".into(),
+        Box::new(request),
+        Ok(body.clone()),
+    ));
+    assert_eq!(answer_text_write(&mut app, task, Ok(())), body);
+    assert!(shows_copied(app.chat_runtime_mut(target).unwrap()));
+    assert!(app.status.is_none());
+    assert!(
+        !app.notices.has(NoticeKey::ClipboardWrite),
+        "copying again withdraws the refusal"
+    );
 
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (target, key, request, raw) =

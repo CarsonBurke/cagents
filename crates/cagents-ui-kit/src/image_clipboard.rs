@@ -74,7 +74,7 @@ pub fn supported() -> bool {
 pub fn not_copied(what: &str, error: WriteError) -> String {
     match error {
         WriteError::Unfocused => {
-            format!("The {what} wasn't copied because you left this window first. Copy it again.")
+            format!("The {what} wasn't copied because this window lost focus first. Copy it again.")
         }
         WriteError::Refused => {
             format!("The {what} wasn't copied: the system clipboard didn't take it. Copy it again.")
