@@ -2151,6 +2151,13 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             candidate: None,
             sent: true,
         }],
+        answers: vec![crate::model::UnsentAnswer {
+            chat: TerminalId::new(),
+            request: "1".into(),
+            field: "report".into(),
+            asked: "Which report?".into(),
+            values: vec!["The second".into()],
+        }],
         chat: None,
         chat_picture: Some("b".repeat(64)),
     };

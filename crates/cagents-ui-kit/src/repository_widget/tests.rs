@@ -1319,6 +1319,196 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     );
 }
 
+/// Opens `path` as a push or a click does, and answers with what Git read.
+fn read_committed(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    path: &str,
+    basis: &DiffBasis,
+    (before, after): (&str, &str),
+) {
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse(path).unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    let model = crate::diff_view::build_diff(before, after);
+    runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+}
+
+pub(super) fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+    lines.map(|line| format!("line {line}\n")).collect()
+}
+
+/// The text of the first row on screen.
+pub(super) fn top_text(runtime: &RepositoryRuntime) -> String {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        panic!("a row is at the top");
+    };
+    let row = &runtime.diff_model().unwrap().inline_rows[row];
+    let line = row.new_line.expect("a line of the new side") as usize;
+    runtime
+        .diff_model()
+        .unwrap()
+        .after
+        .lines()
+        .nth(line - 1)
+        .unwrap()
+        .to_owned()
+}
+
+/// A push to a pull request opens the file being read against another head.
+/// The reader stays on their line, whose number the push may have changed.
+#[test]
+fn another_head_of_the_file_on_screen_keeps_the_line() {
+    let card = CardId::new();
+    let head = |head, merge_base| DiffBasis::PullRequest {
+        number: 12,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(merge_base),
+    };
+    let new = numbered(1..=200);
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    let old = new.replace("line 90\n", "was 90\n");
+    let base = old.replace("line 10\n", "was 10\n");
+    // A new file, whose rows all are additions, a changed one, and ones whose
+    // base moved as well.
+    for (before, then) in [
+        ("", ""),
+        (&*old, &*old),
+        (&*old, &*base),
+        (&*old, "other\n"),
+    ] {
+        let (mut runtime, _) = diff_runtime(card);
+        read_committed(&mut runtime, card, "read.txt", &head(1, 9), (before, &new));
+        super::test_support::read_line(&mut runtime, card, 120);
+        assert_eq!(top_text(&runtime), "line 120");
+
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("read.txt").unwrap(),
+            old_path: None,
+            basis: head(2, 8),
+        }));
+        assert_eq!(top_text(&runtime), "line 120", "the rows stay meanwhile");
+        assert!(
+            !runtime.shows_comparison(),
+            "and do not pass for the new ones"
+        );
+        let model = crate::diff_view::build_diff(then, &pushed);
+        runtime.set_diff_state(head(2, 8), DiffState::ready(staged_text_diff(model)));
+        assert_eq!(top_text(&runtime), "line 120");
+        assert_eq!(
+            runtime.diff_model().unwrap().after.lines().next(),
+            Some("pushed 1")
+        );
+    }
+}
+
+#[test]
+fn another_file_of_a_comparison_opens_on_its_own_place() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    let first = runtime.diff_viewport.offset;
+    super::test_support::read_line(&mut runtime, card, 120);
+    let read = runtime.diff_viewport.offset;
+    assert_ne!(first, read);
+
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        runtime.diff_viewport.offset, first,
+        "a file not read before opens at its first change"
+    );
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        top_text(&runtime),
+        "line 120",
+        "one read before where it was"
+    );
+}
+
+/// Where a comparison that was refused would have started is forgotten.
+#[test]
+fn a_refused_comparison_leaves_the_next_one_at_its_first_change() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = new
+        .replace("line 90\n", "was 90\n")
+        .replace("line 160\n", "was 160\n");
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.open_at("one.txt".into(), DiffStart::LastChange);
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse("one.txt").unwrap(),
+        old_path: None,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_ne!(runtime.selected_path(), Some(Path::new("one.txt")));
+    read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+    assert_eq!((runtime.change_count(), runtime.diff_change), (2, 0));
+}
+
+/// A comparison starts where it was asked to, whatever place the file was left
+/// at, and a step from there goes to the change after or before it.
+#[test]
+fn a_comparison_opens_at_the_change_or_line_asked_for() {
+    let card = CardId::new();
+    let basis = DiffBasis::CommitToParent {
+        oid: fixture_oid(1),
+        parent: None,
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    let mut open = |start: Option<DiffStart>, read: bool| {
+        if let Some(start) = start {
+            runtime.open_at("one.txt".into(), start);
+        }
+        if read {
+            read_committed(&mut runtime, card, "one.txt", &basis, (&old, &new));
+        } else {
+            drop(runtime.update(RepositoryAction::OpenCommittedFile {
+                card,
+                path: RepoPath::parse("one.txt").unwrap(),
+                old_path: None,
+                basis: basis.clone(),
+            }));
+        }
+        let ends = [false, true].map(|forward| runtime.ends_changes(forward));
+        let steps = [false, true].map(|forward| runtime.change_target(forward));
+        (runtime.diff_change, ends, steps)
+    };
+    let first = (0, [true, false], [None, Some(1)]);
+    assert_eq!(open(None, true), first);
+    let last = (2, [false, true], [Some(1), None]);
+    assert_eq!(open(Some(DiffStart::LastChange), true), last);
+    assert_eq!(open(Some(DiffStart::FirstChange), true), first);
+    assert_eq!(open(Some(DiffStart::Line(120)), true).0, 1);
+    assert_eq!(
+        open(Some(DiffStart::FirstChange), false).1,
+        [false; 2],
+        "one still loading may have more changes"
+    );
+}
+
 /// Only the new side of what changed since a file was viewed is the pull
 /// request's, so only its lines take a comment, and Git is asked for it as a
 /// comparison every device's cagents knows.
@@ -1359,6 +1549,16 @@ fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
         [false, false],
         "an earlier version's lines aren't the pull request's any more"
     );
+    let since_viewed = since(&range.head);
+    let text = ("old\n", "new\n");
+    read_committed(&mut runtime, card, "a.rs", &since_viewed, text);
+    assert_eq!(
+        offers(&mut runtime, range.basis()),
+        [false, false],
+        "the rows are still those of the comparison before"
+    );
+    read_committed(&mut runtime, card, "a.rs", &range.basis(), text);
+    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
 
     // So a comment being written on one stands above an earlier version.
     drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));

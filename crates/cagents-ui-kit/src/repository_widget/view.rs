@@ -610,7 +610,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
         }
         if runtime.source_surface == SourceSurface::Diff {
             controls.push(
-                widget::row::with_children(diff_review_controls(card, runtime, chords))
+                widget::row::with_children(diff_review_controls(card, runtime, chords, [false; 2]))
                     .spacing(crate::design::TOOLBAR_GROUP_SPACING)
                     .align_y(Alignment::Center)
                     .into(),
@@ -941,7 +941,11 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         if !runtime.directory_only && !runtime.reviews_pull_request() {
             comparison.push(diff_basis_controls(card, runtime));
         }
-        comparison.extend(diff_review_controls(card, runtime, &chords));
+        // Past the file's last change is the next file.
+        let files = (review.stepper.as_ref()).map_or([false; 2], |files| {
+            [files.previous.is_some(), files.next.is_some()]
+        });
+        comparison.extend(diff_review_controls(card, runtime, &chords, files));
         comparison.extend(
             hidden_whitespace_note(runtime).map(|note| whitespace_note(card, runtime, note)),
         );
@@ -2938,7 +2942,12 @@ fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
+    [previous_file, next_file]: [bool; 2],
 ) -> Vec<Element<'a, RepositoryAction>> {
+    let steps = |forward: bool, file: bool| {
+        (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
+            || (file && runtime.ends_changes(forward))
+    };
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -2948,6 +2957,7 @@ fn diff_review_controls<'a>(
         crate::interaction::tooltip(
             widget::container(
                 if runtime.mutation_refresh_pending
+                    || runtime.finds_change()
                     || (runtime.stale_diff.is_some()
                         && matches!(
                             runtime.diff_state(&runtime.diff_basis),
@@ -3008,8 +3018,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronUp, "Previous change")
                 .chord(chords.previous_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
-                        .then(|| RepositoryAction::PreviousChange { card }),
+                    steps(false, previous_file).then(|| RepositoryAction::PreviousChange { card }),
                 )
                 .into(),
             crate::interaction::tooltip(
@@ -3032,8 +3041,7 @@ fn diff_review_controls<'a>(
             icon_button(Icon::ChevronDown, "Next change")
                 .chord(chords.next_change.clone())
                 .on_press_maybe(
-                    (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
-                        .then(|| RepositoryAction::NextChange { card }),
+                    steps(true, next_file).then(|| RepositoryAction::NextChange { card }),
                 )
                 .into(),
         ]),
@@ -3106,6 +3114,10 @@ pub(super) fn diff_surface<'a>(
             information_state("Comparison unavailable", message.clone())
         }
         None => match runtime.displayed_diff_state() {
+            None if runtime.lost_change() => information_state(
+                "No changes left",
+                "This file has no uncommitted changes any more.",
+            ),
             None if runtime.diff_basis == DiffBasis::IndexToWorktree
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
@@ -3784,7 +3796,7 @@ pub(super) struct DiffReviewContext<'a> {
     path: &'a str,
     line_counts: [usize; 2],
     /// Not while a review read offline waits for GitHub to verify it, nor
-    /// where the lines are an earlier version's.
+    /// where the lines are an earlier version's or another comparison's.
     takes_comments: bool,
 }
 
@@ -3803,7 +3815,8 @@ impl<'a> DiffReviewContext<'a> {
             path,
             line_counts: Self::line_counts(runtime, review, model),
             takes_comments: review.has_discussion_authority()
-                && review.is_current(&runtime.diff_basis),
+                && review.is_current(&runtime.diff_basis)
+                && !runtime.shows_earlier_rows(),
         }
     }
 

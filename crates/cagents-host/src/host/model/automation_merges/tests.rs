@@ -563,7 +563,12 @@ fn a_merge_whose_launch_stopped_its_automation_starts_it_once_it_is_on_again() {
     let first = claim(&mut registry, automation.id, &merged, 1_000).unwrap();
     let run = first.run.expect("it was accepted");
     registry
-        .fail_automation_start(first.id, "Its folder is gone".into(), 1_001, true)
+        .fail_automation_start(
+            first.id,
+            "Its folder is gone".into(),
+            1_001,
+            Some(crate::automations::StartProblem::Folder),
+        )
         .unwrap();
     let stopped = registry.automation(automation.id).unwrap();
     assert!(!stopped.enabled);

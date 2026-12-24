@@ -365,6 +365,58 @@ fn disabling_an_automation_skips_its_firing_waiting_for_a_slot() {
 }
 
 #[test]
+fn enabling_an_automation_keeps_the_run_started_by_hand_while_it_was_paused() {
+    let (mut registry, _directory, definition) = fixture();
+    let holder = slot_wait_hold(&mut registry, &definition);
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let next = Occurrence {
+        due_ms: 9_000,
+        local: "2026-09-28T09:00".into(),
+    };
+    let enabled = registry
+        .set_automation_enabled(
+            automation.id,
+            automation.revision,
+            Some(next.clone()),
+            true,
+            250,
+        )
+        .unwrap();
+    assert!(enabled.enabled && enabled.holds(waiting.id));
+    assert_eq!(enabled.revision, automation.revision + 1);
+    assert_eq!(enabled.execution_revision, waiting.revision);
+
+    slot_wait_release(&mut registry, &holder);
+    let SlotRetry::Started(accepted) = registry.retry_automation_slot(waiting.id, 300).unwrap()
+    else {
+        panic!("the run started by hand goes on");
+    };
+    slot_wait_release(&mut registry, &accepted);
+
+    // One a pause has voided stays so, whatever is enabled after it.
+    let (mut registry, _directory, definition) = fixture();
+    let _holder = slot_wait_hold(&mut registry, &definition);
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let waiting = slot_wait_claim(&mut registry, automation.id, 200).firing;
+    let paused = registry
+        .set_automation_enabled(automation.id, automation.revision, None, false, 250)
+        .unwrap();
+    let enabled = registry
+        .set_automation_enabled(automation.id, paused.revision, Some(next), true, 260)
+        .unwrap();
+    assert_ne!(enabled.execution_revision, waiting.revision);
+    assert!(matches!(
+        registry.retry_automation_slot(waiting.id, 300).unwrap(),
+        SlotRetry::Settled
+    ));
+}
+
+#[test]
 fn a_scheduled_firing_waiting_for_a_slot_keeps_its_schedule_and_skips_what_overlaps() {
     use crate::automations::{Occurrence, SkipReason, Trigger};
     let (mut registry, _directory, definition) = fixture();
