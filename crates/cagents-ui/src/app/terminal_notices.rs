@@ -233,6 +233,11 @@ fn details(operation: &str, message: &str) -> String {
 }
 
 impl Cagents {
+    /// Takes back [`sign_in_notice`], once there is nothing to try again.
+    pub(super) fn withdraw_sign_in_notice(&mut self, card: CardId) {
+        self.resolve_notice(key(card, TerminalTopic::Runtime));
+    }
+
     /// How a terminal notice names `card`: its tab's title, quoted.
     pub(super) fn terminal_notice_pane(&self, card: CardId) -> String {
         self.notice_pane_name(card)
