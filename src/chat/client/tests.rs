@@ -1193,6 +1193,140 @@ fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
     daemon.join().unwrap();
 }
 
+fn outdated_switch() -> StartFailure {
+    StartFailure {
+        message: super::super::failure::ACCOUNT_SWITCH_OUTDATED.into(),
+        recovery: super::super::Recovery::NotAdmitted,
+    }
+}
+
+/// A conversation a send just showed, and what it showed.
+fn shown_before_a_switch() -> (ClientHandle, Arc<Snapshot>) {
+    let handle = ClientHandle::fixture(
+        omp_card(Some(CONVERSATION), None),
+        Snapshot {
+            generation: 7,
+            turn_generation: 3,
+            ready: true,
+            selected_model: Some("one".into()),
+            ..Snapshot::default()
+        },
+    );
+    let shown = handle.snapshot();
+    (handle, shown)
+}
+
+/// Publishes `edit` to what `handle` shows, as its connection would.
+fn show_newer(handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
+    let mut next = (*handle.snapshot()).clone();
+    next.generation += 1;
+    edit(&mut next);
+    handle.publish_snapshot_for_test(next);
+}
+
+/// The last reports of a turn can follow its end, and the send that moves the
+/// conversation can come between them. It asks again by itself, from the state
+/// the conversation shows by then.
+#[test]
+fn a_switch_asked_from_a_state_just_past_asks_again_from_the_newer_one() {
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = Vec::new();
+    let answer = handle.ask_until_current(&shown, &SwitchCancel::default(), |generation| {
+        asked.push(generation);
+        if asked.len() < 3 {
+            show_newer(&handle, |_| {});
+            return Err(outdated_switch());
+        }
+        Ok("moved")
+    });
+    assert_eq!(answer.expect("the switch went ahead"), "moved");
+    assert_eq!(asked, [7, 8, 9]);
+
+    // One that never settles is refused in the end.
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&handle.snapshot(), &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(outdated_switch())
+        })
+        .expect_err("it never settled");
+    assert_eq!(asked, SWITCH_ASKS);
+    assert_eq!(refused.message, outdated_switch().message);
+}
+
+/// The person decided on what they saw. Another turn, other settings or an
+/// ended conversation is for them to look at, and any other refusal stands.
+#[test]
+fn a_switch_is_not_asked_again_for_a_conversation_the_person_has_not_seen() {
+    let changes: [fn(&mut Snapshot); 5] = [
+        |snapshot| snapshot.turn_generation += 1,
+        |snapshot| snapshot.selected_model = Some("another".into()),
+        |snapshot| snapshot.reasoning = Some("high".into()),
+        |snapshot| snapshot.permission_mode = Some("plan".into()),
+        |snapshot| snapshot.exited = true,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let (handle, shown) = shown_before_a_switch();
+        let mut asked = 0;
+        let refused = handle
+            .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+                asked += 1;
+                show_newer(&handle, change);
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("it asks nobody else");
+        assert_eq!(asked, 1, "change {index}");
+        assert_eq!(refused.message, outdated_switch().message);
+    }
+
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(StartFailure {
+                message: "This conversation has work under way.".into(),
+                recovery: super::super::Recovery::NotAdmitted,
+            })
+        })
+        .expect_err("the refusal stands");
+    assert_eq!(asked, 1);
+    assert_eq!(refused.message, "This conversation has work under way.");
+}
+
+/// A send taken back between two askings asks nothing more.
+#[test]
+fn a_switch_cancelled_before_it_is_asked_again_ends_there() {
+    let (handle, shown) = shown_before_a_switch();
+    let cancel = SwitchCancel::default();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let (answered, refused) = std::sync::mpsc::channel();
+    let asking = cancel.clone();
+    let switch = thread::spawn(move || {
+        let mut asked = 0;
+        let ended = handle
+            .ask_until_current(&shown, &asking, |_| {
+                asked += 1;
+                drop(asking.ask(&stream).unwrap());
+                answered.send(()).unwrap();
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("the send was taken back");
+        (asked, ended)
+    });
+    refused.recv().unwrap();
+    // It waits for a newer state by now, or is about to.
+    crate::test_timing::eventually("the switch waiting to be asked again", || {
+        !cancel.0.lock().unwrap().answered
+    });
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    let (asked, withdrawn) = switch.join().unwrap();
+    assert_eq!(asked, 1);
+    assert_eq!(withdrawn.message, switch_withdrawn().message);
+}
+
 /// A cancel that comes after the daemon answered leaves the connection
 /// alone, since a switch that went ahead goes on using it.
 #[test]

@@ -506,9 +506,18 @@ impl Registry {
                     }
                     if row.entry.state == State::Queued {
                         row.entry.mode = mode;
+                        // A run about to start on what it was before finds it
+                        // gone, rather than merge what is no longer to be.
                         tx.execute(
-                            "UPDATE automation_steward_queue SET mode = ?2, item = ?3 WHERE id = ?1",
-                            params![row.id, word(mode)?, encode(item)?],
+                            "UPDATE automation_steward_queue SET item = ?3, mode = ?2,
+                                 attempt = CASE mode WHEN ?2 THEN attempt ELSE ?4 END
+                             WHERE id = ?1",
+                            params![
+                                row.id,
+                                word(mode)?,
+                                encode(item)?,
+                                Uuid::new_v4().to_string()
+                            ],
                         )
                         .map_err(|error| error.to_string())?;
                         changed = true;
@@ -552,7 +561,9 @@ impl Registry {
                 changed = true;
             }
             if !changed && !items.is_empty() {
-                return Err("An automation has already taken it. Stop its run to queue it again".into());
+                return Err(
+                    "An automation has already taken it. Stop its run to queue it again".into(),
+                );
             }
             tx.execute(
                 "DELETE FROM automation_steward_queue WHERE finished_ms IS NOT NULL
@@ -721,6 +732,17 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         change(&tx)?;
         tx.commit().map_err(|error| error.to_string())
+    }
+}
+
+impl Registry {
+    /// The project of the work the run of `firing` is about, where the queue
+    /// started it.
+    pub(crate) fn steward_project(
+        &self,
+        firing: &Firing,
+    ) -> Result<Option<std::path::PathBuf>, String> {
+        Ok(work_of(&self.db, firing)?.map(|work| work.project))
     }
 }
 

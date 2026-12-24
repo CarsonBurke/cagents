@@ -249,6 +249,22 @@ fn a_reopened_codex_thread_nothing_serves_starts_on_its_own_listener() {
     if isolated(NAME).is_some() {
         return;
     }
+    starts_on_its_own_listener(false);
+}
+
+/// Run by hand in a terminal, Codex names no server. Its thread used to ask
+/// only for the shared daemon, and failed wherever none was running.
+#[test]
+fn a_codex_thread_run_by_hand_starts_on_its_own_listener() {
+    const NAME: &str =
+        "host::chat::unserved_resume_tests::a_codex_thread_run_by_hand_starts_on_its_own_listener";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    starts_on_its_own_listener(true);
+}
+
+fn starts_on_its_own_listener(by_hand: bool) {
     let (host, _, path) = fixture();
     let root = path.parent().unwrap().to_owned();
     install_codex(&root);
@@ -261,7 +277,11 @@ fn a_reopened_codex_thread_nothing_serves_starts_on_its_own_listener() {
         crate::host::chat::CodexListenerRoots::at(std::env::temp_dir())
     );
     host.set_codex_listeners(layout);
-    let requested = reopened(&root);
+    let mut requested = reopened(&root);
+    if by_hand {
+        requested.launch.recipe.arguments.truncate(2);
+    }
+    let requested = requested;
     let socket = runtime
         .path()
         .join("codex")

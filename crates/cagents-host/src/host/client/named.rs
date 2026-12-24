@@ -103,6 +103,7 @@ pub(super) fn serve(
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
+        || capability == Some(crate::work::Restore::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
@@ -268,6 +269,7 @@ fn dispatch(
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof)
         }
+        Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }

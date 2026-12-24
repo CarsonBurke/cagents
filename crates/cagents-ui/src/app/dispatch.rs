@@ -581,8 +581,11 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
                     }
                     // The person closed the desktop's chooser: nothing to report.
                     Ok(file_manager::Opened::Dismissed) => {}
@@ -599,12 +602,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         TransientNotice::warning(
                             Raised::Asked,
                             "Opened in your system browser because the integrated browser wasn't available",
                         )
                         .with_details(reason.to_string())
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
+                            .with_details(reason.to_string())
                     }
                     // The chooser the person closed came from the fallback,
                     // so the notice still says why it appeared, without
@@ -635,8 +642,18 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
+                // Projects tend to sit side by side; the first one opened
+                // comes from somewhere under home.
+                let beside = (!crate::device::is_remote())
+                    .then(|| self.sidebar_model.projects.last())
+                    .flatten()
+                    .and_then(|project| project.folder().parent())
+                    .map(std::path::Path::to_owned);
                 cosmic::task::future(async {
-                let dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
+                    dialog = dialog.directory(start);
+                }
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
                         .url()
@@ -830,6 +847,10 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 task
+            }
+            Message::Repository(RepositoryAction::MatchMissed { card, miss }) => {
+                self.file_match_missed(card, miss);
+                Task::none()
             }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
                 let target = match self.cards.get(&card) {
@@ -2246,13 +2267,8 @@ impl Cagents {
             } => {
                 match result {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
-                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::warning(Raised::Asked, format!(
-                            "{name} can run as a program, so it is shown in your file \
-                             manager instead of opened"
-                        )),
-                    ),
+                    Ok(file_manager::Opened::ShownInFolder(held)) => self
+                        .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
                     Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::failure(
@@ -2371,13 +2387,19 @@ impl Cagents {
                 self.browser_download_updated(id, update)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserDocumentOpened(result) => {
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open that file in its default app.",
-                        error,
-                    ));
+            Message::BrowserDocumentOpened { name, result } => {
+                match result {
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice(&name)));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't open that file in its default app.",
+                            error,
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -2495,11 +2517,30 @@ impl Cagents {
                 Task::none()
             }
             Message::WorktreeBranchChanged(value) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.edit(WorktreeField::Branch, value);
-                }
-                self.compare_worktree_base()
+                let issue = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
+                Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreeIssueAnswered { typed, answer } => match answer {
+                Some(answer) => self.finish_worktree_issue(&typed, *answer),
+                None => Task::none(),
+            },
+            Message::DeclineWorktreeIssue => {
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, WorktreeDialog::decline_issue);
+                Task::batch([focus, self.compare_worktree_base()])
+            }
+            Message::RetryWorktreeIssue => self
+                .dialogs
+                .worktree
+                .as_mut()
+                .map_or_else(Task::none, WorktreeDialog::ask_linear_again),
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
@@ -2868,6 +2909,15 @@ impl Cagents {
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),
+            Message::FileSearch(card, action) => {
+                // Only going to a match changes more than the search itself,
+                // which reads nothing projected; typing and the matches that
+                // arrive stay clear of the workspace's size.
+                if !action.shows_match() && !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
+                self.handle_file_search(card, action)
+            }
             Message::InspectorToolbar(action) => self.handle_inspector_toolbar(action),
             // A dialog that opens during a drag still lets it end.
             Message::ContextInspector(action)
@@ -3279,9 +3329,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };

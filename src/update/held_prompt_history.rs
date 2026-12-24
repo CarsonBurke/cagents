@@ -12,7 +12,6 @@ use std::{
     io::{BufRead, BufReader, Read},
 };
 
-const HISTORY_LIMIT: u64 = 256 * 1024 * 1024;
 const RECORD_LIMIT: u64 = 8 * 1024 * 1024;
 const CLAUDE_INDEX_LIMIT: usize = 200_000;
 
@@ -66,9 +65,6 @@ pub fn look(session: &Session, anchors: &[HeldPromptAnchor], prompt: &str) -> Lo
     let Some((file, len)) = open_native_history(&session.launch) else {
         return Look::Unknown;
     };
-    if len > HISTORY_LIMIT {
-        return Look::Unknown;
-    }
     let provider = session.launch.provider;
     let required = anchors
         .iter()
@@ -101,7 +97,13 @@ fn input_id(provider: Provider, id: &str) -> Option<&str> {
     (!message.is_empty()).then_some(message)
 }
 
-fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
+/// Reads each record in turn. One too large to read ends it, unless its start
+/// tells `without_prompt` that it cannot be one that matters here.
+fn records(
+    mut history: impl BufRead,
+    without_prompt: impl Fn(&[u8]) -> bool,
+    mut record: impl FnMut(Value),
+) -> bool {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -110,7 +112,11 @@ fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
             .read_until(b'\n', &mut line)
         {
             Ok(0) => return true,
-            Ok(_) if line.len() as u64 > RECORD_LIMIT => return false,
+            Ok(_) if line.len() as u64 > RECORD_LIMIT => {
+                if !without_prompt(&line) || !line.ends_with(b"\n") && !ends_whole(&mut history) {
+                    return false;
+                }
+            }
             Ok(_) if line.ends_with(b"\n") => {
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
@@ -126,12 +132,43 @@ fn records(mut history: impl BufRead, mut record: impl FnMut(Value)) -> bool {
     }
 }
 
+/// Skips the rest of a record, and says whether it was finished.
+fn ends_whole(history: &mut impl BufRead) -> bool {
+    loop {
+        let (read, ended) = match history.fill_buf() {
+            Ok([]) | Err(_) => return false,
+            Ok(bytes) => match bytes.iter().position(|byte| *byte == b'\n') {
+                Some(end) => (end + 1, true),
+                None => (bytes.len(), false),
+            },
+        };
+        history.consume(read);
+        if ended {
+            return true;
+        }
+    }
+}
+
+/// Whether a Codex record is a compaction, by what comes before its payload.
+/// It repeats the messages the model keeps, with every image among them, so
+/// one can be too large to read, and none of them is a new prompt.
+fn codex_compaction(start: &[u8]) -> bool {
+    let head = &start[..start.len().min(1024)];
+    let payload = br#""payload":"#;
+    head.windows(payload.len())
+        .position(|bytes| bytes == payload)
+        .is_some_and(|end| {
+            let kind = br#""type":"compacted""#;
+            head[..end].windows(kind.len()).any(|bytes| bytes == kind)
+        })
+}
+
 fn codex(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: &str) -> Look {
     let mut headers = 0;
     let mut exact = false;
     let mut delivered = false;
     let mut seen = HashSet::new();
-    let read = records(history, |row| {
+    let read = records(history, codex_compaction, |row| {
         let payload = &row["payload"];
         if row["type"] == "session_meta" {
             headers += 1;
@@ -183,82 +220,87 @@ fn claude(history: impl BufRead, id: &str, mut required: HashSet<&str>, prompt: 
     let mut retracted = HashSet::new();
     let mut ambiguous = false;
     let mut head = None;
-    if !records(history, |row| {
-        if ambiguous {
-            return;
-        }
-        if row["sessionId"]
-            .as_str()
-            .is_some_and(|session| session != id)
-        {
-            ambiguous = true;
-            return;
-        }
-        for field in ["supersedes", "retracted_message_uuids"] {
-            if let Some(ids) = row[field].as_array() {
-                retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+    let read = records(
+        history,
+        |_| false,
+        |row| {
+            if ambiguous {
+                return;
             }
-        }
-        let Some(carrier) = row["uuid"].as_str() else {
-            return;
-        };
-        let kind = row["type"].as_str();
-        if !matches!(
-            kind,
-            Some("user" | "assistant" | "progress" | "system" | "attachment")
-        ) {
-            return;
-        }
-        let main = row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
-        let conversation = matches!(kind, Some("user" | "assistant"));
-        let parent = match row.get("parentUuid") {
-            Some(parent) => parent.as_str().map(str::to_owned),
-            None if conversation && main => chain.get(carrier).map_or_else(
-                || head.clone(),
-                |record: &ClaudeRecord| record.parent.clone(),
-            ),
-            None => None,
-        };
-        let message = &row["message"];
-        let input = (row["type"] == "user"
-            && row["sessionId"].as_str() == Some(id)
-            && crate::agent::claude::root_input(&row))
-        .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
-        let matches = input.is_some() && text_matches(&message["content"], prompt);
-        let visible = conversation
-            && main
-            && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
-            && row["repeatsCompactSummary"] != true;
-        if let Some(previous) = chain.get(carrier) {
-            ambiguous = previous.parent != parent
-                || previous.input != input
-                || previous.matches != matches
-                || previous.visible != visible
-                || previous.conversation != conversation
-                || conversation && main && head.as_deref() != Some(carrier);
-            return;
-        }
-        if chain.len() == CLAUDE_INDEX_LIMIT {
-            ambiguous = true;
-            return;
-        }
-        chain.insert(
-            carrier.to_owned(),
-            ClaudeRecord {
-                parent,
-                input: input.filter(|id| inputs.insert(id.clone())),
-                matches,
-                conversation,
-                visible,
-                compacted: row["subtype"] == "compact_boundary"
-                    || row["logicalParentUuid"].is_string(),
-            },
-        );
-        if conversation && main {
-            head = Some(carrier.to_owned());
-        }
-    }) || ambiguous
-    {
+            if row["sessionId"]
+                .as_str()
+                .is_some_and(|session| session != id)
+            {
+                ambiguous = true;
+                return;
+            }
+            for field in ["supersedes", "retracted_message_uuids"] {
+                if let Some(ids) = row[field].as_array() {
+                    retracted.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+            }
+            let Some(carrier) = row["uuid"].as_str() else {
+                return;
+            };
+            let kind = row["type"].as_str();
+            if !matches!(
+                kind,
+                Some("user" | "assistant" | "progress" | "system" | "attachment")
+            ) {
+                return;
+            }
+            let main =
+                row["isSidechain"] != true && row["teamName"].as_str().is_none_or(str::is_empty);
+            let conversation = matches!(kind, Some("user" | "assistant"));
+            let parent = match row.get("parentUuid") {
+                Some(parent) => parent.as_str().map(str::to_owned),
+                None if conversation && main => chain.get(carrier).map_or_else(
+                    || head.clone(),
+                    |record: &ClaudeRecord| record.parent.clone(),
+                ),
+                None => None,
+            };
+            let message = &row["message"];
+            let input = (row["type"] == "user"
+                && row["sessionId"].as_str() == Some(id)
+                && crate::agent::claude::root_input(&row))
+            .then(|| message["id"].as_str().unwrap_or(carrier).to_owned());
+            let matches = input.is_some() && text_matches(&message["content"], prompt);
+            let visible = conversation
+                && main
+                && (row["isMeta"] != true || row["origin"]["kind"] == "peer")
+                && row["repeatsCompactSummary"] != true;
+            if let Some(previous) = chain.get(carrier) {
+                ambiguous = previous.parent != parent
+                    || previous.input != input
+                    || previous.matches != matches
+                    || previous.visible != visible
+                    || previous.conversation != conversation
+                    || conversation && main && head.as_deref() != Some(carrier);
+                return;
+            }
+            if chain.len() == CLAUDE_INDEX_LIMIT {
+                ambiguous = true;
+                return;
+            }
+            chain.insert(
+                carrier.to_owned(),
+                ClaudeRecord {
+                    parent,
+                    input: input.filter(|id| inputs.insert(id.clone())),
+                    matches,
+                    conversation,
+                    visible,
+                    compacted: row["subtype"] == "compact_boundary"
+                        || row["logicalParentUuid"].is_string(),
+                },
+            );
+            if conversation && main {
+                head = Some(carrier.to_owned());
+            }
+        },
+    );
+    if !read || ambiguous {
         return Look::Unknown;
     }
     // A hidden or retracted tip can make the transcript renderer select a
@@ -410,6 +452,43 @@ mod tests {
             codex(later.as_slice(), THREAD, [key.as_str()].into(), "held"),
             Look::Delivered
         );
+    }
+
+    #[test]
+    fn a_huge_codex_compaction_does_not_hide_whether_a_prompt_arrived() {
+        let item = |id: &str, text: &str| {
+            json!({
+                "type":"event_msg",
+                "payload":{
+                    "type":"item_completed","thread_id":THREAD,"turn_id":TURN,
+                    "item":{"id":id,"type":"UserMessage","content":[{"type":"text","text":text}]},
+                },
+            })
+        };
+        let key = format!("{TURN}/anchor");
+        let huge = "x".repeat(RECORD_LIMIT as usize + 1);
+        let look = |record: String, end: &str| {
+            let mut history = lines([
+                json!({"type":"session_meta","payload":{"id":THREAD}}),
+                item("anchor", "earlier"),
+            ]);
+            history.extend(record.into_bytes());
+            history.extend(end.as_bytes());
+            if end == "\n" {
+                history.extend(lines([item("later", "held")]));
+            }
+            codex(history.as_slice(), THREAD, [key.as_str()].into(), "held")
+        };
+        // Codex writes the record's kind before its payload.
+        let compacted = format!(
+            r#"{{"timestamp":"t","type":"compacted","payload":{{"message":"","replacement_history":["{huge}"]}}}}"#
+        );
+        assert_eq!(look(compacted.clone(), "\n"), Look::Delivered);
+        assert_eq!(look(compacted, ""), Look::Unknown, "it is not finished");
+        let other = format!(
+            r#"{{"type":"event_msg","payload":{{"type":"compacted","payload":"{huge}"}}}}"#
+        );
+        assert_eq!(look(other, "\n"), Look::Unknown);
     }
 
     #[test]

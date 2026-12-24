@@ -260,6 +260,12 @@ impl Operation for crate::work::PlanClearing {
     type Reply = crate::work::ClearingPlan;
 }
 
+/// Makes a removed worktree again from the snapshot its removal kept.
+impl Operation for crate::work::Restore {
+    const CAPABILITY: Capability = Capability::WorktreeRestore;
+    type Reply = crate::work::Restored;
+}
+
 /// Recheck one reviewed conversation immediately before an update stops work.
 #[derive(Serialize, Deserialize)]
 pub struct UpdateInterruptionImpact {
@@ -5180,6 +5186,20 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn worktree_restore_frames_match_the_recording() {
+        let request = crate::work::Restore {
+            project: "/project".into(),
+            snapshot: "refs/cagents/snapshots/1-0123456789ab".into(),
+        };
+        let reply = crate::work::Restored {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            note: Some("moved".into()),
+        };
+        exchange_matches_its_recording(329, &request, &reply);
     }
 
     #[test]

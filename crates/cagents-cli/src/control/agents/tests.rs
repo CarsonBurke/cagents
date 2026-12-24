@@ -1,6 +1,14 @@
 use super::*;
 use cagents::agent::Provider;
 
+/// The words of the refusal are what says that it may be on another device.
+#[test]
+fn an_unknown_handle_says_where_else_to_look() {
+    let mut message = resolve(&[], "tests").unwrap_err().message;
+    crate::control::device_handles::elsewhere(&mut message, &["studio".into()]);
+    assert!(message.contains("write `studio:` before it"), "{message}");
+}
+
 #[test]
 fn spawn_help_names_each_provider_s_own_permission_modes() {
     use clap::CommandFactory;
@@ -1579,21 +1587,61 @@ fn spawn_needs_only_a_prompt_and_keys_each_attempt() {
 }
 
 #[test]
-fn continuation_requires_a_full_run_id_and_cannot_interrupt() {
-    let interrupted = RunId::new();
-    let id = interrupted.to_string();
-    assert!(matches!(
-        parse(&["send", "1a2b", "Continue", "--acknowledge-interrupted", &id]),
-        AgentCommand::Send { acknowledge_interrupted: Some(run), .. } if run == interrupted
-    ));
+fn continuation_names_the_interrupted_run_and_cannot_interrupt() {
+    let id = RunId::new().to_string();
+    for given in [&id, &id[..8], &id.to_ascii_uppercase()[..12]] {
+        assert!(matches!(
+            parse(&["send", "1a2b", "Continue", "--acknowledge-interrupted", given]),
+            AgentCommand::Send { acknowledge_interrupted: Some(run), .. } if id.starts_with(&run)
+        ));
+    }
     for flags in [
-        vec!["--acknowledge-interrupted", &id[..8]],
+        // A prompt in the ID's place, or too little of it, is no ID.
+        vec!["--acknowledge-interrupted", "Go on"],
+        vec!["--acknowledge-interrupted", &id[..3]],
         vec!["--acknowledge-interrupted", &id, "--interrupt"],
     ] {
         let mut args = vec!["cagents", "agent", "send", "1a2b", "Continue"];
         args.extend(flags);
         assert!(Cli::try_parse_from(args).is_err());
     }
+}
+
+/// The start of a run's ID acknowledges only the interruption its agent
+/// stands at.
+#[test]
+fn a_shortened_run_id_acknowledges_only_the_agents_own_interruption() {
+    let mut mine = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    mine.state = cagents::agent_execution::State::Interrupted;
+    let mut other = summary(
+        "abcdef00-0000-4000-8000-000000000002",
+        "22345678-0000-4000-8000-000000000001",
+    );
+    other.state = cagents::agent_execution::State::Interrupted;
+    let mut session = Session::new(&ServiceRequestContext::capture());
+    session.summaries = Some(vec![mine.clone(), other.clone()]);
+    assert_eq!(
+        session.interrupted_run(mine.agent.id, "12345678").unwrap(),
+        mine.run
+    );
+    for given in ["22345678", "9999"] {
+        let error = session.interrupted_run(mine.agent.id, given).unwrap_err();
+        assert!(error.message.contains("no interrupted run"), "{given}");
+    }
+    // A whole ID goes to the daemon as it is.
+    assert_eq!(
+        session
+            .interrupted_run(mine.agent.id, &other.run.to_string())
+            .unwrap(),
+        other.run
+    );
+    mine.state = cagents::agent_execution::State::Succeeded;
+    let agent = mine.agent.id;
+    session.summaries = Some(vec![mine]);
+    assert!(session.interrupted_run(agent, "12345678").is_err());
 }
 
 #[test]
@@ -1612,22 +1660,61 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
     };
     assert!(interrupt);
 
+    let mut standing = Run {
+        id: cagents::model::RunId::new(),
+        agent: cagents::model::AgentId::new(),
+        state: State::Accepted,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: None,
+        finished_ms: None,
+        provider_key: None,
+        result: Default::default(),
+    };
     assert_eq!(
-        start_phrase(&Start::Sent { resumed: false }, Handles::default()),
+        start_phrase(
+            &Start::Sent { resumed: false },
+            &standing,
+            Handles::default()
+        ),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened"));
+    assert!(
+        start_phrase(
+            &Start::Sent { resumed: true },
+            &standing,
+            Handles::default()
+        )
+        .contains("reopened")
+    );
     let run = cagents::model::RunId::new();
     assert_eq!(
-        start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: Some(run) },
+            &standing,
+            Handles::default()
+        ),
         format!(
             "; it waits, unsent, until run {} ends, then starts",
             Handles::default().name(run)
         )
     );
     assert_eq!(
-        start_phrase(&Start::Queued { behind: None }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
         "; it waits, unsent, until the agent's current turn ends, then starts"
+    );
+    standing.result.diagnostic = Some(cagents::agent_execution::WAITS_FOR_SLOT.into());
+    assert_eq!(
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
+        "; no agent slot is free for you, so it waits, unsent, and starts once one is"
     );
 }
 
@@ -1701,6 +1788,25 @@ fn only_a_retry_that_can_still_start_the_work_names_its_key() {
         );
         assert!(error.details.is_none());
     }
+    let refused = |message: &str| {
+        with_retry_key(
+            protocol_error(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: message.into(),
+                retryable: false,
+            }),
+            "k1",
+        )
+    };
+    let taken = refused("You already have an open agent named three");
+    assert_eq!(taken.message, "You already have an open agent named three");
+    assert_eq!(taken.details.unwrap()["idempotency_key"], "k1");
+    assert!(
+        refused("Run 1a2b3c4d has not started: the reason")
+            .message
+            .contains("--idempotency-key k1"),
+        "an accepted run that waits can still be started"
+    );
 }
 
 #[test]

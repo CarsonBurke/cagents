@@ -84,7 +84,7 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Omp (provider-managed login)".into(),
+                label: "Oh My Pi (its own sign-in)".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
             });
@@ -607,6 +607,15 @@ impl Cagents {
             self.locate_accounts()
         };
         Task::batch([self.reload_registry(), discovery])
+    }
+
+    /// The person came back to a page listing which agents are signed in,
+    /// perhaps from a terminal where they changed that.
+    pub(in crate::app) fn recheck_signed_out_accounts(&mut self) {
+        let now = now_ms();
+        for state in &mut self.account_ui.accounts {
+            state.probe.recheck_signed_out(now);
+        }
     }
 
     /// Whether an account's menu asks whether to forget its home.
@@ -2809,6 +2818,9 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        // The computer this window shows signs Codex in with a code, so this
+        // computer's browser and its callback port have no part in it.
+        let device = device || crate::device::is_remote();
         self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui

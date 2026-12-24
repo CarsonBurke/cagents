@@ -250,6 +250,11 @@ pub fn answers_one_send(message: &str) -> bool {
 /// reason varies, so it follows in [`account_switch_refused`] and the notice
 /// keeps it under Details.
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
+/// The daemon's refusal of an account switch asked for from a state the
+/// conversation has since moved on from. Nothing closed. What followed may be
+/// only the end of a turn's own reporting, such as its final usage, so whoever
+/// asked may look again and ask from what it finds.
+pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
 /// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
 /// composer, and whether sending again can help depends on the reason.
 pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
@@ -335,22 +340,34 @@ fn last_words(report: &str) -> Vec<String> {
     while !printed.is_char_boundary(start) {
         start += 1;
     }
-    let mut lines: Vec<_> = crate::process::readable_lines(&printed.as_bytes()[start..])
+    last_said(crate::process::readable_lines(&printed.as_bytes()[start..]))
+}
+
+/// The last of `lines` that can say why a provider ended.
+fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<_> = lines
         .filter_map(|line| said_line(&line).map(str::to_owned))
         .collect();
     lines.drain(..lines.len().saturating_sub(LAST_LINES));
     lines
 }
 
+/// Why a provider ended, by the `lines` it printed as errors: one bounded
+/// line, or `None` when they give no reason.
+pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
+    stated_reason(&last_said(lines))
+}
+
 /// What a printed line says, without the time and level a log leads it with.
 /// `None` for one that gives no reason: a log line below an error, a stack
-/// frame, a hint about traces, or a line without words.
+/// frame, a hint about traces, the runtime's version, or a line without words.
 fn said_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if !line.contains(char::is_alphanumeric)
         || line.starts_with("at ")
         || line.starts_with("note: ")
         || line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
     {
         return None;
     }
@@ -372,7 +389,7 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     const LIMIT: usize = 160;
     let named = lines.iter().rposition(|line| {
         let line = line.to_ascii_lowercase();
-        ["error", "fatal", "panicked at"]
+        ["error", "fatal", "panicked at", "panic(", "panic: "]
             .iter()
             .any(|word| line.contains(word))
     });
@@ -2215,6 +2232,16 @@ mod tests {
             (
                 "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
                 "Error: spawn ENOENT",
+            ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
+                "index out of bounds",
+            ),
+            // Claude Code's runtime closes with its own version.
+            ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "panic(main thread): Segmentation fault at address 0x0",
             ),
         ] {
             assert_eq!(

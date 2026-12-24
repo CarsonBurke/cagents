@@ -570,7 +570,25 @@ impl Limited {
         self.switch_to(self.chat.id, &self.accounts.other)
     }
 
+    /// Asks again as the window does while a turn's last reports, which can
+    /// follow its end, put the state it asked from out of date.
     fn switch_to(&self, chat: TerminalId, account: &Account) -> Result<TerminalId, ProtocolError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match self.ask_to_switch(chat, account) {
+                Err(refused)
+                    if refused.message == crate::chat::failure::ACCOUNT_SWITCH_OUTDATED
+                        && Instant::now() < deadline => {}
+                answered => return answered,
+            }
+        }
+    }
+
+    fn ask_to_switch(
+        &self,
+        chat: TerminalId,
+        account: &Account,
+    ) -> Result<TerminalId, ProtocolError> {
         let source = self.session(chat);
         let generation = self.handle(chat).snapshot(None).unwrap().generation;
         let mut replacement = source.account_successor();
@@ -1168,6 +1186,27 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// Claude may never have saved the message the limit refused. The last turn in
+/// the file is then an older one, which is not someone having gone on.
+#[test]
+fn a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(stopped.turn()));
+    let older = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    chat.account_is_back();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
 }
 
 /// Nothing starts for a conversation whose worktree was deleted meanwhile.

@@ -35,7 +35,7 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
         SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -127,6 +127,7 @@ use worktree_panel::{
 use worktree_panel::{
     compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
+pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -311,6 +312,18 @@ pub struct SidebarModel {
     /// shows exactly one worktree, so loading a snapshot per project would read
     /// Git for surfaces nobody is looking at.
     pub source_control: Option<SourceControlModel>,
+}
+
+/// `path == other` for many others. Paths compare by component, which parses
+/// both; one that ends in another name is told apart by its last bytes. Only
+/// a trailing `/` or `/.` can follow the name of an equal path.
+fn same_path_as(path: &Path) -> impl Fn(&Path) -> bool {
+    let name = path.file_name().map(|name| name.as_encoded_bytes());
+    move |other| {
+        let bytes = other.as_os_str().as_encoded_bytes();
+        name.is_none_or(|name| bytes.ends_with(name) || matches!(bytes.last(), Some(b'/' | b'.')))
+            && other == path
+    }
 }
 
 impl SidebarModel {
@@ -533,8 +546,10 @@ impl SidebarModel {
     /// a terminal running in a subdirectory of a worktree is not the worktree,
     /// and resolving symlinks here would be filesystem I/O inside the view.
     pub fn worktree_at(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        // Asked for each pane and row, among every worktree of every project.
+        let is_path = same_path_as(path);
         self.projects.iter().find_map(|project| {
-            if project.repository == path
+            if is_path(&project.repository)
                 && let Some(key) = project.folder_key()
             {
                 return Some(key);
@@ -542,7 +557,7 @@ impl SidebarModel {
             project
                 .worktrees
                 .iter()
-                .find(|worktree| worktree.path == path)
+                .find(|worktree| is_path(&worktree.path))
                 .map(|worktree| ActiveWorktreeKey {
                     project_id: project.id,
                     worktree_id: worktree.id,
@@ -766,6 +781,18 @@ pub struct WorktreeOperationRow {
     /// A failure whose input the create dialog can take back, to edit or to
     /// run again.
     pub reopenable: bool,
+}
+
+/// A request to schedule work in a project that waits for the user's approval
+/// while no open pane shows the conversation that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRequest {
+    pub id: uuid::Uuid,
+    pub revision: u64,
+    /// What the work would be called.
+    pub name: String,
+    /// Who asked, for the tooltip and the accessible name.
+    pub origin: String,
 }
 
 /// A deletion the user has confirmed, as the row being deleted shows it.
@@ -1491,6 +1518,18 @@ impl SidebarProject {
         })
     }
 
+    /// Whether an open pull request merges into `branch`, going by the last
+    /// list read while GitHub gives no newer one.
+    pub fn pull_requests_target(&self, branch: &str) -> bool {
+        self.display_pull_requests().iter().any(|pull_request| {
+            pull_request.base_ref == branch
+                && matches!(
+                    pull_request.state,
+                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+                )
+        })
+    }
+
     /// Whether one of this project's worktrees has a pull request still
     /// open, whose checks and review can change without anything here
     /// noticing.
@@ -1848,6 +1887,14 @@ pub struct SidebarEditor {
     pub id: String,
     pub name: String,
     pub icon: String,
+}
+
+impl SidebarEditor {
+    /// How a menu offers the editor among other commands, where its name
+    /// alone wouldn't say what choosing it does.
+    pub fn open_label(&self) -> String {
+        format!("Open in {}", self.name)
+    }
 }
 
 /// Worktree presentation data derived from a worktree record and its optional
@@ -3409,6 +3456,9 @@ struct NavigationListState {
     long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
+    /// The requests of each project that wait for the user's approval with no
+    /// open pane to show them, oldest first.
+    project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -3786,6 +3836,15 @@ impl NavigationListState {
             .unwrap_or_default()
     }
 
+    /// The project's requests that no open pane shows, each a row under its
+    /// header whether or not the project is folded.
+    fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.project_requests
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// How much of their project's attention the rows of `channels` speak
     /// for: what [`Self::project_attention`] counts of the conversations in
     /// them, each once however many of them show it. Before attention has
@@ -4096,6 +4155,11 @@ pub enum SidebarAction {
         worktree_id: Option<WorktreeId>,
         command: ProjectCommand,
     },
+    /// Opens the review of a request to schedule work.
+    ReviewRequest {
+        id: uuid::Uuid,
+        revision: u64,
+    },
     CancelWorktreeOperation(crate::model::OperationId),
     /// Removes the row of a creation that ended without a worktree.
     DismissWorktreeOperation(crate::model::OperationId),
@@ -4302,6 +4366,8 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         scope: ChangeTreeScope,
         path: RepoPath,
+        /// The last of the folders that share its row.
+        innermost: RepoPath,
     },
     /// Opens one tracked file in the worktree's repository card.
     OpenFile {
@@ -4426,6 +4492,12 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         message: String,
         amend: bool,
+    },
+    /// Stages everything [`SourceControlModel::commit_all_selection`] lists
+    /// when this is handled, then commits it.
+    CommitAll {
+        key: ActiveWorktreeKey,
+        message: String,
     },
     Push {
         key: ActiveWorktreeKey,

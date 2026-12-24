@@ -792,18 +792,6 @@ pub fn readable_lines(printed: &[u8]) -> impl Iterator<Item = String> + '_ {
     output::readable(printed)
 }
 
-/// The last line of `printed` that says something, fit to be shown: bounded,
-/// and without escape sequences or credentials.
-pub fn last_readable_line(printed: &[u8]) -> Option<String> {
-    let line = output::readable(printed)
-        .filter(|line| !output::is_decoration(line))
-        .last()?;
-    Some(output::bounded(
-        line.trim_start().to_owned(),
-        FAILURE_DETAIL_LIMIT,
-    ))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessOutput {
     pub exit_code: Option<i32>,
@@ -1007,6 +995,12 @@ impl ProcessExecutor for SystemProcessExecutor {
 }
 
 impl SystemProcessExecutor {
+    /// Runs a command that is this computer's own whichever device the
+    /// window works on, such as the SSH client that reaches one.
+    pub fn execute_here(&self, spec: &CommandSpec) -> Result<ProcessOutput, ProcessFailure> {
+        poll::execute(spec, &CancellationToken::new(), None)
+    }
+
     /// Stop the child when the connection that would receive its reply closes.
     /// A peer can finish writing requests and continue reading the reply.
     pub fn execute_with_output_peer(

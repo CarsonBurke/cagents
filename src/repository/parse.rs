@@ -232,7 +232,9 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                     area: ChangeArea::Untracked,
                     kind: ChangeKind::Untracked,
                     conflict: None,
-                    submodule: false,
+                    // Every untracked file is listed by name, so a folder is
+                    // another repository, which Git lists but doesn't enter.
+                    submodule: path.ends_with(b"/"),
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
@@ -283,6 +285,7 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
     };
     Ok(StatusSnapshot {
         untracked_omitted: false,
+        untracked_overflow: false,
         head,
         tracking,
         dirty,
@@ -1018,6 +1021,7 @@ pub(super) fn snapshot_digest(
         &[
             u8::from(options.untracked_changes),
             u8::from(options.untracked_files),
+            u8::from(listing.status.untracked_overflow),
         ],
     );
     part(&mut hasher, &listing.status_output);

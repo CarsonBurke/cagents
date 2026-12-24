@@ -21,6 +21,34 @@ use std::{
 
 pub(super) type Reservations = Arc<Mutex<BTreeMap<uuid::Uuid, Arc<Scope>>>>;
 
+/// How many removed worktrees are being made again. An upgrade or shutdown
+/// between Git's two steps would leave one without its unsaved work.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Restores(Arc<std::sync::atomic::AtomicUsize>);
+
+/// Counts one restore until dropped.
+#[derive(Debug)]
+pub(super) struct Restoring(Restores);
+
+impl Restores {
+    /// Caller holds shared control admission, which orders this before the
+    /// exclusive admission that an upgrade or shutdown takes.
+    pub(super) fn begin(&self) -> Restoring {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Restoring(self.clone())
+    }
+
+    pub(super) fn running(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for Restoring {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Removals reserved at once, which also bounds the work every launch does to
 /// check them.
 const MAX_RESERVATIONS: usize = 16;
@@ -244,6 +272,9 @@ impl Scope {
                     .into(),
             );
         }
+        super::chat::retained_actor::release_abandoned_startups(host, |directory| {
+            self.contains(directory)
+        })?;
         let hosted = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let mut hosted: Vec<(&'static str, PathBuf)> = Vec::new();
@@ -600,8 +631,8 @@ fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
         .collect()
 }
 
-/// Refuses a daemon upgrade or shutdown while a removal runs: either would end
-/// Git's deletion partway through.
+/// Refuses a daemon upgrade or shutdown while a removal or a restore runs:
+/// either would end Git's work partway through.
 pub(super) fn admit(
     host: &SharedHost,
     request: &crate::terminal_ipc::ClientRequest,
@@ -613,11 +644,17 @@ pub(super) fn admit(
             | ClientRequest::PrepareConfirmedUpgrade { .. }
             | ClientRequest::Shutdown
             | ClientRequest::ShutdownV1 { .. }
-    ) && !scopes(host).is_empty()
-    {
-        return Err(refusal(
-            "A worktree removal is still finishing. Wait for it before shutting down or upgrading this daemon.",
-        ));
+    ) {
+        let running = if !scopes(host).is_empty() {
+            "removal"
+        } else if host.worktree_restores().running() {
+            "restore"
+        } else {
+            return Ok(());
+        };
+        return Err(refusal(format!(
+            "A worktree {running} is still finishing. Wait for it before shutting down or upgrading this daemon.",
+        )));
     }
     Ok(())
 }

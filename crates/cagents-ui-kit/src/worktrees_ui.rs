@@ -1373,9 +1373,9 @@ impl<'a> View<'a> {
         };
         editors.iter().map(move |editor| {
             popover_item(
-                editor_icon(editor),
-                editor.name.as_str(),
-                "Open in this editor",
+                crate::external_editor::icon(editor),
+                editor.open_label(),
+                "Outside cagents",
                 command(ProjectCommand::OpenEditor(editor.id.clone())),
             )
             .into()
@@ -2123,14 +2123,6 @@ fn mark<'a>(icon: Icon, name: &'static str) -> Element<'a, Action> {
             }))),
         name,
     )
-}
-
-fn editor_icon(editor: &SidebarEditor) -> widget::icon::Handle {
-    if std::path::Path::new(&editor.icon).is_absolute() {
-        widget::icon::from_path(std::path::PathBuf::from(&editor.icon))
-    } else {
-        widget::icon::from_name(editor.icon.as_str()).handle()
-    }
 }
 
 /// How many checkouts the project lists, the main one included, as

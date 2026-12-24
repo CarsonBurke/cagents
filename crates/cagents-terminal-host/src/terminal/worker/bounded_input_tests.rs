@@ -15,14 +15,7 @@ impl Drop for InputFixtureChild {
         }
     }
 }
-struct InputFixtureDirectory(Option<tempfile::TempDir>);
-impl Drop for InputFixtureDirectory {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _preserved = directory.keep();
-        }
-    }
-}
+
 fn isolated_input_case(name: &str) -> bool {
     if let Some(root) = std::env::var_os(INPUT_FIXTURE_ROOT) {
         assert_eq!(std::env::var(INPUT_FIXTURE_TEST).as_deref(), Ok(name));
@@ -44,10 +37,10 @@ fn isolated_input_case(name: &str) -> bool {
         return false;
     }
     // Honour the owner's short non-repository TMPDIR; never alter shared
-    // checkout markers. Preserve evidence on both success and failure.
+    // checkout markers.
     let directory = tempfile::Builder::new().prefix("in-").tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
-    let _evidence = InputFixtureDirectory(Some(directory));
+    let _evidence = crate::test_fixture::KeptOnFailure::new(directory);
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     for name in ["home", "run", "data", "config", "cache", "tmp"] {
         fs::create_dir(root.join(name)).unwrap();

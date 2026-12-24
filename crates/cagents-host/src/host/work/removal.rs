@@ -6,6 +6,7 @@ mod analysis;
 mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
+pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
 
@@ -125,17 +126,14 @@ impl Handle {
         if removal.delete_branch
             && let Some(branch) = branch
         {
-            // A squash-merged branch is not merged as far as Git can tell;
-            // the plan proved its work landed, at exactly this commit.
-            match branch::delete_branch_checked_at(
+            match branch::delete_landed(
                 &subject.item.project,
                 &branch,
-                true,
                 head.as_deref(),
                 cancellation,
             ) {
                 Ok(()) => removed.deleted_branch = Some(branch),
-                Err(failure) => removed.branch_error = Some(failure.to_string()),
+                Err(error) => removed.branch_error = Some(error),
             }
         }
         if let Err(error) = compact_removed_view(host, &subject.item.project, &request.path) {
@@ -155,7 +153,7 @@ impl Handle {
         let mut snapshots = Vec::new();
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
-            let command = branch::git_command(&repository)
+            let command = branch::git_read_command(&repository)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
@@ -312,7 +310,7 @@ impl Subject {
 /// lives on whichever remote it was opened against.
 fn remote_branches(worktree: &Path, branch: &str) -> Result<Vec<String>, String> {
     use crate::process::ProcessExecutor;
-    let command = branch::git_command(worktree)
+    let command = branch::git_read_command(worktree)
         .args(["for-each-ref", "--format=%(refname)"])
         .arg(format!("refs/remotes/*/{branch}"))
         .output_limits(64 * 1024, 64 * 1024);

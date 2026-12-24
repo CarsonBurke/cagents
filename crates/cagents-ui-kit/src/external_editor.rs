@@ -24,6 +24,7 @@ pub fn installed() -> Vec<Editor> {
         })
         .unwrap_or_default();
     let data = desktop_directories();
+    let applications = application_directories();
     let mut editors: Vec<Editor> = Vec::new();
     for (id, name, binaries, desktops, fallback_icon) in [
         (
@@ -76,7 +77,8 @@ pub fn installed() -> Vec<Editor> {
                 path.metadata().is_ok_and(|metadata| {
                     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
                 })
-            });
+            })
+            .or_else(|| in_application(&applications, id));
         let executable = executable.or_else(|| {
             if id != "ceditor" {
                 return None;
@@ -98,7 +100,7 @@ pub fn installed() -> Vec<Editor> {
         let icon = data
             .iter()
             .flat_map(|directory| desktops.iter().map(move |name| directory.join(name)))
-            .find_map(|path| desktop_icon(&path))
+            .find_map(|path| desktop_value(&path, "Icon"))
             .unwrap_or_else(|| fallback_icon.into());
         editors.push(Editor {
             choice: SidebarEditor {
@@ -112,7 +114,49 @@ pub fn installed() -> Vec<Editor> {
     editors
 }
 
-fn desktop_directories() -> Vec<PathBuf> {
+/// How `editor` draws beside its name. macOS has no icon theme to name one
+/// from, so an editor there has the glyph for opening a file.
+pub fn icon(editor: &SidebarEditor) -> cosmic::widget::icon::Handle {
+    if Path::new(&editor.icon).is_absolute() {
+        cosmic::widget::icon::from_path(PathBuf::from(&editor.icon))
+    } else if cfg!(target_os = "macos") {
+        crate::ui_controls::Icon::OpenFile.handle()
+    } else {
+        cosmic::widget::icon::from_name(editor.icon.as_str()).handle()
+    }
+}
+
+/// Where macOS keeps applications; elsewhere there is no such place.
+fn application_directories() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Applications"))
+        .into_iter()
+        .chain(["/Applications".into()])
+        .collect()
+}
+
+/// The command line the editor `id` carries inside its macOS application. An
+/// editor puts it on `PATH` only when asked to, so most never have.
+fn in_application(applications: &[PathBuf], id: &str) -> Option<PathBuf> {
+    let command = match id {
+        "code" => "Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "codium" => "VSCodium.app/Contents/Resources/app/bin/codium",
+        "cursor" => "Cursor.app/Contents/Resources/app/bin/cursor",
+        "zed" => "Zed.app/Contents/MacOS/cli",
+        "sublime" => "Sublime Text.app/Contents/SharedSupport/bin/subl",
+        _ => return None,
+    };
+    applications
+        .iter()
+        .map(|directory| directory.join(command))
+        .find(|path| path.is_file())
+}
+
+/// Where desktop entries are, the person's own first.
+pub(crate) fn desktop_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Some(home) = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -130,12 +174,13 @@ fn desktop_directories() -> Vec<PathBuf> {
     directories
 }
 
-fn desktop_icon(path: &Path) -> Option<String> {
+/// The value of `key` in the desktop entry at `path`, as it is written.
+pub(crate) fn desktop_value(path: &Path, key: &str) -> Option<String> {
     use std::io::Read;
     let mut text = String::new();
     fs::File::open(path)
         .ok()?
-        .take(64 * 1024)
+        .take(1024 * 1024)
         .read_to_string(&mut text)
         .ok()?;
     let mut entry = false;
@@ -143,10 +188,13 @@ fn desktop_icon(path: &Path) -> Option<String> {
         if line.starts_with('[') {
             entry = line == "[Desktop Entry]";
         }
-        if entry && let Some(icon) = line.strip_prefix("Icon=") {
-            let icon = icon.trim();
-            if !icon.is_empty() && !icon.contains('\0') {
-                return Some(icon.into());
+        if entry
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim_end() == key
+        {
+            let value = value.trim_start();
+            if !value.is_empty() && !value.contains('\0') {
+                return Some(value.into());
             }
         }
     }
@@ -293,6 +341,23 @@ mod tests {
     use super::*;
 
     const PATH: &str = "/work/src/main.rs";
+
+    #[test]
+    fn an_editor_never_put_on_path_is_found_in_its_application() {
+        let root = tempfile::tempdir().unwrap();
+        let mine = root.path().join("mine");
+        let shared = root.path().join("shared");
+        let code = "Visual Studio Code.app/Contents/Resources/app/bin/code";
+        for directory in [&mine, &shared] {
+            let command = directory.join(code);
+            fs::create_dir_all(command.parent().unwrap()).unwrap();
+            fs::write(command, "").unwrap();
+        }
+        let applications = [mine.clone(), shared];
+        assert_eq!(in_application(&applications, "code"), Some(mine.join(code)));
+        assert_eq!(in_application(&applications, "zed"), None);
+        assert_eq!(in_application(&applications, "ceditor"), None);
+    }
 
     fn argv(id: &str, path: &str, caret: Option<Caret>) -> Vec<String> {
         arguments(id, Path::new(path), caret)

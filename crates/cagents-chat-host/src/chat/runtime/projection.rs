@@ -967,11 +967,7 @@ pub(super) fn trim_subagent(agent: &mut Subagent) {
     if let Some(last) = agent.items.last_mut()
         && last.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES
     {
-        Arc::make_mut(last).content = ItemContent::Text {
-            text: "[This large item is available in the provider transcript.]".into(),
-            thinking: false,
-            phase: Phase::Commentary,
-        };
+        child_excerpt::shorten(Arc::make_mut(last));
     }
     let mut bytes = agent
         .items

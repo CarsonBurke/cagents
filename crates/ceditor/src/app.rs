@@ -10,7 +10,7 @@ use cagents::{
     },
     settings::{self, AppSettings, AppTheme},
 };
-use cagents_source_control::{HistoryMutations, Index, upstream};
+use cagents_source_control::{CommitAll, HistoryMutations, Index, commit_all, upstream};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,
@@ -255,11 +255,13 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         let token = CancellationToken::default();
         // A repository can appear between tabs, even for the same directory.
         // Failed discovery still permits editing an ordinary directory.
-        let repository_root = self
-            .git
-            .discover_worktree_root(&directory, &token)
-            .ok()
-            .flatten();
+        let repository_root = if is_directory {
+            self.git.discover_worktree_root(&directory, &token)
+        } else {
+            self.git.discover_file_worktree_root(&directory, &token)
+        }
+        .ok()
+        .flatten();
         let snapshot = repository_root
             .as_ref()
             .map(|root| {

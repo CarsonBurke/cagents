@@ -2187,17 +2187,18 @@ pub fn update<'a, Message: Clone + 'static>(
                     }
                 }
 
-                match key.as_ref() {
+                match platform::line_key(key, modifiers).as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Enter) => {
                         if let Some(on_submit) = on_submit {
                             shell.publish((on_submit)(unsecured_value.to_string()));
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(value);
                                 state.cursor.select_range(0, cursor_pos);
                             } else {
@@ -2223,10 +2224,11 @@ pub fn update<'a, Message: Clone + 'static>(
                         update_cache(state, &value);
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(unsecured_value);
                                 state.cursor.select_range(cursor_pos, unsecured_value.len());
                             } else {
@@ -3564,6 +3566,21 @@ fn replace_paragraph(
 
 mod platform {
     use iced_core::keyboard;
+
+    /// `key`, or on macOS the Home or End that Command and a sideways arrow
+    /// stand for there.
+    pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
+        use keyboard::key::Named;
+        match key {
+            keyboard::Key::Named(Named::ArrowLeft) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::Home)
+            }
+            keyboard::Key::Named(Named::ArrowRight) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::End)
+            }
+            key => key.clone(),
+        }
+    }
 
     #[inline]
     pub fn is_jump_modifier_pressed(modifiers: keyboard::Modifiers) -> bool {

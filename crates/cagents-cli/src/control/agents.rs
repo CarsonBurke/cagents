@@ -91,7 +91,8 @@ fn read(prompt: PromptArgs) -> Result<String, AppError> {
     )
 }
 
-/// Text given as an argument, in a file, or, for a lone `-`, on standard input.
+/// Text given as an argument, in a file, or, for a lone `-` as either, on
+/// standard input.
 pub(super) fn read_text(
     text: Option<String>,
     file: Option<PathBuf>,
@@ -106,6 +107,9 @@ pub(super) fn read_text(
         (Some(text), _) => {
             check_text_length(text.len(), code, limit)?;
             Ok(text)
+        }
+        (None, Some(path)) if standard_input(&path) => {
+            read_bounded_text(io::stdin().lock(), code, limit)
         }
         (None, Some(path)) => {
             let file = std::fs::File::open(&path)
@@ -1006,7 +1010,10 @@ fn resolve(summaries: &[Summary], handle: &str) -> Result<Option<Handle>, AppErr
             Ok(_) => Ok(None),
             Err(_) => Err(AppError::new(
                 "handle",
-                format!("No agent or run of yours starts with {handle}; see agent list"),
+                format!(
+                    "No open agent or run of yours is named or starts with {handle}; `{} agent list` lists them",
+                    super::format::program()
+                ),
             )),
         },
         candidates => Err(AppError::new(
@@ -1212,6 +1219,30 @@ impl Session {
         }
     }
 
+    /// The interrupted run of `agent` that `given`, a run ID or the start of
+    /// one, names. A whole ID is the daemon's to judge: it may name a run
+    /// acknowledged already, whose submission is being retried.
+    fn interrupted_run(&mut self, agent: AgentId, given: &str) -> Result<RunId, AppError> {
+        if let Ok(run) = given.parse() {
+            return Ok(run);
+        }
+        self.summaries()?
+            .iter()
+            .filter(|summary| summary.agent.id == agent)
+            .filter(|summary| summary.state == cagents::agent_execution::State::Interrupted)
+            .map(|summary| summary.run)
+            .find(|run| run.to_string().starts_with(given))
+            .ok_or_else(|| {
+                AppError::new(
+                    "handle",
+                    format!(
+                        "This agent has no interrupted run to acknowledge that starts with {given}; `{} agent list` shows where it stands. To retry with an --idempotency-key, give the whole run ID",
+                        super::format::program()
+                    ),
+                )
+            })
+    }
+
     /// Pin the agent's standing run at resolution while continuing to observe
     /// its live activity. A whole ID outside the list names an older run.
     fn wait_target(&mut self, handle: &str) -> Result<WaitTarget, AppError> {
@@ -1406,8 +1437,10 @@ pub(super) fn execute_with_context(
                         AppError::new(
                             "target",
                             format!(
-                                "No open project contains {}; open it in cagents or pass --project",
-                                here.display()
+                                "No open project contains {}. Open it with `{} project open {}`, or pass --project",
+                                here.display(),
+                                super::format::program(),
+                                super::format::shell_word(&here.to_string_lossy())
                             ),
                         )
                     })?;
@@ -1582,6 +1615,9 @@ pub(super) fn execute_with_context(
         } => {
             let prompt = read(prompt)?;
             let agent = session.agent(&agent)?;
+            let acknowledge_interrupted = acknowledge_interrupted
+                .map(|run| session.interrupted_run(agent, &run))
+                .transpose()?;
             // Before the prompt, so it runs under them; a refusal sends
             // nothing.
             let applied = match settings.settings() {
@@ -2122,17 +2158,21 @@ fn limits(
     } else {
         concurrency::load().map_err(unreadable)?
     };
+    let runs = match limits.per_caller {
+        1 => "1 agent run".to_owned(),
+        many => format!("{many} agent runs"),
+    };
     Ok(CommandOutput {
         command: "agent.limits",
         human: if changed {
             format!(
-                "Each chat, terminal or automation may now have {} agent runs at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
-                limits.per_caller, limits.total
+                "Each chat, terminal or automation may now have {} at once; all runs together, yours included, may be {}. The background service applies this at its next submission.",
+                runs, limits.total
             )
         } else {
             format!(
-                "Each chat, terminal or automation may have {} agent runs at once; all runs together, yours included, may be {} ({}).",
-                limits.per_caller,
+                "Each chat, terminal or automation may have {} at once; all runs together, yours included, may be {} ({}).",
+                runs,
                 limits.total,
                 path.display()
             )
@@ -2244,7 +2284,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send AGENT --acknowledge-interrupted RUN PROMPT`."
         ));
     }
     text
@@ -2263,12 +2303,23 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
         with_detail(&mut error, "run", json!(run));
         return error;
     }
-    error.message = format!(
-        "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-        error.message
-    );
+    if !refused(&error) {
+        error.message = format!(
+            "{}; retry with --idempotency-key {key} to avoid starting the work twice",
+            error.message
+        );
+    }
     with_detail(&mut error, "idempotency_key", json!(key));
     error
+}
+
+/// Whether the daemon judged the request and turned it down, as for a name in
+/// use or a closed agent. One it had accepted, whose run still waits, says so.
+fn refused(error: &AppError) -> bool {
+    let detail = |name| error.details.as_ref().and_then(|details| details.get(name));
+    detail("code") == Some(&json!(ProtocolErrorCode::InvalidRequest))
+        && detail("retryable") == Some(&json!(false))
+        && !error.message.contains(" has not started: ")
 }
 
 fn with_detail(error: &mut AppError, name: &str, value: Value) {
@@ -2299,7 +2350,7 @@ fn ended_run(error: &AppError) -> bool {
 }
 
 /// How a follow-up's acceptance line reports whether dispatch started or waits.
-fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
+fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
@@ -2311,6 +2362,9 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
         {
             "; a cagents update holds it, unsent, until the update ends, then it starts".into()
         }
+        Start::Queued { behind: None } if waits_for_slot(start, run) => {
+            "; no agent slot is free for you, so it waits, unsent, and starts once one is".into()
+        }
         Start::Queued { behind } => {
             let ahead = match behind {
                 Some(run) => format!("run {}", handles.name(*run)),
@@ -2319,6 +2373,33 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
             format!("; it waits, unsent, until {ahead} ends, then starts")
         }
     }
+}
+
+/// Whether an accepted follow-up waits for an agent slot, so nothing of its
+/// agent's is what it waits for.
+fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
+    use cagents::agent_execution::{Start, WAITS_FOR_SLOT};
+    *start == Start::Queued { behind: None }
+        && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
+}
+
+/// What shows and frees the slots a follow-up waits for. An interrupted run
+/// keeps its slot until its owner says so, so waiting frees none of those.
+fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
+    let mut steps = vec![(
+        format!("{program} agent list"),
+        "shows your agents and their runs",
+    )];
+    if summaries
+        .iter()
+        .any(|summary| summary.state == State::Interrupted)
+    {
+        steps.push((
+            format!("{program} agent close --interrupted"),
+            "closes your interrupted agents, which keep their slots until then",
+        ));
+    }
+    steps
 }
 
 /// Reports an acceptance, after waiting on its run when asked to. A
@@ -2425,7 +2506,7 @@ fn acceptance(
         handles.name(accepted.run.id)
     );
     if let Some(start) = &start {
-        human.push_str(&start_phrase(start, handles));
+        human.push_str(&start_phrase(start, &accepted.run, handles));
     }
     let mut steps = run_steps(
         &program,
@@ -2439,9 +2520,27 @@ fn acceptance(
             "waits for this prompt, whatever waits behind it",
         ));
     }
+    let waits = super::human_output()
+        && start
+            .as_ref()
+            .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    if waits {
+        // Without the list the first step still shows it.
+        steps.extend(slot_steps(
+            &program,
+            session.summaries().unwrap_or_default(),
+        ));
+        if interrupts {
+            human.push_str(". Nothing was stopped");
+        }
+    }
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
+    }
+    if wait.wait && waits {
+        // The wait's own output replaces this once the run has ended.
+        eprintln!("{human}");
     }
     let mut data = json!({
         "agent": accepted.agent,
