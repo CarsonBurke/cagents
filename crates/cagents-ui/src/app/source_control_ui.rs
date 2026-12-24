@@ -724,11 +724,14 @@ impl Cagents {
     }
 
     /// Deduplicated set of worktree keys required by open, visible inspectors
-    /// and diffs other than the window's primary bound worktree.
+    /// and diffs, and by an edit waiting to open as one, other than the
+    /// window's primary bound worktree.
     pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
         let primary = self.sidebar_state.active_worktree();
+        let held = self.input_focus.held_edit.as_ref();
         let mut keys: HashSet<_> = self
             .visible_diff_worktrees()
+            .chain(held.map(|held| held.worktree.clone()))
             .filter(|key| primary != Some(key))
             .collect();
         for (card, _) in self.workspace.mounted_visibility() {

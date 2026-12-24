@@ -11390,12 +11390,38 @@ mod repository_clone_navigation {
         press(&mut app);
         read(&mut app);
         assert!(app.held_edit_due().is_some());
-        assert!(app.input_focus.held_edit.is_none(), "opened once");
-        let open = app.open_edited_file(target, path.clone(), Some(50));
+        assert!(app.held_edit_due().is_none(), "opened once");
+        let open = app.open_held_edit();
         settle(&mut app, open).await;
         let card = app.workspace.focused().unwrap();
         assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(current_change(runtime(&app, card)), 1);
+
+        // A change made since the last read is read before the file opens.
+        let other = fixture.root.join("other.txt");
+        std::fs::write(&other, "changed\n").unwrap();
+        drop(app.open_edited_file(target, other.clone(), None));
+        assert!(app.refresh_ui.source_cancel.is_some(), "a read begins");
+        assert!(app.held_edit_due().is_none(), "it waits");
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        let open = app.open_held_edit();
+        settle(&mut app, open).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+
+        git(&fixture, &["checkout", "-q", "--", "other.txt"]);
+        read(&mut app);
+        app.status = None;
+        drop(app.open_edited_file(target, other, None));
+        read(&mut app);
+        assert!(app.held_edit_due().is_some());
+        drop(app.open_held_edit());
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("no diff of “other.txt”"))
+        );
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
