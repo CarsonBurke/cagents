@@ -2193,7 +2193,7 @@ impl Application for Cagents {
         )
         .map(Message::Sidebar);
         drop(sidebar_part);
-        let sidebar = crate::ui_trace::region("sidebar", sidebar);
+        let sidebar = crate::input_trace::sidebar(crate::ui_trace::region("sidebar", sidebar));
         let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");
 
         // The focused card's own name and path are the card header's job, and

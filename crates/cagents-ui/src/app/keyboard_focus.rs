@@ -670,7 +670,7 @@ impl Cagents {
             && workspace_widget::global_shortcut(
                 &event,
                 &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
+                self.pressed_pane(&event),
             )
             .is_none()
             && let keyboard::Event::KeyPressed {
@@ -937,7 +937,7 @@ impl Cagents {
             && !workspace_widget::is_global_shortcut_press(
                 &event,
                 &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
+                self.pressed_pane(&event),
             )
         {
             return (self.dispatch(Message::Repository(action)), Projection::Full);
@@ -988,11 +988,17 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        let focused = self.focused_pane();
-        match self
-            .offered_global_shortcut(&event)
-            .filter(|_| !workspace_widget::deferred_shortcut_taken(&event, captured, focused))
-        {
+        let focused = self.pressed_pane(&event);
+        let keyboard = self.input_focus.input_trace.keyboard(&event);
+        match self.offered_global_shortcut(&event).filter(|_| {
+            !workspace_widget::deferred_shortcut_taken(&event, captured, focused, keyboard)
+        }) {
+            // Find looks in what has the keyboard, not the pane behind it.
+            Some(workspace_widget::GlobalShortcut::FindInPane)
+                if keyboard.in_field() && !self.workspace_inputs_blocked() =>
+            {
+                (self.dispatch(Message::FocusProjectSearch), Projection::Full)
+            }
             Some(workspace_widget::GlobalShortcut::Dictate) => {
                 let held = match event {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),

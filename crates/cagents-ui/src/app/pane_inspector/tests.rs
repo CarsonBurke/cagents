@@ -2543,3 +2543,48 @@ fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
         "placeholder should clear floating toggle {toggle:?}, got {cleared_body_y:?}"
     );
 }
+
+/// A chord pressed on a control in the inspector is known to be there, so
+/// the terminal beside it keeps none of the window's shortcuts.
+#[test]
+fn a_chord_in_the_inspector_is_placed_there() {
+    use crate::input_trace::{KeyboardPlace, observe};
+    use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+    let app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let trace = &app.input_focus.input_trace;
+    let chord = super::super::tests::KeyPress::character("w")
+        .modifiers(keyboard::Modifiers::COMMAND)
+        .event();
+    let mut panel = observe(
+        app.pane_inspector_panel(card, 300.0, true, InspectorLayout::Docked),
+        trace,
+    );
+    let renderer = super::super::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 600.0));
+    let mut tree = Tree::new(&panel);
+    let node = panel.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+    );
+    panel.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut focusable::focus::<()>(app.pane_inspector_toggle_id(card)),
+    );
+    panel.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Keyboard(chord.clone()),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &viewport,
+    );
+    assert_eq!(trace.keyboard(&chord), KeyboardPlace::InspectorControl);
+}

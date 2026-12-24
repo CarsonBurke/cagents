@@ -592,6 +592,13 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             renderer,
             operation,
         );
+        if !self.read_only {
+            operation.custom(
+                self.id.as_ref(),
+                layout.bounds(),
+                &mut crate::input_trace::EditorMarker,
+            );
+        }
         // The chips follow the text in the focus order, in the order the
         // caller gives them.
         for ((chip, tree), layout) in self

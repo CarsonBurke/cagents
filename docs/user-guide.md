@@ -161,16 +161,16 @@ last column.
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
 | Clone focused pane | `Ctrl+Shift+D` | `Cmd+Shift+D` |
-| Close focused pane | `Ctrl+W` | `Cmd+W` |
+| Close focused pane | `Ctrl+W` or `Ctrl+Shift+W` | `Cmd+W` |
 | Reopen closed pane | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
 | End chat | Unbound | Unbound |
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
-| Find in the focused pane | `Ctrl+F` | `Cmd+F` |
+| Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
-| Search projects | `Ctrl+Shift+F` | `Cmd+Shift+F` |
+| Search projects | `Ctrl+Shift+F` (outside a terminal) | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
 | Choose the chat's permissions | `Ctrl+O` | `Cmd+Shift+O` |
@@ -222,17 +222,21 @@ first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permissions are available.
 
-- Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
-  **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
-  creates a native thread tab. These chords are withheld from the terminal
-  program. Other shell keys reach the program unless you bind them to
-  workspace actions.
-  **Ctrl+F** finds in the focused terminal,
-  chat transcript, editor or web page, in settings, and on a board. The
+- While a terminal has focus, the keys that shells and terminal programs use
+  too go to the program in it: **Ctrl+W**, **Ctrl+F**, **Ctrl+T**, **F2**,
+  **Alt+R** and **Alt+1** through **Alt+9** (on a Mac, only **F2**). Use
+  **Ctrl+Shift+W** to close the terminal, **Ctrl+Shift+F** to find in it,
+  **Ctrl+Shift+N** for a new chat and **Ctrl+PageUp** / **Ctrl+PageDown** to
+  change panes. To search projects from there, use the command palette.
+- To have those keys act in cagents instead, turn off **Settings → Keyboard →
+  Terminals keep the keys shells use**. A shortcut you changed always acts in
+  cagents.
+- All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
+  pane, **Alt+W** for its width and **Alt+I** for its inspector.
+- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+  settings, and on a board. In any other pane, and in a text field in the
+  sidebar or an inspector, it searches projects. The
   review chords act in pull request and local diff panes.
-  `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
-  also belong to the workspace.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -2642,7 +2646,7 @@ it, and provider session storage remains the source for resumed history.
 
 ### Find, copy and paste in a terminal
 
-- **Ctrl+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
+- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
@@ -2665,8 +2669,8 @@ it, and provider session storage remains the source for resumed history.
 
 ### Search a finished terminal
 
-Press Ctrl+F in a terminal to search its output, including scrollback. Completed
-terminals keep read-only search, scrolling, selection and copying without keeping
+Press Ctrl+F in a finished terminal to search its output, including scrollback.
+Finished terminals keep read-only search, scrolling, selection and copying without keeping
 their process alive. Completed history is bounded to 8 MiB per terminal, including
 text, cell coordinates, colors and links. If older rows exceed this limit, a
 notice identifies how many rows were omitted. Closing the terminal releases its
@@ -2693,7 +2697,7 @@ preserving the original line wrapping and column coordinates.
 - Closing an idle shell needs no confirmation. A foreground
   child, background job, or uncertain process state asks first, as **End chat**
   does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
-  `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
+  `Ctrl+Shift+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask again** turns confirmation off; Settings → Closing & restarting →
   **Closing a terminal that is running something** turns it back on.

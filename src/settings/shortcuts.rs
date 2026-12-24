@@ -10,9 +10,11 @@ use super::*;
 /// process inside a card, except where the action's scope leaves it to a
 /// focused terminal (see `workspace_widget::ShortcutScope`).
 ///
-/// Workspace defaults include `Ctrl+W` to close a pane and `Alt+Q`/`Alt+R`
-/// to focus the previous/next pane, including while a terminal has focus. These chords belong to
-/// the workspace rather than the program inside it. A default that changes
+/// A focused terminal also keeps the default chords shells and terminal
+/// programs use, such as `Ctrl+W`, unless
+/// [`AppSettings::terminal_keeps_shell_keys`] is off; a chord someone chose
+/// acts there as everywhere (see `workspace_widget::FocusedPane::Terminal`).
+/// A default that changes
 /// bumps [`SHORTCUT_DEFAULTS_REVISION`] and records the chords it
 /// replaces in [`RETIRED_SHORTCUT_DEFAULTS`], so a file still holding them
 /// moves to the new ones.
@@ -150,7 +152,8 @@ impl KeyboardShortcuts {
                 new_terminal: chords(&["Ctrl+Shift+T"]),
                 new_channel: chords(&["Ctrl+Shift+G"]),
                 clone_pane: chords(&["Ctrl+Shift+D"]),
-                close_focused_column: chords(&["Ctrl+W"]),
+                // A focused terminal keeps `Ctrl+W`; the other closes it.
+                close_focused_column: chords(&["Ctrl+W", "Ctrl+Shift+W"]),
                 search_projects: chords(&["Ctrl+Shift+F"]),
                 find_in_pane: chords(&["Ctrl+F"]),
                 previous_column: chords(&["Alt+Q", "Ctrl+PageUp"]),
