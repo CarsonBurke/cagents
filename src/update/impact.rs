@@ -886,6 +886,35 @@ impl DaemonImpact {
         observed
     }
 
+    /// This confirmed wait, waiting as well for each reviewed conversation
+    /// that was idle and works again in `observed`: its turn started before
+    /// the update held new ones, or its provider or a message on its way
+    /// started it since. The person chose to let turns finish, and waiting
+    /// stops nothing. Only the wait itself may widen so: a step past it takes
+    /// a working conversation as a change.
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if self.policy != Policy::WhenIdle {
+            return waits;
+        }
+        for session in &mut waits.sessions {
+            if session.kind == SessionKind::NativeChat
+                && matches!(
+                    session.disposition,
+                    Disposition::Resumes | Disposition::Continues
+                )
+                && observed.sessions.iter().any(|current| {
+                    current.id == session.id
+                        && current.kind == session.kind
+                        && current.disposition == Disposition::WaitsForIdle
+                })
+            {
+                session.disposition = Disposition::WaitsForIdle;
+            }
+        }
+        waits
+    }
+
     /// Whether this confirmed impact still covers what the source reports
     /// now, as every step after confirmation checks before going on. It is
     /// [`Self::preserves_consent`], except that an interrupted conversation's
@@ -2560,6 +2589,15 @@ impl Preview {
             observed.daemon = Some(reviewed.keeping_waits(daemon));
         }
         observed
+    }
+
+    /// See [`DaemonImpact::waiting_again`].
+    pub fn waiting_again(&self, observed: &Self) -> Self {
+        let mut waits = self.clone();
+        if let (Some(reviewed), Some(current)) = (&self.daemon, &observed.daemon) {
+            waits.daemon = Some(reviewed.waiting_again(current));
+        }
+        waits
     }
 
     pub(super) fn keeping_input_consent(&self, mut observed: Self, granted: bool) -> Self {

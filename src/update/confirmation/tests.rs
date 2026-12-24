@@ -191,6 +191,110 @@ fn a_confirmed_wait_for_background_tasks_outlasts_a_turn_that_could_take_them() 
     assert!(!daemon.covers(&stopped));
 }
 
+/// A confirmed wait for turns to finish also waits for a turn that starts in
+/// a chat reviewed as idle: just before new turns were held, or because its
+/// provider or a message on its way started one. An unanswered review of the
+/// same change is asked again, and so is anything but a wait.
+#[test]
+fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
+    let mut reviewed = working_preview();
+    let daemon = reviewed.daemon.as_mut().unwrap();
+    daemon.policy = impact::Policy::WhenIdle;
+    daemon.sessions[0].kind = impact::SessionKind::NativeChat;
+    for idle in [impact::Disposition::Resumes, impact::Disposition::Continues] {
+        reviewed.daemon.as_mut().unwrap().sessions[0].disposition = idle;
+        let changed = |change: fn(&mut impact::SessionImpact)| {
+            let mut current = reviewed.clone();
+            change(&mut current.daemon.as_mut().unwrap().sessions[0]);
+            current
+        };
+        let working = changed(|session| session.disposition = impact::Disposition::WaitsForIdle);
+        let delivering = changed(|session| {
+            session.disposition = impact::Disposition::WaitsForIdle;
+            session.reason = impact::SessionCause::PendingDelivery;
+        });
+        for current in [working.clone(), delivering] {
+            for approval in [Approval::Granted, Approval::Required] {
+                let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);
+                let nonce = review.nonce.clone();
+                review.observe(current.clone());
+                assert_eq!(review.approval, approval);
+                assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+                assert!(!review.can_finish_review(&review.preview));
+                // Its turn ends, and the update goes on as confirmed.
+                review.observe(reviewed.clone());
+                assert_eq!(
+                    review.can_finish_review(&review.preview),
+                    approval == Approval::Granted
+                );
+            }
+            assert!(
+                !reviewed.covers(&current),
+                "a step past the wait still takes a working chat as a change"
+            );
+        }
+        for other in [
+            changed(|session| session.disposition = impact::Disposition::Interrupted),
+            changed(|session| session.disposition = impact::Disposition::Blocked),
+            changed(|session| {
+                session.disposition = impact::Disposition::WaitsForIdle;
+                session.identity.push_str(" replacement owner");
+            }),
+        ] {
+            let mut review = Review::new(
+                impact::Policy::WhenIdle,
+                reviewed.clone(),
+                Approval::Granted,
+            );
+            review.observe(other);
+            assert_eq!(review.approval, Approval::Required);
+        }
+    }
+}
+
+/// The person can answer while the worker is between two looks, and a chat
+/// can start its next turn there too. The answer stands: the update holds
+/// new turns and waits for that one.
+#[test]
+fn a_turn_that_starts_as_the_person_confirms_does_not_drop_the_answer() {
+    let runtime = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut chats = BackToBack::new(runtime.path(), 3);
+    let mut job = job(directory.path());
+    let mut looks = 0;
+    let (preview, drain) = wait_for(
+        directory.path(),
+        &mut job,
+        false,
+        Opening::Review(impact::Policy::WhenIdle),
+        None,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        || crate::instance::UpdateDrain::acquire_in(runtime.path()).ok(),
+        |policy| {
+            looks += 1;
+            assert!(looks < 20, "the confirmed update never became ready");
+            if looks == 2 {
+                // The published review shows every chat idle.
+                let review = published(directory.path(), None);
+                let nonce = review.confirmation.unwrap().nonce;
+                decide_at(directory.path(), &review.id, &nonce, Choice::Confirm).unwrap();
+            }
+            let mut seen = chats.observe(policy);
+            if looks == 1 {
+                for session in &mut seen.daemon.as_mut().unwrap().sessions {
+                    session.disposition = impact::Disposition::Resumes;
+                }
+            }
+            Ok(seen)
+        },
+    )
+    .unwrap();
+    assert!(drain.holds());
+    assert!(preview.daemon.unwrap().ready());
+    assert_eq!(chats.after_confirmation.1, 0);
+}
+
 #[test]
 fn a_new_interruption_warning_renews_the_nonce_and_keeps_the_idle_approval() {
     let mut current = working_preview();
