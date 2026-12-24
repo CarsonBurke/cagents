@@ -3202,7 +3202,7 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load.set(load);
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::DeviceLoadTransition => {
                 // The watcher already atomically updated `device_ui.load`; this
@@ -3211,7 +3211,7 @@ impl Cagents {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
-                Task::none()
+                self.say_disk_is_full()
             }
             Message::CursorBlink(prefs) => {
                 // Every text cursor and wheel-animated scrollable reads these on

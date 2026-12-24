@@ -37,7 +37,8 @@ pub(super) enum LoadChange {
     /// place and only needs a redraw, not a view rebuild or workspace layout.
     LiveUpdated,
     /// Availability or variant transition (`Waiting`/`Unavailable` <-> `Live`,
-    /// or `Waiting` <-> `Unavailable`): route through
+    /// or `Waiting` <-> `Unavailable`), or a disk that filled up or has room
+    /// again: route through
     /// `Message::DeviceLoadTransition` so the view rebuilds cleanly without
     /// carrying a payload that could overwrite a newer live reading.
     Transition,
@@ -91,7 +92,10 @@ impl SharedDeviceLoad {
         if *guard == next {
             return LoadChange::Unchanged;
         }
-        let stay_live = matches!((&*guard, &next), (DeviceLoad::Live(_), DeviceLoad::Live(_)));
+        // The disk filling up, or having room again, raises or withdraws a
+        // notice, which the view has to show.
+        let stay_live = matches!((&*guard, &next), (DeviceLoad::Live(_), DeviceLoad::Live(_)))
+            && disk_fill(&guard) == disk_fill(&next);
         *guard = next;
         self.0.generation.fetch_add(1, Ordering::Release);
         if stay_live {
@@ -220,6 +224,31 @@ fn gauges(load: &DeviceLoad) -> [Gauge; 3] {
     ]
 }
 
+/// How the device's home disk stands, as far as its notice goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskFill {
+    Unknown,
+    /// Room enough that filling up again is news.
+    Room,
+    /// Under the line, but so little that a disk that was over it may cross
+    /// it again any moment.
+    Close,
+    Full,
+}
+
+/// A disk that was full has room once this much of it is free again.
+const ROOMY_PERCENT: u8 = CRITICAL_PERCENT - 5;
+
+fn disk_fill(load: &DeviceLoad) -> DiskFill {
+    let [_, _, disk] = gauges(load);
+    match disk.percent {
+        None => DiskFill::Unknown,
+        Some(percent) if percent >= CRITICAL_PERCENT => DiskFill::Full,
+        Some(percent) if percent > ROOMY_PERCENT => DiskFill::Close,
+        Some(_) => DiskFill::Room,
+    }
+}
+
 /// A size as people read one: gigabytes to a tenth below a hundred, whole
 /// gigabytes below a thousand, and terabytes to a hundredth above.
 fn size(bytes: u64) -> String {
@@ -291,6 +320,59 @@ impl Cagents {
         let (task, watch) = watch_load_task(registry().primary(), self.device_ui.load.clone());
         self.device_ui.load_watch = Some(watch);
         task
+    }
+
+    /// Says once, in Notices, that the device's home disk is almost full, and
+    /// takes it back once there is room. Agents stop with it, and the ring in
+    /// the status bar doesn't say what to do.
+    pub(super) fn say_disk_is_full(&mut self) -> Task<Message> {
+        let said = &mut self.device_ui.said_disk_is_full;
+        match disk_fill(&self.device_ui.load.get()) {
+            DiskFill::Full if !*said => {
+                *said = true;
+                self.report_notice(self.full_disk_notice());
+            }
+            DiskFill::Room if *said => {
+                *said = false;
+                self.resolve_notice(NoticeKey::DiskFull);
+            }
+            _ => return Task::none(),
+        }
+        if self.session.is_some() && !self.settings_write_blocked {
+            self.save_settings_task(false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn full_disk_notice(&self) -> TransientNotice {
+        let [_, _, gauge] = gauges(&self.device_ui.load.get());
+        let percent = gauge.percent.unwrap_or(100);
+        let disk = match crate::device::selected() {
+            Some(device) => format!("The home disk of {}", device.name),
+            None => "Your home disk".to_owned(),
+        };
+        let notice = TransientNotice::warning(
+            Raised::Background,
+            format!("{disk} is {percent}% full. Agents and builds fail once it is."),
+        )
+        .with_key(NoticeKey::DiskFull);
+        if self.offers_finished_worktrees() {
+            notice.with_details(
+                "cagents can delete worktrees whose work has merged, if nothing in them would be lost: see Delete finished worktrees in the Projects settings.",
+            )
+        } else {
+            notice
+        }
+    }
+
+    /// Whether having finished worktrees deleted is a way to more room that
+    /// the person hasn't taken yet. This window's settings are this
+    /// computer's, not those of a device it works on.
+    pub(super) fn offers_finished_worktrees(&self) -> bool {
+        cfg!(target_os = "linux")
+            && crate::device::selected().is_none()
+            && !self.settings.delete_finished_worktrees
     }
 
     /// The device's load for the status bar: read-only, beside the device
@@ -1063,6 +1145,46 @@ mod tests {
         drop(app.update(Message::DeviceLoad(load.clone())));
         assert_eq!(app.device_ui.load, load);
         assert_eq!(crate::app::terminal_output_tests::projections(), before);
+    }
+
+    #[test]
+    fn a_full_disk_is_said_once_until_it_has_room() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.delete_finished_worktrees = false;
+        let mut read = |app: &mut Cagents, disk| {
+            drop(app.update(Message::DeviceLoad(reading(35, 40, disk))));
+            app.notice_stands(NoticeKey::DiskFull)
+        };
+        assert!(!read(&mut app, 89));
+        assert!(read(&mut app, 90));
+        let entry = app.notices.recent().next().unwrap().clone();
+        assert!(entry.notice.message.contains("90% full"), "{entry:?}");
+        assert_eq!(
+            app.entry_actions(&entry).len(),
+            usize::from(cfg!(target_os = "linux"))
+        );
+        app.settings.delete_finished_worktrees = true;
+        assert!(app.entry_actions(&entry).is_empty());
+
+        // Dismissed, it stays away while the disk is about as full.
+        drop(app.update(Message::DismissNotice(entry.id)));
+        for disk in [93, 89, 86, 91] {
+            assert!(!read(&mut app, disk), "{disk}% full");
+        }
+        // Full again after there was room, it is news, and room withdraws it.
+        assert!(!read(&mut app, 85));
+        assert!(read(&mut app, 90));
+        assert!(!read(&mut app, 60));
+    }
+
+    #[test]
+    fn a_disk_filling_up_reaches_the_application() {
+        let shared = SharedDeviceLoad::new(reading(10, 20, 80));
+        assert_eq!(shared.apply(reading(11, 20, 88)), LoadChange::Transition);
+        assert_eq!(shared.apply(reading(12, 20, 89)), LoadChange::LiveUpdated);
+        assert_eq!(shared.apply(reading(12, 20, 90)), LoadChange::Transition);
+        assert_eq!(shared.apply(reading(12, 20, 60)), LoadChange::Transition);
+        assert_eq!(shared.apply(reading(13, 20, 61)), LoadChange::LiveUpdated);
     }
 
     #[test]

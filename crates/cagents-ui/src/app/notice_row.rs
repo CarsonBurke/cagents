@@ -332,6 +332,12 @@ impl Cagents {
                 }
                 return self.focus_attention_card(card);
             }
+            Action::OpenSettings(page) => {
+                if self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices) {
+                    self.chrome_ui.close();
+                }
+                return self.dispatch(Message::Palette(palette_ui::Action::OpenSettingsPage(page)));
+            }
             Action::DismissAlike(id) => {
                 // Exactly those listed as one with it.
                 let alike: Vec<_> = self
@@ -517,6 +523,14 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::DiskFull) if self.offers_finished_worktrees() => {
+                vec![NoticeAction::new(
+                    "Open settings",
+                    "Open the Projects settings, to have finished worktrees deleted",
+                    chrome_ui::notice_disk_settings_id(entry.id),
+                    Message::NoticeRow(Action::OpenSettings(SettingsCategory::Projects)),
+                )]
+            }
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }

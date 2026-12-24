@@ -155,6 +155,9 @@ pub(super) struct State {
     /// How loaded this window's device is, for the status bar.
     pub load: super::device_load_ui::SharedDeviceLoad,
     pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
+    /// Whether this window has said that the device's disk is almost full,
+    /// and it hasn't had room since. Kept across restarts, so it is said once.
+    pub(super) said_disk_is_full: bool,
     generation: u64,
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
@@ -630,6 +633,7 @@ impl Default for State {
             ready_switch: None,
             load: Default::default(),
             load_watch: None,
+            said_disk_is_full: false,
             generation: 0,
             pending: None,
             directory_read: None,

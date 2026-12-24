@@ -1076,6 +1076,7 @@ impl Cagents {
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
+            self.device_ui.said_disk_is_full = view.said_disk_is_full;
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),

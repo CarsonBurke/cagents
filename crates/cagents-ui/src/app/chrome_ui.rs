@@ -642,6 +642,10 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
 }
 
+pub(super) fn notice_disk_settings_id(id: u64) -> String {
+    format!("chrome.notices.disk-settings.{id}")
+}
+
 pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
