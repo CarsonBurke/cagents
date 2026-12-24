@@ -351,7 +351,7 @@ pub(super) fn execute(
             // termination, so a TERM handler cannot deadlock on its diagnostics.
             stdin.take();
             if child.signal(SIGTERM) {
-                term_deadline = Some(now + TERMINATION_GRACE);
+                term_deadline = Some(now + spec.termination_grace);
             } else {
                 cleanup_deadline = Some(now + CLEANUP_GRACE);
             }

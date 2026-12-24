@@ -343,6 +343,18 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
     Ok(lease.as_raw_fd())
 }
 
+/// How long a checkout that is told to stop may take to remove the folder it
+/// began, which Git does itself.
+const CHECKOUT_CLEANUP: Duration = Duration::from_secs(10);
+
+/// A checkout takes as long as its files, filters and hooks do: whoever asked
+/// for the worktree can cancel it.
+fn checking_out(command: CommandSpec) -> CommandSpec {
+    command
+        .without_timeout()
+        .termination_grace(CHECKOUT_CLEANUP)
+}
+
 /// Whether Git holds the lock on `branch`, or left it behind. It is evidence,
 /// never debris this service is entitled to remove: the daemon removes those
 /// from before the computer started. No other lock in the repository says
@@ -938,7 +950,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let plan = self.plan_worktree_creation(&journal.request)?;
             self.run_checked(&plan.validate_branch, cancellation)?;
             let branch = self.run(&plan.check_branch_absent, cancellation)?;
-            let mut command = if journal.existing_branch_oid.is_some() {
+            let mut command = checking_out(if journal.existing_branch_oid.is_some() {
                 if !branch.success {
                     return Err(ValidationError::InvalidBranch(
                         "Existing branch disappeared; submit again".into(),
@@ -977,7 +989,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .into());
                 }
                 self.create_worktree_command(&journal.request, &oid)?
-            };
+            });
             command.inherited_lease = Some(inherited_worktree_lease(&lease)?);
             emit(WorktreeProgressStage::RunningGit);
             self.run_checked(&command, cancellation)?;
@@ -986,10 +998,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .as_ref()
                 .is_some_and(|existing| existing != &oid)
             {
-                let mut advance = self.git_mutation(
+                let mut advance = checking_out(self.git_mutation(
                     &journal.request.destination,
                     ["merge", "--ff-only", "--no-edit", oid.as_str()],
-                );
+                ));
                 advance.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&advance, cancellation)?;
             }

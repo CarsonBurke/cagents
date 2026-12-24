@@ -1984,6 +1984,67 @@ impl ProcessExecutor for CancelAtGit {
     }
 }
 
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<CommandSpec>>);
+
+impl ProcessExecutor for Recorder {
+    fn execute(
+        &self,
+        command: &CommandSpec,
+        token: &CancellationToken,
+    ) -> Result<ProcessOutput, ProcessFailure> {
+        self.0.lock().unwrap().push(command.clone());
+        SystemProcessExecutor.execute(command, token)
+    }
+}
+
+/// Filters such as Git LFS and the repository's hooks run in the checkout.
+#[test]
+fn a_checkout_takes_as_long_as_it_needs() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    remote.git(&["switch", "-c", "topic"]);
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["branch", "--track", "topic", "origin/topic"]);
+    remote.git(&["commit", "--allow-empty", "-m", "new upstream work"]);
+
+    let recorder = Arc::new(Recorder::default());
+    let service = RepositoryService::new("git", Arc::clone(&recorder));
+    // A new branch, then one that is here already and behind.
+    for name in ["fresh", "origin/topic"] {
+        fixture.resolve(fixture.input(name));
+        let report = service.create_worktree_journaled(
+            &fixture.store,
+            &fixture.request,
+            7,
+            &CancellationToken::new(),
+            &(),
+        );
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    }
+    assert_eq!(
+        fixture.git(&["rev-parse", "topic"]),
+        remote.git(&["rev-parse", "topic"])
+    );
+
+    let commands = recorder.0.lock().unwrap();
+    let checkouts: Vec<_> = commands
+        .iter()
+        .filter(|command| {
+            command
+                .arguments
+                .windows(2)
+                .any(|pair| pair[0] == "worktree" && pair[1] == "add")
+                || command.arguments.iter().any(|argument| argument == "merge")
+        })
+        .collect();
+    assert_eq!(checkouts.len(), 3, "{checkouts:?}");
+    for checkout in checkouts {
+        assert_eq!(checkout.timeout, None, "{checkout:?}");
+    }
+}
+
 #[test]
 fn cancel_at_git_and_after_exit_both_reconcile_instead_of_promising_rollback() {
     for (after_exit, expected) in [
