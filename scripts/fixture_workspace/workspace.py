@@ -395,7 +395,7 @@ class Planner:
     def open_on_distinct_topic(self, spec):
         spec["prompts"][0] = self.distinct_topic(spec["prompts"][0])
         if spec.get("title"):
-            spec["title"] = (spec["title"][0], spec["prompts"][0][:48])
+            spec["title"] = (spec["title"][0], channel_title(spec["prompts"][0]))
         if spec.get("name"):
             spec["name"] = spec["prompts"][0][:40]
 
@@ -424,7 +424,7 @@ class Planner:
             spec["noise"] = stream.sample(sorted(content.NOISE), stream.randint(1, 3))
         if stream.random() < self.profile.titled_fraction:
             kind = "custom-title" if stream.random() < 0.3 else "ai-title"
-            spec["title"] = (kind, prompts[0][:48])
+            spec["title"] = (kind, channel_title(prompts[0]))
         self.claude.append(spec)
         return spec
 

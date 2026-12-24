@@ -395,6 +395,10 @@ WebP dimensions and update the origin if the pane moves.
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 
+At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
+accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
+each pane once first.
+
 Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
