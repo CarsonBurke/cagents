@@ -279,6 +279,8 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
     if isolated_retained() {
         return;
     }
+    use crate::daemon::holder_registry as registry;
+
     let mut work = AtWork::new();
     std::fs::write(work.root.join("hold-start-once"), "").unwrap();
     work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
@@ -287,13 +289,19 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
         || work.root.join("start-held").exists(),
         "its conversation was never opened again",
     );
+    // The agent isn't bound to it before its provider is ready, so what names
+    // it is the record it wrote.
+    let boot = crate::daemon::read_boot_id().unwrap();
     let mut reopened = None;
     eventually(
         || {
-            reopened = current_owner(&work.host, work.agent);
-            reopened.as_ref().is_some_and(|owner| *owner != work.owner)
+            reopened = registry::observe_account_owners(registry::Kind::Native, &boot)
+                .unwrap()
+                .into_iter()
+                .find(|record| record.holder != work.owner.holder && record.holder.is_current());
+            reopened.is_some()
         },
-        "the agent never moved to the reopened conversation",
+        "the helper that reopens the conversation has no record",
     );
     work.owner = reopened.unwrap();
     work.lose_helper();

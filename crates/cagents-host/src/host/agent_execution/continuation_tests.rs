@@ -3028,7 +3028,10 @@ fn an_agent_cut_off_that_cannot_be_reopened_reports_what_it_did() {
         reason.contains("cagents could not carry it on: "),
         "{reason}"
     );
-    assert_eq!(starts() - before, 5, "it is tried a few times");
+    // An attempt starts no provider while the one before still holds the
+    // conversation, so how many get that far depends on when it lets go.
+    let tried = starts() - before;
+    assert!((1..=5).contains(&tried), "{tried} providers were started");
     assert_eq!(ended.result.text, "Read the code.");
     assert_eq!(ended.result.usage.output_tokens, 5);
     assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");
