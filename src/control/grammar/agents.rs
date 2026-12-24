@@ -207,23 +207,6 @@ pub enum AgentCommand {
         #[arg(long)]
         interrupted: bool,
     },
-    /// Show or change how many agent runs may be active at once.
-    #[command(
-        after_help = "cagents chooses the limits from this computer's memory; one set here \
-        applies instead, until its file is deleted. A run holds a slot while it is accepted, \
-        running or waiting, and an interrupted run holds one until its owner acknowledges it or \
-        closes the agent. A caller is a chat or terminal and its successors, or one automation; what \
-        you start yourself counts only toward the total. The background service applies a change \
-        at its next submission."
-    )]
-    Limits {
-        /// Runs one caller may hold at once.
-        #[arg(long, value_name = "N")]
-        per_caller: Option<usize>,
-        /// Runs you and every caller may hold together.
-        #[arg(long, value_name = "N")]
-        total: Option<usize>,
-    },
 }
 
 // A prompt given as an argument, in a file, or on standard input.

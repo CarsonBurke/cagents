@@ -131,12 +131,11 @@ fn mailbox_requests_wait_for_store_replies_beyond_the_ordinary_socket_timeout() 
 fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     use cagents::agent_execution::{
         State,
-        concurrency::{Holder, LimitReached, Scope},
+        concurrency::{Holder, LimitReached},
     };
     use cagents::terminal::ipc::ProtocolErrorCode;
     let (mine, theirs) = (AgentId::new(), AgentId::new());
     let refusal = LimitReached {
-        scope: Scope::Caller,
         running: 3,
         limit: 3,
         yours: 3,
@@ -164,7 +163,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(error.message, refusal.to_string());
     let details = error.details.unwrap();
     assert_eq!(details["retryable"], true);
-    assert_eq!(details["scope"], "caller");
     assert_eq!(details["running"], 3);
     assert_eq!(details["limit"], 3);
     assert_eq!(details["yours"], 3);
@@ -177,7 +175,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines[0],
-        "Agent limit reached: you have 3 agent runs active or unconfirmed, and may have 3 at once. Nothing was started."
+        "Agent limit reached: 3 agent runs are active or unconfirmed, and 3 may be at once. Nothing was started."
     );
     assert_eq!(lines[1], "Yours:");
     let handle = |id: AgentId| Handles::default().name(id);
@@ -190,7 +188,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
-        scope: Scope::Global,
         running: 32,
         limit: 32,
         yours: 0,
@@ -199,10 +196,9 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
     assert!(
-        text.contains("32 agent runs are active or unconfirmed across all callers"),
+        text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
-    assert!(!text.contains("agent limits"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
@@ -1714,7 +1710,7 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
             &standing,
             Handles::default()
         ),
-        "; no agent slot is free for you, so it waits, unsent, and starts once one is"
+        "; no agent slot is free, so it waits, unsent, and starts once one is"
     );
 }
 
