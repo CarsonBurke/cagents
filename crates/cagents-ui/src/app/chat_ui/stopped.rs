@@ -335,6 +335,21 @@ impl Runtime {
         }
     }
 
+    /// Whether the notice over the composer says that the window is bringing
+    /// this chat back, so its connecting isn't said again above it.
+    pub(super) fn says_reconnecting(&self) -> bool {
+        self.disconnected
+            && self.rejoin.follows()
+            && self.start_blocked.is_none()
+            && !self.resumes_in_place()
+            && !self.shows_failed_connection()
+            && !self.closed_elsewhere
+            && self.view_refused.is_none()
+            && !self.capacity_refused()
+            && !self.identity_refused()
+            && self.auth_error().is_none()
+    }
+
     /// What a card whose connection is lost offers while the window brings
     /// it back as `rejoin` says. `enabled`: its button can be pressed now.
     fn disconnected_offer(&self, rejoin: reattach::Rejoin, enabled: bool) -> Stopped {
@@ -551,6 +566,12 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    /// Whether that line says instead that the attempt the reader asked for
+    /// failed, and nothing of the window's own attempts.
+    fn shows_failed_connection(&self) -> bool {
+        self.connection_offer_stands() && self.connect == saved_view::Connect::Failed
+    }
+
     /// Whether that line has the conversation's own error to disclose, so
     /// the transcript leaves it out.
     pub(super) fn connection_offer_discloses_error(&self) -> bool {
@@ -653,7 +674,7 @@ impl Runtime {
         // The notice stays against the composer it is about. A disconnected
         // card reads no live saved history.
         if self.disconnected {
-            if self.connection_offer_stands() && self.connect == saved_view::Connect::Failed {
+            if self.shows_failed_connection() {
                 return self.connection_failed_card(shown(stopped));
             }
             let enabled = self.reconnect_enabled(transitioning);
