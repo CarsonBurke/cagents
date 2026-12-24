@@ -603,6 +603,7 @@ wrap_load_handler! {
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
             if is_loading == 0 {
                 host::certificate_gone(pane);
+                host::tell_cut_off();
                 host::loaded(pane);
             }
             if let Some(browser) = browser.and_then(|browser| browser.host()) {

@@ -1990,8 +1990,9 @@ rest until it loads again. Closing the pane doesn't ask.
 
 A development server on this computer with a certificate of its own opens after
 you choose **Open anyway**, once for each server until you close the window. Its
-page is marked **Not verified**. Other sites whose certificate can't be verified
-don't open.
+page is marked **Not verified**. When you open another such server under the same
+name, the first page says that it can't load more and offers **Reload**. Other
+sites whose certificate can't be verified don't open.
 
 ## Native agent chat
 

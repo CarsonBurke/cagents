@@ -312,7 +312,8 @@ Chromium's subprocesses.
   and lasts as long as the window; a changed certificate is asked about again.
   The toolbar says **Not verified** while such a page shows. An agent's pane
   neither asks nor uses the person's answers. Chromium would have an agent's
-  profile inherit them, so each is given a refusal of its own for every server.
+  profile inherit them, so each is given a refusal of its own for every name
+  the person accepts, before Chromium has their answer.
   Chromium records an exception for a name and a certificate on every port,
   and in the profile, so the host keeps the list that decides. It clears
   Chromium's when it starts and ends, and before a page opens on another port,
@@ -324,11 +325,13 @@ Chromium's subprocesses.
   its scripts. The host notices, marks it, and loads it again to ask, for which
   it closes every connection of the person's profile, other panes' too.
   Chromium's record holds one certificate for each name, so of two servers with
-  the same name and different certificates only the one opened last can be
-  reached anew. The other's page has to be reloaded before it loads more, once
-  the connections it had have closed, and neither page can load from the
-  other's server. Names of their own, such as `app.localhost` and
-  `api.localhost`, keep them apart.
+  the same name and different certificates only the one opened last stands. The
+  other's page can't load more once the connections it had have closed. It says
+  so under its toolbar and offers to reload, which asks about its certificate
+  again; it says the same, without asking again, where opening another server
+  only had Chromium's record cleared. Neither page can load from the other's
+  server, and a page isn't told of a server it only loads parts from. Names of
+  their own, such as `app.localhost` and `api.localhost`, keep them apart.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in

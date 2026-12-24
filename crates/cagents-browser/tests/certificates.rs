@@ -8,6 +8,7 @@
 mod support;
 
 use std::{
+    collections::HashMap,
     net::TcpListener,
     sync::{Arc, Mutex},
     time::Duration,
@@ -284,6 +285,109 @@ fn a_changed_certificate_is_asked_about_at_each_port() {
         answer(&host, &dialog, true);
         assert!(opened(&host, "secret"));
     }
+}
+
+/// What each of two panes' dialogs is, as they come in any order.
+struct Panes<'a> {
+    host: &'a Host,
+    held: HashMap<PaneId, Dialog>,
+}
+
+impl Panes<'_> {
+    /// Waits until `pane` holds a dialog of `kind`, and says whether a page
+    /// opened in it meanwhile, and was marked as unverified.
+    fn until(&mut self, pane: PaneId, kind: &DialogKind) -> Option<bool> {
+        let mut opened = None;
+        if self.held.get(&pane).is_some_and(|held| held.kind == *kind) {
+            return opened;
+        }
+        self.host.until(|event| match event {
+            Event::Document {
+                pane: of,
+                unverified,
+                ..
+            } if *of == pane => {
+                opened = Some(opened.unwrap_or(true) && *unverified);
+                None
+            }
+            Event::Dialog { pane: of, dialog } => {
+                match dialog {
+                    Some(dialog) => self.held.insert(*of, dialog.clone()),
+                    None => self.held.remove(of),
+                };
+                self.held
+                    .get(&pane)
+                    .is_some_and(|held| held.kind == *kind)
+                    .then_some(())
+            }
+            _ => None,
+        });
+        opened
+    }
+
+    fn give(&mut self, pane: PaneId, accept: bool) {
+        self.host.send(Request::AnswerDialog {
+            pane,
+            id: self.held.remove(&pane).unwrap().id,
+            accept,
+            text: None,
+            silence: false,
+        });
+    }
+}
+
+/// The other server's certificate takes the name, for which Chromium has room
+/// for one. The page says so, and is asked about again once it is reloaded.
+#[test]
+fn a_page_another_servers_certificate_cuts_off_says_so() {
+    const OTHER: PaneId = PaneId(PANE.0 + 1);
+    let server = Server::keeping(FIRST, titled("first"));
+    let other = Server::keeping(SECOND, titled("second"));
+    let host = Host::start("certificate-cut-off");
+    let mut panes = Panes {
+        host: &host,
+        held: HashMap::new(),
+    };
+    host.open(server.url(), None);
+    panes.until(PANE, &UNKNOWN);
+    panes.give(PANE, true);
+    assert!(opened(&host, "first"));
+    host.open_in(OTHER, other.url(), None);
+    panes.until(OTHER, &UNKNOWN);
+    panes.give(OTHER, true);
+    assert_eq!(panes.until(PANE, &DialogKind::CutOff), None);
+    assert_eq!(
+        panes.held[&PANE].origin.as_deref(),
+        Some(server.url().trim_end_matches('/'))
+    );
+
+    // Loaded again by hand, it opens over the connection it has, marked, and
+    // at once again over a new one, which asks.
+    reload(&host);
+    assert_eq!(panes.until(PANE, &UNKNOWN), Some(true));
+    panes.give(PANE, true);
+    // That cuts off the other, whose own offer asks as well.
+    panes.until(OTHER, &DialogKind::CutOff);
+    panes.give(OTHER, true);
+    assert_eq!(panes.until(OTHER, &UNKNOWN), None);
+    // Refused, it takes no name, though Chromium's record is gone.
+    panes.give(OTHER, false);
+    panes.until(PANE, &DialogKind::CutOff);
+    // What the person let stand still does, so it isn't asked about.
+    panes.give(PANE, true);
+    let opened = host.until(|event| match event {
+        Event::Dialog {
+            pane: PANE,
+            dialog: Some(dialog),
+        } => panic!("it asked {dialog:?}"),
+        Event::Document {
+            pane: PANE,
+            unverified,
+            ..
+        } => Some(*unverified),
+        _ => None,
+    });
+    assert!(opened);
 }
 
 #[test]

@@ -876,6 +876,10 @@ pub enum DialogKind {
         /// They let another certificate of this server's stand before.
         changed: bool,
     },
+    /// Whether to load the page again, which can't load more: the person has
+    /// opened another server on this computer since, and Chromium no longer
+    /// takes this one's certificate. The page doesn't wait on the answer.
+    CutOff,
 }
 
 /// Why a certificate can't be verified.

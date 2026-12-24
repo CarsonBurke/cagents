@@ -1,6 +1,7 @@
 //! The dialogs a page's scripts open, `alert`, `confirm` and `prompt`, the
 //! question before leaving a page that would lose what it holds, and whether
-//! to open a server on this computer whose certificate can't be verified.
+//! to open a server on this computer whose certificate can't be verified,
+//! or load its page again once Chromium no longer takes that.
 //!
 //! The page waits on its dialog, so it is asked under the pane's toolbar,
 //! as the clipboard question is: the page can't draw over it, and the rest
@@ -155,6 +156,18 @@ fn wording(dialog: &Dialog, device: Option<&(String, u16)>) -> Wording {
             accept: "Open anyway",
             cancel: Some("Cancel"),
         },
+        DialogKind::CutOff => Wording {
+            title: dialog.origin.as_deref().map_or_else(
+                || "This page can't load more".into(),
+                |origin| format!("{} can't load more", shown(origin)),
+            ),
+            body: Some(
+                "Another server on this computer was opened since. Reload this page to go on."
+                    .into(),
+            ),
+            accept: "Reload",
+            cancel: Some("Not now"),
+        },
         DialogKind::Alert | DialogKind::Confirm | DialogKind::Prompt { .. } => Wording {
             title: match (&dialog.origin, &dialog.embedder) {
                 (Some(origin), Some(embedder)) => {
@@ -270,8 +283,10 @@ impl Cagents {
             heard: Since::default(),
         });
         // What the person types in the address or find bar stays there, as
-        // does what they type in the sidebar.
-        if !holds_keyboard || browser.typing.is_some() {
+        // does what they type in the sidebar, or in a page that waits on
+        // nothing.
+        let waits = !matches!(asked.dialog.kind, DialogKind::CutOff);
+        if !holds_keyboard || browser.typing.is_some() || !waits {
             return Task::none();
         }
         let prompts = matches!(asked.dialog.kind, DialogKind::Prompt { .. });
@@ -555,6 +570,25 @@ mod tests {
         let there = wording(&asks(true), Some(&device)).body.unwrap();
         assert!(there.contains("port 5174 on build host"), "{there}");
         assert!(there.contains("accepted before"), "{there}");
+    }
+
+    #[test]
+    fn a_page_that_is_cut_off_says_so_and_leaves_the_keyboard_alone() {
+        let cut_off = Dialog {
+            origin: Some("https://localhost:5173".into()),
+            message: String::new(),
+            ..dialog(1, DialogKind::CutOff)
+        };
+        let words = wording(&cut_off, None);
+        assert_eq!(words.title, "localhost:5173 can't load more");
+        assert_eq!((words.accept, words.cancel), ("Reload", Some("Not now")));
+
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        app.refresh_ui.focused = true;
+        assert!(app.card_holds_keyboard(card));
+        let task = app.browser_dialog_changed(card, Some(cut_off));
+        assert_eq!(task_focuses(task, &accept_id(card)), (false, true));
+        assert!(page(&mut app, card).dialog.is_some());
     }
 
     #[test]

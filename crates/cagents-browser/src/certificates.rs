@@ -16,6 +16,11 @@ pub struct Place {
 }
 
 impl Place {
+    /// Its name, or its address.
+    pub fn name(&self) -> &str {
+        &self.host
+    }
+
     /// Where `url`, as Chromium writes one, leads. Only the names Chromium
     /// itself takes to loopback, never asking DNS, and loopback addresses
     /// count: a public name may resolve to one today and elsewhere tomorrow.
@@ -54,6 +59,8 @@ impl Place {
 pub struct Exceptions {
     /// The certificate, in DER, the person last let stand at each place.
     allowed: HashMap<Place, Vec<u8>>,
+    /// Where it no longer stands, as they let another stand at the name.
+    displaced: HashSet<Place>,
     /// Every certificate they let stand at any port of a name.
     accepted: HashMap<String, HashSet<Vec<u8>>>,
     /// The certificate Chromium has an exception of its own for, by name.
@@ -65,15 +72,37 @@ pub struct Exceptions {
 impl Exceptions {
     /// Whether the person let `certificate` stand at `place`.
     pub fn allows(&self, place: &Place, certificate: &[u8]) -> bool {
-        self.allowed
-            .get(place)
-            .is_some_and(|allowed| allowed == certificate)
+        !self.displaced.contains(place)
+            && self
+                .allowed
+                .get(place)
+                .is_some_and(|allowed| allowed == certificate)
     }
 
-    /// Whether the person let any certificate stand at `place`. While it
-    /// isn't the one its server sends, that one has changed.
+    /// Whether the person let any certificate stand at `place`.
     pub fn known(&self, place: &Place) -> bool {
         self.allowed.contains_key(place)
+    }
+
+    /// Whether `certificate` isn't the one the person last let stand at
+    /// `place`.
+    pub fn changed(&self, place: &Place, certificate: &[u8]) -> bool {
+        self.allowed
+            .get(place)
+            .is_some_and(|allowed| allowed != certificate)
+    }
+
+    /// Whether Chromium lets a page load more from `place`, where the person
+    /// let a certificate stand: its own record still has that one.
+    pub fn reaches(&self, place: &Place) -> bool {
+        self.recorded
+            .get(&place.host)
+            .is_some_and(|recorded| self.allows(place, recorded))
+    }
+
+    /// The names at which the person let any certificate stand.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.accepted.keys().map(String::as_str)
     }
 
     /// Whether Chromium's record has to be cleared before it takes in
@@ -86,8 +115,16 @@ impl Exceptions {
     }
 
     /// The person lets `certificate` stand at `place`, or did before:
-    /// Chromium is about to record it.
+    /// Chromium is about to record it. Another that stood at another port of
+    /// the name, which Chromium has no room for, no longer does.
     pub fn allow(&mut self, place: Place, certificate: Vec<u8>) {
+        self.displaced.extend(
+            self.allowed
+                .iter()
+                .filter(|(at, allowed)| at.host == place.host && **allowed != certificate)
+                .map(|(at, _)| at.clone()),
+        );
+        self.displaced.remove(&place);
         self.accepted
             .entry(place.host.clone())
             .or_default()
@@ -205,6 +242,42 @@ mod tests {
 
         assert!(exceptions.known(&place));
         assert!(!exceptions.known(&Place::of("https://localhost:8443/").unwrap()));
+    }
+
+    #[test]
+    fn another_certificate_at_a_name_ends_what_stood_at_its_other_ports() {
+        let mut exceptions = Exceptions::default();
+        let [one, other, apart] = [
+            "https://localhost:5173/",
+            "https://localhost:8443/",
+            "https://app.localhost:8443/",
+        ]
+        .map(|url| Place::of(url).unwrap());
+        exceptions.allow(apart.clone(), b"first".to_vec());
+        exceptions.allow(one.clone(), b"first".to_vec());
+        assert!(exceptions.reaches(&one));
+        // Until Chromium has it again, a page there loads nothing more.
+        exceptions.cleared();
+        assert!(!exceptions.reaches(&one));
+        assert!(exceptions.allows(&one, b"first"));
+
+        exceptions.allow(other.clone(), b"second".to_vec());
+        assert!(exceptions.reaches(&other));
+        assert!(!exceptions.reaches(&one));
+        assert!(!exceptions.allows(&one, b"first"));
+        // It is asked about again, though it is the one from before.
+        assert!(!exceptions.changed(&one, b"first"));
+        assert!(exceptions.changed(&one, b"second"));
+        assert!(exceptions.slipped(&one, b"first"));
+        assert!(exceptions.allows(&apart, b"first"));
+
+        exceptions.cleared();
+        exceptions.allow(one.clone(), b"first".to_vec());
+        assert!(exceptions.reaches(&one));
+        assert!(!exceptions.allows(&other, b"second"));
+        let mut names: Vec<_> = exceptions.names().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["app.localhost", "localhost"]);
     }
 
     #[test]

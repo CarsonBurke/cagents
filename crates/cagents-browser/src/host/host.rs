@@ -161,6 +161,10 @@ struct Pane {
     /// The page's JavaScript dialog waiting for the agent or the person to
     /// answer it.
     dialog: Option<HeldDialog>,
+    /// The server of the person's page, if they let its certificate stand.
+    stands_at: Option<Place>,
+    /// They were told that Chromium no longer takes it: see [`tell_cut_off`].
+    cut_off: bool,
     /// The dialogs its other frames asked while the person has `dialog`, in
     /// order: see [`next_dialog`].
     waiting: VecDeque<Question>,
@@ -303,6 +307,8 @@ impl Pane {
             driven: false,
             connected: false,
             dialog: None,
+            stands_at: None,
+            cut_off: false,
             waiting: VecDeque::new(),
             leaving: None,
             asked: false,
@@ -362,6 +368,8 @@ enum Reply {
         place: Place,
         certificate: Vec<u8>,
     },
+    /// The pane, whose page can't load more.
+    CutOff(PaneId),
 }
 
 impl Reply {
@@ -375,6 +383,11 @@ impl Reply {
                 certificate,
             } => {
                 let_stand(place, certificate, &callback);
+            }
+            Self::CutOff(pane) => {
+                if let Some(browser) = browser(pane).filter(|_| accept) {
+                    load_anew(&browser);
+                }
             }
         }
     }
@@ -401,7 +414,18 @@ impl Question {
 
     /// The browser asks it, not the page, which can't be told to stop.
     fn browsers(&self) -> bool {
-        self.unload() || matches!(self.reply, Reply::Certificate { .. })
+        self.unload() || self.certificate() || self.cut_off()
+    }
+
+    /// A navigation waits on it for its server's certificate.
+    fn certificate(&self) -> bool {
+        matches!(self.reply, Reply::Certificate { .. })
+    }
+
+    /// It says that the page can't load more. Nothing waits on it, so it
+    /// gives way to what does, and only the page's going ends it.
+    fn cut_off(&self) -> bool {
+        matches!(self.reply, Reply::CutOff(_))
     }
 }
 
@@ -1456,7 +1480,7 @@ fn ask(pane: PaneId, mut question: Question) -> bool {
             return (false, None, None);
         };
         if let Some(shown) = state.dialog.take_if(|dialog| dialog.shown.is_some()) {
-            if shown.question.unload() || !question.unload() {
+            if shown.question.unload() || !(question.unload() || shown.question.cut_off()) {
                 state.dialog = Some(shown);
                 state.waiting.push_back(question);
                 return (true, None, None);
@@ -1589,7 +1613,11 @@ pub fn dialog_gone(pane: PaneId) {
     // answer isn't let go of when CEF then tells of its end.
     let gone = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
-        Some((state.dialog.take()?, std::mem::take(&mut state.waiting)))
+        let dialog = state.dialog.take_if(|dialog| !dialog.question.cut_off())?;
+        let (kept, waiting): (VecDeque<_>, VecDeque<_>) =
+            state.waiting.drain(..).partition(Question::cut_off);
+        state.waiting = kept;
+        Some((dialog, waiting))
     });
     let Some((dialog, waiting)) = gone else {
         return;
@@ -1599,6 +1627,7 @@ pub fn dialog_gone(pane: PaneId) {
     }
     drop((dialog, waiting));
     watch_frames(pane);
+    next_dialog(pane);
 }
 
 /// Dismisses the pane's held dialog, and those waiting behind it: see
@@ -1655,13 +1684,78 @@ pub fn clear_exceptions() {
 }
 
 /// The navigation that waits on `callback` goes on to `place`, whose
-/// `certificate` the person let stand.
+/// `certificate` the person let stand. Agents' profiles are kept from it
+/// first, as they would inherit it.
 fn let_stand(place: Place, certificate: Vec<u8>, callback: &Callback) {
+    let agents: Vec<_> = with_host(|host| host.contexts.values().cloned().collect());
+    if !agents
+        .iter()
+        .all(|context| crate::profiles::keep_exception_out(context, place.name()))
+    {
+        eprintln!("cagents-browser: couldn't keep a certificate from agents, so it isn't used");
+        callback.cancel();
+        return;
+    }
     if exceptions().crowds(&place, &certificate) {
         clear_exceptions();
     }
     exceptions().allow(place, certificate);
     callback.cont();
+    tell_cut_off();
+}
+
+/// The names of servers an agent's new profile must refuse for itself.
+pub fn excepted_names() -> Vec<String> {
+    exceptions().names().map(str::to_owned).collect()
+}
+
+/// Has each of the person's pages whose server Chromium no longer takes the
+/// certificate of say so, once, and those that can load again no longer.
+/// While a navigation waits on a certificate, that isn't settled.
+pub fn tell_cut_off() {
+    let changed = with_host(|host| {
+        let unsettled = host.panes.values().any(|state| {
+            state
+                .dialog
+                .iter()
+                .map(|dialog| &dialog.question)
+                .chain(&state.waiting)
+                .any(Question::certificate)
+        });
+        if unsettled || host.quitting {
+            return Vec::new();
+        }
+        let exceptions = exceptions();
+        host.panes
+            .iter_mut()
+            .filter_map(|(pane, state)| {
+                let place = state.stands_at.as_ref()?;
+                let cut_off = !exceptions.reaches(place);
+                let told = std::mem::replace(&mut state.cut_off, cut_off);
+                (told != cut_off).then_some((*pane, cut_off))
+            })
+            .collect()
+    });
+    for (pane, cut_off) in changed {
+        if !cut_off {
+            withdraw(pane, Question::cut_off);
+            continue;
+        }
+        let origin = browser(pane)
+            .and_then(|browser| browser.main_frame())
+            .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()));
+        ask(
+            pane,
+            Question {
+                reply: Reply::CutOff(pane),
+                kind: wire::DialogKind::CutOff,
+                origin,
+                embedder: None,
+                message: String::new(),
+                again: None,
+            },
+        );
+    }
 }
 
 /// Whether Chromium has an exception for a server on this computer.
@@ -1732,7 +1826,7 @@ pub fn certificate_refused(
         let_stand(place, certificate, callback);
         return true;
     }
-    let changed = exceptions().known(&place);
+    let changed = exceptions().changed(&place, &certificate);
     ask(
         pane,
         Question {
@@ -1753,8 +1847,12 @@ pub fn certificate_refused(
 /// Nothing loads in `pane` any more, so no navigation waits on a
 /// certificate: it was stopped, or went elsewhere.
 pub fn certificate_gone(pane: PaneId) {
-    let asks = |question: &Question| matches!(question.reply, Reply::Certificate { .. });
-    // Released outside the borrow: that cancels the navigation.
+    withdraw(pane, Question::certificate);
+}
+
+/// Lets go of the questions in `pane` that `asks` picks, unanswered.
+fn withdraw(pane: PaneId, asks: fn(&Question) -> bool) {
+    // Released outside the borrow: that cancels a navigation.
     let gone = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let shown = state.dialog.take_if(|dialog| asks(&dialog.question));
@@ -1796,18 +1894,34 @@ pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
         return exceptions().known(&place);
     };
     if !exceptions().slipped(&place, &certificate) {
-        return exceptions().allows(&place, &certificate);
+        let allowed = exceptions().allows(&place, &certificate);
+        if allowed {
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane) {
+                    state.stands_at = Some(place);
+                }
+            });
+        }
+        return allowed;
     }
     if !exceptions().ask_again(&place) {
         return true;
     }
     eprintln!("cagents-browser: pane {pane:?} loads again to ask about its certificate");
     clear_exceptions();
-    // A connection that is already open asks about nothing.
-    if let Some(context) = request_context_get_global_context() {
+    load_anew(browser);
+    true
+}
+
+/// Loads the page of the person's `browser` again over new connections, as
+/// one that is already open has its server's certificate looked at no more.
+fn load_anew(browser: &Browser) {
+    let url = browser
+        .main_frame()
+        .map(|frame| CefString::from(&frame.url()).to_string());
+    if let (Some(url), Some(context)) = (url, request_context_get_global_context()) {
         context.close_all_connections(Some(&mut AskAgainBuilder::new(browser.clone(), url)));
     }
-    true
 }
 
 wrap_completion_callback! {
@@ -5003,7 +5117,14 @@ pub fn committed(pane: PaneId) {
     // matches it hasn't counted.
     stop_finding(pane);
     stop_dropping(pane);
-    // The document that asked is gone.
+    // The page that was cut off is gone, and the document that asked.
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.stands_at = None;
+            state.cut_off = false;
+        }
+    });
+    withdraw(pane, Question::cut_off);
     dialog_gone(pane);
     report_zoom();
     let first = with_host(|host| {
