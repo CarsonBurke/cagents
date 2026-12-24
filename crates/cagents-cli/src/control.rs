@@ -449,8 +449,11 @@ where
         .is_none_or(|name| name == "local")
         && !cagents::device::is_remote();
     if hosted
-        && let TopCommand::Account { command } = &cli.command
-        && let Some(error) = accounts::hosted_refusal(command)
+        && let Some(error) = match &cli.command {
+            TopCommand::Account { command } => accounts::hosted_refusal(command),
+            TopCommand::Linear(command) => linear::hosted_refusal(command),
+            _ => None,
+        }
         && !caller_is_person_in_shell()
     {
         emit_error(cli.global.json, &error);
