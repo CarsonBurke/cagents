@@ -189,6 +189,16 @@ impl Runtime {
                     Some(Action::OpenImage(self.target, owner.clone())),
                     cached.image_error.clone().unwrap_or_else(|| label.clone()),
                 ),
+                Some((cached, None)) if cached.image_unavailable && cached.image_passing => (
+                    widget::column::with_children(vec![
+                        design::caption("Preview unavailable").into(),
+                        design::caption("Try again").into(),
+                    ])
+                    .align_x(Alignment::Center)
+                    .into(),
+                    Some(Action::LoadImage(self.target, owner.clone())),
+                    cached.image_error.clone().unwrap_or_else(|| label.clone()),
+                ),
                 Some((cached, None)) if cached.image_unavailable => (
                     design::caption("Preview unavailable").into(),
                     None,
@@ -222,10 +232,14 @@ impl Runtime {
             ));
         // A tile that loads rather than opens says so to assistive
         // technology as it does on screen.
-        let name = if matches!(press, Some(Action::LoadImage(..))) {
-            tip.clone()
-        } else {
-            label
+        let name = match press {
+            Some(Action::LoadImage(..))
+                if cached.is_some_and(|cached| cached.image_unavailable) =>
+            {
+                format!("{label} · Try again")
+            }
+            Some(Action::LoadImage(..)) => tip.clone(),
+            _ => label,
         };
         let tile = crate::interaction::a11y_target(
             widget::button::custom(frame)

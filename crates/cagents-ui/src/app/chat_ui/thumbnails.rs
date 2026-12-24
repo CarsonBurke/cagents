@@ -13,10 +13,22 @@ const PICTURE: (u32, u32) = (
     2 * view::PICTURE_HEIGHT as u32,
 );
 
+/// How many times a preview that failed for a reason that may pass is read
+/// again on its own, [`images::figure::RETRY`] apart.
+const RETRIES: usize = 3;
+
 struct Entry {
     source: Arc<PathBuf>,
     attachment: Attachment,
     loaded: Option<images::Loaded>,
+    /// How many reads in a row failed for a reason that may pass.
+    failures: usize,
+}
+impl Entry {
+    /// Whether its failure is worth another read.
+    fn retries(&self) -> bool {
+        (1..=RETRIES).contains(&self.failures)
+    }
 }
 #[derive(Default)]
 pub(super) struct Cache {
@@ -72,6 +84,7 @@ impl Cache {
                 source: Arc::new(path.clone()),
                 attachment: attachment.clone(),
                 loaded: None,
+                failures: 0,
             });
         }
     }
@@ -89,13 +102,25 @@ impl Cache {
             _ => None,
         }
     }
-    pub(super) fn complete(&mut self, path: &Arc<PathBuf>, loaded: images::Loaded) {
+    pub(super) fn complete(&mut self, path: &Arc<PathBuf>, loaded: impl Into<images::Viewed>) {
+        let (loaded, passing) = match loaded.into() {
+            images::Viewed::Loaded(loaded) => (loaded, false),
+            images::Viewed::Unreadable(unreadable) => (
+                images::Loaded::Failed(unreadable.preview()),
+                unreadable.passing(),
+            ),
+        };
         if let Some(entry) = self.entries.get_mut(path.as_path())
             && Arc::ptr_eq(&entry.source, path)
         {
-            if matches!(loaded, images::Loaded::Deferred(_)) {
+            let deferred = matches!(loaded, images::Loaded::Deferred(_));
+            if !deferred {
+                entry.failures = if passing { entry.failures + 1 } else { 0 };
+            }
+            if deferred || entry.retries() {
                 // A second deferral needs its own subscription even when it
-                // waits for the same resource as the first one.
+                // waits for the same resource as the first one, and so does
+                // another read.
                 entry.source = Arc::new(path.as_ref().clone());
             }
             entry.loaded = Some(loaded);
@@ -109,6 +134,7 @@ impl Cache {
         for entry in self.entries.values_mut() {
             entry.source = Arc::new(entry.source.as_ref().clone());
             entry.loaded = None;
+            entry.failures = 0;
         }
         self.version = self.version.wrapping_add(1);
     }
@@ -125,6 +151,7 @@ impl Cache {
                 let wait = match &entry.loaded {
                     None => None,
                     Some(images::Loaded::Deferred(pressure)) => Some(pressure.clone()),
+                    Some(_) if entry.retries() => None,
                     Some(_) => return None,
                 };
                 Some(Subscription::run_with(
@@ -133,6 +160,7 @@ impl Cache {
                         path: entry.source.clone(),
                         attachment: entry.attachment.clone(),
                         wait,
+                        again: entry.retries(),
                         bound: if self.pictures { PICTURE } else { CHIP },
                         elsewhere: elsewhere.map(str::to_owned),
                     },
@@ -148,6 +176,8 @@ struct Source {
     path: Arc<PathBuf>,
     attachment: Attachment,
     wait: Option<images::Pressure>,
+    /// Read again after a failure, once it has had time to pass.
+    again: bool,
     bound: (u32, u32),
     /// The computer the pane is on, when that isn't the window's primary,
     /// whose files and store are the only ones this window reads.
@@ -176,27 +206,31 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
             return action(Action::ThumbnailLoaded(
                 source.target,
                 source.path,
-                images::Loaded::Failed(super::images_elsewhere(on)),
+                images::Loaded::Failed(super::images_elsewhere(on)).into(),
             ));
         }
         if let Some(pressure) = source.wait {
             pressure.available().await;
         }
+        if source.again {
+            tokio::time::sleep(images::figure::RETRY).await;
+        }
         let path = source.path.clone();
         let attachment = source.attachment;
-        let loaded = images::worker(move || {
+        let loaded = images::run_worker(move || {
             if let Some(reference) = &attachment.reference {
                 return images::managed_thumbnail(reference, source.bound);
             }
             if crate::device::is_remote() {
-                return images::Loaded::Failed(super::IMAGE_ON_DEVICE.into());
+                return images::Loaded::Failed(super::IMAGE_ON_DEVICE.into()).into();
             }
             if let Err(error) = chat::attachment_assets::validate(&attachment) {
-                return images::Loaded::Failed(error);
+                return images::Loaded::Failed(error).into();
             }
-            images::thumbnail(&path, source.bound)
+            images::thumbnail(&path, source.bound).into()
         })
-        .await;
+        .await
+        .unwrap_or(images::Viewed::Loaded(images::Loaded::Unavailable));
         action(Action::ThumbnailLoaded(source.target, source.path, loaded))
     }))
 }
@@ -297,6 +331,33 @@ mod tests {
             Some(images::Loaded::Deferred(_))
         ));
     }
+    /// A device that was out of reach for a moment doesn't leave a chip
+    /// without its picture, and one that stays away isn't asked for ever.
+    #[test]
+    fn a_preview_the_device_did_not_send_is_read_again_a_few_times() {
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let path = Path::new("/fixture/image.png");
+        let mut cache = Cache::default();
+        cache.sync(&[attachment("/fixture/image.png")]);
+        let fail = |cache: &mut Cache, unreadable| {
+            let source = cache.entries[path].source.clone();
+            cache.complete(&source, images::Viewed::Unreadable(unreadable));
+            let again = !Arc::ptr_eq(&source, &cache.entries[path].source);
+            assert_eq!(cache.subscriptions(target, None).len(), usize::from(again));
+            again
+        };
+        for _ in 0..RETRIES {
+            assert!(fail(&mut cache, images::Unreadable::unsent("Image 1")));
+        }
+        assert!(!fail(&mut cache, images::Unreadable::unsent("Image 1")));
+
+        // A copy that is gone stays gone.
+        cache.forget();
+        assert!(!fail(&mut cache, images::Unreadable::missing("Image 1")));
+    }
     /// A pane on another device than the window's primary reads no
     /// thumbnail from this computer and says why, without waiting for image
     /// memory it won't use.
@@ -315,6 +376,7 @@ mod tests {
             path: Arc::new(attachment.path.clone()),
             attachment,
             wait: Some(images::Pressure::for_test(semaphore, 1)),
+            again: false,
             bound: CHIP,
             elsewhere: Some("studio".into()),
         };
@@ -326,7 +388,7 @@ mod tests {
         assert_eq!(answered, target);
         assert!(matches!(
             &loaded,
-            images::Loaded::Failed(reason)
+            images::Viewed::Loaded(images::Loaded::Failed(reason))
                 if *reason == "This image is on studio, so this window can't show it yet."
         ));
     }

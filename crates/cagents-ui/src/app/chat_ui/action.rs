@@ -449,7 +449,7 @@ pub enum Action {
     RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
-    ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
+    ThumbnailLoaded(Target, Arc<PathBuf>, images::Viewed),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),

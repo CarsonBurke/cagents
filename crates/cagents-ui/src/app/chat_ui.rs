@@ -2294,6 +2294,9 @@ struct CachedItem {
     /// app could be given it either; otherwise its bytes were read and only
     /// drawing them here failed.
     image_unreadable: bool,
+    /// Its stored copy couldn't be read for a reason that may pass, so the
+    /// reader can have it read again.
+    image_passing: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -2621,6 +2624,7 @@ impl CachedItem {
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
             cached.image_unreadable = previous.image_unreadable;
+            cached.image_passing = previous.image_passing;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -2832,7 +2836,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
-            image_unreadable,
+            (image_unreadable, image_passing),
             image_error,
             image_attempt,
             image_wait,
@@ -2849,7 +2853,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
-                    cached.image_unreadable,
+                    (cached.image_unreadable, cached.image_passing),
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -3011,6 +3015,7 @@ impl CachedItem {
             image_item,
             image_unavailable,
             image_unreadable,
+            image_passing,
             image_error,
             image_attempt,
             image_wait,

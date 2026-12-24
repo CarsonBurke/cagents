@@ -646,6 +646,14 @@ impl Unreadable {
             _ => None,
         }
     }
+    /// Whether reading it again may find it: its store or the device failed
+    /// to answer, rather than refusing the image.
+    pub(super) fn passing(&self) -> bool {
+        matches!(
+            self.cause,
+            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_)
+        )
+    }
     /// What the store or device said, for a notice's details, when it says
     /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
     /// words for its other refusals only restate them.
@@ -680,6 +688,15 @@ impl Unreadable {
             detail: format!("{label} has changed or is missing. Attach the image again."),
         }
     }
+    /// The answer of a device that couldn't be reached.
+    #[cfg(test)]
+    pub(super) fn unsent(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            cause: Cause::Device(Some("studio".into())),
+            detail: "The connection was lost.".into(),
+        }
+    }
     /// Why, and what to do about it, as sentences that don't name the image.
     fn explanation(&self) -> String {
         let mut explanation = self.reason();
@@ -696,7 +713,7 @@ impl Unreadable {
         explanation
     }
     /// The caption in place of a picture that couldn't be shown at all.
-    fn preview(&self) -> String {
+    pub(super) fn preview(&self) -> String {
         format!("Can't show {}. {}", self.label, self.explanation())
     }
     /// The caption beside a smaller preview drawn in place of the picture,
@@ -735,14 +752,15 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         )
     })
 }
-pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Loaded {
-    managed_with_request(
+pub(super) fn managed_thumbnail(reference: &chat::ImageReference, bound: (u32, u32)) -> Viewed {
+    managed_read(
         reference,
         crate::device::is_remote(),
         Some(bound),
         DecodeAdmission::Defer,
         crate::device_service::stored_image::read,
     )
+    .map_or_else(Viewed::Unreadable, Viewed::Loaded)
 }
 
 #[derive(Clone)]
@@ -1168,9 +1186,13 @@ pub(super) fn complete(
     attempt: u64,
     loaded: impl Into<Viewed>,
 ) -> Option<usize> {
-    let (loaded, unreadable) = match loaded.into() {
-        Viewed::Loaded(loaded) => (loaded, false),
-        Viewed::Unreadable(unreadable) => (Loaded::Failed(unreadable.preview()), true),
+    let (loaded, unreadable, passing) = match loaded.into() {
+        Viewed::Loaded(loaded) => (loaded, false, false),
+        Viewed::Unreadable(unreadable) => (
+            Loaded::Failed(unreadable.preview()),
+            true,
+            unreadable.passing(),
+        ),
     };
     let interested = interest(runtime);
     if !interested
@@ -1266,6 +1288,7 @@ pub(super) fn complete(
     cached.image_wait = None;
     cached.image_unavailable = matches!(loaded, Loaded::Unavailable | Loaded::Failed(_));
     cached.image_unreadable = unreadable;
+    cached.image_passing = passing;
     cached.image_error = match &loaded {
         Loaded::Failed(error) => Some(error.clone()),
         _ => None,
@@ -2769,21 +2792,24 @@ impl Runtime {
                         .clone()
                         .unwrap_or_else(|| format!("{label} · Preview unavailable")),
                 );
-                if !openable(item, cached) {
+                let row = self.row_target(item);
+                let (offer, press) = if openable(item, cached) {
+                    // Its stored copy was read; only drawing it here failed,
+                    // so another app may still show it.
+                    (
+                        "Open in another app",
+                        Action::OpenImageExternally(self.target, row),
+                    )
+                } else if cached.image_passing {
+                    ("Try again", Action::LoadImage(self.target, row))
+                } else {
                     return caption.into();
-                }
-                // Its stored copy was read; only drawing it here failed, so
-                // another app may still show it.
+                };
                 widget::column::with_children(vec![
                     caption.into(),
                     crate::ui_controls::owned(
                         self.row_target(item),
-                        crate::ui_controls::button::secondary("Open in another app").on_press(
-                            action(Action::OpenImageExternally(
-                                self.target,
-                                self.row_target(item),
-                            )),
-                        ),
+                        crate::ui_controls::button::secondary(offer).on_press(action(press)),
                     ),
                 ])
                 .spacing(step::GAP_XS)
