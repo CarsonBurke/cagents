@@ -21,6 +21,7 @@ app-server 0.159.3, and Oh My Pi 18.2.9.
 | Direct child messaging, stop and restart controls | No native controls | Remaining native UI gap | RPC unavailable |
 | Suggested next prompt | Optional SDK suggestion | Optional experimental prediction API | API unavailable |
 | Model, reasoning, attachments, skills, compaction | Supported where provider advertises them | Supported | Supported |
+| Fast mode | Supported | On models that offer it | Supported; a model without it is refused, with OMP's reason |
 | Runtime permission policy | Provider modes; source-labelled rules and Auto context with live-session edits | Common policy presets | Launch/settings configuration |
 | Permission recovery | Footer notice, denied input/reason, explicit retry drafts, pending approvals | Pending approvals | Pending approvals |
 | Steering timing | Next delivery boundary | Active turn steering | Between tools or after the turn |

@@ -20,6 +20,7 @@ mod adapter;
 mod approvals;
 mod background;
 mod deliveries;
+mod fast_mode;
 mod parse;
 use parse::*;
 pub(super) mod saved_outcome;
@@ -304,6 +305,7 @@ struct Omp {
     track_compaction: bool,
     configured_reasoning: Option<String>,
     active_model: Option<chat::ActiveModel>,
+    fast: fast_mode::Fast,
 }
 
 struct StateRequest {

@@ -343,7 +343,14 @@ impl Adapter for Omp {
                 let mut request=self.request("set_model"); request["provider"]=provider.into(); request["modelId"]=id.into(); step.writes.push(request);
                 if let Some(level)=reasoning {let mut request=self.request("set_thinking_level"); request["level"]=level.into();step.writes.push(request);}
             }
-            Command::SetFastMode { .. } => return Err("Fast mode is not advertised by this OMP connection".into()),
+            Command::SetFastMode { enabled } => {
+                if !self.fast.offered {
+                    return Err("This version of Oh My Pi doesn\u{2019}t offer fast mode here.".into());
+                }
+                let mut request = self.request("set_fast_mode");
+                request["enabled"] = enabled.into();
+                step.writes.push(request);
+            }
             Command::SetPermissionMode{..} => return Err("Oh My Pi keeps the approval mode it started with for the whole session. Start a new session to use another.".into()),
             Command::Compact if self.compaction_pending() => {
                 return Err("OMP is waiting for a compaction reply".into());
@@ -585,6 +592,10 @@ impl Adapter for Omp {
                         message: error.into(),
                         fatal,
                     });
+                    if command == "set_fast_mode" {
+                        let model = self.active_model.as_ref().map(|model| model.id.as_str());
+                        step.events.push(self.fast.refuse(model, error));
+                    }
                     return Ok(step);
                 }
                 let data = &frame["data"];
@@ -863,7 +874,10 @@ impl Adapter for Omp {
                                 detail: "Loading conversation".into(),
                             }
                         });
+                        let model = model_id(&data["model"]);
+                        step.events.extend(self.fast.state(data, model.as_deref()));
                         step.events.push(Event::Capabilities(chat::Capabilities {
+                            fast_mode: self.fast.offered,
                             steer: true,
                             queue: data["queuedMessages"]["followUp"].is_array(),
                             attachments: true,
@@ -876,7 +890,7 @@ impl Adapter for Omp {
                             branch: true,
                             ..chat::Capabilities::default()
                         }));
-                        self.active_model = model_id(&data["model"]).map(|id| chat::ActiveModel {
+                        self.active_model = model.map(|id| chat::ActiveModel {
                             label: data["model"]["name"].as_str().unwrap_or(&id).to_owned(),
                             id,
                             reasoning: self
@@ -953,6 +967,7 @@ impl Adapter for Omp {
                         self.subscribed = text(data, "level") == "events"
                     }
                     "set_interrupt_mode" => step.writes.push(self.request("get_state")),
+                    "set_fast_mode" => step.events.extend(self.fast.changed(data)),
                     "get_branch_messages" => {
                         let points = data["messages"]
                             .as_array()
