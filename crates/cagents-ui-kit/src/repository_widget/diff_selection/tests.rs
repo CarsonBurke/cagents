@@ -309,6 +309,39 @@ fn a_fold_is_copied_whole_and_stepped_over() {
     );
 }
 
+/// A comment opens beneath the last line it is on, which may be folded away
+/// or off the screen when the lines were selected upwards or all at once. It
+/// is drawn before the comment takes the keyboard.
+#[test]
+fn a_commented_line_is_shown_wherever_it_was() {
+    use crate::github::ReviewDiffSide::{Left, Right};
+    let lines: Vec<String> = (0..80).map(|line| format!("line {line}\n")).collect();
+    let before = lines.concat();
+    let after = before
+        .replace("line 2\n", "new 2\n")
+        .replace("line 70\n", "new 70\n");
+    // The rows above line 41 hold both sides of the first change.
+    for (side, line, row) in [(Right, 41, 41), (Right, 80, 81), (Left, 71, 71)] {
+        let mut pane = Pane::new(&before, &after);
+        drop(pane.runtime.reveal_reviewed_line(side, line));
+        let folded = pane.runtime.diff_layout().unwrap().folded(DiffMode::Inline);
+        assert!(
+            matches!(folded.row(folded.display(row)), DisplayRow::Code(shown) if shown == row),
+            "{side:?} {line} is not folded"
+        );
+        let (top, height) = pane.runtime.extent(row);
+        let offset = pane.runtime.diff_viewport.offset;
+        assert!(
+            top >= offset && top + height <= offset + SIZE.height,
+            "{side:?} {line} is on screen"
+        );
+    }
+
+    let mut pane = Pane::new(&before, &after);
+    drop(pane.runtime.reveal_reviewed_line(Right, 900));
+    assert_eq!(pane.runtime.diff_viewport.offset, 0.0);
+}
+
 /// The keys move the caret and, with Shift, select. A caret that leaves the
 /// screen brings the view along.
 #[test]

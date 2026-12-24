@@ -1387,6 +1387,45 @@ fn the_controls_of_a_comment_are_its_own_panes() {
     assert_ne!(one.edit_id("comment"), other.edit_id("comment"));
 }
 
+/// Answering that what was sent isn't on GitHub leads back to it, to be sent
+/// again.
+#[test]
+fn a_draft_that_was_not_sent_takes_the_keyboard_back() {
+    let settled = |sent, arrived| {
+        let mut state = ready();
+        if sent != cache::Sent::Summary {
+            drop(state.update_discussion(Action::Begin(anchor())));
+            drop(state.update_discussion(Action::Preview));
+        }
+        state.discussion.busy = true;
+        state.discussion.sent = Some(sent);
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Unknown("reply lost".into()),
+        }));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Settle { arrived }));
+        (state.take_effects(), state)
+    };
+    let shows = Effect::RevealLine {
+        side: ReviewDiffSide::Right,
+        line: 7,
+    };
+
+    let (effects, state) = settled(cache::Sent::Composer, false);
+    let draft = Effect::ReturnKeyboard(Some(state.question_ids.composer.clone()));
+    assert_eq!(effects, [shows, draft]);
+    assert!(!state.discussion.composer.as_ref().unwrap().preview);
+
+    let (effects, state) = settled(cache::Sent::Composer, true);
+    assert!(state.discussion.composer.is_none());
+    assert_eq!(effects, [Effect::ReturnKeyboard(None)]);
+
+    let (effects, state) = settled(cache::Sent::Summary, false);
+    let review = Effect::ReturnKeyboard(Some(state.question_ids.review.clone()));
+    assert_eq!(effects, [review]);
+}
+
 /// The popover opens with the keyboard in the review's summary, so Tab goes
 /// on to its choices and Submit rather than to the pane behind it.
 #[test]
@@ -2800,6 +2839,11 @@ fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
     let id = state.question_ids.composer.clone();
     let begun = state.update_discussion(Action::Begin(anchor()));
     assert!(crate::ui_controls::focuses(begun, &id));
+    let shows = |line| Effect::RevealLine {
+        side: ReviewDiffSide::Right,
+        line,
+    };
+    assert_eq!(state.take_effects(), [shows(7)], "its line is drawn first");
     let sent = |state: &State| {
         sent_from(
             state.annotation("file.rs", None, Some(7), false),
@@ -2828,6 +2872,7 @@ fn a_comment_on_a_line_is_written_and_sent_from_the_keyboard() {
         ..anchor()
     }));
     assert!(crate::ui_controls::focuses(moved, &id));
+    assert_eq!(state.take_effects(), [shows(8)]);
     assert!(!state.discussion.composer.as_ref().unwrap().preview);
 }
 

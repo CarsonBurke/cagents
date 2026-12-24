@@ -498,6 +498,12 @@ pub enum Effect {
         side: crate::github::ReviewDiffSide,
         line: u32,
     },
+    /// A discussion is open beneath a line, by its number on `side`, so the
+    /// diff scrolls there and draws it.
+    RevealLine {
+        side: crate::github::ReviewDiffSide,
+        line: u64,
+    },
     /// What the person was writing in has closed. The keyboard goes to the
     /// control that opened it, or to the diff while there is none, unless it
     /// has gone somewhere else by then.
@@ -1681,9 +1687,9 @@ pub struct AppliedRepositoryEffects {
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`, `RevealLineDiscussion`, `ReturnKeyboard`) directly to
-    /// `runtime`, and returns the
-    /// remaining shell-level actions (URLs, checkout, selection persistence).
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`, `RevealLine`,
+    /// `ReturnKeyboard`) directly to `runtime`, and returns the remaining
+    /// shell-level actions (URLs, checkout, selection persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
     /// identical across shells.
@@ -1738,15 +1744,19 @@ impl State {
                 Effect::RevealLineDiscussion { side, line } => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffLine { card, side, line })),
+                Effect::RevealLine { side, line } => applied
+                    .repository_tasks
+                    .push(runtime.reveal_reviewed_line(side, line)),
                 // Someone at the pointer isn't on the keyboard.
                 Effect::ReturnKeyboard(_) if crate::interaction::pointer_pressed_last() => {}
                 Effect::ReturnKeyboard(opener) => {
                     let diff = runtime.diff_focus_target(card);
                     if let Some(fallback) = diff.or_else(|| opener.clone()) {
                         let opener = opener.unwrap_or_else(|| fallback.clone());
-                        applied
-                            .repository_tasks
-                            .push(crate::ui_controls::keep_keyboard(opener, fallback));
+                        applied.repository_tasks.push(
+                            crate::ui_controls::keep_keyboard(opener, fallback)
+                                .chain(crate::interaction::reveal_focused()),
+                        );
                     }
                 }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),

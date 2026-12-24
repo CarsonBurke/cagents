@@ -583,6 +583,31 @@ impl RepositoryRuntime {
         self.show_diff_row(row)
     }
 
+    /// Shows the line numbered `line` on `side` of the comparison, unfolding
+    /// and scrolling to it where it isn't on screen.
+    pub(crate) fn reveal_reviewed_line(
+        &mut self,
+        side: crate::github::ReviewDiffSide,
+        line: u64,
+    ) -> Task<RepositoryAction> {
+        use crate::github::ReviewDiffSide::{Left, Right};
+        let mode = self.diff_mode;
+        let row = self
+            .diff_model()
+            .filter(|_| self.shows_diff())
+            .and_then(|model| {
+                (0..model.row_count(mode)).find(|row| {
+                    let (old, new) = diff_row_lines(model, mode, *row);
+                    let number = match side {
+                        Left => old,
+                        Right => new,
+                    };
+                    number.map(u64::from) == Some(line)
+                })
+            });
+        row.map_or_else(Task::none, |row| self.show_diff_row(row))
+    }
+
     /// Scrolls model `row` to the middle of the screen, unless it is on it.
     fn show_diff_row(&mut self, row: usize) -> Task<RepositoryAction> {
         // Finding a line supersedes a position still waiting to be placed.

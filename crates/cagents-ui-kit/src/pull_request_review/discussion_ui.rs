@@ -1198,11 +1198,10 @@ impl State {
             }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.discussion.unknown = None;
-                // The question goes, and its answers with it.
-                self.effects
-                    .push(Effect::ReturnKeyboard(self.writing_opener()));
+                let opener = self.writing_opener();
+                let sent = self.discussion.sent.take();
                 // Only the draft that was sent can be on GitHub.
-                match self.discussion.sent.take().filter(|_| arrived) {
+                match sent.filter(|_| arrived) {
                     Some(cache::Sent::Composer) => self.discussion.composer = None,
                     Some(cache::Sent::Summary) => {
                         self.discussion.summary = text_editor::Content::new();
@@ -1213,6 +1212,24 @@ impl State {
                     None => {}
                 }
                 self.discussion.confirmation = None;
+                // The question goes, and its answers with it. What wasn't sent
+                // is there to send again.
+                let back = match sent {
+                    _ if self.discussion.review_open => opener,
+                    Some(cache::Sent::Summary) if !arrived => {
+                        Some(self.question_ids.review.clone())
+                    }
+                    Some(cache::Sent::Comment) if !arrived => self.answer_id().cloned(),
+                    _ if self.discussion.composer.is_some() => {
+                        if let Some(composer) = &mut self.discussion.composer {
+                            composer.preview = false;
+                        }
+                        self.reveal_draft();
+                        Some(self.question_ids.composer.clone())
+                    }
+                    _ => opener,
+                };
+                self.effects.push(Effect::ReturnKeyboard(back));
                 return self.refresh();
             }
             Action::ToggleThread(id) => {
@@ -1466,12 +1483,14 @@ impl State {
                         composer.authority = authority;
                         composer.range = self.range.clone();
                         self.cache_dirty = true;
+                        self.reveal_draft();
                         return self.focus_composer();
                     }
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
                 self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
+                self.reveal_draft();
                 return self.focus_composer();
             }
             Action::BeginFile(path) => {
@@ -2371,6 +2390,48 @@ impl State {
         self.discussion.focus_waits = false;
         iced::widget::operation::focus(self.question_ids.composer.clone())
             .chain(crate::interaction::reveal_focused())
+    }
+
+    /// Scrolls the diff to the comment being written, if it is on the file
+    /// shown. One on a line is drawn beneath it, and only near the screen, so
+    /// it takes the keyboard only once its line is there.
+    fn reveal_draft(&mut self) {
+        let Some(path) = self.draft_path().filter(|path| {
+            self.selected
+                .as_ref()
+                .is_some_and(|selected| selected.display() == *path)
+        }) else {
+            return;
+        };
+        let Some(composer) = &self.discussion.composer else {
+            return;
+        };
+        let line = match &composer.destination {
+            Destination::Line(anchor) if !self.composer_stale(composer) => {
+                Some((anchor.side, anchor.line))
+            }
+            Destination::Line(_) | Destination::File(_) => None,
+            Destination::Reply(_) | Destination::Edit(_) => {
+                self.discussion.threads.get(path).and_then(|file| {
+                    file.lines
+                        .keys()
+                        .find(|(side, line)| {
+                            let line = u32::try_from(*line).ok();
+                            let (old, new) = match side {
+                                crate::github::ReviewDiffSide::Left => (line, None),
+                                crate::github::ReviewDiffSide::Right => (None, line),
+                            };
+                            self.composer_on(path, old, new, false)
+                        })
+                        .copied()
+                })
+            }
+        };
+        // Discussions of no line are above the first.
+        self.effects
+            .push(line.map_or(Effect::RevealFileDiscussion, |(side, line)| {
+                Effect::RevealLine { side, line }
+            }));
     }
 
     /// The control that opened what the person is writing in: the review
