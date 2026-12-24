@@ -1087,6 +1087,11 @@ pub struct Welcome {
     /// says rightly how long until one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<u64>,
+    /// The person's other computers that let this phone in when it was paired
+    /// with this one, for it to connect to as computers of its own. Not all
+    /// it knows: one missing here says nothing about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computers: Vec<IntroducedComputer>,
 }
 
 /// Another of the person's computers, which let this phone in when it was

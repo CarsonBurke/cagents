@@ -65,6 +65,10 @@ cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name onc
 cagents mobile remove PHONE
 ```
 
+Removing a phone also removes it from the devices it was let in on
+[from here](#other-computers). One that can't be reached is named, and the
+desktop asks it again until it has.
+
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
@@ -225,6 +229,37 @@ The server chooses the newest version both speak:
 When they share none, the server answers with an `unsupported_api` error
 (without an `id`) whose message says which side to update, and exits. Anything
 other than `hello` first gets a `bad_request` error and the bridge exits.
+
+### Other computers
+
+When the person pairs a phone, the desktop also offers to let it in on the
+devices they have saved there. The welcome then lists those that did, as
+`computers`, so the phone can connect to each as if it had paired there:
+
+```json
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","computers":[{"name":"laptop","user":"person","port":22,"host_key":"SHA256:…","hosts":["laptop.tail1234.ts.net","100.101.102.104"]}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | What the person calls it on the computer they paired with. |
+| `user`, `port` | The SSH login, without control characters and never empty, and the port, 1 to 65535. |
+| `host_key` | The fingerprint of its Ed25519 host key: `SHA256:` and 43 characters of base64. Pin it, as with a pairing code's `hostkey`. |
+| `hosts` | One to 16 DNS names or IP addresses, to try in order. None is a loopback or link-local address or has a zone. |
+
+There are at most 32. A phone checks all of this itself and leaves out a
+computer that doesn't hold to it. It uses the key it paired with, which must be
+`ssh-ed25519`.
+
+`computers` is left out when there are none. It isn't a list of every computer
+the phone may reach, so one missing from it is no reason to forget it: a
+computer that no longer allows the phone says so itself. Devices usually answer
+after the phone has connected, so the computer ends the connection with
+`closing` once another has let the phone in, and the next welcome lists it.
+
+A phone let in this way is known only to the devices the person ticked. None
+of them offers it further or lists `computers` for it, until the person pairs
+the phone there with a code.
 
 ### Features
 

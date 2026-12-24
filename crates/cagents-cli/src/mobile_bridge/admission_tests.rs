@@ -97,6 +97,14 @@ struct Phone {
 
 impl Phone {
     fn connects(claim: Claim) -> Self {
+        Self::connects_with(claim, Vec::new)
+    }
+
+    /// Connects while `computers` are those that let it in.
+    fn connects_with(
+        claim: Claim,
+        computers: impl Fn() -> Vec<api::IntroducedComputer> + Send + 'static,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("daemon");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -107,8 +115,8 @@ impl Phone {
             let mut input = BufReader::new(bridge_end);
             serve(
                 &socket,
-                claim,
-                None,
+                Caller { claim, ssh: None },
+                computers,
                 &mut input,
                 &outbox,
                 Arc::default(),
@@ -227,4 +235,58 @@ fn a_daemon_that_keeps_no_record_serves_a_line_as_it_did_but_never_a_named_phone
     let phone = Phone::connects(named());
     let _lease = connected(&phone.listener, Capabilities::default());
     assert!(phone.hangs_up().unwrap_err().contains("older version"));
+}
+
+fn laptop(host_key: &str) -> api::IntroducedComputer {
+    api::IntroducedComputer {
+        name: "laptop".into(),
+        user: "person".into(),
+        port: 22,
+        host_key: host_key.into(),
+        hosts: vec!["laptop.example.ts.net".into()],
+    }
+}
+
+#[test]
+fn only_a_phone_its_line_names_is_told_of_other_computers() {
+    for (claim, told) in [
+        (named(), vec![laptop("one")]),
+        (Claim::Unnamed(Allowed::asked()), Vec::new()),
+    ] {
+        let phone = Phone::connects_with(claim, || vec![laptop("one")]);
+        let mut lease = connected(&phone.listener, Capabilities::supported());
+        answer(&mut lease, Ok(access::Reply::Connected(Allowed::asked())));
+        let _control = connected(&phone.listener, Capabilities::supported());
+        let api::ServerLine::Welcome(welcome) = phone.told() else {
+            panic!("expected a welcome");
+        };
+        assert_eq!(welcome.computers, told);
+        assert_eq!(phone.hangs_up(), Ok(()));
+    }
+}
+
+#[test]
+fn a_connected_phone_connects_again_once_the_computers_that_let_it_in_settle() {
+    let read = std::cell::Cell::new(0);
+    let reads = [
+        // None is new: one is renamed, and then no longer saved.
+        vec![laptop("one")],
+        vec![laptop("one")],
+        vec![],
+        vec![],
+        // Two let it in, one after the other.
+        vec![laptop("one"), laptop("two")],
+        vec![laptop("one"), laptop("two"), laptop("three")],
+        vec![laptop("one"), laptop("two"), laptop("three")],
+    ];
+    let told = [api::IntroducedComputer {
+        name: "old laptop".into(),
+        ..laptop("one")
+    }];
+    let next = || {
+        read.set(read.get() + 1);
+        reads[read.get() - 1].clone()
+    };
+    wait_for_another(&told, next, Duration::ZERO);
+    assert_eq!(read.get(), reads.len());
 }

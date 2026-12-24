@@ -61,7 +61,10 @@ use cagents_mobile_api as api;
 use cagents::{
     chat,
     control::{ControlClient, ControlError},
-    mobile::access::{self, Ability, Allowed, Claim},
+    mobile::{
+        access::{self, Ability, Allowed, Claim},
+        introductions,
+    },
     model::{HostSessionProof, TerminalId},
     terminal::ipc::capabilities::Capability::PullRequestMerge,
 };
@@ -93,6 +96,17 @@ const MAX_BACKLOG: usize = 8;
 /// How long a phone has to read why its bridge ended before the bridge goes,
 /// read or not.
 const CLOSING: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How often to look whether another computer has let the phone in since it
+/// connected.
+const COMPUTERS_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Who is at the other end.
+struct Caller<'a> {
+    claim: Claim,
+    /// sshd's own account of the connection.
+    ssh: Option<&'a str>,
+}
 
 /// What a phone may do beyond reading and answering, from what the person
 /// allowed it.
@@ -216,10 +230,14 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
         std::process::exit(0)
     };
     let ssh = std::env::var("SSH_CONNECTION").ok();
+    let caller = Caller {
+        claim: claim.clone(),
+        ssh: ssh.as_deref(),
+    };
     match serve(
         &socket,
-        claim,
-        ssh.as_deref(),
+        caller,
+        move || introductions::computers(&claim),
         &mut input,
         &outbox,
         files,
@@ -236,16 +254,17 @@ pub fn serve_bridge(claim: Claim) -> io::Result<()> {
 
 /// The phone's side of the session: negotiate, then answer each request.
 /// Returns the reason the bridge stops, when the phone isn't what ended it.
-/// `ssh` is sshd's own account of the connection, and `files` holds what the
-/// phone sends to go with a message. `end` runs once what the phone may do has changed and it was told so.
+/// `computers` reads which others let the phone in, and `files` holds what it
+/// sends to go with a message. `end` runs once the phone was told to connect
+/// again, as what it may do or which computers it can reach has changed.
 fn serve(
     socket: &Path,
-    claim: Claim,
-    ssh: Option<&str>,
+    caller: Caller<'_>,
+    computers: impl Fn() -> Vec<api::IntroducedComputer> + Send + 'static,
     input: &mut impl BufRead,
     outbox: &Outbox,
     files: Arc<files::Ledger>,
-    end: impl FnOnce() + Send + 'static,
+    end: impl FnOnce() + Clone + Send + 'static,
 ) -> Result<(), String> {
     let Some(hello) = read_hello(input, outbox)? else {
         return Ok(());
@@ -272,7 +291,8 @@ fn serve(
         );
         return Ok(());
     };
-    let (scope, lease) = match admitted(socket, claim) {
+    let introducible = matches!(caller.claim, Claim::Phone(_));
+    let (scope, lease) = match admitted(socket, caller.claim) {
         Ok(admitted) => admitted,
         Err(Unserved::Refused(error)) => {
             outbox.error(None, error);
@@ -282,6 +302,7 @@ fn serve(
     };
     if let Some(lease) = lease {
         let outbox = outbox.clone();
+        let end = end.clone();
         thread::Builder::new()
             .name("mobile-lease".into())
             .spawn(move || {
@@ -294,7 +315,7 @@ fn serve(
     let mut control = ControlClient::connect(socket).map_err(|error| {
         format!("Could not reach the computer's cagents background service: {error}")
     })?;
-    if let Some(endpoints) = ssh.and_then(ssh_endpoints) {
+    if let Some(endpoints) = caller.ssh.and_then(ssh_endpoints) {
         control
             .register_mobile_bridge(endpoints)
             .map_err(|error| format!("Could not register the phone connection: {error}"))?;
@@ -308,6 +329,19 @@ fn serve(
     );
     if welcome.features.contains(&api::Feature::MessageKeys) {
         welcome.service = sent::service(control.proof());
+    }
+    if introducible {
+        welcome.computers = computers();
+        let told = welcome.computers.clone();
+        let outbox = outbox.clone();
+        thread::Builder::new()
+            .name("mobile-computers".into())
+            .spawn(move || {
+                wait_for_another(&told, computers, COMPUTERS_CHECK);
+                outbox.close("The computer's cagents ended the connection.".into());
+                end();
+            })
+            .map_err(|error| format!("Could not watch the phone's computers: {error}"))?;
     }
     outbox.send(api::ServerLine::Welcome(welcome));
     let mut bridge = Bridge::new(socket.to_owned(), scope, control, outbox.clone(), offer);
@@ -324,6 +358,29 @@ fn serve(
         if let Some(stop) = bridge.handle(&line) {
             return Err(stop);
         }
+    }
+}
+
+/// Waits until `computers` holds one that isn't among those `told`, and is
+/// no longer changing. The phone hears of computers only as it connects, and
+/// the others are asked to let it in once it is paired, so it is usually
+/// connected before they have.
+fn wait_for_another(
+    told: &[api::IntroducedComputer],
+    computers: impl Fn() -> Vec<api::IntroducedComputer>,
+    every: std::time::Duration,
+) {
+    let mut before = told.to_vec();
+    loop {
+        thread::sleep(every);
+        let now = computers();
+        let another = now
+            .iter()
+            .any(|computer| told.iter().all(|told| told.host_key != computer.host_key));
+        if another && now == before {
+            return;
+        }
+        before = now;
     }
 }
 
@@ -535,6 +592,7 @@ fn welcome(
         withheld,
         service: None,
         now: chat::now_ms(),
+        computers: Vec::new(),
     }
 }
 
