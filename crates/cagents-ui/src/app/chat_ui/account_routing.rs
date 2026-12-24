@@ -813,7 +813,7 @@ impl Cagents {
         if account.provider != runtime.session.launch.provider {
             return Err((
                 SendRefusal::AccountProviderMismatch,
-                "That account belongs to a different provider. Choose an account for this draft’s provider and try again.".into(),
+                "That account is for another agent. Choose one of this chat’s accounts and try again.".into(),
             ));
         }
         let mut session = runtime.session.clone();

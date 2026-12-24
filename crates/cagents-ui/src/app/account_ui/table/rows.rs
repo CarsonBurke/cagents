@@ -1377,7 +1377,7 @@ pub(super) fn menu<'a>(
             crate::ui_controls::popover_item(
                 Icon::Terminal,
                 "Sign in again",
-                "Run the provider's login in a terminal",
+                "Opens a terminal to sign in from",
                 action(Action::SignIn(id.clone())),
             )
             .into(),

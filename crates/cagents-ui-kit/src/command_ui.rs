@@ -1690,7 +1690,7 @@ impl State {
             }
             if !any {
                 providers = providers.push(crate::design::caption(
-                    "No accounts for these providers. Sign in from Accounts.",
+                    "No accounts for these agents. Sign in from Accounts.",
                 ));
             }
         }
