@@ -1821,7 +1821,7 @@ fn files_section_parts<'a>(
         .opacity(if row.ignored { 0.5 } else { 1.0 });
         let selected = matches!(
             state.panel_selection.as_ref(),
-            Some(PanelSelection { path, basis: None }) if *path == row.path
+            Some(PanelSelection { path, basis: None }) if !row.directory && *path == row.path
         );
         let row_button = panel_row(
             &*chrome.accessible_name,
@@ -2253,6 +2253,38 @@ pub(super) fn file_row_page<'a>(
     (visible, count)
 }
 
+/// Whether a row of folders from `outermost` to `innermost` is folded: any of
+/// them may be the one that was, while each had a row of its own.
+pub(crate) fn is_folded(
+    folded: &BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) -> bool {
+    // A path sorts after those it begins with, so the run lies between its ends.
+    folded
+        .range::<RepoPath, _>(outermost..=innermost)
+        .any(|folder| in_run(folder, outermost, innermost))
+}
+
+/// Unfolds the row, or folds its innermost folder: should the others get more
+/// changes, those show.
+pub(crate) fn toggle_folded(
+    folded: &mut BTreeSet<RepoPath>,
+    outermost: &RepoPath,
+    innermost: &RepoPath,
+) {
+    let before = folded.len();
+    folded.retain(|folder| !in_run(folder, outermost, innermost));
+    if folded.len() == before {
+        folded.insert(innermost.clone());
+    }
+}
+
+fn in_run(folder: &RepoPath, outermost: &RepoPath, innermost: &RepoPath) -> bool {
+    folder.as_path().starts_with(outermost.as_path())
+        && innermost.as_path().starts_with(folder.as_path())
+}
+
 /// Change trees start expanded. A folded directory hides its descendants
 /// without walking a second copy of the tree or allocating hidden rows.
 #[cfg(test)]
@@ -2290,7 +2322,10 @@ pub(super) fn change_row_page<'a>(
             visible.push(row);
         }
         count += 1;
-        if !flat && row.directory && collapsed.is_some_and(|paths| paths.contains(&row.path)) {
+        if !flat
+            && row.directory
+            && collapsed.is_some_and(|paths| is_folded(paths, &row.path, &row.innermost))
+        {
             skip_below = Some(row.depth);
         }
     }
@@ -2675,7 +2710,8 @@ fn branch_changes_section<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2684,7 +2720,7 @@ fn branch_changes_section<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2699,6 +2735,7 @@ fn branch_changes_section<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
@@ -2805,7 +2842,8 @@ fn change_group_view<'a>(
     let mut rows = Vec::with_capacity(tree.len());
     for file in tree {
         if file.directory {
-            let folded = collapsed.is_some_and(|paths| paths.contains(&file.path));
+            let folded =
+                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
             rows.push(crate::sticky_tree::Row {
                 depth: file.depth,
                 directory: true,
@@ -2814,7 +2852,7 @@ fn change_group_view<'a>(
                         format!(
                             "{} folder {}",
                             if folded { "Expand" } else { "Collapse" },
-                            file.path.display()
+                            file.innermost.display()
                         ),
                         file.depth,
                         widget::row::with_children(vec![
@@ -2829,6 +2867,7 @@ fn change_group_view<'a>(
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
+                            innermost: file.innermost.clone(),
                         }),
                         false,
                         modal_open,
