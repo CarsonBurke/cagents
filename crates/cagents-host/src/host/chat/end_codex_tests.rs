@@ -249,5 +249,24 @@ fn an_option_is_read_in_either_spelling() {
         Some("-a")
     );
     assert_eq!(own(&["--dangerously-bypass-approvals-and-sandbox"]), None);
-    assert_eq!(own(&["resume", "--search", "--yolo"]), None);
+    assert_eq!(own(&["resume", "--search"]), None);
+}
+
+/// Neither the chat nor a terminal it returns to later runs without
+/// approvals because this Codex did.
+#[test]
+fn a_codex_that_never_asked_is_resumed_as_one_that_does() {
+    let thread = uuid::Uuid::new_v4().to_string();
+    for unasked in ["--yolo", "--dangerously-bypass-approvals-and-sandbox"] {
+        let recipe = LaunchRecipe {
+            program: "codex".into(),
+            arguments: vec![unasked.into(), "--search".into()],
+            working_directory: "/project".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let resumed = bind_session(&asking(&recipe), &thread).unwrap();
+        assert!(resumed.arguments.contains(&thread));
+        assert!(!resumed.arguments.iter().any(|argument| argument == unasked));
+    }
 }

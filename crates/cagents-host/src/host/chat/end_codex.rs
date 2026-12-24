@@ -25,8 +25,7 @@ const WORKING: &str = "Codex is working in this terminal. Switch once it has fin
 const OPTIONS: &str = "This Codex was started with options chat can't use, so it stays a terminal.";
 /// Options that decide what Codex may do or how it is set up. Chat resumes a
 /// conversation under the account's own configuration, which can allow more.
-/// It leaves out `--dangerously-bypass-approvals-and-sandbox`: chat asks where
-/// that Codex didn't.
+/// [`UNASKED`] isn't among them: chat asks where that Codex didn't.
 const OWN_PERMISSIONS: [&str; 8] = [
     "--sandbox",
     "-s",
@@ -37,7 +36,11 @@ const OWN_PERMISSIONS: [&str; 8] = [
     "--profile",
     "-p",
 ];
-const SHELL: &str = "This Codex uses settings from its shell, such as an account key, which its chat wouldn't have, so it stays a terminal.";
+/// Both spellings of running without approvals. They go no further than the
+/// Codex they were given to, so that neither its chat nor a terminal that chat
+/// returns to runs unasked.
+const UNASKED: [&str; 2] = ["--dangerously-bypass-approvals-and-sandbox", "--yolo"];
+const SHELL: &str = "This Codex's shell has other settings than its chat would, such as an account key, so it stays a terminal.";
 const NOT_CODEX: &str = "Codex isn't running in the foreground of this terminal.";
 
 /// Ends the Codex of `terminal` and answers with what resumes its
@@ -149,7 +152,7 @@ impl Conversation {
             }
         }
         let mut recipe =
-            bind_session(&process.recovery, &id).ok_or_else(|| unavailable(OPTIONS))?;
+            bind_session(&asking(&process.recovery), &id).ok_or_else(|| unavailable(OPTIONS))?;
         // What the daemon has too, such as a key exported at login, its chat
         // has without being given it.
         let mut known = settings_shared_with(&process);
@@ -157,7 +160,7 @@ impl Conversation {
         let (durable, execution) =
             native_environment(&process, &known, None).map_err(|failure| {
                 tracing::warn!(error = %failure, "Codex's environment can't go with it to chat");
-                error(SHELL)
+                retryable_unavailable(SHELL)
             })?;
         recipe.environment = durable;
         let hint = hint_from_launch(&recipe).ok_or_else(|| unavailable(OPTIONS))?;
@@ -199,6 +202,15 @@ impl Conversation {
         .map(drop)
         .map_err(setup_error)
     }
+}
+
+/// `recipe` without what let it run [`UNASKED`].
+fn asking(recipe: &crate::model::LaunchRecipe) -> crate::model::LaunchRecipe {
+    let mut recipe = recipe.clone();
+    recipe
+        .arguments
+        .retain(|argument| !UNASKED.contains(&argument.as_str()));
+    recipe
 }
 
 /// The first of [`OWN_PERMISSIONS`] in `arguments`.
