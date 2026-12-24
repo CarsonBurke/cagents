@@ -113,7 +113,7 @@ fn reports_exact_count_byte_and_per_file_limits() {
     let (summary, full) = run(
         root,
         "x",
-        options,
+        options.clone(),
         Limits {
             matches: 4,
             ..Limits::DEFAULT
