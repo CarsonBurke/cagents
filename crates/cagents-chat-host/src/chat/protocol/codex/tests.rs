@@ -3084,6 +3084,8 @@ pub(super) fn adapter() -> Codex {
         branch_points: Vec::new(),
         is_child: false,
         child_failure: None,
+        outage: None,
+        reroute: None,
         child_buffer: BTreeMap::new(),
         reports: reports::Reports::default(),
         waiting_child_resumes: BTreeMap::new(),
@@ -3097,11 +3099,113 @@ pub(super) fn adapter() -> Codex {
     }
 }
 
-fn assert_retry_notice(item: &Item, expected: &str) {
+fn assert_retry_notice(item: &Item, expected: &str, cause: &str) {
     assert_eq!(item.role, Role::System);
     assert!(item.id.starts_with("codex-retry:"));
     assert!(chat::failure::provider_error_text(Provider::Codex, item).is_none());
-    assert!(matches!(&item.content, ItemContent::Text { text, .. } if text == expected));
+    let ItemContent::Delivery {
+        kind: chat::DeliveryKind::Notice,
+        from,
+        sender,
+        summary,
+        body,
+    } = &item.content
+    else {
+        panic!("a retry is a notice: {:?}", item.content)
+    };
+    assert_eq!((from.as_str(), sender.as_str()), ("", ""));
+    assert_eq!((summary.as_str(), body.as_str()), (expected, cause));
+}
+
+/// The row a retry shows, given alone.
+fn retry_row(step: &Step) -> &Item {
+    let [Event::Item(item)] = step.events.as_slice() else {
+        panic!("a retry is one row: {:?}", step.events)
+    };
+    item
+}
+
+/// Codex's own frame for an attempt, as `core/src/responses_retry.rs` words it.
+fn retry_frame(turn: &str, attempt: &str) -> Value {
+    json!({"method":"error","params":{
+        "threadId":"thread-exact",
+        "turnId":turn,
+        "willRetry":true,
+        "error":{
+            "message":format!("Reconnecting... {attempt}"),
+            "codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}},
+            "additionalDetails":format!("stream disconnected before completion: {attempt}"),
+            "misalignment":null,
+        },
+    }})
+}
+
+#[test]
+fn the_attempts_of_one_outage_share_a_row_that_says_what_went_wrong() {
+    let mut adapter = adapter();
+    let row = |adapter: &mut Codex, turn: &str, attempt: &str| {
+        let step = adapter.receive(retry_frame(turn, attempt)).unwrap();
+        let item = retry_row(&step);
+        assert_retry_notice(
+            item,
+            &format!("Reconnecting... {attempt}"),
+            &format!("stream disconnected before completion: {attempt}"),
+        );
+        item.id.clone()
+    };
+    let first = row(&mut adapter, "turn", "1/5");
+    assert_eq!(row(&mut adapter, "turn", "2/5"), first);
+    assert_eq!(row(&mut adapter, "turn", "waiting for network"), first);
+    assert_eq!(row(&mut adapter, "turn", "3/5"), first);
+
+    // Part of an answer arrives, and the same request drops again.
+    let delta = json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact","turnId":"turn","itemId":"answer","delta":"Hel"}});
+    let answered = adapter.receive(delta.clone()).unwrap();
+    let ended = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Item(item) if item.id == first => Some(item.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [settled] = ended(&answered).try_into().unwrap();
+    assert_retry_notice(
+        &settled,
+        "Reconnected",
+        "stream disconnected before completion: 3/5",
+    );
+    // It is said once, however much more of the answer comes.
+    assert!(ended(&adapter.receive(delta.clone()).unwrap()).is_empty());
+    assert_eq!(row(&mut adapter, "turn", "4/5"), first);
+
+    // What Codex starts by itself is no answer.
+    for item in [
+        json!({"type":"subAgentActivity","id":"subagent-completed-1","kind":"completed","agentThreadId":"child","agentPath":"/root/review"}),
+        json!({"type":"commandExecution","id":"typed","command":"ls","cwd":"/work","source":"userShell","status":"inProgress","commandActions":[]}),
+    ] {
+        let started = adapter
+            .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn","startedAtMs":1,"item":item}}))
+            .unwrap();
+        assert!(ended(&started).is_empty());
+    }
+
+    // A later request has a count of its own.
+    adapter.receive(delta).unwrap();
+    let second = row(&mut adapter, "turn", "1/5");
+    assert_ne!(second, first);
+    assert_ne!(row(&mut adapter, "next-turn", "2/5"), second);
+
+    // The thread goes away before the model answers.
+    let closed = adapter
+        .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(closed.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
+            if summary == "Lost the connection"
+    )));
 }
 
 #[test]
@@ -3110,15 +3214,11 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let frame = json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,"error":{"message":"Reconnecting... 1/2"}}});
     let first = adapter.receive(frame.clone()).unwrap();
     let second = adapter.receive(frame.clone()).unwrap();
-    let [Event::Item(item)] = first.events.as_slice() else {
-        panic!("{:?}", first.events)
-    };
-    assert_retry_notice(item, "Reconnecting... 1/2");
-    let [Event::Item(next)] = second.events.as_slice() else {
-        panic!("{:?}", second.events)
-    };
-    assert_ne!(item.id, next.id);
-    assert_retry_notice(next, "Reconnecting... 1/2");
+    let item = retry_row(&first);
+    assert_retry_notice(item, "Reconnecting... 1/2", "");
+    let next = retry_row(&second);
+    assert_eq!(item.id, next.id);
+    assert_retry_notice(next, "Reconnecting... 1/2", "");
     for (cause, expected_kind) in [
         (
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)",
@@ -3129,19 +3229,16 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
             chat::failure::FailureKind::Authentication,
         ),
     ] {
-        let raw = format!(
-            "{cause}\nHTTP raw response: {}",
-            "retained diagnostic ".repeat(120_000)
+        let response = format!(
+            "HTTP raw response: {}",
+            "retained diagnostic".repeat(120_000)
         );
+        let raw = format!("{cause}\n{response}");
         assert!(raw.len() > 2 * 1024 * 1024);
         let mut retry = frame.clone();
         retry["params"]["error"]["message"] = json!(raw);
         let retry = adapter.receive(retry).unwrap();
-        let [Event::Item(error)] = retry.events.as_slice() else {
-            panic!("retry must remain only a timeline item");
-        };
-        assert_retry_notice(error, &raw);
-        assert_ne!(error.id, item.id);
+        assert_retry_notice(retry_row(&retry), cause, &response);
         assert_eq!(
             chat::failure::Failure::parse(Provider::Codex, &raw)
                 .unwrap()
@@ -3197,7 +3294,7 @@ fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
         assert_eq!(child.status, status);
         assert_eq!(child.detail, detail);
         assert_eq!(child.items.len(), 2);
-        assert_retry_notice(&child.items[1], retry);
+        assert_retry_notice(&child.items[1], "Lost the connection", "");
     }
 }
 
@@ -3495,7 +3592,11 @@ fn terminal_child_error_originals_survive_actor_store_without_parent_contaminati
     assert!(
         matches!(&child.items[0].content, ItemContent::Text {text,..} if text == "Original child work")
     );
-    assert_retry_notice(&child.items[4], retry);
+    assert_retry_notice(
+        &child.items[4],
+        "Reconnecting... 1/2",
+        "request-id: genuine-retry",
+    );
     assert!(matches!(&child.items[5].content, ItemContent::Text {text,..} if text == &first));
 }
 
@@ -3766,7 +3867,7 @@ fn sparse_child_diagnostic_shapes_preserve_exact_fallback_without_lifecycle_clai
             assert_eq!(id, "child-thread");
             let message = error.to_string();
             if flag == true {
-                assert_retry_notice(item, &message);
+                assert_retry_notice(item, &message, "");
             } else {
                 assert_eq!(
                     chat::failure::provider_error_text(Provider::Codex, item),
@@ -3814,6 +3915,255 @@ fn provider_warnings_are_readable_advisory_timeline_items() {
             step.events
         );
     }
+}
+
+#[test]
+fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
+    use chat::failure::{Failure, FailureKind, reported_text};
+    let error = |info: Value, message: &str, details: Value| json!({"message":message,"codexErrorInfo":info,"additionalDetails":details,"misalignment":null});
+    let reported = |error: &Value| {
+        let step = adapter()
+            .receive(json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":error}}))
+            .unwrap();
+        let [
+            Event::Error {
+                message,
+                fatal: false,
+            },
+        ] = step.events.as_slice()
+        else {
+            panic!("{:?}", step.events)
+        };
+        message.clone()
+    };
+    for (info, words, kind) in [
+        (
+            json!("usageLimitExceeded"),
+            "Your workspace is out of credits. Add credits to continue.",
+            Some(FailureKind::AccountLimit),
+        ),
+        (
+            json!("organizationSpendLimitExceeded"),
+            "Your API organization has reached its spend limit.",
+            None,
+        ),
+        (
+            json!("flexUnavailable"),
+            "Flex capacity unavailable.",
+            Some(FailureKind::Capacity),
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":401}}),
+            "unexpected status 401 Unauthorized: Missing bearer",
+            None,
+        ),
+        // The words say it better than the code, or it says nothing certain.
+        (
+            json!("usageLimitExceeded"),
+            "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus.",
+            None,
+        ),
+        (
+            json!("rateLimitExceeded"),
+            "Too many tokens a minute.",
+            None,
+        ),
+        (
+            json!({"httpConnectionFailed":{"httpStatusCode":404}}),
+            "unexpected status 404 Not Found",
+            None,
+        ),
+        (json!("cyberPolicy"), "This request was refused.", None),
+        (Value::Null, "Something else failed", None),
+    ] {
+        let message = reported(&error(info, words, Value::Null));
+        assert_eq!(reported_text(&message), words);
+        assert_eq!(
+            Failure::parse(Provider::Codex, &message).map(|failure| failure.kind),
+            kind,
+            "{words}"
+        );
+        assert_eq!(message == words, kind.is_none());
+    }
+    // A sign-in Codex says needs renewing is offered one.
+    assert!(chat::requires_sign_in(
+        Provider::Codex,
+        &reported(&error(
+            json!("unauthorized"),
+            "Your session has ended.",
+            Value::Null
+        ))
+    ));
+    // Further details are kept, once.
+    let detailed = error(
+        json!("other"),
+        "The request failed",
+        json!("request id: exact"),
+    );
+    assert_eq!(
+        reported(&detailed),
+        "The request failed\n\nrequest id: exact"
+    );
+    let repeated = error(json!("other"), "Failed: why", json!("why"));
+    assert_eq!(reported(&repeated), "Failed: why");
+}
+
+#[test]
+fn a_child_s_failed_turn_repeats_its_coded_error_once() {
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    parent.receive(json!({"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","items":[]}}})).unwrap();
+    let error = json!({"message":"Flex capacity unavailable.","codexErrorInfo":"flexUnavailable","additionalDetails":null});
+    let failures = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::SubagentItem { item, .. } => {
+                    chat::failure::provider_error_text(Provider::Codex, item)
+                }
+                _ => None,
+            })
+            .filter_map(|text| chat::failure::Failure::parse(Provider::Codex, text))
+            .map(|failure| failure.kind)
+            .collect::<Vec<_>>()
+    };
+    let step = parent.receive(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":false,"error":error}})).unwrap();
+    assert_eq!(failures(&step), [chat::failure::FailureKind::Capacity]);
+    let step = parent.receive(json!({"method":"turn/completed","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"failed","error":error,"items":[]}}})).unwrap();
+    assert!(failures(&step).is_empty());
+}
+
+/// Codex's own frame for a finished review by its automatic reviewer.
+fn auto_reviewed(thread: &str, review: &str, status: &str, action: Value) -> Value {
+    json!({"method":"item/autoApprovalReview/completed","params":{
+        "threadId":thread,
+        "turnId":"turn",
+        "startedAtMs":1,
+        "completedAtMs":2,
+        "reviewId":review,
+        "targetItemId":null,
+        "decisionSource":"agent",
+        "review":{
+            "status":status,
+            "riskLevel":"high",
+            "userAuthorization":"low",
+            "rationale":(status == "denied").then_some("It would publish the branch."),
+        },
+        "action":action,
+    }})
+}
+
+#[test]
+fn what_the_automatic_reviewer_refuses_is_told_as_a_block() {
+    let denial = |status: &str, action: Value| {
+        let step = adapter()
+            .receive(auto_reviewed("thread-exact", "review", status, action))
+            .unwrap();
+        match step.events.as_slice() {
+            [] => None,
+            [Event::PermissionDenied(denial)] => Some(denial.clone()),
+            events => panic!("{events:?}"),
+        }
+    };
+    let command = json!({"type":"command","source":"shell","command":"git push","cwd":"/work"});
+    let denied = denial("denied", command.clone()).unwrap();
+    assert_eq!(denied.tool_use_id, "review");
+    assert_eq!(denied.tool_name, "Command");
+    assert_eq!(denied.reason, "It would publish the branch.");
+    assert_eq!(denied.agent_id, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(denied.tool_input.as_deref().unwrap()).unwrap(),
+        json!({"command":"git push","cwd":"/work"})
+    );
+    assert_eq!(
+        denial("timedOut", command.clone()).unwrap().reason,
+        "Codex's automatic reviewer didn't decide in time."
+    );
+    for status in ["approved", "aborted", "inProgress", "somethingNew"] {
+        assert_eq!(denial(status, command.clone()), None, "{status}");
+    }
+    for (action, name) in [
+        (
+            json!({"type":"mcpToolCall","server":"codex_apps","toolName":"get_issue","connectorId":"id","connectorName":"Linear","toolTitle":null}),
+            "Linear / get_issue",
+        ),
+        (
+            json!({"type":"networkAccess","target":"https://example.test:443","host":"example.test","protocol":"https","port":443}),
+            "Network access",
+        ),
+        (
+            json!({"type":"applyPatch","cwd":"/work","files":["/work/a"]}),
+            "File change",
+        ),
+        (json!({"type":"somethingNew"}), "Action"),
+    ] {
+        assert_eq!(denial("denied", action).unwrap().tool_name, name);
+    }
+
+    // A subagent's block reaches the conversation, which says whose it is.
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    let step = parent
+        .receive(auto_reviewed("child-thread", "theirs", "denied", command))
+        .unwrap();
+    assert!(
+        matches!(step.events.as_slice(), [Event::PermissionDenied(denial)]
+        if denial.tool_use_id == "theirs" && denial.agent_id.as_deref() == Some("child-thread"))
+    );
+}
+
+#[test]
+fn a_rerouted_request_says_which_model_answers_and_why() {
+    let mut adapter = adapter();
+    let started = json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","items":[]}}});
+    adapter.receive(started).unwrap();
+    // As `maybe_warn_on_server_model_mismatch` in core/src/session/mod.rs
+    // sends them, one after the other.
+    let rerouted = |turn: &str, reason: &str| json!({"method":"model/rerouted","params":{"threadId":"thread-exact","turnId":turn,"fromModel":"model","toModel":"gpt-other","reason":reason}});
+    let step = adapter
+        .receive(rerouted("turn", "highRiskCyberActivity"))
+        .unwrap();
+    let [Event::Item(row), Event::ActiveModel(Some(active))] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    let said = "OpenAI flagged this request as possible high-risk cyber activity, so gpt-other is answering instead of Model.";
+    assert_eq!(row.role, Role::System);
+    assert!(matches!(&row.content, ItemContent::Text { text, .. } if text == said));
+    assert_eq!(active.id, "gpt-other");
+
+    // The warning's own model names are fixed, so only its advice is kept.
+    let warning = json!({"method":"warning","params":{"threadId":"thread-exact","message":"Your account was flagged for potentially high-risk cyber activity and this request was routed to gpt-5.2 as a fallback. To regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety"}});
+    let step = adapter.receive(warning.clone()).unwrap();
+    let [Event::Item(explained)] = step.events.as_slice() else {
+        panic!("{:?}", step.events)
+    };
+    assert_eq!(explained.id, row.id);
+    assert!(matches!(&explained.content, ItemContent::Text { text, .. }
+        if *text == format!("{said}\n\nTo regain access to gpt-5.3-codex, apply for trusted access: https://example.test/verify or learn more: https://example.test/safety")));
+
+    // On its own, the warning is all that is known.
+    let step = adapter.receive(warning).unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if item.id != row.id
+            && matches!(&item.content, ItemContent::Text { text, .. } if text.contains("gpt-5.2"))));
+
+    // A reason this version doesn't know, for a turn that isn't running.
+    let step = adapter
+        .receive(rerouted("earlier-turn", "somethingNew"))
+        .unwrap();
+    assert!(matches!(step.events.as_slice(), [Event::Item(item)]
+        if matches!(&item.content, ItemContent::Text { text, .. }
+            if text == "OpenAI sent this request to gpt-other instead of Model.")));
 }
 
 #[test]
@@ -9933,6 +10283,73 @@ fn active_model_turn_settled_duplicate_cannot_claim_a_new_scalar_lifecycle() {
 }
 
 #[test]
+fn a_model_chosen_mid_turn_runs_in_it_only_once_codex_takes_it() {
+    let choose = |model: &str, reasoning: Option<&str>| Command::SetModel {
+        model: model.into(),
+        reasoning: reasoning.map(str::to_owned),
+    };
+    let running = || {
+        let mut adapter = adapter();
+        adapter.models.push(Model {
+            id: "next-model".into(),
+            label: "Next model".into(),
+            reasoning: vec!["high".into()],
+        });
+        adapter.effective_model = Some("model".into());
+        adapter.effective_reasoning = Some("future-effort".into());
+        adapter
+            .receive(active_model_turn_started("active"))
+            .unwrap();
+        adapter
+    };
+    let asked = |step: &Step| {
+        let [frame] = step.writes.as_slice() else {
+            panic!("{:?}", step.writes)
+        };
+        assert_eq!(frame["method"], "turn/settings/update");
+        assert_eq!(
+            frame["params"],
+            json!({"threadId":"thread-exact","turnId":"active","model":"next-model","effort":"high"})
+        );
+        frame["id"].clone()
+    };
+
+    let mut adapter = running();
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    let id = asked(&step);
+    assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+    let step = adapter
+        .receive(json!({"id":id,"result":{"status":"applied"}}))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::ActiveModel(Some(model)) if model.id == "next-model")));
+    assert_active_model_selection(&adapter, Some("next-model"), Some("high"));
+    // It runs already, so choosing it again asks for nothing.
+    let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+    assert!(step.writes.is_empty());
+
+    // Codex without the feature, or a turn that ended first: the choice waits
+    // for the next turn, and nothing reads as a failure.
+    for mut reply in [
+        json!({"error":{"code":-32600,"message":"turn settings updates require the step_model_switching feature"}}),
+        json!({"error":{"code":-32601,"message":"Method not found"}}),
+        json!({"result":{"status":"targetUnavailable"}}),
+    ] {
+        let mut adapter = running();
+        let step = adapter.command(choose("next-model", Some("high"))).unwrap();
+        reply["id"] = asked(&step);
+        assert!(adapter.receive(reply).unwrap().events.is_empty());
+        assert_active_model_selection(&adapter, Some("model"), Some("future-effort"));
+        assert_eq!(adapter.selected.as_deref(), Some("next-model"));
+        assert!(adapter.selection_dirty);
+    }
+
+    // An effort Codex hasn't named can't be asked for in the turn.
+    let step = running().command(choose("next-model", None)).unwrap();
+    assert!(step.writes.is_empty());
+}
+
+#[test]
 fn active_model_stays_visible_when_a_different_model_is_staged() {
     let mut adapter = adapter();
     adapter.models.push(Model {
@@ -10056,7 +10473,7 @@ fn catalog_default_reasoning_is_reported_separately_from_selected_effort() {
 }
 
 #[test]
-fn changing_model_never_sends_control_to_a_running_turn() {
+fn changing_model_never_sends_control_to_a_turn_codex_has_not_started() {
     let mut adapter = adapter();
     adapter.observe_scalar_busy(true);
     adapter.history_turn = Some("active".into());
@@ -10264,6 +10681,64 @@ fn offered(step: &Step) -> Option<&chat::Request> {
         Event::Request(request) => Some(request),
         _ => None,
     })
+}
+
+#[test]
+fn an_mcp_request_to_visit_a_page_is_accepted_once_the_person_is_done() {
+    let asks = |url: Value| json!({"id":"visit","method":"mcpServer/elicitation/request","params":{"threadId":"thread-exact","turnId":"turn","serverName":"fixture","mode":"url","_meta":null,"message":"Sign in to the fixture","url":url,"elicitationId":"elicitation"}});
+    let answers = |step: &Step| {
+        offered(step)
+            .unwrap()
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), action.label.clone()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let named = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(id, label)| ((*id).to_owned(), (*label).to_owned()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(asks(json!("https://example.test/sign-in")))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::OpenUrl { url, instructions }
+            if url == "https://example.test/sign-in" && instructions == "Sign in to the fixture"
+    )));
+    assert_eq!(
+        answers(&step),
+        named(&[
+            ("accept", "Submit"),
+            ("cancel", "Cancel"),
+            ("decline", "Decline"),
+        ])
+    );
+    assert!(
+        adapter
+            .command(mcp_accept("visit", vec![("invented", vec!["yes"])]))
+            .is_err()
+    );
+    let step = adapter.command(mcp_accept("visit", vec![])).unwrap();
+    assert_eq!(step.writes[0]["result"], json!({"action":"accept"}));
+
+    // An address that can't be opened can't have been visited.
+    for url in [json!("file:///etc/passwd"), json!("sign in"), Value::Null] {
+        let step = adapter.receive(asks(url)).unwrap();
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::OpenUrl { .. }))
+        );
+        assert_eq!(
+            answers(&step),
+            named(&[("cancel", "Cancel"), ("decline", "Decline")])
+        );
+    }
 }
 
 #[test]

@@ -25,11 +25,15 @@ use std::{
 };
 
 mod adapter;
+mod auto_review;
+mod errors;
 mod events;
 mod hooks;
 mod images;
+mod outage;
 mod recorded_agents;
 mod reports;
+mod reroute;
 pub mod rollout;
 mod session;
 mod terminals;
@@ -823,6 +827,8 @@ fn create_inner(
             branch_points: Vec::new(),
             is_child: false,
             child_failure: None,
+            outage: None,
+            reroute: None,
             child_buffer: BTreeMap::new(),
             reports: reports::Reports::default(),
             waiting_child_resumes: BTreeMap::new(),
@@ -995,6 +1001,13 @@ enum Pending {
     Other,
     /// A `thread/settings/update` for permissions, until Codex answers.
     PermissionMode,
+    /// The model and effort asked for the rest of `turn`, whose answer says
+    /// whether Codex took them into it.
+    TurnModel {
+        turn: String,
+        model: String,
+        reasoning: Option<String>,
+    },
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1385,6 +1398,10 @@ struct Codex {
     /// The turn and message of the last final error a child reported, which
     /// Codex repeats in that turn's failed completion: one failure, one item.
     child_failure: Option<(String, String)>,
+    /// The latest outage told of, whose row its next attempt updates.
+    outage: Option<outage::Outage>,
+    /// The latest reroute told of, until the warning that explains it comes.
+    reroute: Option<reroute::Reroute>,
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// What this conversation's subagents reported back, for its report rows.
     reports: reports::Reports,
@@ -1549,15 +1566,11 @@ fn unloaded_notice_id(child: &str) -> String {
 }
 
 /// Advisory provider messages belong to the transcript, at their arrival
-/// position. Each occurrence has its own identity so later work and retries
-/// cannot move an old notice to the end or overwrite a previous one.
+/// position. Each occurrence has its own identity so later work cannot move an
+/// old notice to the end or overwrite a previous one.
 fn session_notice(text: String) -> Event {
-    transcript_notice("codex-notice", text)
-}
-
-fn transcript_notice(id_prefix: &str, text: String) -> Event {
     Event::Item(Item {
-        id: format!("{id_prefix}:{}", uuid::Uuid::new_v4()),
+        id: format!("codex-notice:{}", uuid::Uuid::new_v4()),
         role: Role::System,
         content: ItemContent::Text {
             text,
