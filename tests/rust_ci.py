@@ -687,7 +687,8 @@ class Workflow(unittest.TestCase):
         [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
-        self.assertEqual(set(limits), {"Build and lint", "Test"})
+        self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
+                                       "Pack the build output for later runs", "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
     def test_every_job_tests_the_events_own_commit(self):
@@ -748,9 +749,10 @@ class Workflow(unittest.TestCase):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
             self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
-        # What is kept once the lane is judged may be lost without failing it.
+        # Without main's output the lane builds everything, and what is kept once
+        # the lane is judged may be lost without failing it.
         lenient = [name for name, text in steps().items() if "continue-on-error: true" in text]
-        self.assertEqual(lenient, ["Keep the verdict and logs", *KEEPING])
+        self.assertEqual(lenient, ["Start from main's build output", "Keep the verdict and logs", *KEEPING])
         self.assertEqual(WORKFLOW.count("continue-on-error"), len(lenient))
         self.assertNotIn("|| true", WORKFLOW)
         # GitHub's own shell stops a step at its first failed command.
@@ -768,9 +770,12 @@ class Workflow(unittest.TestCase):
                          [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the pinned Zig", "Download Ghostty's release"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'host'"])
-        # Only main's own runs leave anything that another run builds on.
+        self.assertEqual(conditions.pop("Verify the source remains unchanged"), [f"{needed} && !cancelled()"])
+        self.assertIn("        id: source\n", steps()["Verify the source remains unchanged"])
+        # Only main's own runs leave anything that another run builds on, and only
+        # of the sources their commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [[f"{needed} && github.event_name == 'push' && !cancelled()"],
+                         [["steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
@@ -859,8 +864,10 @@ class WarmStart(unittest.TestCase):
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text("built")
             os.utime(output, ns=(self.now + 5, self.now + 5))
-        self.assertFalse((root / "target/tmp").exists())
-        (root / "target/tmp").mkdir(parents=True)
+        # Cargo makes this once, and tests put files there.
+        self.assertEqual(list(root.glob("target/tmp/*")), [])
+        (root / "target/tmp").mkdir(parents=True, exist_ok=True)
+        (root / "target/tmp/scratch").write_text("")
         self.runs.append(self.scratch / f"kept-{self.now}")
         warm.keep(root / "target", self.scratch / "warm.json", self.runs[-1], SHA)
         self.now += self.HOUR
@@ -910,6 +917,20 @@ class WarmStart(unittest.TestCase):
         root, said = self.run_lane()
         self.assertIn("building from nothing: ", said)
         self.assertFalse((root / "target/debug").exists())
+
+    def test_clippy_settings_that_come_or_go_start_over(self):
+        self.run_lane(["lib"])
+        self.write({"crates/a/clippy.toml": ""})
+        self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
+        self.assertIn("starting from", self.run_lane()[1])
+        self.write({"crates/a/clippy.toml": None})
+        self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
+
+    def test_a_start_stopped_halfway_leaves_nothing_to_build_on(self):
+        self.run_lane(["lib"])
+        with mock.patch.object(warm, "give", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_lane()
+        self.assertFalse((self.scratch / f"run-{self.now}" / "target").exists())
 
     def test_only_a_push_to_main_here_is_built_on(self):
         artifact = {"id": 1, "expired": False, "created_at": "2026-12-24T10:00:00Z",

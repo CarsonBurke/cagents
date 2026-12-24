@@ -10,9 +10,9 @@ changed, or came back after it was gone, gets the present, and is newer than
 everything built before it. That holds for output of any age and after a build
 that failed halfway.
 
-What Cargo cannot see, such as the machine's own libraries, only a build from
-nothing follows, so main starts over when its output goes back further than
-CLEAN_HOURS.
+What Cargo cannot see, such as the machine's own libraries or a `m/mod.rs` added
+beside `m.rs`, only a build from nothing follows, so main starts over when its
+output goes back further than CLEAN_HOURS.
 
 Losing a warm start costs time and nothing else: whatever goes wrong here, the
 lane builds from nothing.
@@ -31,7 +31,9 @@ FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
 WORKFLOW = ".github/workflows/rust.yml"
 # What no later build reads: tests' scratch space.
-LEFT_OUT = ("tmp", "debug/incremental")
+LEFT_OUT = ("tmp/*", "debug/incremental")
+# Clippy's settings, which Cargo follows only once a build has read them.
+SETTINGS = ("clippy.toml", ".clippy.toml")
 
 
 class Cold(Exception):
@@ -106,6 +108,10 @@ class GitHub:
             raise Cold(f"the download is not what GitHub lists: {digest}, not {artifact['digest']}")
 
 
+def settings(files):
+    return {path for path in files if path.rpartition("/")[2] in SETTINGS}
+
+
 def unpack(packed, target):
     """Fills TARGET from the artifact PACKED, and returns its record."""
     with zipfile.ZipFile(packed) as archive:
@@ -127,23 +133,30 @@ def start(root, target, state, lane, github, *, renews, branch="main"):
     """Fills TARGET for LANE and dates the files below ROOT by it. STATE gets what
     `keep` needs of it. RENEWS says that this run's own output is kept, so that
     it starts from nothing when that is due."""
-    now, packed = time.time_ns(), state.with_name("warm.zip")
-    record = {"clean": now, "files": {}}
+    now, packed, aside = time.time_ns(), state.with_name("warm.zip"), state.with_name("warm-target")
+    found = contents(root)
+    record = {"clean": now}
     try:
         artifact = github.newest(lane, branch)
         github.download(artifact, packed)
-        found = unpack(packed, target)
-        age = (now - found["clean"]) / 3.6e12
+        # Aside, so that a step stopped halfway leaves nothing to build on.
+        kept = unpack(packed, aside)
+        age = (now - kept["clean"]) / 3.6e12
         if renews and age > CLEAN_HOURS:
             raise Cold(f"the output goes back {age:.0f} hours, and main starts over after {CLEAN_HOURS}")
-        record, said = found, f"starting from main's output at {found['sha']}, first built {age:.1f} hours ago"
+        if settings(found) != settings(kept["files"]):
+            raise Cold("Clippy's settings came or went")
+        dated = times(found, kept["files"], now)
+        give(root, dated)
+        aside.rename(target)
+        record, said = kept, f"starting from main's output at {kept['sha']}, first built {age:.1f} hours ago"
     except Exception as reason:  # A lane that can build from nothing must.
-        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(aside, ignore_errors=True)
+        dated = times(found, {}, now)
+        give(root, dated)
         said = f"building from nothing: {reason}"
     finally:
         packed.unlink(missing_ok=True)
-    dated = times(contents(root), record["files"], now)
-    give(root, dated)
     state.write_text(json.dumps({"format": FORMAT, "clean": record["clean"], "files": dated}))
     changed = sum(when == now for _, when in dated.values())
     return f"{said}; {changed} of {len(dated)} files and directories are new to it"

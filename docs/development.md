@@ -2745,7 +2745,7 @@ a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
 anything into another's build. Cargo goes by the files' times, which a new checkout
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. Cargo can't see a change to the machine's own
-libraries, so once a day a run of `main` builds everything again. When the output
+libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
 is missing or can't be read, the lane does too; its "Start from main's build
 output" step says which it was. To rule the warm start out as the cause of a
 failure, delete the repository's `rust-warm-LANE` artifacts and run the lane again.
