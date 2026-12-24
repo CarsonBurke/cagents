@@ -561,18 +561,18 @@ class Verdicts(unittest.TestCase):
                 "running 1 test\ntest o::one ... ok\n\n" + again
         hung = (ended + "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\nrunning 4 tests\n"
                 "test a::slow has been running for over 60 seconds\ntest a::hangs has been running for over 60 seconds\n"
-                "test a::slow ... ok\nrunning 1 test\ntest a::again ... ok\n\n" + again)
+                "test a::slow - should panic ... ok\nrunning 1 test\ntest a::again ... ok\n\n" + again)
         before_it_ended = "was stopped before it ended, as at the step's time limit"
-        for status, log, says in (
-                (None, hung, f"{before_it_ended}, in `cagents`, with these tests running for over a minute: `a::hangs`"),
+        for status, log, says, *running in (
+                (None, hung, f"{before_it_ended}, in `cagents`", "a::hangs"),
                 (137, hung.partition("test a::slow")[0], "ended with status 137, in `cagents`"),
                 (None, ended, before_it_ended), (None, "", "never started its tests"),
                 (None, f"{ended}     Running tests/b.rs (target/debug/deps/b-0a1b2c3d4e5f6071)\n{ci.OTHER_PART}\n", before_it_ended)):
             with self.subTest(status=status, log=log):
                 found = self.verdict(0, status, "", log)
                 self.assertEqual((found["result"], found["step"]), ("none", "tests"))
-                self.assertEqual(found["stopped"], [{"part": "test", "says": says}])
-                self.assertIn(f"- `test` {says}\n", ci.summary(found))
+                self.assertEqual(found["stopped"], [{"part": "test", "says": says, "running": running}])
+                self.assertIn("\n".join([f"- `test` {says}", *(f"  - `{test}` had" for test in running)]), ci.summary(found))
         found = self.verdict(0, None, "", hung + "test a::breaks ... FAILED\n")
         self.assertEqual((found["result"], found["failed_tests"]), ("failed", [{"target": None, "test": "a::breaks"}]))
         # What one part found failing stands beside another that was stopped.
@@ -582,6 +582,9 @@ class Verdicts(unittest.TestCase):
         found = ci.verdict(SHA, "host", self.out)
         self.assertEqual((found["result"], len(found["failed_tests"])), ("failed", 3))
         self.assertEqual([entry["part"] for entry in found["stopped"]], ["test-others"])
+        self.verdict(0, 1, WARNED, CLOSING)
+        found = ci.verdict(SHA, "host", self.out)
+        self.assertEqual((found["result"], found["step"], len(found["stopped"])), ("failed", "lint", 1))
         for steps in ((0, 0), (0, 101, "", FAILED), (0, 1, WARNED, CLOSING), (101, None, BROKEN), (None, None)):
             self.assertEqual(self.verdict(*steps)["stopped"], [])
 

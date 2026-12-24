@@ -125,7 +125,8 @@ def verdict_lines(verdict):
     """What failed by VERDICT, or None if it can't be read."""
     try:
         # Absent from what an older commit's run printed.
-        stopped = [f"{entry['part']} {entry['says']}" for entry in verdict.get("stopped", [])]
+        stopped = [line for entry in verdict.get("stopped", []) for line in (
+            f"{entry['part']} {entry['says']}", *(f"  {test} had been running for over a minute" for test in entry["running"]))]
         if verdict["result"] == "none" and stopped:
             return ["not judged: its tests gave no answer", *stopped]
         if verdict["result"] == "none":
@@ -240,13 +241,13 @@ def failed_jobs(repository, run, red):
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
                        + (f" in {', '.join(steps)}" if steps else ""))
-        verdict = lane = None
+        status = verdict = lane = None
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
             verdict = rust_verdict(log) if status == 200 else None
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
-                    and not verdict.get("skipped_tests")):
+                    and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
                 said_of[-1] = f"{job['name']}: failed only for warnings; its tests passed"
         except Refused as error:
@@ -256,7 +257,7 @@ def failed_jobs(repository, run, red):
         # Passed, where a test skipped what it is for or changed the source.
         if verdict and verdict.get("result") in ("failed", "passed"):
             lane = verdict.get("lane")
-        elif not verdict and run["path"] == RUST and CODE_STEPS & set(steps):
+        elif status != 200 and run["path"] == RUST and CODE_STEPS & set(steps):
             lane = job["name"].removeprefix("Rust ")
         said_of += [f"  {line}" for line in lines]
         if lane and lane not in lanes:
