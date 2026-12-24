@@ -140,6 +140,7 @@ NOT_APPLICABLE = {
     "composer-attachments-scene.sh": "all writes go through native-evidence env/nested",
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
+    "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
