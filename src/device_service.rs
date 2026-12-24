@@ -3063,7 +3063,7 @@ fn antigravity_draft_bypass(account: &crate::account::Account) -> bool {
 
 /// Whether `account`'s last reading shows it can work: signed in, whether or
 /// not it has usage left, or set up and answering without saying who is
-/// signed in, as Codex does on an API key.
+/// signed in, as Codex does with a model provider of its own.
 #[cfg(feature = "host")]
 fn proven(account: &crate::account::Account, entry: &crate::account::cache::Entry) -> bool {
     use crate::account::UsageStatus;

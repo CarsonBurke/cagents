@@ -10753,10 +10753,19 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
     );
     assert!(result.writes.is_empty());
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    for response in [
-        json!({"account":null,"requiresOpenaiAuth":true}),
-        json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
-        json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+    for (response, reason) in [
+        (
+            json!({"account":null,"requiresOpenaiAuth":true}),
+            "still unavailable",
+        ),
+        (
+            json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
+            "different",
+        ),
+        (
+            json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+            "Start a new chat",
+        ),
     ] {
         let request = adapter
             .command(Command::ResumeAfterLogin {
@@ -10768,7 +10777,9 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
             .receive(json!({"id":request.writes[0]["id"],"result":response}))
             .unwrap();
         assert!(
-            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured,..}] if captured == failure)
+            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured, detail}] if captured == failure && detail.contains(reason)),
+            "{:?}",
+            result.events
         );
         assert!(result.writes.is_empty());
     }

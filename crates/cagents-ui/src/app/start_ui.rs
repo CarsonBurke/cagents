@@ -705,23 +705,30 @@ impl Cagents {
                 button::secondary(label)
             }
         };
+        let sign_in = || -> Option<Element<'_, Message>> {
+            let account = account()?;
+            let running = self.signing_in(&account);
+            Some(
+                button("Sign in")
+                    .instead("Signing in…", running)
+                    .name(format!("Sign in to {name}"))
+                    .disabled_reason("Finish the sign-in that's open first")
+                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
+                    .into(),
+            )
+        };
         Some(match readiness {
             Readiness::Ready
             | Readiness::OutOfUsage
             | Readiness::Checking
             | Readiness::SelfManaged
             | Readiness::Unreported => return None,
-            // Offered only to someone known to be signed out: as it starts,
-            // Codex's sign-in deletes an API key it has stored.
-            Readiness::SignedOut { .. } => {
-                let account = account()?;
-                let running = self.signing_in(&account);
-                button("Sign in")
-                    .instead("Signing in…", running)
-                    .name(format!("Sign in to {name}"))
-                    .disabled_reason("Finish the sign-in that's open first")
-                    .on_press_maybe((!running).then(|| Message::Start(Action::SignIn(account))))
-                    .into()
+            Readiness::SignedOut { .. } => sign_in()?,
+            // One whose first check failed may be signed out. Codex may also
+            // be working on a stored API key, which its sign-in deletes as it
+            // starts.
+            Readiness::Unconfirmed { signed_in_at: None } if provider != Provider::Codex => {
+                sign_in()?
             }
             Readiness::Unconfirmed { .. } => {
                 let account = account();

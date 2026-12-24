@@ -1604,7 +1604,7 @@ pub(super) fn menu<'a>(
                 Icon::Terminal,
                 "Sign in again",
                 if replaces_key {
-                    "Deletes the API key or cloud login Codex uses now"
+                    "Replaces the API key or cloud login Codex uses now"
                 } else {
                     "Opens a terminal to sign in from"
                 },
@@ -1618,7 +1618,7 @@ pub(super) fn menu<'a>(
                     Icon::Terminal,
                     "Sign in again with a code",
                     if replaces_key {
-                        "Deletes the API key or cloud login Codex uses now"
+                        "Replaces the API key or cloud login Codex uses now"
                     } else {
                         "Without a local browser callback"
                     },

@@ -412,10 +412,13 @@ impl Codex {
                         step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex sign-in is still unavailable; finish signing in before resuming".into()});
                         return Ok(step);
                     };
-                    if identity.email.is_none()
-                        || expected
-                            .as_ref()
-                            .is_some_and(|expected| !expected.same_login(&identity))
+                    if identity.email.is_none() {
+                        step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex now uses an API key or cloud login. Start a new chat to use it.".into()});
+                        return Ok(step);
+                    }
+                    if expected
+                        .as_ref()
+                        .is_some_and(|expected| !expected.same_login(&identity))
                     {
                         step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex signed in to a different or unverifiable account; open Accounts to resolve the login identity".into()});
                         return Ok(step);
