@@ -84,7 +84,7 @@ impl Cagents {
         else {
             return None;
         };
-        if modifiers.alt() || modifiers.shift() || modifiers.logo() {
+        if !modifiers.is_empty() && *modifiers != keyboard::Modifiers::COMMAND {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,7 +101,7 @@ impl Cagents {
         use keyboard::key::Named;
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
-            Named::PageUp | Named::PageDown if !modifiers.control() => {
+            Named::PageUp | Named::PageDown if modifiers.is_empty() => {
                 iced::widget::scrollable::scroll_by(
                     id,
                     iced::widget::scrollable::AbsoluteOffset {

@@ -1957,7 +1957,7 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on macOS too; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
@@ -2644,10 +2644,10 @@ and path so the producer can supply a concrete supported image.
   below the text says when part of the chat isn't searched.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
-  and `Ctrl+End` move the chat.
+  and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
-  newest one back to edit. Escape in the composer interrupts active
+  newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
   work when no picker is open. With Claude Code 2.1.323 or later, background
   subagents keep running and can each be stopped on their own; an older one
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;

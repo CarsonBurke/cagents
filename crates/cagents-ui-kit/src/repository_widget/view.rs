@@ -2498,7 +2498,10 @@ pub(super) fn editable_document_view<'a>(
                 }
                 let action = match &press.key {
                     Key::Character(character)
-                        if character.as_str() == " " && press.modifiers.command() =>
+                        // Ctrl on macOS too, where Spotlight has Cmd+Space.
+                        if character.as_str() == " "
+                            && press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }

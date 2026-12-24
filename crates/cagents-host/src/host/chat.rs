@@ -1423,14 +1423,16 @@ fn resolve_source(
         Provider::Claude => "Claude has not published an exact live conversation yet. Retry once its live session is available; the terminal has not been stopped.",
         Provider::Omp => "OMP has not published an exact live conversation or fresh-session boundary for this terminal. The terminal has not been stopped; no recent history will be selected.",
         // Antigravity holds its conversation from the first message on, which
-        // only Linux lets the daemon see; elsewhere the command line must
-        // name it.
+        // only Linux lets the daemon see. Its command line can name one it has
+        // since left, so it doesn't count.
         Provider::Antigravity if cfg!(target_os = "linux") => "Antigravity hasn't started a conversation in this terminal yet. Send it a message, then switch.",
-        Provider::Antigravity => "This terminal does not name its Antigravity conversation. Resume it with `agy --conversation ID` in the terminal, then switch.",
+        Provider::Antigravity => "On macOS, cagents can't see which conversation Antigravity has open in a terminal, so it can't continue this one in chat. The terminal is still running.",
         // Muse publishes no live conversation of its own.
         Provider::Muse => "This terminal does not name its conversation, so it cannot switch to chat. Resume a conversation by its ID in the terminal, then retry.",
         };
-        if provider == Provider::Codex { unavailable(message) } else { retryable_unavailable(message) }
+        if provider == Provider::Codex
+            || (provider == Provider::Antigravity && cfg!(not(target_os = "linux")))
+        { unavailable(message) } else { retryable_unavailable(message) }
     })?;
     let mut recipe = bind_session(&process.recovery, &id).ok_or_else(|| error(
         "The active launch contains options that cannot be safely preserved. Resume the exact conversation with supported account and permission options, then retry.",

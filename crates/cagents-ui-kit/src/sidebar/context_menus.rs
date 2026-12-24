@@ -217,7 +217,7 @@ pub(super) fn project_menu_commands(
     commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
         (
             editor.name.clone(),
-            Some(editor_icon(editor)),
+            Some(crate::external_editor::icon(editor)),
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
@@ -660,7 +660,7 @@ pub(super) fn file_context_controls<'a>(
         entries.extend(editors.iter().map(|editor| {
             widget::menu::Item::Button(
                 editor.name.clone(),
-                Some(editor_icon(editor)),
+                Some(crate::external_editor::icon(editor)),
                 FileContextCommand::Editor {
                     key,
                     path,
@@ -697,12 +697,4 @@ pub(super) fn file_context_controls<'a>(
             command,
         })
     })
-}
-
-fn editor_icon(editor: &SidebarEditor) -> icon::Handle {
-    if Path::new(&editor.icon).is_absolute() {
-        icon::from_path(PathBuf::from(&editor.icon))
-    } else {
-        icon::from_name(editor.icon.as_str()).handle()
-    }
 }

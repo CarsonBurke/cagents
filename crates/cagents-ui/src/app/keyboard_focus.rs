@@ -1077,9 +1077,7 @@ impl Cagents {
         else {
             return None;
         };
-        if modifiers.control()
-            || modifiers.alt()
-            || modifiers.logo()
+        if crate::interaction::is_chord(*modifiers)
             || text.is_empty()
             || text.chars().any(char::is_control)
         {

@@ -256,3 +256,10 @@ visible part of a list with the list left where it was (cagents #2652).
 none by default. cagents and ceditor return
 `cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
 the focused control to it.
+
+# Command edits by the line on macOS
+
+`text_input` knew Option for words on macOS and nothing for Command, so
+Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
+Command and a sideways arrow now go to the ends of the text, and Command with
+Backspace or Delete deletes up to them, as iced's own `text_input` does.

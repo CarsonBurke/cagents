@@ -3501,12 +3501,11 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
                     }
                     // Home and End are for the draft while there is one, and
-                    // with Ctrl for the conversation all the same.
+                    // with Ctrl, or Cmd on macOS, for the conversation all the
+                    // same.
                     if !viewing
-                        && !press.modifiers.shift()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.logo()
-                        && (press.modifiers.control() || self.composer.is_empty())
+                        && (press.modifiers == keyboard::Modifiers::COMMAND
+                            || (press.modifiers.is_empty() && self.composer.is_empty()))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(

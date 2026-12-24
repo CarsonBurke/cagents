@@ -2008,8 +2008,8 @@ fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) 
     }
 }
 
-/// The foreground group's command name and working directory, read from
-/// /proc, each falling back to the launch's when it cannot be read.
+/// The foreground group's command name and working directory, as the kernel
+/// has them, each falling back to the launch's when it cannot be read.
 fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (String, PathBuf) {
     #[cfg(target_os = "linux")]
     let (process, directory) = match group.filter(|group| *group > 0) {
@@ -2026,10 +2026,16 @@ fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (Str
         }
         None => (None, None),
     };
-    #[cfg(not(target_os = "linux"))]
-    let (process, directory): (Option<String>, Option<PathBuf>) = {
-        let _ = group;
-        (None, None)
+    #[cfg(target_os = "macos")]
+    let (process, directory) = match group.filter(|group| *group > 0) {
+        Some(group) => (
+            crate::process::table::record(group)
+                .ok()
+                .and_then(|record| record.name())
+                .and_then(|name| crate::names::normalize_card_name(&name)),
+            crate::process::inspect::working_directory(group.unsigned_abs()).ok(),
+        ),
+        None => (None, None),
     };
     let process = process.unwrap_or_else(|| {
         std::path::Path::new(&launch.program)
