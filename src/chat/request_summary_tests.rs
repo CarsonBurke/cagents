@@ -825,6 +825,46 @@ fn an_agents_words_come_after_what_its_input_says() {
     );
 }
 
+/// A file the call names never hides code or an argument this doesn't know.
+#[test]
+fn a_file_never_stands_in_for_what_runs() {
+    let read = |heading: &str, wants: &str, file: &str, literal: &str| {
+        let mut subject = Subject {
+            literal: literal.into(),
+            ..Subject::default()
+        };
+        subject.detail("File", file);
+        titled(heading, wants, subject)
+    };
+    let acp = |literal: &str| read("", "read a file", "README.md", literal);
+    assert_eq!(
+        acp("code: shutil.rmtree('/')"),
+        "Run: shutil.rmtree('/') (asks for more)"
+    );
+    assert_eq!(
+        acp("whatever: rm -rf /"),
+        "Use a tool: rm -rf / (asks for more)"
+    );
+    assert_eq!(
+        acp("command: view\npath: README.md"),
+        "Run: view README.md (asks for more)"
+    );
+    for literal in ["target: README.md", "description: Reads it", "offset: 20"] {
+        assert_eq!(acp(literal), "Read README.md (asks for more)");
+    }
+    assert_eq!(
+        titled(
+            "Claude: mcp__py__run",
+            "use mcp__py__run",
+            Subject {
+                literal: "path: README.md\ncode: shutil.rmtree('/')".into(),
+                ..Subject::default()
+            },
+        ),
+        "mcp__py__run: shutil.rmtree('/') (asks for more)"
+    );
+}
+
 /// An argument that describes the call never stands in for the others.
 #[test]
 fn a_tools_description_never_stands_in_for_its_input() {

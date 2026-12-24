@@ -479,7 +479,8 @@ impl Calls {
             && command.as_ref().map(|(line, _)| line.as_str()) != Some(call.title.trim_matches('`'))
         {
             said.push(call.title.as_str());
-        } else if command.is_none() {
+        }
+        if command.is_none() && !call.name.is_empty() {
             subject.detail("Tool", call.name.as_str());
         }
         if let Some(output) = body.output.as_deref().map(str::trim)

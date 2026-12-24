@@ -669,8 +669,13 @@ fn called(
         .flat_map(|detail| detail.value.lines())
         .map(|file| relative(file.trim(), directory))
         .collect();
-    let target = target(&subject.literal)
-        .filter(|target| target.reads != Reads::Unknown || files.is_empty());
+    // The files stand for an argument this doesn't know only where that names
+    // one of them or holds what goes into them.
+    let target = target(&subject.literal).filter(|target| {
+        target.reads != Reads::Unknown
+            || files.is_empty()
+            || !(target.content || files.contains(&relative(&target.text, directory)))
+    });
     let (target, reads, mut dropped) = match target {
         Some(target) => {
             let text = match target.reads {
@@ -704,6 +709,7 @@ fn called(
         (Some(tool), _) => presentation::line(&spelled_out(tool), TOOL_CHARS),
         (None, Reads::Command) => "Run".to_owned(),
         // Input that can't be read may do more than its kind says.
+        (None, Reads::Unknown) if !files.is_empty() => USE_A_TOOL.to_owned(),
         (None, Reads::Raw) if verb != "Run" && verb != "Change" => USE_A_TOOL.to_owned(),
         (None, _) if verb == "Use" => USE_A_TOOL.to_owned(),
         (None, _) => verb,
@@ -758,6 +764,8 @@ struct Target {
     reads: Reads,
     /// Whether that is all the input says.
     alone: bool,
+    /// Whether it is only what goes into a file, where in it, or the agent's words.
+    content: bool,
 }
 
 /// What `input`, a call's arguments as [`super::readable`] writes them, acts
@@ -774,6 +782,7 @@ fn target(input: &str) -> Option<Target> {
                 "script",
                 "sql",
                 "statement",
+                "code",
             ],
         ),
         (Reads::Value, &["url", "uri"]),
@@ -798,6 +807,7 @@ fn target(input: &str) -> Option<Target> {
             text: redact_credentials(&first).unwrap_or(first),
             reads: Reads::Raw,
             alone: false,
+            content: false,
         });
     };
     let mut alone = members.len() == 1;
@@ -812,13 +822,22 @@ fn target(input: &str) -> Option<Target> {
     let telling = TELLING
         .iter()
         .find_map(|(reads, names)| Some((named(names)?, *reads)));
-    let unknown = shown.iter().find(|(key, _)| !own_words(key));
+    let unknown = shown
+        .iter()
+        .filter(|(key, _)| !own_words(key))
+        .min_by_key(|(key, _)| goes_into_a_file(key));
+    let content = telling.is_none() && unknown.is_none_or(|(key, _)| goes_into_a_file(key));
     // A list's item reads without its marker.
     let first = |value: &str| first_said(value.strip_prefix("- ").unwrap_or(value));
     let (text, reads) = match (telling, unknown, shown.first()) {
         (Some((command, Reads::Command)), ..) => {
             let arguments = named(&["args"]).map(|arguments| script(arguments));
-            let words = [Some(script(command)), arguments];
+            // An editor's command is a word, such as "view", for a file.
+            let file = (!command.trim().contains(char::is_whitespace))
+                .then(|| named(&["path"]))
+                .flatten()
+                .map(|file| first(file));
+            let words = [Some(script(command)), file, arguments];
             let line = words.into_iter().flatten().collect::<Vec<_>>().join(" ");
             (line, Reads::Command)
         }
@@ -831,7 +850,12 @@ fn target(input: &str) -> Option<Target> {
         }
         (None, None, None) => return None,
     };
-    Some(Target { text, reads, alone })
+    Some(Target {
+        text,
+        reads,
+        alone,
+        content,
+    })
 }
 
 /// The arguments [`super::readable`] writes one to a line, a value of
@@ -884,6 +908,32 @@ fn own_words(key: &str) -> bool {
         "thought",
         "toolsummary",
         "toolaction",
+    ]
+    .contains(&plain_key(key).as_str())
+}
+
+/// Whether an argument is what a call writes to its file or where in it, for
+/// which the file's name says enough beside "asks for more".
+fn goes_into_a_file(key: &str) -> bool {
+    [
+        "content",
+        "contents",
+        "patch",
+        "diff",
+        "edits",
+        "oldstring",
+        "newstring",
+        "oldstr",
+        "newstr",
+        "oldtext",
+        "newtext",
+        "offset",
+        "limit",
+        "line",
+        "startline",
+        "endline",
+        "encoding",
+        "replaceall",
     ]
     .contains(&plain_key(key).as_str())
 }
