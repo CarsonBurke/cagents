@@ -3668,6 +3668,38 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
     );
 }
 
+/// A title that only has the letters of the word is listed and counted when no
+/// chat has the word, not beside one that does, wherever that one is.
+#[test]
+fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
+    let (here, there) = (Path::new("/here"), Path::new("/there"));
+    let row = |directory: &Path, title: &str| {
+        let found = found(directory, title, 1);
+        Row::found(found, Provider::Claude, String::new(), String::new())
+    };
+    let scope = Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: vec![here.into()],
+        worktree: None,
+    };
+    let mut rows = vec![row(here, "Port a rewrite")];
+    assert_eq!(
+        resume_matches(&rows, "port", Some(&scope)),
+        (vec![0], [0, 1, 1])
+    );
+    assert_eq!(
+        resume_matches(&rows, "prt", Some(&scope)),
+        (vec![0], [0, 1, 1])
+    );
+    rows.push(row(there, "Read the prt file"));
+    assert_eq!(
+        resume_matches(&rows, "prt", Some(&scope)),
+        (vec![], [0, 0, 1])
+    );
+    assert_eq!(resume_matches(&rows, "prt", None), (vec![1], [0, 0, 1]));
+}
+
 #[test]
 fn ages_and_sizes_read_at_a_glance() {
     let now = 1_800_000_000_000;

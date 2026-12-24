@@ -9,7 +9,7 @@ use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
     self as history, catalog, scan,
-    search::{Fit, Keys, LEAD, Query, said},
+    search::{Fit, Keys, LEAD, Query, keep_written, said},
 };
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
@@ -3974,26 +3974,28 @@ fn missing_transcript_withdrawn(title: &str) -> String {
 /// many it matches at each reach.
 fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usize>, [usize; 3]) {
     let query = Query::new(query);
-    let mut counts = [0; 3];
     let mut ranked = rows
         .iter()
         .enumerate()
-        .filter_map(|(index, row)| {
-            let fit = query.fit(&row.keys)?;
-            let Some(scope) = scope else {
-                counts[Reach::Everywhere.index()] += 1;
-                return Some((fit, index));
-            };
-            for reach in Reach::ALL {
-                if scope.admits(reach, &row.directory) {
-                    counts[reach.index()] += 1;
-                }
-            }
-            scope
-                .admits(scope.reach, &row.directory)
-                .then_some((fit, index))
-        })
+        .filter_map(|(index, row)| Some((query.fit(&row.keys)?, index)))
         .collect::<Vec<_>>();
+    // Before the scope, so that a chat elsewhere that has the word is pointed
+    // to rather than one here that only has its letters.
+    keep_written(&mut ranked, |(fit, _)| *fit);
+    let mut counts = [0; 3];
+    ranked.retain(|(_, index)| {
+        let directory = &rows[*index].directory;
+        let Some(scope) = scope else {
+            counts[Reach::Everywhere.index()] += 1;
+            return true;
+        };
+        for reach in Reach::ALL {
+            if scope.admits(reach, directory) {
+                counts[reach.index()] += 1;
+            }
+        }
+        scope.admits(scope.reach, directory)
+    });
     // Stable, so equally good matches stay newest first.
     ranked.sort_by_key(|(fit, _)| *fit);
     (ranked.into_iter().map(|(_, index)| index).collect(), counts)
