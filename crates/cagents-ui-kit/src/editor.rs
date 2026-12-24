@@ -887,6 +887,7 @@ pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), Strin
         &mut 4096,
         &mut (MAX_EDITABLE_FILE_BYTES as usize),
     )?;
+    check_svg_clip_paths(&xml, &ids)?;
     let options = resvg::usvg::Options {
         image_href_resolver: resvg::usvg::ImageHrefResolver {
             resolve_data: Box::new(|_, _, _| None),
@@ -1090,6 +1091,48 @@ fn check_svg_expansion<'a, 'input>(
     }
     for child in node.children() {
         check_svg_expansion(child, ids, depth + 1, remaining, remaining_bytes)?;
+    }
+    Ok(())
+}
+
+/// How many clip paths of an SVG may be clipped by another.
+const MAX_LINKED_CLIP_PATHS: usize = 128;
+
+/// usvg recurses from a clip path into the one that clips it or a shape in
+/// it, so a long enough chain would overflow the stack.
+fn check_svg_clip_paths<'a, 'input>(
+    xml: &'a roxmltree::Document<'input>,
+    ids: &std::collections::HashMap<&'a str, roxmltree::Node<'a, 'input>>,
+) -> Result<(), String> {
+    let by_rule = xml
+        .descendants()
+        .any(|node| node.is_text() && node.text().is_some_and(|text| text.contains("clip-path")));
+    let clipped = |node: roxmltree::Node<'_, '_>| {
+        node.attributes().any(|attribute| {
+            attribute.name() == "clip-path"
+                || (attribute.name() == "style" && attribute.value().contains("clip-path"))
+        })
+    };
+    // A `use` can bring in a clipped shape from outside the clip path.
+    let brings_clipped = |node: roxmltree::Node<'_, '_>| {
+        node.attributes()
+            .filter(|attribute| attribute.name() == "href")
+            .filter_map(|attribute| ids.get(attribute.value().strip_prefix('#')?))
+            .flat_map(|target| target.descendants())
+            .any(|node| clipped(node) || node.has_tag_name("use"))
+    };
+    let linked = xml
+        .descendants()
+        .filter(|node| node.has_tag_name("clipPath"))
+        .filter(|clip| {
+            by_rule
+                || clip
+                    .descendants()
+                    .any(|node| clipped(node) || brings_clipped(node))
+        })
+        .count();
+    if linked > MAX_LINKED_CLIP_PATHS {
+        return Err("SVG exceeds the safe preview reference/complexity limit.".into());
     }
     Ok(())
 }

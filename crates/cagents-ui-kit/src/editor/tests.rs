@@ -598,6 +598,57 @@ fn svg_rejects_resource_expansion_and_oversized_render_surfaces() {
     }
 }
 
+/// Reading elements by recursion would overflow the stack before their depth
+/// could be checked.
+#[test]
+fn an_svg_nested_without_end_is_refused() {
+    let open = r#"<svg xmlns="http://www.w3.org/2000/svg">"#.to_owned() + &"<g>".repeat(200_000);
+    assert!(decode_svg(open.as_bytes()).is_err());
+    let closed = open + &"</g>".repeat(200_000) + "</svg>";
+    assert!(decode_svg(closed.as_bytes()).is_err());
+}
+
+#[test]
+fn an_svg_with_a_long_chain_of_clip_paths_is_refused() {
+    let chain = |length: usize, clip: &dyn Fn(usize) -> String| {
+        let clips: String = (0..length).map(clip).collect();
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">{clips}<clipPath id="c{length}"><rect width="4" height="4"/></clipPath><rect width="4" height="4" clip-path="url(#c0)"/></svg>"##
+        )
+    };
+    let on_the_path = |index: usize| {
+        format!(
+            r##"<clipPath id="c{index}" clip-path="url(#c{})"><rect width="4" height="4"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let on_its_shape = |index: usize| {
+        format!(
+            r##"<clipPath id="c{index}"><rect width="4" height="4" style="clip-path:url(#c{})"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let on_a_used_shape = |index: usize| {
+        format!(
+            r##"<rect id="r{index}" width="4" height="4" clip-path="url(#c{})"/><clipPath id="c{index}"><use href="#r{index}"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let alone = |index: usize| {
+        format!(r##"<clipPath id="c{index}"><rect width="4" height="4"/></clipPath>"##)
+    };
+    for clip in [
+        &on_the_path as &dyn Fn(usize) -> String,
+        &on_its_shape,
+        &on_a_used_shape,
+    ] {
+        assert!(decode_svg(chain(3, clip).as_bytes()).is_ok());
+        assert!(decode_svg(chain(1000, clip).as_bytes()).is_err());
+    }
+    // Any number of clip paths that lead nowhere is fine.
+    assert!(decode_svg(chain(1000, &alone).as_bytes()).is_ok());
+}
+
 #[test]
 fn classifies_unsafe_file_inputs_without_partial_text() {
     let root = tempdir().unwrap();
