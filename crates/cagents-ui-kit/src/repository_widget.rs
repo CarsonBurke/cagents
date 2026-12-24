@@ -3223,6 +3223,11 @@ enum BufferEdits {
 
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
+    /// The file whose comparison the host last opened here from a chat, and
+    /// that chat. It says nothing about any other file shown here.
+    pub opened_from: Option<(PathBuf, CardId)>,
+    /// Selected lines on their way to a chat, until the host knows which.
+    pub asking_about: Vec<String>,
     /// The file and Changes group the host last opened a working diff of
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.

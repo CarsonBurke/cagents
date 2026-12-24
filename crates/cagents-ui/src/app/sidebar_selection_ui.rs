@@ -227,7 +227,17 @@ pub(in crate::app) mod tests {
             drop(app.update(enter()));
             assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
         }
+        // Unreadable, it still folds the rows it lists.
         app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
+        let expanded = app.sidebar_state.project_expanded(project);
+        drop(app.update(enter()));
+        assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        assert!(!app.sidebar_model.projects[0].reloading);
+        // With no rows left, it reads the project again.
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.clear();
+        durable.active_channel = None;
+        app.refresh_sidebar_channels();
         let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
         assert_eq!(app.sidebar_state.project_expanded(project), expanded);

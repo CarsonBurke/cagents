@@ -793,6 +793,13 @@ pub enum Action {
         generation: u64,
         result: Result<Box<LocalRead>, String>,
     },
+    /// A local read found the project's folder moved or deleted, and `reason`
+    /// says so.
+    Gone {
+        project: ProjectId,
+        generation: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1174,8 +1181,8 @@ impl Cagents {
                     row.replace_pull_requests(
                         pull_requests
                             .iter()
-                            .map(|(pr, checks)| {
-                                SidebarPullRequest::from_github(project, pr, checks).read_by(*read)
+                            .map(|(pr, _)| {
+                                SidebarPullRequest::from_github(project, pr).read_by(*read)
                             })
                             .collect(),
                     );
@@ -1210,6 +1217,29 @@ impl Cagents {
             }
             Action::Changed => {
                 self.git_watch_changed();
+            }
+            Action::Gone {
+                project,
+                generation,
+                reason,
+            } => {
+                let Some(entry) = self
+                    .refresh_ui
+                    .git
+                    .entries
+                    .get_mut(&project)
+                    .filter(|entry| entry.generation == generation)
+                else {
+                    return Task::none();
+                };
+                entry.cancellation = None;
+                let current = self.repository_load.generations.get(&project) == Some(&generation);
+                let panel = if current {
+                    self.project_root_gone(project, reason)
+                } else {
+                    Task::none()
+                };
+                return Task::batch([panel, self.start_git_reads()]);
             }
             Action::Read {
                 project,
@@ -1360,6 +1390,38 @@ impl Cagents {
         self.start_git_reads()
     }
 
+    /// Says on `project`'s row that its folder is gone, and stops reading and
+    /// watching it. Its next read waits for the folder, or for Try again.
+    fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
+        let name = self.git_notice_project(project);
+        self.refresh_ui.git.forget(project);
+        if self.sidebar_model.project(project).is_none() {
+            return Task::none();
+        }
+        // An earlier read or the watcher may have run into the same thing
+        // first, and the row now says it better.
+        if self.status.as_ref().is_some_and(|notice| {
+            [git_watch_unavailable(&name, ""), git_read_failed(&name, "")]
+                .iter()
+                .any(|own| own.message == notice.message)
+        }) {
+            self.status = None;
+        }
+        finish_repository_load_failure(&mut self.sidebar_model, project, reason);
+        self.refresh_ui.gone.insert(project, false);
+        // The Changes panel reads the folder once more, to say so itself
+        // rather than keep showing what was there.
+        let shown = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| {
+                self.workspace_shown() && source.key.project_id == project && !source.busy()
+            })
+            .map(|source| source.key.clone());
+        shown.map_or_else(Task::none, |key| self.reload_source_control(&key))
+    }
+
     pub(super) fn start_git_reads(&mut self) -> Task<Message> {
         let state = &mut self.refresh_ui.git;
         let mut running = state
@@ -1395,8 +1457,9 @@ impl Cagents {
             }
             running += 1;
             tasks.push(cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    read_local_snapshot(
+                let root = snapshot.repository.common_dir.clone();
+                let (result, gone) = tokio::task::spawn_blocking(move || {
+                    let result = read_local_snapshot(
                         project,
                         snapshot,
                         change,
@@ -1404,15 +1467,26 @@ impl Cagents {
                         plan.as_deref(),
                         &plan_retry,
                         &interest,
-                    )
+                    );
+                    // Asked whatever the read came to: one that found every
+                    // checkout gone is no failure to it.
+                    let gone = repository_load::missing_root(&root)
+                        .map(|error| project_path_error(&root, Some(ProjectKind::Git), error));
+                    (result, gone)
                 })
                 .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                Message::GitUi(Action::Read {
-                    project,
-                    generation,
-                    result: result.map(Box::new),
+                .unwrap_or_else(|error| (Err(error.to_string()), None));
+                Message::GitUi(match gone {
+                    Some(reason) => Action::Gone {
+                        project,
+                        generation,
+                        reason,
+                    },
+                    None => Action::Read {
+                        project,
+                        generation,
+                        result: result.map(Box::new),
+                    },
                 })
             }));
         }

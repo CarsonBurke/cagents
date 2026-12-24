@@ -105,6 +105,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
 | Filed candidates, and what the person did with the Work board's items: comments, last look | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
+| What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
 | Which chats are at work, what stopped ones left unfinished, whose last turn failed, and which of those the person marked as done | daemon | yes | `chats.sqlite3` |
 | What each agent was last asked and how it last ended, a line each, with the times, until the chat is ended or 180 days pass | daemon | yes | `chats.sqlite3` |
 | Active channel/worktree, focused pane, per-worktree focus | window | no | window store |
@@ -134,6 +135,29 @@ Rules:
   an index.
 - `card_scopes` (which worktree a pane is filed under) is shared state today
   stored per window; it becomes the pane's `filing` column.
+
+## What was said
+
+`messages.sqlite3`, in the cache directory, holds the text of every message in
+the transcripts Resume lists, and which conversation it is from. Tool calls,
+tool output, thinking and subagents' messages are left out, which leaves about
+a hundredth of the transcripts.
+
+- It is a cache. A file of another version, or a damaged one, is made again
+  from the transcripts.
+- What was said in a deleted transcript is wiped from the file at the next look.
+  One only counts as deleted while the nearest folder left of its path is on the
+  file system it was on, so a disk that isn't mounted loses nothing.
+- The daemon's `cagents-messages` thread is its only writer. It runs only once
+  a window asks (`Request::Messages`), at idle priority, the latest
+  conversations first, in steps of about 16 MiB, and ends when nothing is left
+  to read. The place reached is saved with the messages before it, so later
+  reads take only what was added. A transcript that was replaced, or written to
+  without growing, is read again from its start.
+- A search looks through every message rather than keeping an index of words,
+  so any part of a word is found, as in the rest of the picker. It answers
+  with what has been read so far, and says how far that is. One search runs at a
+  time, for at most five seconds, and says when that wasn't enough.
 
 ## What conversations used
 
