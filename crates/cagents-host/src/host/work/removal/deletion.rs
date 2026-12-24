@@ -16,7 +16,10 @@ use crate::{
         worktree_removal::{Reservation, ensure_left},
     },
     repository::{RepositoryService, WorktreeRecord, refuse_nested_worktrees},
-    worktree_cleanup::{FencedTarget, WORKTREE_CHANGED, remove_confirmed, running_windows},
+    worktree_cleanup::{
+        FencedTarget, WORKTREE_CHANGED, WRITTEN_MEANWHILE, remove_confirmed, running_windows,
+        survey,
+    },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
 };
@@ -380,10 +383,12 @@ pub(in crate::host) fn delete(
     let mut content_changed = false;
     let mut head = None;
     let mut landed = false;
+    let mut checked = Err(CONTENT_CHANGING.into());
     let removed = remove_confirmed(
         target,
         || {
             reservation.read_undisturbed_beside(&windows, || {
+                checked = Ok(survey(&folder)?);
                 let inspection = analysis::inspect_again(&request, snapshot.as_ref(), cancellation)
                     .map_err(|error| error.to_string())?;
                 if inspection.token.as_deref() != Some(confirmed.token.as_str()) {
@@ -409,13 +414,14 @@ pub(in crate::host) fn delete(
                 landed = inspection.verdict == Verdict::Landed;
                 head = inspection.head;
                 Ok(())
-            })
+            })?;
+            checked
         },
         |aside| ensure_left(aside, &windows),
     );
     let worktree = match removed {
         Ok(worktree) => worktree,
-        Err(_) if content_changed => {
+        Err(error) if content_changed || error == WRITTEN_MEANWHILE => {
             let reason = if sessions.is_empty() {
                 CONTENT_CHANGED
             } else {

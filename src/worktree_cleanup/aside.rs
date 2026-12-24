@@ -9,7 +9,7 @@
 //! the record is locked. One that nobody holds is from a daemon that stopped,
 //! and [`recover`] then puts the worktree back or finishes deleting it.
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -22,6 +22,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -35,17 +36,29 @@ use crate::{
 /// Below a repository's common directory.
 const RECORDS: &str = "cagents/removals";
 const HIDDEN: &str = ".cagents-deleted-";
+/// What Git says of a worktree that is on its way out.
+const HELD: &str = "cagents is deleting this worktree";
 const VERSION: u32 = 1;
 /// Follows the record once its files may go.
 const DECIDED: &[u8] = b"delete\n";
 /// No record is near as long.
 const RECORD_LIMIT: u64 = 1024 * 1024;
 
-/// The removals this process could not end. The next one tries again.
-static LEFT: Mutex<BTreeSet<uuid::Uuid>> = Mutex::new(BTreeSet::new());
+/// The removals that could not be ended, and when that was last tried.
+static LEFT: Mutex<BTreeMap<uuid::Uuid, Instant>> = Mutex::new(BTreeMap::new());
+const RETRY: Duration = Duration::from_secs(5 * 60);
 
 fn leave(id: uuid::Uuid) {
-    LEFT.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+    LEFT.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(id, Instant::now());
+}
+
+fn waits(id: uuid::Uuid) -> bool {
+    LEFT.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&id)
+        .is_some_and(|tried| tried.elapsed() < RETRY)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,12 +66,33 @@ struct Record {
     version: u32,
     /// Where the worktree was, in bytes, as a path need not be text.
     path: Vec<u8>,
-    /// The folder's inode. Its device can have another number after a restart.
-    folder: u64,
-    /// Git's own directory for the worktree.
+    /// Git's own directory for the worktree, and which one of that name.
     admin: Vec<u8>,
+    made: Made,
     /// Git's locks that the removal holds until it is over.
     locks: Vec<Lock>,
+}
+
+/// Tells a directory from a later one at the same path, which can get the same
+/// inode.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Made {
+    inode: u64,
+    /// `None` where the file system doesn't keep it.
+    at: Option<(u64, u32)>,
+}
+
+impl Made {
+    fn of(metadata: &fs::Metadata) -> Self {
+        Self {
+            inode: metadata.ino(),
+            at: metadata
+                .created()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|time| (time.as_secs(), time.subsec_nanos())),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -174,8 +208,9 @@ impl Removal {
         let record = Record {
             version: VERSION,
             path: checkout.path().as_os_str().as_bytes().to_vec(),
-            folder: checkout.metadata()?.ino(),
-            admin: admin.path().as_os_str().as_bytes().to_vec(),
+            made: Made::of(&fs::symlink_metadata(admin.path())?),
+            // As the folder's own marker is resolved, to compare them.
+            admin: fs::canonicalize(admin.path())?.into_os_string().into_vec(),
             locks: locks
                 .iter()
                 .map(|lock| Lock::of(lock))
@@ -189,13 +224,18 @@ impl Removal {
             .mode(0o700)
             .create(&directory)?;
         let id = uuid::Uuid::new_v4();
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join(id.to_string()))?;
-        let mut removal = Self {
+        // Under this name nobody takes it for the record of a stopped daemon
+        // before it is locked and written.
+        let unfinished = directory.join(format!("{id}.new"));
+        let file = Self::write_record(&unfinished, &line)
+            .and_then(|file| {
+                fs::rename(&unfinished, directory.join(id.to_string()))?;
+                Ok(file)
+            })
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&unfinished);
+            })?;
+        let removal = Self {
             id,
             record,
             file,
@@ -205,13 +245,23 @@ impl Removal {
             name,
             keep: false,
         };
-        if !try_lock(&removal.file)? {
-            return Err(io::Error::other("its record is in use"));
-        }
-        removal.file.write_all(&line)?;
-        removal.file.sync_all()?;
         fs_safety::sync_directory(&Root::open(&directory)?)?;
         Ok(removal)
+    }
+
+    fn write_record(path: &Path, line: &[u8]) -> io::Result<File> {
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        if !try_lock(&file)? {
+            return Err(io::Error::other("its record is in use"));
+        }
+        file.write_all(line)?;
+        file.sync_all()?;
+        Ok(file)
     }
 
     /// Where the folder is while it is set aside.
@@ -235,20 +285,56 @@ impl Removal {
 
     /// Puts the folder back, after `reason` stopped the removal.
     pub(super) fn put_back(mut self, reason: &str) -> String {
-        let Err(error) = self.return_folder() else {
-            self.let_go();
-            self.keep = false;
-            return reason.to_owned();
-        };
-        // The next start is to put it back, not to delete it.
-        if let Err(error) = self.undecide() {
-            tracing::warn!(%error, "the record of a worktree removal couldn't be changed");
+        // It is let go of before Git's record goes, which may have failed.
+        if self.is_known()
+            && !self.holds()
+            && let Err(error) = self.hold()
+        {
+            tracing::warn!(%error, "a worktree couldn't be locked while its folder is put back");
         }
-        format!(
-            "{}. Its folder couldn't be put back and is now {}: {error}",
-            reason.trim_end_matches('.'),
-            self.aside().display()
-        )
+        // Were this written after the folder is back, a power loss in between
+        // could bring back the decision to delete it alone.
+        let undecided = self.undecide();
+        let returned = self
+            .return_folder()
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                // The record has to outlast what it says.
+                fs_safety::sync_directory(&self.parent).map_err(|error| error.to_string())
+            });
+        match returned {
+            Ok(()) => {
+                self.let_go();
+                self.keep = false;
+                reason.to_owned()
+            }
+            Err(error) => {
+                if let Err(error) = undecided {
+                    tracing::warn!(%error, "the record of a worktree removal couldn't be changed");
+                }
+                let aside = self.aside();
+                let place = if aside.exists() {
+                    format!(
+                        "Its folder couldn't be put back and is now {}",
+                        aside.display()
+                    )
+                } else {
+                    "Its folder is back, but may not outlast a power loss".to_owned()
+                };
+                format!("{}. {place}: {error}", reason.trim_end_matches('.'))
+            }
+        }
+    }
+
+    /// Whether Git still has the very record of the worktree that this is
+    /// about, and not a later one of the same name.
+    fn is_known(&self) -> bool {
+        fs::symlink_metadata(self.admin())
+            .is_ok_and(|metadata| Made::of(&metadata) == self.record.made)
+    }
+
+    fn admin(&self) -> &Path {
+        Path::new(OsStr::from_bytes(&self.record.admin))
     }
 
     /// Whatever has come to be at its place stays: a folder can't replace a
@@ -258,34 +344,52 @@ impl Removal {
     }
 
     fn mark(&self) -> PathBuf {
-        Path::new(OsStr::from_bytes(&self.record.admin)).join("locked")
+        self.admin().join("locked")
     }
 
     fn reason(&self) -> String {
-        format!("cagents is deleting this worktree ({})\n", self.id)
+        format!("{HELD} ({})\n", self.id)
+    }
+
+    fn holds(&self) -> bool {
+        fs::read(self.mark()).is_ok_and(|reason| reason == self.reason().as_bytes())
     }
 
     /// Locks the worktree as `git worktree lock` does. Git would otherwise
     /// take it for one whose folder is gone, and prune what puts it back.
     fn hold(&self) -> io::Result<()> {
-        let mark = self.mark();
-        let mut file = fs::OpenOptions::new()
+        let admin = Root::open(self.admin())?;
+        let unfinished = format!("cagents-{}", self.id);
+        let path = admin.path().join(&unfinished);
+        let held = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&mark)
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::AlreadyExists => io::Error::other("it has been locked"),
-                _ => error,
-            })?;
-        file.write_all(self.reason().as_bytes()).inspect_err(|_| {
-            let _ = fs::remove_file(&mark);
-        })
+            .open(&path)
+            .and_then(|mut file| {
+                file.write_all(self.reason().as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| {
+                fs_safety::rename_new_within(&admin, OsStr::new(&unfinished), OsStr::new("locked"))
+                    .map_err(|error| {
+                        if error.is_already_exists() {
+                            io::Error::other("it has been locked")
+                        } else {
+                            io::Error::other(error)
+                        }
+                    })
+            })
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&path);
+            });
+        held?;
+        fs_safety::sync_directory(&admin)
     }
 
     /// Takes back [`Self::hold`], and no lock of anyone else.
     pub(super) fn let_go(&self) {
         let mark = self.mark();
-        if fs::read(&mark).is_ok_and(|reason| reason == self.reason().as_bytes())
+        if self.holds()
             && let Err(error) = fs::remove_file(&mark)
         {
             tracing::warn!(path = %mark.display(), %error, "a worktree whose removal is over stays locked");
@@ -341,17 +445,39 @@ impl Removal {
         }
     }
 
+    /// Where the files are while they go: with the repository, if they can be
+    /// moved there, where neither Git nor anyone looking at the folders beside
+    /// the worktree comes across them.
+    fn stored(&self) -> PathBuf {
+        records(&self.common).join(format!("{}.files", self.id))
+    }
+
     /// Deletes the files of a decided removal, and then its record.
     fn delete(mut self) {
         let aside = self.aside();
-        match remove_tree(&aside) {
-            Ok(()) => self.keep = false,
-            Err(error) => {
+        let stored = self.stored();
+        if is_free(&stored)
+            && let Err(error) = fs::rename(&aside, &stored)
+        {
+            tracing::debug!(path = %aside.display(), %error, "a deleted worktree's files go where they are");
+        }
+        for place in [stored, aside] {
+            if is_free(&place) {
+                continue;
+            }
+            if let Err(error) = remove_tree(&place) {
                 leave(self.id);
-                tracing::warn!(path = %aside.display(), %error, "files of a deleted worktree are left; the daemon tries again when it starts");
+                tracing::warn!(path = %place.display(), %error, "files of a deleted worktree are left; the daemon tries again later");
+                return;
             }
         }
+        self.keep = false;
     }
+}
+
+/// Whether nothing at all is at `path`.
+fn is_free(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
 impl Drop for Removal {
@@ -425,12 +551,18 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 /// What a folder holds, told from its entries alone. Two equal ones mean that
 /// nothing in it was written, added or taken away in between: the system
 /// changes an entry's change time by itself, and no program can set it back.
+/// A file with other hard links goes without that time, as whoever adds or
+/// removes one of those, elsewhere, changes it too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Survey(u128);
+pub struct Survey(u128);
 
 /// Reads every entry of the folder at `path`, and refuses one whose files
 /// could not all be deleted.
-pub(super) fn survey(path: &Path) -> Result<Survey, String> {
+///
+/// # Errors
+///
+/// Returns what stands in the way, for a person.
+pub fn survey(path: &Path) -> Result<Survey, String> {
     let unreadable = |path: &Path, error: io::Error| {
         format!(
             "{} can't be read: {error}. Nothing was deleted.",
@@ -459,6 +591,11 @@ pub(super) fn survey(path: &Path) -> Result<Survey, String> {
                 }
                 directories.push((entry.path(), metadata.ino(), metadata.uid()));
             }
+            let changed = if metadata.is_file() && metadata.nlink() > 1 {
+                (0, 0)
+            } else {
+                (metadata.ctime(), metadata.ctime_nsec())
+            };
             let mut hash = Sha256::new();
             hash.update(inode.to_le_bytes());
             for number in [
@@ -467,8 +604,8 @@ pub(super) fn survey(path: &Path) -> Result<Survey, String> {
                 u64::from(metadata.mode()),
                 metadata.mtime().cast_unsigned(),
                 metadata.mtime_nsec().cast_unsigned(),
-                metadata.ctime().cast_unsigned(),
-                metadata.ctime_nsec().cast_unsigned(),
+                changed.0.cast_unsigned(),
+                changed.1.cast_unsigned(),
             ] {
                 hash.update(number.to_le_bytes());
             }
@@ -497,14 +634,13 @@ fn may_change(directory: &Path) -> bool {
     })
 }
 
-/// Ends the removals in the repository of `checkout` that a stopped daemon
+/// Ends the removals in the repository of `project` that a stopped daemon
 /// left: a worktree whose files were still whole is put back, and the rest of
 /// one that was being deleted goes. Costs next to nothing where there are none.
-pub fn recover(checkout: &Path) {
-    let Some(directories) = crate::project_location::git_directories(checkout) else {
+pub fn recover(project: &Path) {
+    let Some(common) = crate::project_location::common_directory(project) else {
         return;
     };
-    let common = directories.common;
     let Ok(entries) = fs::read_dir(records(&common)) else {
         return;
     };
@@ -516,17 +652,17 @@ pub fn recover(checkout: &Path) {
         else {
             continue;
         };
-        if LEFT.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+        if waits(id) {
             continue;
         }
-        if let Err(error) = resume(checkout, &common, id) {
+        if let Err(error) = resume(&common, id) {
             leave(id);
-            tracing::warn!(record = %entry.path().display(), %error, "an interrupted worktree removal was left as it is");
+            tracing::warn!(record = %entry.path().display(), %error, "an interrupted worktree removal was left as it is; the daemon tries again later");
         }
     }
 }
 
-fn resume(repository: &Path, common: &Path, id: uuid::Uuid) -> io::Result<()> {
+fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let name = records(common).join(id.to_string());
     let mut file = fs::OpenOptions::new()
         .read(true)
@@ -546,8 +682,7 @@ fn resume(repository: &Path, common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let mut text = Vec::new();
     (&mut file).take(RECORD_LIMIT).read_to_end(&mut text)?;
     let Some(end) = text.iter().position(|byte| *byte == b'\n') else {
-        // Cut short, so nothing had been moved yet.
-        return fs::remove_file(&name);
+        return Err(io::Error::other("it can't be read"));
     };
     let record: Record = serde_json::from_slice(&text[..end])?;
     if record.version != VERSION {
@@ -566,22 +701,18 @@ fn resume(repository: &Path, common: &Path, id: uuid::Uuid) -> io::Result<()> {
         keep: true,
     };
     if &text[end + 1..] == DECIDED {
-        removal.finish(repository, &path)
+        removal.finish(&path)
     } else {
         removal.undo(&path)
     }
 }
 
 impl Removal {
-    /// Whether the folder this removal is about is at `path`.
-    fn is_at(&self, path: &Path) -> io::Result<bool> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => Ok(metadata.is_dir()
-                && metadata.ino() == self.record.folder
-                && metadata.uid() == crate::daemon::current_uid()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error),
-        }
+    /// Whether the worktree's own folder is where it was: the one that leads
+    /// to Git's directory for it.
+    fn is_back(&self, path: &Path) -> bool {
+        crate::project_location::git_directories(path)
+            .is_some_and(|directories| directories.private == self.admin())
     }
 
     fn release_locks(&self) {
@@ -589,32 +720,39 @@ impl Removal {
     }
 
     fn undo(mut self, path: &Path) -> io::Result<()> {
-        self.release_locks();
-        if self.is_at(&self.aside())? {
+        if !is_free(&self.aside()) {
             self.return_folder().map_err(io::Error::other)?;
             fs_safety::sync_directory(&self.parent)?;
             tracing::info!(path = %path.display(), "put back a worktree whose removal was interrupted");
+        } else if !self.is_back(path) && self.is_known() {
+            // The disk it is on may not be there yet. Nothing else than this
+            // record knows its name.
+            return Err(io::Error::other(format!(
+                "the worktree is neither at {} nor at {}",
+                path.display(),
+                self.aside().display()
+            )));
         }
+        self.release_locks();
         self.let_go();
         self.keep = false;
         Ok(())
     }
 
-    fn finish(mut self, repository: &Path, path: &Path) -> io::Result<()> {
+    fn finish(mut self, path: &Path) -> io::Result<()> {
         self.release_locks();
         self.let_go();
+        let gone = is_free(&self.aside()) && is_free(&self.stored());
         // Git would delete a folder someone has made there since.
-        if matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-        {
+        if self.is_known() && is_free(path) {
             let service = crate::repository::RepositoryService::system("git");
-            super::retire(&service, repository, path).map_err(io::Error::other)?;
+            super::retire(&service, &self.common, path).map_err(io::Error::other)?;
         }
-        if self.is_at(&self.aside())? {
-            survey(&self.aside()).map_err(io::Error::other)?;
+        if gone {
+            self.keep = false;
+        } else {
             tracing::info!(path = %path.display(), "deleting the rest of a worktree whose removal was interrupted");
             self.delete_in_background();
-        } else {
-            self.keep = false;
         }
         Ok(())
     }

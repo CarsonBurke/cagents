@@ -10,7 +10,7 @@ use crate::worktree_protection::acquire;
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
-pub use aside::recover;
+pub use aside::{Survey, recover, survey};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
@@ -254,8 +254,8 @@ fn cleanup_ref_storage_command(repository: &Path) -> crate::process::CommandSpec
         .git_read(repository, ["config", "--get", "extensions.refStorage"])
 }
 
-/// Git's own check for changed and untracked files, as `git worktree remove`
-/// makes it.
+/// Git's own check for changed and untracked files. `git worktree remove`
+/// makes one like it.
 #[cfg(feature = "host")]
 fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
@@ -378,8 +378,9 @@ pub enum WindowPolicy {
 /// verified, the independent-editor census, the exclusive directory lease,
 /// and Git's own locks on HEAD and the branch. `verify` runs once the
 /// target's identity is confirmed under those locks; it may still refuse, or
-/// act on the worktree before it goes. Git's locks on packed refs and config
-/// are checked after it. The folder is then taken away, and `left` is told
+/// act on the worktree before it goes. It returns a [`survey`] from just
+/// before it read what is in there, so that a write at any time after shows.
+/// Git's locks on packed refs and config are checked after it. The folder is then taken away, and `left` is told
 /// where it is, to refuse if something still uses it. `force` removes it even
 /// with changes, which `verify` must have accounted for.
 ///
@@ -392,7 +393,7 @@ pub fn remove_fenced(
     target: FencedTarget,
     windows: WindowPolicy,
     admit: impl FnOnce(&[crate::instance::VerifiedWindow]) -> Result<(), String>,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
     force: bool,
 ) -> Result<crate::repository::RemovedWorktree, String> {
@@ -440,7 +441,7 @@ pub fn remove_fenced(
 #[cfg(feature = "host")]
 pub fn remove_confirmed(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<RemovedWorktree, String> {
     remove_fenced_checkout(
@@ -488,13 +489,13 @@ pub fn running_windows() -> Result<Vec<crate::instance::VerifiedWindow>, String>
 
 /// What was in the worktree's folder is no longer what was checked.
 #[cfg(feature = "host")]
-const WRITTEN_MEANWHILE: &str =
+pub const WRITTEN_MEANWHILE: &str =
     "Something wrote in the worktree while it was being deleted. Nothing was deleted.";
 
 #[cfg(feature = "host")]
 fn remove_fenced_checkout(
     target: FencedTarget,
-    verify: impl FnOnce() -> Result<(), String>,
+    verify: impl FnOnce() -> Result<Survey, String>,
     left: impl FnOnce(&Path) -> Result<(), String>,
     force: bool,
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
@@ -547,9 +548,7 @@ fn remove_fenced_checkout(
     let mut removal =
         aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
             .map_err(|error| format!("The removal can't be recorded: {error}"))?;
-    // Before the content is read, so that a write at any time after shows.
-    let checked = aside::survey(path)?;
-    verify()?;
+    let checked = verify()?;
     // The repository-wide locks confirm that no ref packing or config write
     // is in flight as the removal commits, then go: the HEAD and branch locks
     // alone fix the confirmed head.
@@ -571,7 +570,13 @@ fn remove_fenced_checkout(
     let record = record_at(&records, path)
         .ok_or("Git no longer lists this worktree. Nothing was deleted.")?;
     if record.lock.locked {
-        return Err("This worktree is locked. Unlock it with git worktree unlock first.".into());
+        return Err(match &record.lock.reason {
+            Some(reason) => format!(
+                "This worktree is locked: {}. Unlock it with git worktree unlock first.",
+                reason.trim().trim_end_matches('.')
+            ),
+            None => "This worktree is locked. Unlock it with git worktree unlock first.".into(),
+        });
     }
     if !force {
         let command = cleanup_status_command(path);
@@ -1346,7 +1351,8 @@ mod tests {
             );
 
             let failure =
-                remove_fenced_checkout(target, || Ok(()), |_| Ok(()), true, &service).unwrap_err();
+                remove_fenced_checkout(target, || survey(&checkout), |_| Ok(()), true, &service)
+                    .unwrap_err();
 
             assert_eq!(failure, "Worktree directory was replaced");
             assert!(checkout.with_file_name("moved").join(".git").is_file());
