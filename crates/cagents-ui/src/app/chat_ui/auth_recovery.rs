@@ -333,9 +333,10 @@ pub(super) fn view(
     let claude = (provider == Provider::Claude)
         .then(|| runtime.auth_error().and_then(ClaudeLogin::parse))
         .flatten();
-    // A check asked the agent that was running. Once that one has stopped,
-    // what it found, such as that a message can still be sent, is over.
-    let stopped = runtime.snapshot.exited && !runtime.snapshot.provider_parked;
+    // A check asked the agent that was running. Once that one has stopped
+    // or is out of reach, what it found, such as that a message can still be sent, is over.
+    let stopped = runtime.disconnected
+        || runtime.snapshot.exited && !runtime.snapshot.provider_parked;
     let verification = runtime.auth_verification_detail().filter(|_| !stopped);
     let open_accounts = || {
         crate::ui_controls::button::secondary("Open Accounts")
