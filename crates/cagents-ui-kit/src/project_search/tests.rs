@@ -323,7 +323,9 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("checkout");
     let moved = fixture.path().join("moved");
-    let files = [("subtree/a", "needle"), ("subtree/b", "needle")];
+    // More than are read ahead of the match being published.
+    let names: Vec<_> = (0..1000).map(|file| format!("subtree/{file:04}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&**name, "needle")).collect();
     write_fixture(&root, &files);
 
     let mut matches = Vec::new();
@@ -343,14 +345,13 @@ fn does_not_publish_from_a_subtree_moved_out_of_the_root() {
     )
     .unwrap();
 
-    assert_eq!(matches.len(), 1);
-    assert_eq!(
-        result,
-        Outcome::Complete(Summary {
-            skipped: 1,
-            ..Summary::default()
-        })
-    );
+    let Outcome::Complete(summary) = result else {
+        panic!("search cancelled");
+    };
+    assert!(summary.skipped > 0 && matches.len() < files.len());
+    assert_eq!(summary.skipped + matches.len(), files.len());
+    // In the order they are listed, whichever thread read them first.
+    assert!(matches.is_sorted_by(|one, next| one.path < next.path));
 }
 
 #[test]

@@ -9,9 +9,12 @@ use std::{
     ops::{ControlFlow, Range},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
 };
 
 use cosmic::iced::advanced::graphics::text::cosmic_text::LineIter;
+use crossbeam_channel::{Receiver, Sender};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{
@@ -24,6 +27,10 @@ const MAX_DEPTH: usize = 32;
 const MAX_IGNORE_BYTES: usize = 128 * 1024;
 const MAX_IGNORE_LINES: usize = 4096;
 const SNIPPET_BYTES: usize = 256;
+
+/// How many files are listed ahead of those being read, and read ahead of the
+/// one published. Results nobody takes yet hold the search back here.
+const AHEAD: usize = 128;
 
 /// How much of a file too large to search is read to tell text from data.
 const SNIFF_BYTES: usize = 8 * 1024;
@@ -84,9 +91,10 @@ pub enum Outcome {
     Cancelled,
 }
 
-/// Runs on the caller's worker thread. The callback streams matches in walk
-/// order and must return promptly. Breaking the callback or cancelling the
-/// token stops the walk and releases its descriptors before this call returns.
+/// Blocks the caller's worker thread, while others list and read the files.
+/// The callback runs on the caller's, given matches in walk order, and must
+/// return promptly. Breaking it or cancelling the token stops the search and
+/// releases its descriptors before this call returns.
 /// A callback already in flight can finish when cancellation races delivery.
 ///
 /// Paths are relative to the selected local root. Nested ignore files apply
@@ -158,67 +166,164 @@ fn search_with_limits(
     let except = path_patterns(&options.except)?;
     let directory = Root::open(root)
         .map_err(|error| format!("Could not search {}: {error}", root.display()))?;
-    let mut search = Search {
-        root: &directory,
-        options,
-        only,
-        except,
-        buffers,
+    let halt = &Halt {
         cancellation,
-        pattern,
-        by_file,
-        publish,
-        limits,
-        rules: Vec::new(),
-        bytes: Vec::new(),
-        summary: Summary::default(),
-        stopped: None,
+        stopped: AtomicBool::new(false),
     };
-    let result = search.walk(&directory, &mut PathBuf::new(), 0);
-    if cancellation.is_cancelled() || search.stopped == Some(Stop::Cancelled) {
+    let (files, waiting) = crossbeam_channel::bounded(AHEAD);
+    let (scanned, results) = crossbeam_channel::bounded(AHEAD);
+    let mut summary = Summary::default();
+    let (heard, walked) = thread::scope(|scope| {
+        for _ in 0..readers() {
+            let mut reader = Reader {
+                root: &directory,
+                buffers,
+                halt,
+                pattern: pattern.clone(),
+                by_file,
+                limits,
+                bytes: Vec::new(),
+            };
+            let (waiting, scanned) = (waiting.clone(), scanned.clone());
+            scope.spawn(move || {
+                for file in waiting {
+                    if halt.is_set() || scanned.send(reader.read(file)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Theirs are now the only ends, so each side hears when the other is
+        // done.
+        drop((waiting, scanned));
+        let walk = scope.spawn(|| {
+            let mut walk = Walk {
+                options,
+                only,
+                except,
+                halt,
+                files,
+                rules: Vec::new(),
+                listed: 0,
+                skipped: 0,
+            };
+            walk.directory(&directory, &mut PathBuf::new(), 0)
+                .map(|()| walk.skipped)
+        });
+        let heard = deliver(results, limits, cancellation, publish, &mut summary);
+        halt.stopped.store(true, Ordering::Relaxed);
+        let walked = walk
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (heard, walked)
+    });
+    if cancellation.is_cancelled() || heard.is_break() {
         return Ok(Outcome::Cancelled);
     }
-    result?;
-    Ok(Outcome::Complete(search.summary))
+    summary.skipped += walked?;
+    Ok(Outcome::Complete(summary))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stop {
-    Cancelled,
-    Limit,
+/// How many threads read files at once. Most of the time a search takes is in
+/// waiting for them, but the rest of the computer's work goes on too.
+fn readers() -> usize {
+    thread::available_parallelism().map_or(2, |threads| (threads.get() / 2).clamp(1, 8))
 }
 
-struct Search<'a, Publish> {
-    root: &'a Root,
+/// Tells the threads of a search to stop.
+struct Halt<'a> {
+    cancellation: &'a CancellationToken,
+    stopped: AtomicBool,
+}
+
+impl Halt<'_> {
+    fn is_set(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed) || self.cancellation.is_cancelled()
+    }
+}
+
+/// A file to search.
+struct Listed {
+    /// Its place among those listed.
+    place: usize,
+    path: PathBuf,
+    metadata: Metadata,
+}
+
+/// What a file held.
+#[derive(Default)]
+struct Scanned {
+    place: usize,
+    matches: Vec<Match>,
+    /// It has more matches than a file may.
+    truncated: bool,
+    skipped: bool,
+    too_large: bool,
+}
+
+/// Publishes what `results` holds in the order the files were listed, however
+/// the reading of them ended. Breaks once nobody is left to publish to.
+fn deliver(
+    results: Receiver<Scanned>,
+    mut limits: Limits,
+    cancellation: &CancellationToken,
+    mut publish: impl FnMut(Match) -> ControlFlow<()>,
+    summary: &mut Summary,
+) -> ControlFlow<()> {
+    // Those read before one listed ahead of them.
+    let mut early = HashMap::new();
+    let mut next = 0;
+    for scanned in results {
+        early.insert(scanned.place, scanned);
+        while let Some(file) = early.remove(&next) {
+            next += 1;
+            summary.truncated |= file.truncated;
+            summary.skipped += usize::from(file.skipped);
+            summary.too_large += usize::from(file.too_large);
+            for found in file.matches {
+                if cancellation.is_cancelled() {
+                    return ControlFlow::Break(());
+                }
+                let cost = size_of::<Match>() + found.path.as_os_str().len() + found.snippet.len();
+                if limits.matches == 0 || cost > limits.result_bytes {
+                    summary.truncated = true;
+                    return ControlFlow::Continue(());
+                }
+                limits.matches -= 1;
+                limits.result_bytes -= cost;
+                publish(found)?;
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// Lists the files to search.
+struct Walk<'a> {
     options: &'a Options,
     only: Option<Gitignore>,
     except: Option<Gitignore>,
-    buffers: &'a Buffers,
-    cancellation: &'a CancellationToken,
-    pattern: regex::Regex,
-    /// Whether a file without a match of the pattern in its whole text has
-    /// none in its lines, so most files needn't be read by the line.
-    by_file: bool,
-    publish: Publish,
-    limits: Limits,
+    halt: &'a Halt<'a>,
+    files: Sender<Listed>,
     rules: Vec<IgnoreRules>,
-    bytes: Vec<u8>,
-    summary: Summary,
-    stopped: Option<Stop>,
+    listed: usize,
+    /// Those and the folders that couldn't be looked at.
+    skipped: usize,
 }
 
-impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
-    fn stopped(&self) -> bool {
-        self.stopped.is_some() || self.cancellation.is_cancelled()
-    }
-
-    fn walk(&mut self, directory: &Root, path: &mut PathBuf, depth: usize) -> Result<(), String> {
-        if self.stopped() {
+impl Walk<'_> {
+    fn directory(
+        &mut self,
+        directory: &Root,
+        path: &mut PathBuf,
+        depth: usize,
+    ) -> Result<(), String> {
+        if self.halt.is_set() {
             return Ok(());
         }
         if !self.options.include_ignored {
             self.rules
-                .push(IgnoreRules::load(directory, self.cancellation)?);
+                .push(IgnoreRules::load(directory, self.halt.cancellation)?);
         }
         // By name, so results arrive in the order they are listed in.
         let mut names: Vec<OsString> = Vec::new();
@@ -226,15 +331,15 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             if !name.as_encoded_bytes().eq_ignore_ascii_case(b".git") {
                 names.push(name.to_owned());
             }
-            self.stopped()
+            self.halt.is_set()
         });
         names.sort_unstable();
         for name in names {
-            if self.stopped() {
+            if self.halt.is_set() {
                 break;
             }
             path.push(name);
-            self.visit(directory, path, depth);
+            self.entry(directory, path, depth);
             path.pop();
         }
         if !self.options.include_ignored {
@@ -243,23 +348,19 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
         read.map(|_| ()).map_err(|error| error.to_string())
     }
 
-    fn visit(&mut self, directory: &Root, path: &mut PathBuf, depth: usize) {
+    fn entry(&mut self, directory: &Root, path: &mut PathBuf, depth: usize) {
         let name = Path::new(path.file_name().expect("a child has a name"));
         let Ok(metadata) = fs_safety::metadata_beneath(directory, name) else {
-            self.summary.skipped += 1;
+            self.skipped += 1;
             return;
         };
         let is_dir = metadata.is_dir();
         if !(is_dir || metadata.is_file())
             || !self.allows(&directory.path().join(name), is_dir)
-            || self.stopped()
-        {
-            return;
-        }
-        if self
-            .except
-            .as_ref()
-            .is_some_and(|except| except.matched(&*path, is_dir).is_ignore())
+            || self
+                .except
+                .as_ref()
+                .is_some_and(|except| except.matched(&*path, is_dir).is_ignore())
         {
             return;
         }
@@ -268,64 +369,24 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             if depth == MAX_DEPTH
                 || fs_safety::open_directory_beneath(directory, name)
                     .map_err(|error| error.to_string())
-                    .and_then(|child| self.walk(&child, path, depth + 1))
+                    .and_then(|child| self.directory(&child, path, depth + 1))
                     .is_err()
             {
-                self.summary.skipped += 1;
+                self.skipped += 1;
             }
         } else if self
             .only
             .as_ref()
-            .is_some_and(|only| !only.matched_path_or_any_parents(&*path, false).is_ignore())
+            .is_none_or(|only| only.matched_path_or_any_parents(&*path, false).is_ignore())
         {
-            // Not one of the files asked for.
-        } else if let Some(text) = self.buffers.get(path) {
-            self.scan(path, text);
-        } else {
-            // Resolve against the search root so a retained directory stream
-            // cannot publish files from a subtree moved outside the checkout.
-            let mut bytes = std::mem::take(&mut self.bytes);
-            if metadata.len() <= self.limits.file_bytes as u64
-                && read_regular(
-                    self.root,
-                    path,
-                    Some(&metadata),
-                    self.limits.file_bytes,
-                    self.cancellation,
-                    &mut bytes,
-                )
-                .is_ok_and(|read| read)
-                && !bytes.contains(&0)
-                && let Ok(text) = std::str::from_utf8(&bytes)
-            {
-                self.scan(path, text);
-            } else if !self.stopped() {
-                self.summary.skipped += 1;
-                if metadata.len() > self.limits.file_bytes as u64
-                    && self.starts_as_text(path, &metadata, &mut bytes)
-                {
-                    self.summary.too_large += 1;
-                }
-            }
-            self.bytes = bytes;
+            // Refused once the search has stopped, which the walk sees next.
+            let _ = self.files.send(Listed {
+                place: self.listed,
+                path: path.clone(),
+                metadata,
+            });
+            self.listed += 1;
         }
-    }
-
-    /// Whether a file too large to search begins as text does, which a
-    /// picture or an archive does not.
-    fn starts_as_text(&self, path: &Path, metadata: &Metadata, bytes: &mut Vec<u8>) -> bool {
-        bytes.clear();
-        let Ok(file) = fs_safety::open_beneath(self.root, path) else {
-            return false;
-        };
-        let same = file.metadata().is_ok_and(|opened| {
-            opened.is_file() && (opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino())
-        });
-        same && file.take(SNIFF_BYTES as u64).read_to_end(bytes).is_ok()
-            && !bytes.contains(&0)
-            // A character may be cut short where the reading stopped.
-            && std::str::from_utf8(bytes)
-                .map_or_else(|error| error.error_len().is_none(), |_| true)
     }
 
     fn allows(&self, path: &Path, directory: bool) -> bool {
@@ -358,43 +419,102 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
             |matched| matched.is_whitelist(),
         )
     }
+}
 
-    fn scan(&mut self, path: &Path, text: &str) {
+/// Reads the files listed, one at a time.
+struct Reader<'a> {
+    root: &'a Root,
+    buffers: &'a Buffers,
+    halt: &'a Halt<'a>,
+    pattern: regex::Regex,
+    /// Whether a file without a match of the pattern in its whole text has
+    /// none in its lines, so most files needn't be read by the line.
+    by_file: bool,
+    limits: Limits,
+    bytes: Vec<u8>,
+}
+
+impl Reader<'_> {
+    fn read(&mut self, file: Listed) -> Scanned {
+        let Listed {
+            place,
+            path,
+            metadata,
+        } = file;
+        let mut scanned = Scanned {
+            place,
+            ..Scanned::default()
+        };
+        if let Some(text) = self.buffers.get(&path) {
+            self.scan(&path, text, &mut scanned);
+            return scanned;
+        }
+        let mut bytes = std::mem::take(&mut self.bytes);
+        let too_large = metadata.len() > self.limits.file_bytes as u64;
+        // Resolve against the search root so a retained directory stream
+        // cannot publish files from a subtree moved outside the checkout.
+        if !too_large
+            && read_regular(
+                self.root,
+                &path,
+                Some(&metadata),
+                self.limits.file_bytes,
+                self.halt.cancellation,
+                &mut bytes,
+            )
+            .is_ok_and(|read| read)
+            && !bytes.contains(&0)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            self.scan(&path, text, &mut scanned);
+        } else {
+            scanned.skipped = true;
+            scanned.too_large = too_large && self.starts_as_text(&path, &metadata, &mut bytes);
+        }
+        self.bytes = bytes;
+        scanned
+    }
+
+    /// Whether a file too large to search begins as text does, which a
+    /// picture or an archive does not.
+    fn starts_as_text(&self, path: &Path, metadata: &Metadata, bytes: &mut Vec<u8>) -> bool {
+        bytes.clear();
+        let Ok(file) = fs_safety::open_beneath(self.root, path) else {
+            return false;
+        };
+        let same = file.metadata().is_ok_and(|opened| {
+            opened.is_file() && (opened.dev(), opened.ino()) == (metadata.dev(), metadata.ino())
+        });
+        same && file.take(SNIFF_BYTES as u64).read_to_end(bytes).is_ok()
+            && !bytes.contains(&0)
+            // A character may be cut short where the reading stopped.
+            && std::str::from_utf8(bytes)
+                .map_or_else(|error| error.error_len().is_none(), |_| true)
+    }
+
+    fn scan(&self, path: &Path, text: &str, scanned: &mut Scanned) {
         if self.by_file && !self.pattern.is_match(text) {
             return;
         }
-        let mut file_matches = 0;
         let mut lines = LineIter::new(text)
             .map(|(range, _)| &text[range])
             .enumerate()
             .peekable();
         let mut before = "";
         while let Some((line, text)) = lines.next() {
-            if self.stopped() {
+            if self.halt.is_set() {
                 return;
             }
             let after = lines.peek().map_or("", |(_, text)| *text);
             let mut around = None;
             for matched in self.pattern.find_iter(text) {
-                if self.cancellation.is_cancelled() {
-                    return;
-                }
-                if file_matches == self.limits.matches_per_file {
-                    self.summary.truncated = true;
+                if scanned.matches.len() == self.limits.matches_per_file {
+                    scanned.truncated = true;
                     return;
                 }
                 let start = text.ceil_char_boundary(matched.start().saturating_sub(80));
                 let end = text.floor_char_boundary((start + SNIPPET_BYTES).min(text.len()));
-                let cost = size_of::<Match>() + path.as_os_str().len() + end - start;
-                if self.limits.matches == 0 || cost > self.limits.result_bytes {
-                    self.summary.truncated = true;
-                    self.stopped = Some(Stop::Limit);
-                    return;
-                }
-                self.limits.matches -= 1;
-                self.limits.result_bytes -= cost;
-                file_matches += 1;
-                if (self.publish)(Match {
+                scanned.matches.push(Match {
                     path: path.to_owned(),
                     line,
                     range: matched.range(),
@@ -402,12 +522,7 @@ impl<Publish: FnMut(Match) -> ControlFlow<()>> Search<'_, Publish> {
                     snippet_start: start,
                     to_line_end: end == text.len(),
                     neighbours: *around.get_or_insert_with(|| neighbours(before, after)),
-                })
-                .is_break()
-                {
-                    self.stopped = Some(Stop::Cancelled);
-                    return;
-                }
+                });
             }
             before = text;
         }
