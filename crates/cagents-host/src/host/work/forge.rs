@@ -171,6 +171,12 @@ impl Snapshot {
         }
     }
 
+    /// Forgets a pull request GitHub no longer has for a branch.
+    fn remove_other(&mut self, branch: &str) {
+        self.others.remove(branch);
+        self.others_read.remove(branch);
+    }
+
     pub fn hints(&self) -> ForgeHints {
         let mut hints = ForgeHints::default();
         // Only a pull request from a repository the remotes name can be a
@@ -250,6 +256,9 @@ pub(super) struct Memory {
     /// Branch to when someone else's pull request was last looked up, at
     /// which head, and what was found.
     others: BTreeMap<String, OtherLookup>,
+    /// Branches GitHub left unanswered, at which head, and when: each waits
+    /// its turn again, so one it never answers holds up no other.
+    unanswered: BTreeMap<String, (Instant, String)>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
     /// Those GitHub was still working out the merging of. Asking is what sets
@@ -270,6 +279,7 @@ impl Memory {
         Self {
             repository: None,
             others: BTreeMap::new(),
+            unanswered: BTreeMap::new(),
             unread: BTreeMap::new(),
             unsettled: BTreeMap::new(),
             restored_for: None,
@@ -299,6 +309,7 @@ impl Memory {
             .is_some_and(|previous| *previous != repository)
         {
             self.others.clear();
+            self.unanswered.clear();
             self.unread.clear();
             self.unsettled.clear();
             self.listing = None;
@@ -312,15 +323,26 @@ impl Memory {
         self.catching_up
     }
 
-    /// Keeps the merged pull requests an earlier daemon looked up. Each stands
+    /// Keeps the merged pull requests an earlier daemon knew of. Each stands
     /// while its branch stays at the commit that merged, so a restart doesn't
     /// ask about every finished branch again, a batch per poll, and call it
     /// unmerged until its turn comes.
     pub(super) fn restore_merged(&mut self, snapshot: &Snapshot) {
         self.restored_for = Some(snapshot.repository.clone());
-        for (branch, found) in &snapshot.others {
+        // One still in the listing may have left it by the next poll. Of
+        // several for one branch, the newest stands.
+        let mut listed = snapshot
+            .pull_requests
+            .iter()
+            .map(|found| (&found.head_ref_name, found, snapshot.read))
+            .collect::<Vec<_>>();
+        listed.sort_by_key(|(_, found, _)| found.number);
+        let looked_up = snapshot.others.iter().map(|(branch, found)| {
+            let read = snapshot.others_read.get(branch).copied();
+            (branch, found, read)
+        });
+        for (branch, found, read) in listed.into_iter().chain(looked_up) {
             if found.state.0 == "MERGED" && !found.head_ref_oid.is_empty() {
-                let read = snapshot.others_read.get(branch).copied();
                 self.others.insert(
                     branch.clone(),
                     (
@@ -729,6 +751,9 @@ pub(super) fn poll(
     freshness: Freshness,
     cancellation: &CancellationToken,
 ) -> Outcome {
+    // Set again only by a poll that gets answers, so an outage waits out the
+    // ordinary interval.
+    memory.catching_up = false;
     match read(target, memory, freshness, cancellation) {
         Ok(Some(snapshot)) => Outcome::Synced(snapshot),
         Ok(None) => Outcome::NotGitHub,
@@ -818,6 +843,11 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     memory
         .others
         .retain(|branch, _| checked_out.iter().any(|(_, name, _)| name == branch));
+    memory.unanswered.retain(|branch, (_, head)| {
+        checked_out
+            .iter()
+            .any(|(_, name, oid)| name == branch && oid == head)
+    });
     let mut unsettled = std::mem::take(&mut memory.unsettled);
     // Branches the listing doesn't cover and no standing lookup answers, a
     // batch of them per poll; the rest wait their turn.
@@ -852,12 +882,15 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                 }
             }
             None => {
-                let asked = memory
-                    .others
-                    .get(branch)
-                    .filter(|(_, head, _)| head == oid)
-                    .map(|(at, _, _)| *at);
-                due.push((asked, worktree, branch, oid));
+                let held = memory.others.get(branch).filter(|(_, head, _)| head == oid);
+                let asked = held.map(|(at, _, _)| *at);
+                let unanswered = memory.unanswered.get(branch).map(|(at, _)| *at);
+                // What was found stands until it is asked about again, with
+                // the time it was read.
+                if let Some((_, _, Some((found, read)))) = held {
+                    snapshot.insert_other(branch, found.clone(), *read);
+                }
+                due.push((asked.max(unanswered), worktree, branch, oid));
             }
         }
     }
@@ -865,8 +898,14 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     due.sort_by_key(|(asked, ..)| *asked);
     let mut ask = Vec::new();
     let mut waiting = false;
+    // One branch GitHub can't answer fails its whole batch, so those it left
+    // unanswered are asked about apart from the others.
+    let mut again = None;
     for (asked, worktree, branch, oid) in due {
-        if ask.len() == crate::github::BRANCH_HEAD_BATCH {
+        let unanswered = memory.unanswered.contains_key(branch);
+        if ask.len() == crate::github::BRANCH_HEAD_BATCH
+            || again.is_some_and(|again| again != unanswered)
+        {
             waiting = asked.is_none();
             break;
         }
@@ -876,13 +915,13 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                 .insert(branch.clone(), (Instant::now(), oid.clone(), None));
             continue;
         };
+        again = Some(unanswered);
         ask.push(crate::github::BranchHead {
             head_repository,
             branch: branch.clone(),
             head_oid: oid.clone(),
         });
     }
-    memory.catching_up = false;
     if !ask.is_empty() {
         let reading = crate::github::Reading::start();
         let answers = gh.resolve_branch_heads(&snapshot.repository, &ask, cancellation);
@@ -900,10 +939,19 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                     }
                     Some((*found, read))
                 }
-                crate::github::BranchPullRequest::Missing => None,
-                // Asked again next poll; the cards stand.
-                crate::github::BranchPullRequest::Unanswered => continue,
+                crate::github::BranchPullRequest::Missing => {
+                    snapshot.remove_other(&head.branch);
+                    None
+                }
+                // Asked again in its turn; the cards stand.
+                crate::github::BranchPullRequest::Unanswered => {
+                    memory
+                        .unanswered
+                        .insert(head.branch, (Instant::now(), head.head_oid));
+                    continue;
+                }
             };
+            memory.unanswered.remove(&head.branch);
             // Waits out the ordinary interval when GitHub answers nothing.
             memory.catching_up = waiting;
             memory.others.insert(
@@ -1424,6 +1472,10 @@ mod tests {
             if checks
                 && (*self.unreadable.lock().unwrap()
                     || arguments.iter().any(|argument| argument.ends_with("=90")))
+                || !checks
+                    && arguments
+                        .iter()
+                        .any(|argument| argument.contains("=stuck-"))
             {
                 return Ok(ProcessOutput {
                     success: false,
@@ -1518,7 +1570,7 @@ mod tests {
     /// Polls `checked_out` once, and returns the branches a pull request was
     /// found for.
     fn look_up(
-        gh: &GitHubService<Arc<Others>>,
+        gh: &GitHubService<Others>,
         checked_out: &[(PathBuf, String, String)],
         memory: &mut Memory,
         listed: Vec<PullRequest>,
@@ -1576,6 +1628,68 @@ mod tests {
     }
 
     #[test]
+    fn branches_github_never_answers_hold_up_no_other() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let checked_out = checkouts(
+            (0..crate::github::BRANCH_HEAD_BATCH)
+                .map(|index| format!("stuck-{index}"))
+                .chain(["merged-last".to_owned()]),
+        );
+        let mut memory = Memory::default();
+        let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(snapshot.others.is_empty());
+        assert!(!memory.catching_up(), "GitHub answered nothing");
+        let snapshot = look_up(&gh, &checked_out, &mut memory, vec![]);
+        assert!(snapshot.others.contains_key("merged-last"));
+    }
+
+    /// An open pull request stays on its card while its branch waits to be
+    /// asked about again, and goes once GitHub has none for it.
+    #[test]
+    fn what_was_found_stands_until_the_branch_has_its_turn() {
+        let gh = GitHubService::new("gh", Arc::new(Others::default()));
+        let mut memory = Memory::default();
+        let open = checkouts(["open-2".to_owned()]);
+        look_up(&gh, &open, &mut memory, vec![]);
+        for (at, ..) in memory.others.values_mut() {
+            *at -= OTHERS_FOUND_FOR;
+        }
+        let crowded = checkouts(
+            ["open-2".to_owned()]
+                .into_iter()
+                .chain((0..crate::github::BRANCH_HEAD_BATCH).map(|index| format!("none-{index}"))),
+        );
+        let snapshot = look_up(&gh, &crowded, &mut memory, vec![]);
+        assert!(snapshot.others.contains_key("open-2"));
+
+        let found = memory.others.remove("open-2").unwrap();
+        memory.others.insert("none-0".into(), found);
+        let gone = look_up(&gh, &checkouts(["none-0".to_owned()]), &mut memory, vec![]);
+        assert!(gone.others.is_empty() && gone.others_read.is_empty());
+    }
+
+    #[test]
+    fn an_outage_ends_the_quick_polls() {
+        let mut memory = Memory {
+            catching_up: true,
+            ..Memory::default()
+        };
+        let target = Target {
+            repository: "/nonexistent".into(),
+            root: None,
+            checked_out: Vec::new(),
+        };
+        let outcome = poll(
+            &target,
+            &mut memory,
+            Freshness::Unwatched,
+            &CancellationToken::new(),
+        );
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+        assert!(!memory.catching_up());
+    }
+
+    #[test]
     fn a_merged_branch_is_not_asked_about_again_after_a_restart_or_leaving_the_listing() {
         let executor = Arc::new(Others::default());
         let gh = GitHubService::new("gh", executor.clone());
@@ -1593,6 +1707,15 @@ mod tests {
         let again = look_up(&gh, &checked_out, &mut restarted, vec![]);
         assert_eq!(again.others.len(), 2);
         assert_eq!(executor.requests.lock().unwrap()[0], "lookup 1");
+        // The listing it was in may have moved on while the daemon was down.
+        let mut listed = restored.clone();
+        listed.pull_requests = std::mem::take(&mut listed.others).into_values().collect();
+        let mut restarted_from_listing = Memory::default();
+        restarted_from_listing.restore_merged(&listed);
+        assert_eq!(
+            restarted_from_listing.others.keys().collect::<Vec<_>>(),
+            ["merged-1"]
+        );
         // At another commit, what merged says nothing of it.
         let mut moved = checked_out.clone();
         moved[0].2 = "b".into();
