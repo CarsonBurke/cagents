@@ -1318,6 +1318,150 @@ fn commit_only_paths_open_read_only_and_keep_rename_identity_for_retry() {
     );
 }
 
+/// Opens `path` as a push or a click does, and answers with what Git read.
+fn read_committed(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    path: &str,
+    basis: &DiffBasis,
+    (before, after): (&str, &str),
+) {
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse(path).unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    let model = crate::diff_view::build_diff(before, after);
+    runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
+}
+
+fn numbered(lines: std::ops::RangeInclusive<u32>) -> String {
+    lines.map(|line| format!("line {line}\n")).collect()
+}
+
+/// Scrolls the comparison so that new-side `line` is the first row, as the
+/// reader would.
+fn read_line(runtime: &mut RepositoryRuntime, card: CardId, line: u32) {
+    let row = runtime
+        .diff_model()
+        .unwrap()
+        .inline_rows
+        .iter()
+        .position(|row| row.new_line == Some(line))
+        .unwrap();
+    runtime.reveal_diff_row(row);
+    let layout = runtime.diff_layout().unwrap();
+    let offset = layout
+        .rows(DiffMode::Inline)
+        .offset(layout.folded(DiffMode::Inline).display(row));
+    drop(runtime.update(RepositoryAction::DiffViewport {
+        card,
+        offset,
+        height: 100.0,
+        horizontal: 0.0,
+        user_initiated: true,
+    }));
+}
+
+/// The text of the first row on screen.
+fn top_text(runtime: &RepositoryRuntime) -> String {
+    let Some(diff_layout::Anchor::Row { row, .. }) = runtime.current_diff_viewport().row else {
+        panic!("a row is at the top");
+    };
+    let row = &runtime.diff_model().unwrap().inline_rows[row];
+    let line = row.new_line.expect("a line of the new side") as usize;
+    runtime
+        .diff_model()
+        .unwrap()
+        .after
+        .lines()
+        .nth(line - 1)
+        .unwrap()
+        .to_owned()
+}
+
+/// A push to a pull request opens the file being read against another head.
+/// The reader stays on their line, whose number the push may have changed.
+#[test]
+fn another_head_of_the_file_on_screen_keeps_the_line() {
+    let card = CardId::new();
+    let head = |head, merge_base| DiffBasis::PullRequest {
+        number: 12,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(merge_base),
+    };
+    let new = numbered(1..=200);
+    let pushed = format!("pushed 1\npushed 2\n{new}");
+    let old = new.replace("line 90\n", "was 90\n");
+    let base = old.replace("line 10\n", "was 10\n");
+    // A new file, whose rows all are additions, a changed one, and ones whose
+    // base moved as well.
+    for (before, then) in [
+        ("", ""),
+        (&*old, &*old),
+        (&*old, &*base),
+        (&*old, "other\n"),
+    ] {
+        let (mut runtime, _) = diff_runtime(card);
+        read_committed(&mut runtime, card, "read.txt", &head(1, 9), (before, &new));
+        read_line(&mut runtime, card, 120);
+        assert_eq!(top_text(&runtime), "line 120");
+
+        drop(runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: RepoPath::parse("read.txt").unwrap(),
+            old_path: None,
+            basis: head(2, 8),
+        }));
+        assert_eq!(top_text(&runtime), "line 120", "the rows stay meanwhile");
+        assert!(
+            !runtime.shows_comparison(),
+            "and do not pass for the new ones"
+        );
+        let model = crate::diff_view::build_diff(then, &pushed);
+        runtime.set_diff_state(head(2, 8), DiffState::ready(staged_text_diff(model)));
+        assert_eq!(top_text(&runtime), "line 120");
+        assert_eq!(
+            runtime.diff_model().unwrap().after.lines().next(),
+            Some("pushed 1")
+        );
+    }
+}
+
+#[test]
+fn another_file_of_a_comparison_opens_on_its_own_place() {
+    let card = CardId::new();
+    let basis = |head| DiffBasis::MergeBaseToHead {
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: fixture_oid(head),
+        merge_base: fixture_oid(9),
+    };
+    let new = numbered(1..=200);
+    let old = [90, 120, 160].iter().fold(new.clone(), |old, line| {
+        old.replace(&format!("line {line}\n"), &format!("was {line}\n"))
+    });
+    let (mut runtime, _) = diff_runtime(card);
+    read_committed(&mut runtime, card, "one.txt", &basis(1), (&old, &new));
+    let first = runtime.diff_viewport.offset;
+    read_line(&mut runtime, card, 120);
+    let read = runtime.diff_viewport.offset;
+    assert_ne!(first, read);
+
+    read_committed(&mut runtime, card, "two.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        runtime.diff_viewport.offset, first,
+        "a file not read before opens at its first change"
+    );
+    read_committed(&mut runtime, card, "one.txt", &basis(2), (&old, &new));
+    assert_eq!(
+        top_text(&runtime),
+        "line 120",
+        "one read before where it was"
+    );
+}
+
 /// A review surface installs a pull request comparison over a working
 /// file list that knows nothing about it. The comparison is read-only,
 /// keeps its rename identity, survives the status refresh a background

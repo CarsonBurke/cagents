@@ -19,6 +19,7 @@ impl RepositoryRuntime {
         // display rows and pixel offsets both change meaning with the model.
         // They may be a stale comparison kept on screen while this one loaded.
         let mut rebuilt = None;
+        let mut reveal = None;
         if restores_current
             && let Some(DiffState::Ready(
                 RenderedDiff::Text {
@@ -38,14 +39,25 @@ impl RepositoryRuntime {
             if self.pending_diff_anchor.is_none() {
                 let mut anchor = self.current_diff_viewport();
                 if let Some(diff_layout::Anchor::Row { row, fraction }) = anchor.row {
-                    anchor.row = Some(diff_layout::Anchor::Row {
-                        row: corresponding_row(
-                            (previous, self.diff_mode),
-                            row,
-                            (model, self.diff_mode),
-                        ),
-                        fraction,
-                    });
+                    let folded = previous_layout.folded(self.diff_mode);
+                    let hidden = matches!(folded.row(folded.display(row)), DisplayRow::Fold { .. });
+                    let row = followed_row(previous, model, self.diff_mode, row);
+                    anchor.row = Some(diff_layout::Anchor::Row { row, fraction });
+                    // Against another old side it may have come to be in a fold.
+                    reveal = (!hidden
+                        && previous.before != model.before
+                        && row < model.row_count(self.diff_mode))
+                    .then_some(row);
+                }
+                // Against another old side, changes start and end elsewhere.
+                if previous.before != model.before
+                    && let Some(&start) = previous.change_starts(self.diff_mode).get(anchor.change)
+                {
+                    let start = followed_row(previous, model, self.diff_mode, start);
+                    anchor.change = model
+                        .change_starts(self.diff_mode)
+                        .partition_point(|row| *row <= start)
+                        .saturating_sub(1);
                 }
                 rebuilt = Some(anchor);
             }
@@ -66,6 +78,9 @@ impl RepositoryRuntime {
                 self.diffs.push((basis, state));
                 self.prune_committed_diffs();
             }
+        }
+        if let Some(row) = reveal {
+            self.reveal_diff_row(row);
         }
         if let Some(mut anchor) = rebuilt {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
@@ -300,6 +315,13 @@ impl RepositoryRuntime {
         self.leave_place();
         let path = path.as_path().to_path_buf();
         let old_path = old_path.map(|path| path.as_path().to_path_buf());
+        // The file on screen compared with something else, as after a push:
+        // the reader stays on the line they are on.
+        let follows = self.selected_path() == Some(path.as_path())
+            && self.source_surface == SourceSurface::Diff
+            && self.basis_resolution.is_none()
+            && self.diff_basis.is_immutable()
+            && self.diff_basis != basis;
         let retained = self
             .retained_viewports
             .iter()
@@ -307,6 +329,7 @@ impl RepositoryRuntime {
             .and_then(|index| self.retained_viewports.remove(index))
             .map(|(_, anchors)| anchors);
         self.retain_viewports();
+        let follows = follows && self.hand_over_rows(&basis);
         self.retain_current_file_history();
         // What the reader looks for in one file of a review they look for in
         // the next.
@@ -315,7 +338,9 @@ impl RepositoryRuntime {
         if let Some(find) = find {
             self.carry_diff_find(find);
         }
-        self.viewports = retained.unwrap_or_default();
+        if !follows {
+            self.viewports = retained.unwrap_or_default();
+        }
         self.preview_scroll_seen.set(None);
         self.preview_user_scrolled.set(false);
         self.pending_preview_scroll = None;
@@ -332,11 +357,48 @@ impl RepositoryRuntime {
         self.source_surface = SourceSurface::Diff;
         self.diff_basis = basis.clone();
         self.committed_selection = Some((basis.clone(), old_path.clone()));
-        self.apply_diff_viewport(
-            self.viewports.diff[self.diff_mode_index()].unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
-        );
+        if !follows {
+            self.apply_diff_viewport(
+                self.viewports.diff[self.diff_mode_index()]
+                    .unwrap_or(DiffViewportAnchor::FIRST_CHANGE),
+            );
+        }
         let identity = self.next_identity(card, path);
         self.request_diff(identity, basis, old_path)
+    }
+
+    /// Keeps the rows on screen while `basis`, another comparison of the same
+    /// file, is read. It then opens on the line the reader is on by then. False
+    /// when no rows are on screen.
+    pub(super) fn hand_over_rows(&mut self, basis: &DiffBasis) -> bool {
+        let Some(path) = self.selected_path().map(Path::to_path_buf) else {
+            return false;
+        };
+        let has_rows =
+            |state: &DiffState| matches!(state, DiffState::Ready(RenderedDiff::Text { .. }, _));
+        let shown = self
+            .diffs
+            .iter()
+            .position(|(candidate, state)| *candidate == self.diff_basis && has_rows(state));
+        let state = if let Some(index) = shown {
+            self.diffs.remove(index).1
+        } else if let Some(kept) = self.stale_diff.take_if(|kept| {
+            kept.basis == self.diff_basis && kept.path == path && has_rows(&kept.state)
+        }) {
+            kept.state
+        } else {
+            return false;
+        };
+        self.stale_diff = Some(RetainedDiff {
+            path,
+            basis: basis.clone(),
+            state,
+            restyle: false,
+        });
+        // These name rows of the comparison that is going.
+        self.pending_diff_anchor = None;
+        self.viewports.diff = [None; 2];
+        true
     }
 
     pub(super) fn open_file(&mut self, card: CardId, path: PathBuf) -> Task<RepositoryAction> {
@@ -1438,4 +1500,58 @@ pub(super) fn source_line_for_preview_block(
     let span = range.end().saturating_sub(start);
     let offset = (span as f32 * fraction.clamp(0.0, 1.0)).round() as u32;
     Some(start.saturating_add(offset))
+}
+
+/// The row of `to`, a newer comparison of the same file, that shows what `row`
+/// of `from` does, or the first row after it when that line is gone. Rows are
+/// followed by their old line while both compare against the same text, and
+/// otherwise by their line in the file itself.
+fn followed_row(from: &DiffModel, to: &DiffModel, mode: DiffMode, row: usize) -> usize {
+    let (old, new) = diff_row_lines(from, mode, row);
+    let line = if old.is_some() && from.before == to.before
+        || row >= from.row_count(mode)
+        || to.after.is_empty()
+    {
+        None
+    } else {
+        new.or_else(|| from.new_line_at_row(mode, row))
+    };
+    let Some(line) = line else {
+        return corresponding_row((from, mode), row, (to, mode));
+    };
+    let line = moved_line(&from.after, &to.after, line);
+    if new.is_none() {
+        // A deleted line is shown above the line that follows it.
+        return to.row_at_new_line(mode, line).unwrap_or(0);
+    }
+    let rows = to.row_count(mode);
+    (0..rows)
+        .position(|row| {
+            diff_row_lines(to, mode, row)
+                .1
+                .is_some_and(|shown| shown >= line)
+        })
+        .unwrap_or(rows)
+}
+
+/// The number in `to` of the line that is `line` (one-based) in `from`. An edit
+/// above or below only moves it. One around it leaves its number.
+fn moved_line(from: &str, to: &str, line: u32) -> u32 {
+    let above = line.saturating_sub(1) as usize;
+    let same = |(old, new): &(&str, &str)| old == new;
+    if from == to || from.lines().zip(to.lines()).take_while(same).count() > above {
+        return line;
+    }
+    let (old, new) = (from.lines().count(), to.lines().count());
+    let below = from
+        .lines()
+        .rev()
+        .zip(to.lines().rev())
+        .take_while(same)
+        .count();
+    if old.saturating_sub(above) <= below {
+        u32::try_from(new + above + 1 - old).unwrap_or(line)
+    } else {
+        line
+    }
 }

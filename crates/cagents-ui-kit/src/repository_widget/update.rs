@@ -2188,7 +2188,12 @@ impl RepositoryRuntime {
                 extend,
             } => {
                 let mut action = *action;
-                if !self.accepts_selected(&identity) || self.diff_basis != basis {
+                // Rows kept on screen until this comparison is read number the
+                // lines of the one before it.
+                if !self.accepts_selected(&identity)
+                    || self.diff_basis != basis
+                    || self.retained_diff().is_some_and(|kept| !kept.restyle)
+                {
                     return Task::none();
                 }
                 if let Some(anchor) = review_begin_anchor(&mut action) {
