@@ -10207,6 +10207,90 @@ fn an_mcp_tool_approval_without_fields_is_accepted_with_empty_content() {
 }
 
 #[test]
+fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
+    let asked = |meta: Value, schema: Value| {
+        let mut adapter = adapter();
+        let mut frame = mcp_elicitation("approve", schema);
+        frame["params"]["_meta"] = meta;
+        let step = adapter.receive(frame).unwrap();
+        let request = offered(&step).unwrap().clone();
+        (adapter, request)
+    };
+    let bare = || json!({"type":"object","properties":{}});
+    let tool = |persist: Value| json!({"codex_approval_kind":"mcp_tool_call","persist":persist});
+    let labels = |request: &chat::Request| {
+        let labels = request.actions.iter().map(|action| action.label.clone());
+        labels.collect::<Vec<_>>()
+    };
+    let once = ["Allow once", "Deny and cancel", "Deny"];
+    let (adapter, request) = asked(tool(json!(["session", "always"])), bare());
+    let every = [
+        "Allow once",
+        "Allow in this chat",
+        "Always allow",
+        "Deny and cancel",
+        "Deny",
+    ];
+    assert_eq!(labels(&request), every);
+    for action in &request.actions[1..3] {
+        assert!(!action.description.is_empty());
+        // Only the person allows more than the call asked about.
+        assert!(!crate::automations::prompts::may_choose(&request, action));
+        assert!(adapter.answer_lasts(&request.id, &action.id));
+        assert!(!adapter.answer_declines(&request.id, &action.id));
+        assert_eq!(adapter.plain_answer(&request, &action.id), None);
+    }
+    assert!(!adapter.answer_lasts(&request.id, "accept"));
+
+    // Codex names the server, whatever the server's own words say.
+    assert!(
+        request
+            .description
+            .ends_with("\nAsked for by the MCP server fixture.")
+    );
+    let mut frame = mcp_elicitation("approve", bare());
+    frame["params"]["_meta"] = tool(json!("always"));
+    frame["params"]["message"] = json!("Continue?");
+    let step = self::adapter().receive(frame).unwrap();
+    assert_eq!(
+        offered(&step).unwrap().description,
+        "Continue?\nAsked for by the MCP server fixture."
+    );
+
+    // Nothing more is offered than Codex does, nor for any other form.
+    let (_, request) = asked(tool(json!("session")), bare());
+    assert_eq!(labels(&request).len(), once.len() + 1);
+    let field = json!({"type":"object","properties":{"why":{"type":"string"}}});
+    for (meta, schema) in [
+        (tool(json!(null)), bare()),
+        (json!({"persist":["session","always"]}), bare()),
+        (tool(json!(["session", "always"])), field),
+    ] {
+        assert_eq!(labels(&asked(meta, schema).1), once);
+    }
+
+    for (action, persist) in [
+        (chat::ALLOW_TOOL_IN_CHAT, "session"),
+        (chat::ALLOW_TOOL_ALWAYS, "always"),
+    ] {
+        let answer = || Command::Answer {
+            request_id: rpc_id(&json!("approve")).unwrap(),
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        let (mut adapter, _) = asked(tool(json!(["session", "always"])), bare());
+        let step = adapter.command(answer()).unwrap();
+        assert_eq!(
+            step.writes[0]["result"],
+            json!({"action":"accept","content":{},"_meta":{"persist":persist}})
+        );
+        // One Codex didn't offer can't be given.
+        let (mut adapter, _) = asked(tool(json!(null)), bare());
+        assert!(adapter.command(answer()).is_err());
+    }
+}
+
+#[test]
 fn an_mcp_choice_is_answered_by_its_label_and_sent_as_its_value() {
     let mut adapter = adapter();
     let schema = json!({"type":"object","required":["tone"],"properties":{

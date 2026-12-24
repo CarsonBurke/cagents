@@ -124,7 +124,8 @@ impl Adapter for Codex {
                 !matches!(choice.as_str(), Some("accept" | "decline" | "cancel"))
             }
             RequestKind::Permissions => choice["scope"] != "turn",
-            RequestKind::Elicitation | RequestKind::Questions => false,
+            RequestKind::Elicitation => terms::persistence(action).is_some(),
+            RequestKind::Questions => false,
         }
     }
 
