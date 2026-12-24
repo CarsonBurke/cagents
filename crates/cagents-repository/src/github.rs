@@ -56,6 +56,9 @@ pub use sidebar::{
 };
 pub use work::Reading;
 
+/// Hosts that are never GitHub, so gh isn't needed to rule them out.
+const OTHER_FORGES: [&str; 3] = ["gitlab.com", "bitbucket.org", "codeberg.org"];
+
 const PR_LIST_FIELDS: &str = "id,number,title,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,statusCheckRollup";
 const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,headRefOid,headRepository,headRepositoryOwner,baseRefName,baseRefOid,author,createdAt,updatedAt,mergedAt,closedAt,url,mergeable,mergeStateStatus,reviewDecision,labels,additions,deletions,changedFiles,statusCheckRollup";
 /// The fields every review comment carries, whichever query returns it.
@@ -880,6 +883,60 @@ pub enum PullRequestCreationOutcome {
     },
 }
 
+/// Why no pull request was created, where what gh said proves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreationRefusal {
+    AlreadyOpen { url: Option<Url> },
+    HeadMissing,
+    BaseMissing,
+    NothingToMerge,
+    NotAllowed,
+}
+
+impl CreationRefusal {
+    /// `None` leaves the outcome unknown: a failure is taken for a refusal
+    /// only in words gh or GitHub uses when it made no pull request.
+    pub fn of(failure: &ProcessFailure) -> Option<Self> {
+        if failure.kind != ProcessFailureKind::Exit {
+            return None;
+        }
+        let said = String::from_utf8_lossy(&failure.stderr);
+        // gh found it before asking GitHub for another.
+        if said.contains("a pull request for branch ")
+            && let Some((_, rest)) = said.split_once(" already exists:")
+        {
+            return Some(Self::AlreadyOpen {
+                url: rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|url| Url::parse(url).ok()),
+            });
+        }
+        // gh says "update failed" once there is a pull request.
+        let (_, reason) = said.split_once("pull request create failed:")?;
+        let says = |phrase: &str| reason.contains(phrase);
+        // GitHub lists everything a missing branch leads to, "No commits
+        // between" included, so the branches come first.
+        let base_missing = says("Base ref must be a branch");
+        if says("Head ref must be a branch") || (!base_missing && says("Head sha can't be blank")) {
+            Some(Self::HeadMissing)
+        } else if base_missing {
+            Some(Self::BaseMissing)
+        } else if says("No commits between") {
+            Some(Self::NothingToMerge)
+        } else if says("A pull request already exists") {
+            Some(Self::AlreadyOpen { url: None })
+        } else if says("Resource not accessible")
+            || says("must be a collaborator")
+            || says("does not have the correct permissions")
+        {
+            Some(Self::NotAllowed)
+        } else {
+            None
+        }
+    }
+}
+
 /// The forge's per-viewer record of whether a changed file has been looked at.
 /// `Dismissed` is GitHub's own state for a file that changed after it was
 /// marked viewed; it renders unviewed but is distinct so a client can say why.
@@ -1641,6 +1698,19 @@ impl GitHubAvailability {
         }
     }
 
+    /// Why a repository on GitHub offers no new pull requests, for the person
+    /// to fix or wait out.
+    pub fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::MissingCli
+            | Self::UnsupportedCli
+            | Self::Unauthenticated
+            | Self::RateLimited { .. }
+            | Self::Failed { .. } => Some(self.label()),
+            Self::NotAssociated | Self::Loading { .. } | Self::Ready { .. } => None,
+        }
+    }
+
     /// A listing as the sidebar shows it, each pull request with its checks.
     pub fn ready(repository_key: GitHubRepoKey, listed: SidebarListing) -> Self {
         Self::Ready {
@@ -1790,7 +1860,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
-    /// remotes are not evidence that a repository belongs to GitHub.
+    /// remotes are not evidence that a repository belongs to GitHub, and one on
+    /// a public host of another kind doesn't need gh to say so.
     pub fn has_associated_remote(
         &self,
         remotes: &[crate::git::RemoteRecord],
@@ -1800,6 +1871,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .iter()
             .filter_map(|remote| remote.fetch_url.as_deref())
             .filter_map(remote_repository_key)
+            .filter(|key| !OTHER_FORGES.contains(&key.host.as_str()))
             .collect();
         let Some(host) = keys.first().map(|key| key.authority()) else {
             return Ok(false);
@@ -2642,7 +2714,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                return Ok(if failure.exit_code == Some(4) {
+                let refused =
+                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
+                return Ok(if refused {
                     PullRequestCreationOutcome::NotCreated { failure }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
