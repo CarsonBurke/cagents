@@ -28,14 +28,14 @@ use url::Url;
 use crate::{
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::PullRequest,
-    model::{CardId, ChannelId, ProjectId, ProjectKind, ProjectState, UnsentCommit, WorktreeId},
+    model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
+        Stash, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -1533,22 +1533,6 @@ impl SidebarProject {
             pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
-    }
-
-    pub fn from_repository(
-        project: &ProjectState,
-        repository: &RepositoryInfo,
-        worktrees: Vec<SidebarWorktree>,
-        pull_requests: Vec<SidebarPullRequest>,
-    ) -> Self {
-        Self::new(
-            project.id,
-            repository.id,
-            project.name.clone(),
-            project.repository.clone(),
-            worktrees,
-            pull_requests,
-        )
     }
 
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
