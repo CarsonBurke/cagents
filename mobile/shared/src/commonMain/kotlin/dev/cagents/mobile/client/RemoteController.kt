@@ -270,6 +270,9 @@ class RemoteController(
     private val workWanted = MutableStateFlow(0)
     private val wake = Channel<Unit>(Channel.CONFLATED)
 
+    /** The attempt to connect under way, until the computer has answered it. Guarded by [locked]. */
+    private var attempt: Job? = null
+
     /** Wakes the current socket's keepalive when the person returns. Guarded by [locked]. */
     private var resumeChecks: Channel<Unit>? = null
 
@@ -451,6 +454,17 @@ class RemoteController(
      * network changed under it, rather than waiting for the next keepalive.
      */
     fun checkConnection() = locked { resumeChecks?.trySend(Unit) }
+
+    /**
+     * Starts the attempt to connect under way over, as when the phone's
+     * network changed: it would wait out its deadline on the old one. False,
+     * doing nothing, when none is.
+     */
+    fun restartAttempt(): Boolean {
+        val under = locked { attempt.also { attempt = null } } ?: return false
+        under.cancel()
+        return true
+    }
 
     /** Follows a conversation, now and after every reconnect. */
     fun open(session: String) {
@@ -921,7 +935,7 @@ class RemoteController(
             _state.update { it.copy(connection = ConnectionState.Connecting(lastFailure)) }
             var connectedAt: TimeMark? = null
             val failure: ConnectFailure = try {
-                ConnectFailure.Network(connectOnce { connectedAt = timeSource.markNow() })
+                ConnectFailure.Network(connectUnlessRestarted { connectedAt = timeSource.markNow() } ?: continue)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: ConnectFailure) {
@@ -955,18 +969,45 @@ class RemoteController(
         }
     }
 
+    /** [connectOnce], or null at once when [restartAttempt] ended the attempt. */
+    private suspend fun connectUnlessRestarted(onConnected: () -> Unit): String? = coroutineScope {
+        val trying = async(start = CoroutineStart.LAZY) {
+            try {
+                connectOnce(onConnected)
+            } catch (e: ConnectFailure) {
+                // SSH reports a read that a restart cut short as a failure of its own.
+                ensureActive()
+                throw e
+            }
+        }
+        locked { attempt = trying }
+        try {
+            trying.await()
+        } catch (_: CancellationException) {
+            // Unless it is the whole loop that ends.
+            ensureActive()
+            null
+        } finally {
+            locked { if (attempt === trying) attempt = null }
+        }
+    }
+
     /** Connects, serves the connection until it ends and returns why it ended. */
     private suspend fun connectOnce(onConnected: () -> Unit): String {
-        // Kept as it opens: a timeout landing just as open() returns would otherwise drop it unclosed.
+        // Kept as it opens: a timeout or a restart landing just as open() returns would otherwise drop it unclosed.
         var opened: LineChannel? = null
-        val channel = withTimeoutOrNull(config.connectTimeout) { transport.open().also { opened = it } }
-            ?: run {
-                opened?.close()
-                throw ConnectFailure.Network(
-                    "The computer didn't answer within ${config.connectTimeout.inWholeSeconds} seconds. " +
-                        "Is it awake, and is this phone on its network or on Tailscale?",
-                )
-            }
+        val channel = try {
+            withTimeoutOrNull(config.connectTimeout) { transport.open().also { opened = it } }
+        } catch (e: CancellationException) {
+            opened?.close()
+            throw e
+        } ?: run {
+            opened?.close()
+            throw ConnectFailure.Network(
+                "The computer didn't answer within ${config.connectTimeout.inWholeSeconds} seconds. " +
+                    "Is it awake, and is this phone on its network or on Tailscale?",
+            )
+        }
         val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource)
         var queue: Channel<Sync>? = null
         try {
@@ -990,6 +1031,8 @@ class RemoteController(
                     // made; and those closed with a message still on its way.
                     (_state.value.conversations.keys + inFlight.keys).forEach { syncQueue.trySend(Sync(it, SyncKind.Watch)) }
                     current = bridge
+                    // From here a changed network is for the keepalive to look into.
+                    attempt = null
                     resumeChecks = resumes
                 }
                 _state.update { it.copy(connection = ConnectionState.Connected, welcome = welcome, clockAhead = clockAhead(welcome.now, it.clockAhead)) }

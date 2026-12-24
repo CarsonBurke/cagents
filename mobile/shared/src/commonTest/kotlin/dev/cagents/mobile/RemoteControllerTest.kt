@@ -575,6 +575,41 @@ class RemoteControllerTest {
         assertTrue(silent.isClosedByClient())
     }
 
+    @Test
+    fun anAttemptLeftOnAnOldNetworkStartsOverAtOnce() = runTest {
+        val controller = controller()
+        bridge.hangs = 1
+        controller.start()
+        runCurrent()
+        // Stuck reaching the computer, and then waiting for cagents there.
+        assertTrue(controller.restartAttempt())
+        val silent = bridge.accept()
+        silent.next() // hello, never answered
+        assertTrue(controller.restartAttempt())
+        val connection = bridge.acceptWelcomed()
+        controller.await { it.connection == ConnectionState.Connected }
+        assertEquals(0L, testScheduler.currentTime)
+        assertTrue(silent.isClosedByClient())
+
+        // One that is made isn't an attempt any more.
+        assertFalse(controller.restartAttempt())
+        connection.expect("sessions.watch")
+        assertEquals(3, bridge.opens)
+    }
+
+    @Test
+    fun stoppingDuringAnAttemptStartsNoOther() = runTest {
+        val controller = controller()
+        bridge.hangs = 1
+        controller.start()
+        runCurrent()
+        controller.stop()
+        runCurrent()
+        assertEquals(ConnectionState.Offline, controller.state.value.connection)
+        assertFalse(controller.restartAttempt())
+        assertEquals(1, bridge.opens)
+    }
+
     /** A controller connected to a computer, following its sessions, a notice and conversation [S]. */
     private suspend fun TestScope.following(): RemoteController {
         val controller = controller()
