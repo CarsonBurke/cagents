@@ -56,6 +56,8 @@ class Imports:
                 self.found[key] = sorted(Reader(self.root, path, suite).read(text))
             except (OSError, SyntaxError, ValueError):
                 self.found[key] = []  # Python cannot read it either, as running the suite shows.
+            except RecursionError:
+                self.found[key] = []  # Nested too deeply to follow: left to running the suite.
         return self.found[key]
 
     def reached(self, suite):

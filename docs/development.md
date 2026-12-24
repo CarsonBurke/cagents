@@ -2832,8 +2832,8 @@ declare both. `verify` refuses a glob that matches no file.
 `verify` also names the scripts that a suite loads undeclared, without running
 it, so you see most omissions in seconds. It follows the suite's imports and its
 calls to `scripts/script_loader.py`, `runpy.run_path` and
-`spec_from_file_location`, and then those of each script loaded, wherever the
-source spells the path out. In a loaded script it counts what loading runs: an
+`spec_from_file_location`, and then those of each script loaded, where the
+source spells the path out in one of the usual ways. In a loaded script it counts what loading runs: an
 import inside a function that loading doesn't call may never happen. Such an
 import, a path worked out as the suite runs and a file opened as data are found
 only by running the suite.

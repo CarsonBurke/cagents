@@ -409,6 +409,9 @@ tool = script_loader.load_repo_script(ROOT, "scripts/tool", name="tool")
             ("def load(root):\n    return script_loader.load_repo_script(root, 'scripts/tool')\n", {}),
             ("import sys\nscript_loader.load_script('tool', sys.argv[1])\n", {}),
             ("script_loader.load_script('tool', '/usr/bin/tool')\nscript_loader.load_repo_script(ROOT, 'scripts/gone')\n", {}),
+            # A path that grows with every call is left alone, not followed for ever.
+            ("def longer(path):\n    import tool\n    return longer(f'{path}x')\n\n\n"
+             "script_loader.load_script('tool', longer('scripts/'))\n", {}),
             ("SOURCE = 'import tool; load_script(\"tool\", \"scripts/tool\")'\n", {}),
         ):
             with self.subTest(source=source):
