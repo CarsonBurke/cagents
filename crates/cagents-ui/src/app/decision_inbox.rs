@@ -27,7 +27,7 @@ pub(super) struct State {
     /// How many waiting agents the window title last counted.
     pub(super) titled: usize,
     /// How far a [`Way`] through the agents to look at has come, until the
-    /// person goes to another pane without it.
+    /// person goes elsewhere without it; see [`Cagents::walk_goes_on`].
     pass: Option<Pass>,
 }
 
@@ -49,12 +49,6 @@ struct Pass {
 }
 
 impl State {
-    /// The focus moved to `focused`. A walk ends where the person goes
-    /// elsewhere by themselves.
-    pub(super) fn note_focus_moved(&mut self, focused: Option<CardId>) {
-        self.pass.take_if(|pass| Some(pass.card) != focused);
-    }
-
     /// The person sent something to the agent in `card`. Having dealt with
     /// that, they are led to whatever waits for them, also what they passed.
     pub(super) fn note_acted(&mut self, card: CardId) {
@@ -941,6 +935,52 @@ impl Cagents {
         focus
     }
 
+    /// The person chose the pane `focused`, or none. A walk ends where they go
+    /// elsewhere by themselves.
+    pub(super) fn end_walk_away_from(&mut self, focused: Option<CardId>) {
+        let ends = self
+            .decision_inbox
+            .pass
+            .as_ref()
+            .is_some_and(|pass| !self.walk_goes_on(pass.card, focused));
+        if ends {
+            self.decision_inbox.pass = None;
+        }
+    }
+
+    /// Whether a walk that last opened `walked` goes on from there while the
+    /// person is in `focused`: in that pane, or in one beside it that shows no
+    /// conversation, such as a comparison, a file or a pull request. Beside it
+    /// is in its channel, where a pane opened from it is filed also while the
+    /// window shows its workspace. For an agent in no channel, it is on the
+    /// strip with it.
+    fn walk_goes_on(&self, walked: CardId, focused: Option<CardId>) -> bool {
+        let Some(focused) = focused else {
+            return false;
+        };
+        if focused == walked {
+            return true;
+        }
+        let reads = self
+            .card_state(focused)
+            .is_some_and(|card| conversation(card).is_none());
+        let open = self
+            .card_state(walked)
+            .is_some_and(|card| card.existence.is_open())
+            && !self.closes_out_of_sight(walked)
+            && !self.put_away.holds(walked);
+        if !reads || !open {
+            return false;
+        }
+        let mut channels = channels_holding(&self.durable.channels, walked).peekable();
+        if channels.peek().is_some() {
+            channels.any(|channel| channel.cards.contains(&focused))
+        } else {
+            let on_strip = |card: CardId| self.workspace.order().any(|shown| shown == card);
+            on_strip(walked) && on_strip(focused)
+        }
+    }
+
     /// Goes to the next agent to look at, or the one before, in any
     /// workspace: those waiting for the user first, then those that failed,
     /// then those with something unread. The way on turns aside to an agent
@@ -954,10 +994,17 @@ impl Cagents {
         let order = self.cards_in_sidebar_order();
         let stops = to_look_at.stops(&order);
         let focused = self.workspace.focused();
-        let here = focused.and_then(|card| stops.iter().find(|stop| stop.shows(card)));
-        // Going elsewhere takes the focus along, which ends a walk.
-        let pass = self.decision_inbox.pass.take();
-        let (from, was_aside, mut seen) = match pass.filter(|pass| Some(pass.card) == focused) {
+        // The agent the walk opened may have closed since, without the focus
+        // moving.
+        let pass = self
+            .decision_inbox
+            .pass
+            .take()
+            .filter(|pass| self.walk_goes_on(pass.card, focused));
+        // From a pane beside that agent, the way goes on as from the agent.
+        let at = pass.as_ref().map(|pass| pass.card).or(focused);
+        let here = at.and_then(|card| stops.iter().find(|stop| stop.shows(card)));
+        let (from, was_aside, mut seen) = match pass {
             Some(pass) => {
                 let (need, card) = pass.place;
                 let place = order.iter().position(|other| *other == card);
@@ -969,15 +1016,17 @@ impl Cagents {
             Step::Chat(entry) => Some(entry.session),
             Step::Agent(&card) => self.shown_in(card),
         };
+        // One that began to wait while the person read beside it was not come
+        // by yet.
         seen.extend(
-            here.filter(|stop| stop.need == Need::Waiting)
+            here.filter(|stop| at == focused && stop.need == Need::Waiting)
                 .and_then(conversation_at),
         );
         let beside = if was_aside {
             // The agent turned aside to is not on the way, and the way back
             // from it is to where the walk was.
             let mut others = stops.clone();
-            others.retain(|stop| focused.is_none_or(|card| !stop.shows(card)));
+            others.retain(|stop| at.is_none_or(|card| !stop.shows(card)));
             let back = usize::from(way == Way::Previous);
             let from = from.map(|(need, place)| (need, place + back));
             stop_beside(&others, from, way).or(here.copied())
@@ -1169,7 +1218,9 @@ mod tests {
     use crate::app::chat_ui::{Action as ChatAction, AnswerSubmission, Target};
     use crate::chat::client::ClientHandle;
     use crate::chat::{Choice, Field, Item, ItemContent, Phase, Request, RequestKind, Snapshot};
-    use crate::model::{BootId, CardKind, HostIncarnation, HostSessionId};
+    use crate::model::{
+        BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, ProjectChannel, ProjectId,
+    };
 
     /// The chat "Next decision" opens from the pane `focused`.
     fn next_chat(app: &Cagents, focused: Option<CardId>) -> Option<TerminalId> {
@@ -2041,6 +2092,209 @@ mod tests {
         assert_eq!(walk(&mut app, Way::Next), last);
     }
 
+    /// Files the panes in channels of one project, the oldest first.
+    fn file_in_channels<const N: usize>(
+        app: &mut Cagents,
+        channels: [(&str, Vec<CardId>); N],
+    ) -> [ChannelId; N] {
+        let project = ProjectId::new();
+        let ids = [(); N].map(|()| ChannelId::new());
+        Arc::make_mut(&mut app.durable).channels = ids
+            .into_iter()
+            .zip(channels)
+            .zip(0..)
+            .map(|((id, (title, cards)), ordinal)| ProjectChannel {
+                title_source: Default::default(),
+                id,
+                project_id: project,
+                title: title.into(),
+                ordinal,
+                shared: true,
+                focused: cards.first().copied(),
+                cards,
+                checkout: None,
+            })
+            .collect();
+        app.sidebar_model
+            .projects
+            .push(crate::sidebar::SidebarProject::new(
+                project,
+                crate::repository::RepositoryId::new(),
+                "project".into(),
+                "/project".into(),
+                vec![crate::sidebar::SidebarWorktree::from_durable(
+                    crate::model::WorktreeId::new(),
+                    "/project".into(),
+                    Some("main".into()),
+                )],
+                Vec::new(),
+            ));
+        app.refresh_sidebar_channels();
+        ids
+    }
+
+    /// Opens a file pane from the pane `opener`, as one of a chat's edits does.
+    fn read_beside(app: &mut Cagents, opener: CardId) -> CardId {
+        let folder = PathBuf::from("/project");
+        let (file, load) =
+            app.add_repository_card(ProjectId::new(), folder.clone(), folder, Some(opener));
+        drop(load);
+        assert_eq!(app.workspace.focused(), Some(file));
+        file
+    }
+
+    /// Reading what an agent made, in panes beside it, keeps the place in the
+    /// walk, either way.
+    #[test]
+    fn the_way_goes_on_from_a_pane_read_beside_the_agent() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        ask(&mut app, asks);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), first);
+
+        let file = read_beside(&mut app, first);
+        assert_eq!(walk(&mut app, Way::Next), second, "from a file just opened");
+
+        let (review, opened) = app.add_pull_requests_card("/project".into());
+        drop(opened);
+        assert_eq!(app.workspace.focused(), Some(review));
+        drop(app.focus_workspace_card(second));
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), third, "there and back again");
+
+        drop(app.focus_workspace_card(review));
+        for card in [second, idle] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        assert_eq!(walk(&mut app, Way::Previous), second, "and the way back");
+        drop(app.focus_workspace_card(review));
+        assert_eq!(walk(&mut app, Way::Previous), asks);
+    }
+
+    /// Closing the pane read beside an agent goes back to the agent, and the
+    /// walk goes on from there.
+    #[test]
+    fn the_way_goes_on_once_a_pane_beside_the_agent_closes() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["idle", "asks", "unread", "asks too"];
+        let [idle, asks, unread, asks_too] = titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [asks, asks_too] {
+            ask(&mut app, card);
+        }
+        app.sidebar_state.observe_card_update(unread);
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        assert_eq!(walk(&mut app, Way::Next), asks_too);
+
+        let file = read_beside(&mut app, asks_too);
+        app.workspace.request_close(file).unwrap();
+        let update = app.workspace.commit_close(file).unwrap();
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|card| card.id != file);
+        app.cards.remove(&file);
+        drop(app.apply_viewport(update, true, DurableChange::None));
+        assert_eq!(app.workspace.focused(), Some(asks_too));
+        assert_eq!(walk(&mut app, Way::Next), unread);
+    }
+
+    /// Whoever starts to wait while the person reads beside an agent is next,
+    /// also that agent itself, and the walk then goes on from its place.
+    #[test]
+    fn the_way_turns_aside_from_a_pane_read_beside_the_agent() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "idle"];
+        let [asks, first, second, third, idle] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.focus_workspace_card(idle));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        read_beside(&mut app, first);
+        ask(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), asks);
+        let file = read_beside(&mut app, asks);
+        assert_eq!(walk(&mut app, Way::Next), second, "on from where it was");
+
+        drop(app.focus_workspace_card(file));
+        ask(&mut app, second);
+        assert_eq!(walk(&mut app, Way::Next), second, "it asks by now");
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), third);
+    }
+
+    /// Going to another agent ends a walk, also one just started, and so does
+    /// closing the agent it had opened.
+    #[test]
+    fn the_way_starts_over_after_another_agent_or_a_closed_one() {
+        let leaves: [fn(&mut Cagents, CardId, CardId); 3] = [
+            |app, _, idle| drop(app.focus_workspace_card(idle)),
+            |app, _, _| {
+                add_live_chat(app, "new");
+            },
+            |app, walked, _| app.put_away.restore(vec![walked]),
+        ];
+        for (at, leave) in leaves.into_iter().enumerate() {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            let titles = ["asks", "first", "second", "idle"];
+            let [asks, first, second, idle] = titles.map(|title| add_live_chat(&mut app, title).0);
+            ask(&mut app, asks);
+            for card in [first, second] {
+                app.sidebar_state.observe_card_update(card);
+            }
+            drop(app.focus_workspace_card(idle));
+            assert_eq!(walk(&mut app, Way::Next), asks);
+            assert_eq!(walk(&mut app, Way::Next), first);
+            let file = read_beside(&mut app, first);
+            leave(&mut app, first, idle);
+            drop(app.focus_workspace_card(file));
+            assert_eq!(walk(&mut app, Way::Next), asks, "after {at}");
+        }
+    }
+
+    /// Only the panes of the agent's own channel go with it.
+    #[test]
+    fn the_way_goes_on_within_a_channel_and_ends_outside_it() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let titles = ["asks", "first", "second", "third", "elsewhere"];
+        let [asks, first, second, third, elsewhere] =
+            titles.map(|title| add_live_chat(&mut app, title).0);
+        // The sidebar shows the newest channel first.
+        let [there, too, home] = file_in_channels(
+            &mut app,
+            [
+                ("There", vec![elsewhere]),
+                ("Too", vec![second, third]),
+                ("Home", vec![asks, first]),
+            ],
+        );
+        ask(&mut app, asks);
+        for card in [first, second, third] {
+            app.sidebar_state.observe_card_update(card);
+        }
+        drop(app.navigate_to_channel(home));
+        drop(app.focus_workspace_card(asks));
+        assert_eq!(walk(&mut app, Way::Next), first);
+        read_beside(&mut app, first);
+        assert_eq!(walk(&mut app, Way::Next), second);
+        assert_eq!(app.durable.active_channel, Some(too));
+
+        let file = read_beside(&mut app, second);
+        drop(app.navigate_to_channel(there));
+        assert_eq!(app.workspace.focused(), Some(elsewhere));
+        drop(app.navigate_to_channel(too));
+        drop(app.focus_workspace_card(file));
+        assert_eq!(walk(&mut app, Way::Next), asks);
+    }
+
     /// The order alone: from outside it, a way starts at its own end.
     #[test]
     fn a_way_through_the_stops_goes_around_either_end() {
@@ -2314,50 +2568,20 @@ mod tests {
     #[test]
     fn ctrl_tab_and_alt_tab_return_from_the_decisions_to_where_the_person_was() {
         use crate::app::tests::KeyPress;
-        use crate::model::{ChannelId, ProjectChannel, ProjectId};
         use crate::workspace_widget::GlobalShortcut::NextDecision;
         use keyboard::Modifiers;
         use keyboard::key::Named;
         let mut app = super::super::tests::context_inspector_test_app(false);
         let titles = ["beside", "origin", "asks here", "asks there", "asks too"];
         let [beside, origin, here, there, too] = titles.map(|title| add_live_chat(&mut app, title));
-        let project = ProjectId::new();
-        let home = ChannelId::new();
-        Arc::make_mut(&mut app.durable).channels = [
-            (home, vec![beside.0, origin.0, here.0]),
-            (ChannelId::new(), vec![there.0]),
-            (ChannelId::new(), vec![too.0]),
-        ]
-        .into_iter()
-        .zip(["Home", "There", "Too"])
-        .zip(0..)
-        .map(|(((id, cards), title), ordinal)| ProjectChannel {
-            title_source: Default::default(),
-            id,
-            project_id: project,
-            title: title.into(),
-            ordinal,
-            shared: true,
-            focused: cards.first().copied(),
-            cards,
-            checkout: None,
-        })
-        .collect();
-        app.sidebar_model
-            .projects
-            .push(crate::sidebar::SidebarProject::new(
-                project,
-                crate::repository::RepositoryId::new(),
-                "project".into(),
-                "/project".into(),
-                vec![crate::sidebar::SidebarWorktree::from_durable(
-                    crate::model::WorktreeId::new(),
-                    "/project".into(),
-                    Some("main".into()),
-                )],
-                Vec::new(),
-            ));
-        app.refresh_sidebar_channels();
+        let [home, ..] = file_in_channels(
+            &mut app,
+            [
+                ("Home", vec![beside.0, origin.0, here.0]),
+                ("There", vec![there.0]),
+                ("Too", vec![too.0]),
+            ],
+        );
         drop(app.navigate_to_channel(home));
         drop(app.update(Message::FocusCard(origin.0)));
         app.capture_workspace_history();
