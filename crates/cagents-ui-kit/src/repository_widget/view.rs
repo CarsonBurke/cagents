@@ -3597,7 +3597,7 @@ fn hunk_controls<'a>(
         actions.push(
             explained(icon_button(
                 Icon::Undo,
-                "Revert this change in the file · Undo in the editor restores it",
+                "Revert this change in the file · Undo restores it",
             ))
             .compact()
             .on_press_maybe(

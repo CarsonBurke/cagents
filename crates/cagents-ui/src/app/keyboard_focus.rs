@@ -1,6 +1,7 @@
 //! Keyboard navigation, shortcut dispatch, and pane focus handoff for [`Cagents`].
 
 use super::*;
+use crate::repository_widget::text_editor::{HistoryCommand, history_chord};
 use cosmic::app::Task;
 use cosmic::iced::{keyboard, widget};
 
@@ -1051,6 +1052,30 @@ impl Cagents {
                 self.handle_terminal_find(terminal_ui::Action::Close(card)),
                 Projection::Full,
             );
+        }
+        // A comparison of the open buffer has no editor to take Undo and
+        // Redo, so they step the buffer from here, ahead of the workspace's
+        // actions on the same chords. The Find field keeps its own.
+        if !captured
+            && let keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
+                ..
+            } = &event
+            && let Some(command) = history_chord(key, *physical_key, *modifiers)
+            && !self.input_focus.input_trace.keyboard(&event).in_field()
+            && let Some(card) = self.workspace.focused()
+            && !self.pane_content_inputs_blocked(card)
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+            && !runtime.find_input_is_focused()
+            && runtime.steps_history_in_diff(command == HistoryCommand::Redo)
+        {
+            let step = match command {
+                HistoryCommand::Undo => RepositoryAction::Undo { card },
+                HistoryCommand::Redo => RepositoryAction::Redo { card },
+            };
+            return (self.dispatch(Message::Repository(step)), Projection::Full);
         }
         // The focused Find field also captures F3. Consult the binding so
         // the workspace keeps both the initial press and repeats of its chord.
