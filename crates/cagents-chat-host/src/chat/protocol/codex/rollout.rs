@@ -33,8 +33,8 @@ use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
 
-/// About how much of a rollout one page of a saved conversation covers. Turns
-/// stay whole, so one can cover more.
+/// About how much of a rollout is read at a time for a page of a saved
+/// conversation. Turns stay whole, so one read can cover more.
 const PAGE_BYTES: u64 = 1024 * 1024;
 /// How many items a page holds before it stops taking in earlier turns.
 const PAGE_ITEMS: usize = 100;
@@ -1740,10 +1740,11 @@ mod tests {
         }
         std::fs::write(&path, records).unwrap();
         let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
-        recipe.environment.insert(
-            "CODEX_HOME".into(),
-            root.path().to_str().unwrap().to_owned(),
-        );
+        for name in ["HOME", "CODEX_HOME"] {
+            recipe
+                .environment
+                .insert(name.into(), root.path().to_str().unwrap().to_owned());
+        }
         let launch = Launch {
             provider: crate::agent::Provider::Codex,
             recipe,
