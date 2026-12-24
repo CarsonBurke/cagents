@@ -1024,21 +1024,24 @@ fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
     assert_eq!(stopped_ids(&host).is_empty(), !workspace_visible);
 }
 
+/// An agent in a terminal, shown in a pane, whose computer restarted: what it
+/// ran in, its console, and the daemon of the next boot.
 #[cfg(target_os = "linux")]
-#[test]
-fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
+struct EndedConsole {
+    root: std::path::PathBuf,
+    agent: AgentId,
+    session: Session,
+    console: crate::model::TerminalSession,
+    host: SharedHost,
+}
+
+#[cfg(target_os = "linux")]
+fn console_ended_with_the_computer() -> EndedConsole {
     use crate::{model::CardId, workspace_model::views::Pane};
 
-    if isolated_with_console_cli(
-        "host::agent_execution::tests::resume::an_agent_whose_console_ended_with_the_computer_reopens_with_another",
-    )
-    .is_some()
-    {
-        return;
-    }
     let (host, mut request, path) = fixture();
-    let root = path.parent().unwrap();
-    install_console(root);
+    let root = path.parent().unwrap().to_path_buf();
+    install_console(&root);
     let Destination::New(spec) = &mut request.destination else {
         unreachable!();
     };
@@ -1085,7 +1088,33 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
     crate::host::finish_chat_shutdown(&host).unwrap();
     drop(host);
 
-    let host = daemon_on(BootId::new("console-recovery-after-boot"));
+    EndedConsole {
+        root,
+        agent: agent_id,
+        session,
+        console,
+        host: daemon_on(BootId::new("console-recovery-after-boot")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::an_agent_whose_console_ended_with_the_computer_reopens_with_another",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let EndedConsole {
+        root,
+        agent: agent_id,
+        session,
+        console,
+        host,
+    } = console_ended_with_the_computer();
+    let pane_id = crate::model::CardId::from_uuid(agent_id.as_uuid());
     opt_in(true);
     let pass = ran(after_boot(&host));
     assert!(pass.resumed.is_empty() && pass.failed.is_empty());
@@ -1145,6 +1174,54 @@ fn an_agent_whose_console_ended_with_the_computer_reopens_with_another() {
     assert_eq!(state.chats.len(), 1);
     assert_eq!(state.terminals.len(), 1);
     assert!(!state.terminals[&opened.id].handle.is_completed());
+}
+
+/// Nothing runs in a console after a restart, so the agent's pane shows its
+/// conversation instead, which can be read and resumed there (#5096).
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation() {
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::after_a_reboot_the_pane_of_an_agent_in_a_terminal_shows_its_conversation",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let ended = console_ended_with_the_computer();
+    let host = &ended.host;
+    let shown = || {
+        let store = registry(host).unwrap();
+        let store = store.lock().unwrap();
+        let pane = crate::model::CardId::from_uuid(ended.agent.as_uuid());
+        assert_eq!(store.agent(ended.agent).unwrap().console, None);
+        store.pane_view(pane).unwrap().unwrap().panes[0]
+            .kind
+            .clone()
+    };
+
+    // Twice, as a daemon restarted within the boot does it again.
+    for _ in 0..2 {
+        crate::host::agent_execution::resume_after_boot(Arc::downgrade(host));
+        let CardKind::Chat(chat) = shown() else {
+            panic!("the pane shows the conversation");
+        };
+        assert_eq!(chat.id, ended.session.id);
+        assert_eq!(chat.launch.session_id, ended.session.launch.session_id);
+        assert_eq!(chat.terminal, None);
+        assert!(host.lock().unwrap().chats.is_empty(), "nothing started");
+    }
+
+    crate::host::agent_execution::resume::resume(
+        host,
+        &Authority::default(),
+        &ended.agent.to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(ended.root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
 }
 
 /// The first daemon of a boot cannot tell whether a conversation this boot

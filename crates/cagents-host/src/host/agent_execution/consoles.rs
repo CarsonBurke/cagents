@@ -211,6 +211,35 @@ pub(super) fn drop_ended(
     Ok(Some(session))
 }
 
+/// Drops the consoles that ended with an earlier boot, as the next prompt to
+/// their agents would. Nothing runs in one, and starting its command again
+/// would show an agent that doesn't run, so its pane shows the saved
+/// conversation, which goes on from there.
+pub(super) fn drop_from_earlier_boots(host: &SharedHost) -> Result<(), String> {
+    let registry = registry(host)?;
+    let agents = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents(None)?;
+    for agent in agents {
+        let (Some(_), Some(HostedSession::Chat(session))) = (&agent.console, &agent.session) else {
+            continue;
+        };
+        if !crate::host::chat::from_earlier_boot(host, session) {
+            continue;
+        }
+        match mailbox::with_control(host, || drop_ended(host, &registry, session)) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                tracing::warn!(agent = %agent.id, %error, "an ended console stays in its agent's pane");
+            }
+            // The next daemon does it.
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 /// Drops the console `agent` still records although its conversation `session`,
 /// which runs here, has none: a pair stands until its console is proved ended,
 /// so this daemon ended that console and couldn't save that it did. Returns
