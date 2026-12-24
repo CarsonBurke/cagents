@@ -1048,7 +1048,7 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
             if message.starts_with(crate::chat::failure::MISSING_CLAUDE_TRANSCRIPT)
                 && message.contains(config.join("projects").to_str().unwrap())
     ));
-    // Too large for cagents to index, though Claude Code reads it.
+    // cagents may not read it, though Claude Code might.
     std::fs::create_dir_all(config.join("projects")).unwrap();
     let project = config.join("projects").join(
         cwd.to_str()
@@ -1058,10 +1058,13 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
             .collect::<String>(),
     );
     std::fs::create_dir(&project).unwrap();
-    std::fs::File::create(project.join(format!("{id}.jsonl")))
-        .unwrap()
-        .set_len(257 * 1024 * 1024)
-        .unwrap();
+    let unreadable = project.join(format!("{id}.jsonl"));
+    std::fs::write(&unreadable, "").unwrap();
+    std::fs::set_permissions(
+        &unreadable,
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
     let (spec, mut adapter) = create_for_start(&launch(id)).unwrap();
     assert!(!matches!(spec.transport, TransportSpec::History));
     let step = adapter.initialize_for_start().unwrap();
