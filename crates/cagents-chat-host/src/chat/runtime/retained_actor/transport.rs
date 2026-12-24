@@ -696,6 +696,7 @@ struct Remote {
     reread_at: Mutex<Option<Instant>>,
 }
 struct StartupOwner {
+    terminal: crate::model::TerminalId,
     control: Mutex<Option<UnixStream>>,
     cancelled: AtomicBool,
     progress: Mutex<StartupProgress>,
@@ -710,6 +711,10 @@ struct StartupProgress {
     ordinary_exit: bool,
     exit: Option<HelperExit>,
     reaped: bool,
+    /// The helper, from its creation on. It leads a session of its own, which
+    /// its provider stays in, so this is enough to tell whether anything of
+    /// it is left.
+    helper: Option<Process>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -782,9 +787,19 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
             .map(|progress| progress.outcome)
     }
 
-    fn startup_killed(&self) -> bool {
+    fn startup_reaped(&self) -> bool {
+        self.progress
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reaped
+    }
+
+    fn killed_startup(&self) -> Option<chat::protocol::KilledStartup> {
         let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
-        progress.reaped && progress.exit.is_none()
+        (progress.reaped && progress.exit.is_none()).then(|| chat::protocol::KilledStartup {
+            terminal: self.terminal,
+            helper: progress.helper.clone(),
+        })
     }
 
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
@@ -1705,6 +1720,7 @@ impl RemoteActor {
             });
         }
         let owner = Arc::new(StartupOwner {
+            terminal: source.id,
             control: Mutex::new(Some(
                 control.try_clone().map_err(|error| error.to_string())?,
             )),
@@ -1780,6 +1796,12 @@ impl RemoteActor {
                     return Err(error.to_string());
                 }
             };
+            // Its reaper gets it below, so this can't name another process.
+            owner
+                .progress
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .helper = Process::read(child.id() as i32).ok();
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             if let Some(observed) = observed {
                 let _ = observed.try_send(startup_observation::Event::Spawned(

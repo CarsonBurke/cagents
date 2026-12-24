@@ -1366,23 +1366,16 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|startup| {
-                startup
-                    .owner
-                    .progress
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .reaped
-            })
+            .is_some_and(|startup| startup.owner.startup_reaped())
     }
 
-    fn startup_killed(&self) -> bool {
+    fn killed_startup(&self) -> Option<chat::protocol::KilledStartup> {
         self.0
             .startup
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|startup| startup.owner.startup_killed())
+            .and_then(|startup| startup.owner.killed_startup())
     }
 
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {

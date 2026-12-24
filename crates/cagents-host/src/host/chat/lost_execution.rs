@@ -433,7 +433,7 @@ pub(super) fn what_holds_after_startup(
                 (startup.source.id == session.id || startup.requested.id == session.id)
                     // One whose helper was killed after its installation has
                     // nothing more to report. What it left is read below.
-                    && !(startup.failed_close.is_some() && startup.context.startup_killed())
+                    && !(startup.failed_close.is_some() && startup.context.killed_startup().is_some())
                     && settled_startup.is_none_or(|settled| {
                         !Arc::ptr_eq(&startup.context, &settled.startup.context)
                     })

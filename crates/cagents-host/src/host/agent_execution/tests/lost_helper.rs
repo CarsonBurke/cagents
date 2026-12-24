@@ -287,21 +287,23 @@ fn other_helper(
 /// No start, chat or census entry of a killed helper outlives it. `chat`: the
 /// conversation that goes on, if one does.
 fn assert_nothing_held(host: &SharedHost, chat: Option<TerminalId>) {
-    {
-        let state = host.lock().unwrap();
-        assert!(state.native_actor_startups.is_empty());
-        let chats: Vec<_> = state.chats.keys().copied().collect();
-        assert_eq!(chats, Vec::from_iter(chat));
-    }
-    let registry = registry(host).unwrap();
-    let registry = registry.lock().unwrap();
-    let pending = registry
-        .native_actor_ownerships(None, 64)
-        .unwrap()
-        .into_iter()
-        .filter(|ownership| ownership.is_pending())
-        .count();
-    assert_eq!(pending, 0);
+    eventually(
+        || {
+            let registry = registry(host).unwrap();
+            let pending = registry
+                .lock()
+                .unwrap()
+                .native_actor_ownerships(None, 64)
+                .unwrap()
+                .into_iter()
+                .any(|ownership| ownership.is_pending());
+            let state = host.lock().unwrap();
+            !pending
+                && state.native_actor_startups.is_empty()
+                && state.chats.keys().copied().eq(chat)
+        },
+        "something of the killed helper is still held",
+    );
 }
 
 impl AtWork {

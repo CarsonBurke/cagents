@@ -254,10 +254,20 @@ pub trait LaunchCleanup: Send + Sync {
         false
     }
 
-    /// The process owning the startup was reaped without saying how it ended.
-    fn startup_killed(&self) -> bool {
-        false
+    /// The helper owning the startup, once it was reaped without saying how it
+    /// ended.
+    fn killed_startup(&self) -> Option<KilledStartup> {
+        None
     }
+}
+
+/// A helper that was reaped without the exit by which it says how its startup
+/// ended. No further report of it can come.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KilledStartup {
+    pub terminal: crate::model::TerminalId,
+    /// Unknown when it was gone before its creation could be read.
+    pub helper: Option<crate::daemon::holder_registry::Process>,
 }
 
 #[derive(Default)]
@@ -457,15 +467,14 @@ impl ExecutionContext {
             .is_some_and(|owner| owner.startup_reaped())
     }
 
-    /// The startup's own process was reaped without the exit by which it says
-    /// how it ended. No further report of it can come.
-    pub fn startup_killed(&self) -> bool {
+    /// The startup's helper, once nothing more can come from it.
+    pub fn killed_startup(&self) -> Option<KilledStartup> {
         self.ownership
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .owner
             .as_ref()
-            .is_some_and(|owner| owner.startup_killed())
+            .and_then(|owner| owner.killed_startup())
     }
 
     pub fn remember_startup_census(

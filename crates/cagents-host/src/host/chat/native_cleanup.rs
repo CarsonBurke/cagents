@@ -125,6 +125,7 @@ fn close_retained_inner(
             .map_err(|error| error.message)?;
     }
     super::super::agent_execution::preflight_retirement(host, source)?;
+    super::retained_actor::release_ended_startups(host, source, closing.is_some())?;
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
         if source
             .native_continuity
@@ -286,7 +287,6 @@ fn close_retained_inner(
                 // The owner ended without a receipt and left nothing to
                 // adopt. The resident, if any, is removed below.
                 _ => {
-                    super::retained_actor::release_ended_startups(host, source, true)?;
                     return super::settle_lost_execution_after_startup(
                         host,
                         source,
