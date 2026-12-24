@@ -72,7 +72,10 @@ fn says_where(command: &str) -> bool {
         return false;
     };
     // Read as characters, so one in quotes counts too.
-    let gated = !then.trim_end().replace("&&", " ").contains([';', '&', '\n'])
+    let gated = !then
+        .trim_end()
+        .replace("&&", " ")
+        .contains([';', '&', '\n'])
         && !then.contains("||");
     folder.chars().all(literal) && gated
 }

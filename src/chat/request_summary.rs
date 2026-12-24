@@ -270,12 +270,6 @@ impl Read {
             whole: false,
         }
     }
-
-    fn whole(text: String) -> Self {
-        Self {
-            whole: true,
-            ..Self::part(text, 0)
-        }
     }
 }
 
