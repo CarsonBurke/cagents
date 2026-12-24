@@ -1248,8 +1248,8 @@ impl State {
 
     /// The account work on `current` goes to: the one the background service
     /// would start a chat on, by the same ranking and what each account has
-    /// left. It also counts the work already running on each, which this
-    /// window doesn't know.
+    /// left. It also counts the work running on each and how fast each one's
+    /// work has drawn on it, which this window doesn't know.
     fn available_alternate(
         &self,
         current: &Account,
@@ -1261,6 +1261,10 @@ impl State {
             .alternates_offering(current, only, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
             .collect();
+        // Drawing a view asks this too, so one account isn't ranked.
+        if let [only] = candidates.as_slice() {
+            return Some(only.account.clone());
+        }
         let accounts: Vec<_> = candidates
             .iter()
             .map(|candidate| account::routing::CommandAccount {
@@ -1295,8 +1299,9 @@ impl State {
                 .find(|candidate| candidate.id == chosen.account)
                 .map(|candidate| candidate.account.clone());
         }
-        // Antigravity's quotas belong to models, so it is ranked by the
-        // fullest account.
+        // The ranking refuses them all where it lacks figures for the model,
+        // as always for Antigravity, whose quotas belong to models. The one
+        // with the most left is tried then.
         candidates
             .into_iter()
             .max_by(|left, right| {
