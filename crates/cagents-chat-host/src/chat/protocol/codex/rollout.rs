@@ -1647,6 +1647,8 @@ fn recorded_path(path: &Value) -> String {
         .then(|| url::Url::parse(path).ok()?.to_file_path().ok())
         .flatten()
         .and_then(|path| path.into_os_string().into_string().ok())
+        // How Codex writes a path it can't put in a URI.
+        .filter(|path| !path.contains('\0'))
         .unwrap_or_else(|| path.strip_prefix("file://").unwrap_or(path).to_owned())
 }
 
@@ -1654,16 +1656,16 @@ fn recorded_path(path: &Value) -> String {
 /// or its server, and then its tool.
 fn mcp_call(item: &Value) -> ItemContent {
     let named = |key: &str| item[key].as_str().filter(|name| !name.trim().is_empty());
-    let tool = named("action_name")
+    let tool = named("actionName")
         .or_else(|| named("tool"))
         .unwrap_or("tool");
     let error = item["error"]["message"].as_str();
     ItemContent::Tool {
-        name: match named("app_name").or_else(|| named("server")) {
+        name: match named("appName").or_else(|| named("server")) {
             Some(server) => format!("{server} / {tool}"),
             None => tool.to_owned(),
         },
-        input: value_text(&item["arguments"]),
+        input: super::arguments(&item["arguments"]),
         output: match error {
             Some(error) => bounded(error),
             None => bounded(&content_text(&item["result"]["content"])),
@@ -2690,8 +2692,8 @@ mod tests {
                 ToolStatus::Failed,
             ),
             (
-                json!({"type":"McpToolCall","server":"codex_apps","app_name":"Linear","tool":"linear_get_issue",
-                    "action_name":"get_issue","arguments":{},"status":"completed",
+                json!({"type":"McpToolCall","server":"codex_apps","appName":"Linear","tool":"linear_get_issue",
+                    "actionName":"get_issue","arguments":{},"status":"completed",
                     "result":{"content":[{"type":"text","text":"Open"}]}}),
                 "Linear / get_issue",
                 "Open",
