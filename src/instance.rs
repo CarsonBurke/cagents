@@ -1061,6 +1061,15 @@ pub fn install_tracing(_product: &'static str, default_filter: &str) {
 fn install_global_subscriber(default_filter: &str) {
     use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
     let enabled = crate::diagnostics::local_debug();
+    let writer = tracing_subscriber::fmt::writer::BoxMakeWriter::new(io::stderr);
+    #[cfg(feature = "ui")]
+    let writer = if crate::diagnostics::ui_trace_log::requested() {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(|| {
+            crate::diagnostics::ui_trace_log::Writer
+        })
+    } else {
+        writer
+    };
     let _ = tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1074,7 +1083,7 @@ fn install_global_subscriber(default_filter: &str) {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .with_writer(io::stderr),
+                .with_writer(writer),
         )
         .try_init();
 }
