@@ -74,7 +74,6 @@ pub(super) enum HeaderPass {
     Draw,
     /// The layer a pinned header draws in.
     Clip,
-    Drag,
 }
 
 #[cfg(test)]
@@ -283,6 +282,62 @@ impl Operation for FocusWithin {
             self.0 |= state.is_focused();
             self.2 = Some(bounds);
         }
+    }
+}
+
+/// Passes an operation on to a row's controls, noting whether it moved focus.
+struct NotingFocus<'a> {
+    operation: &'a mut dyn Operation,
+    moved: &'a mut bool,
+}
+
+impl Operation for NotingFocus<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let moved = &mut *self.moved;
+        self.operation.traverse(&mut |operation| {
+            operate(&mut NotingFocus {
+                operation,
+                moved: &mut *moved,
+            });
+        });
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.operation.container(id, bounds);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.operation
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        let before = state.is_focused();
+        self.operation.focusable(id, bounds, state);
+        *self.moved |= state.is_focused() != before;
+    }
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.operation.text_input(id, bounds, state);
+    }
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.operation.text(id, bounds, text);
+    }
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.operation.custom(id, bounds, state);
     }
 }
 
@@ -711,6 +766,8 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         if let Kind::Listed { mut mark, .. } = self.kind {
             operation.custom(None, layout.bounds(), &mut mark);
         }
+        let tracks_focus = self.tracks_focus();
+        let mut moved = false;
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             let header_height = matches!(self.kind, Kind::Group { .. }).then(|| {
@@ -740,15 +797,26 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 if let Some(inset) = &mut inset {
                     operation.custom(None, layout.bounds(), inset);
                 }
-                child
-                    .as_widget_mut()
-                    .operate(tree, layout, renderer, operation);
+                let child = child.as_widget_mut();
+                if tracks_focus {
+                    let mut noting = NotingFocus {
+                        operation: &mut *operation,
+                        moved: &mut moved,
+                    };
+                    child.operate(tree, layout, renderer, &mut noting);
+                } else {
+                    child.operate(tree, layout, renderer, operation);
+                }
                 if inset.is_some() {
                     operation.custom(None, layout.bounds(), &mut RevealInset::Exit);
                 }
             }
         });
-        self.focus(tree, layout, renderer);
+        // Finding a row's focus walks its controls again, so only after a
+        // layout or an operation that moved it.
+        if moved || !tree.state.downcast_ref::<State>().focus_known {
+            self.focus(tree, layout, renderer);
+        }
     }
 
     fn update(
@@ -1583,16 +1651,12 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         renderer: &Renderer,
         destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
     ) {
-        self.capture_viewport_origin(layout);
-        if let Kind::Reorder { viewport, .. } = &self.kind {
-            viewport.0.set(viewport.content_top(layout));
-        }
-        #[cfg(test)]
-        if matches!(self.kind, Kind::Group { .. })
-            && let Some(header) =
-                child_layouts(&self.kind, tree.state.downcast_ref::<State>(), layout).next()
-        {
-            record_header(HeaderPass::Drag, header);
+        // Every message rebuilds the window's destinations. The project list
+        // offers none: a pane dropped on a channel finds it through an
+        // operation (see `crate::reorder`). So the walk ends here instead of
+        // visiting each row.
+        if matches!(self.kind, Kind::FilteredScroll { .. }) {
+            return;
         }
         for ((child, tree), layout) in self.children.iter().zip(&tree.children).zip(child_layouts(
             &self.kind,

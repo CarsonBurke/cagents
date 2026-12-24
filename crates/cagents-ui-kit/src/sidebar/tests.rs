@@ -4975,14 +4975,26 @@ fn a_row_without_focus_pointer_or_menu_leaves_keys_alone() {
         away,
     );
 
+    // An operation that moves no focus, such as one that scrolls a chat,
+    // leaves the row's controls alone once it is known they have none.
+    let mut operate = |tree: &mut Tree, target| {
+        element.as_widget_mut().operate(
+            tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(target),
+        );
+    };
+    let elsewhere = || cosmic::widget::Id::new("composer");
+    operate(&mut tree, elsewhere());
+    let before = walks();
+    operate(&mut tree, elsewhere());
+    assert_eq!(walks(), before, "an operation elsewhere walked an idle row");
+
     // Focus moved in by an operation, as keyboard navigation moves it, keeps
     // the row's keys with the pointer away and after a rebuild.
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut operation::focusable::focus::<()>(selection_row_focus_id(row)),
-    );
+    operate(&mut tree, selection_row_focus_id(row));
+    assert!(walks() > before, "the row found the focus moved into it");
     element.as_widget_mut().diff(&mut tree);
     assert_eq!(
         dispatch(&mut element, &mut tree, delete(), away),
@@ -10438,29 +10450,9 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
             }),
             "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
         );
-        let dragged = row_interaction::capture_headers(row_interaction::HeaderPass::Drag, || {
-            drop(ui.dnd_rectangles(0, &renderer));
-        });
         assert!(
-            dragged
-                .iter()
-                .any(|drag| (f64::from(drag.y) - header.y0).abs() < 0.01
-                    && (f64::from(drag.height) - (header.y1 - header.y0)).abs() < 0.01),
-            "actual drag-destination header must retain the viewport before AX refresh: {dragged:?} {header:?}"
-        );
-        let after_drag = ui.a11y_nodes(cosmic::iced::mouse::Cursor::Unavailable);
-        let drag_header = after_drag
-            .root()
-            .iter()
-            .chain(after_drag.children())
-            .find(|node| node.node().label() == Some(header_label.as_ref()))
-            .unwrap()
-            .node()
-            .bounds()
-            .unwrap();
-        assert_eq!(
-            drag_header, header,
-            "drag-destination traversal preserves the viewport origin"
+            ui.dnd_rectangles(0, &renderer).as_ref().is_empty(),
+            "every message asks the list for drop targets, and it has none"
         );
         if !focus {
             ui = ui.relayout(Size::new(240.0, 280.0), &mut renderer);
