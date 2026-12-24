@@ -7,7 +7,8 @@ use hosted::hosted_sessions;
 pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
-use crate::host::model::SessionDirectorySnapshot;
+use crate::chat::runtime::ProviderState;
+use crate::host::{model::SessionDirectorySnapshot, unfinished::Known};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
@@ -658,6 +659,7 @@ pub(super) fn list(
             }),
             active_at: None,
             background: live.background,
+            standing: None,
         };
         if relation == Relation::Myself {
             me = Some(member);
@@ -800,7 +802,6 @@ fn saved_chats(
                 directory: session.launch.recipe.working_directory.clone(),
                 exited: true,
                 failure: None,
-                switching: false,
                 chat: None,
             };
             (live, session.launch.clone())
@@ -817,8 +818,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
     let recorded = host
         .services()
         .unfinished()
-        .map(|unfinished| unfinished.known())
-        .unwrap_or_default();
+        .map(|unfinished| unfinished.known());
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
     live.iter()
@@ -839,7 +839,16 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                             now,
                         )
                         .is_some();
-                    chat_evidence(entry, handle, recorded.get(&entry.id), limited)
+                    let known = recorded.as_ref().map_or_else(
+                        // With no record kept, what its provider said is all
+                        // that is known of a failure.
+                        || Known {
+                            failure: entry.failure.is_some().then_some(Failure::Failed),
+                            stopped: None,
+                        },
+                        |recorded| recorded.get(&entry.id).copied().unwrap_or_default(),
+                    );
+                    chat_evidence(entry, handle, known, limited)
                 }
                 None => Evidence {
                     activity: Some(entry.state),
@@ -854,27 +863,31 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
 fn chat_evidence(
     entry: &Live,
     handle: &crate::chat::runtime::Handle,
-    recorded: Option<&crate::host::unfinished::Known>,
+    known: Known,
     limited: bool,
 ) -> Evidence {
     use crate::agent_execution::State;
     let ended = entry.exited || handle.is_read_only_history();
-    let out_of_reach = handle.is_out_of_reach();
+    let out_of_reach = !ended && handle.is_out_of_reach();
     let turn = handle.turn_generation();
-    // One that has not come up reports itself idle all the same.
-    let coming_up = !ended && !out_of_reach && turn == 0 && !handle.is_ready();
+    // One that has not come up reports itself idle all the same. One taken
+    // down again before its first turn, as after a while of nothing to do, is
+    // not ready either.
+    let coming_up = !ended
+        && turn == 0
+        && !handle.is_ready()
+        && !out_of_reach
+        && handle.provider_state() == ProviderState::Running
+        && !handle.is_ending();
     let start_failed = coming_up && entry.failure.is_some();
     Evidence {
         activity: (!ended).then_some(entry.state),
         requesting: false,
-        failure: recorded
-            .and_then(|known| known.failure)
-            .or(start_failed.then_some(Failure::Failed)),
+        failure: known.failure.or(start_failed.then_some(Failure::Failed)),
         limited,
         // A subagent works on after the turn that was stopped.
-        stopping: recorded.and_then(|known| known.stopped) == Some(turn)
-            && handle.parent_activity() == Some(State::Running),
-        starting: entry.switching || (coming_up && !start_failed),
+        stopping: known.stopped == Some(turn) && handle.parent_activity() == Some(State::Running),
+        starting: coming_up && !start_failed,
         out_of_reach,
         ended,
     }

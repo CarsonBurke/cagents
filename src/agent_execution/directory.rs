@@ -286,8 +286,8 @@ impl Member {
     }
 
     /// The word for `known` where the reported activity says something false.
-    /// The two are read a moment apart, so an activity that could only have
-    /// followed is left to speak for itself.
+    /// The two are read a moment apart, so where they can't both hold the
+    /// activity is left to speak for itself.
     fn corrected(&self, known: Standing) -> Option<&'static str> {
         let nothing_reported = matches!(
             self.session.state,

@@ -641,7 +641,7 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
-        // The two were read apart, and what it reports came after.
+        // The two were read apart and can't both hold.
         (
             ActivityState::Working,
             Some(Standing::Failed(Failure::Failed)),

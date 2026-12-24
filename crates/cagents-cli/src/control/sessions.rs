@@ -2008,7 +2008,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
 /// What the daemon says each agent is doing. A listing stands without it, in
 /// the words of a daemon that can't say. `client` has no use after this: a
 /// failed read may leave its reply behind.
-fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
+pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
     client
         .agent_standings(Authority::from_environment())
         .unwrap_or_else(|error| {
@@ -2017,7 +2017,7 @@ fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
         })
 }
 
-fn tell_standings(
+pub(super) fn tell_standings(
     caller: &mut Option<Member>,
     sessions: &mut [Member],
     standings: &BTreeMap<TerminalId, Standing>,
