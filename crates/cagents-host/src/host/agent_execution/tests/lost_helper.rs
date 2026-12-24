@@ -142,7 +142,7 @@ fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
     assert_eq!(run.state, State::Cancelled);
     assert_eq!(
         run.result.diagnostic.as_deref(),
-        Some(crate::host::model::execution::STOPPED_WITH_DAEMON)
+        Some("The background service was stopped before this finished")
     );
 }
 

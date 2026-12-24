@@ -41,7 +41,7 @@ impl State {
         Some((queue, queue.of(&self.queue_item()?)?))
     }
 
-    fn merged(&self) -> Option<bool> {
+    fn is_merged(&self) -> Option<bool> {
         Some(self.target.as_ref()?.pull_request.state.0 == "MERGED")
     }
 
@@ -66,7 +66,7 @@ impl State {
         let queue = self.steward.as_deref()?;
         let open = self.steward_menu == Some(self.generation);
         let label = match self.stewarded() {
-            Some((queue, entry)) => steward_ui::line(queue, entry, self.merged()),
+            Some((queue, entry)) => steward_ui::line(queue, entry, self.is_merged()),
             None => "Steward".to_owned(),
         };
         let id = self.question_ids.steward.clone();
@@ -90,7 +90,7 @@ impl State {
     /// Its state in the queue, under what else is known of it.
     pub(super) fn steward_note(&self) -> Option<Element<'_, Action>> {
         let (queue, entry) = self.stewarded()?;
-        let merged = self.merged();
+        let merged = self.is_merged();
         // A note the state needs is said here, where there is room for it.
         let state = steward_ui::state_text(steward_ui::line(queue, entry, merged), entry, merged);
         Some(match &entry.note {

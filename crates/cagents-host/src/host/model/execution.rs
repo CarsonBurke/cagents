@@ -503,8 +503,7 @@ pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cage
 pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
     "Stopped by a cagents update, which could not continue it";
 /// What a run says that was cut off because the daemon stopped.
-pub(crate) const STOPPED_WITH_DAEMON: &str =
-    "The background service was stopped before this finished";
+const STOPPED_WITH_DAEMON: &str = "The background service was stopped before this finished";
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
@@ -4631,6 +4630,9 @@ fn apply_run_update(
                     (State::Cancelled, result)
                 }
                 State::Cancelled if suspension == Some(UpdateSuspension::Stopped) => {
+                    result
+                        .diagnostic
+                        .take_if(|reason| reason == crate::agent_execution::CLOSED_UNREPORTED);
                     result.diagnostic.get_or_insert_with(|| stopped.into());
                     (State::Cancelled, result)
                 }
