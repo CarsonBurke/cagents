@@ -83,8 +83,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
 impl WorktreeRefs {
     /// Up to `limit` branches to check out that `typed` could mean, the best
-    /// match first, or none once it is one's whole name. One a worktree has
-    /// checked out isn't among them, as no second worktree can have it.
+    /// match first. One a worktree has checked out isn't among them, as no
+    /// second worktree can have it.
     pub fn checkouts_like(&self, typed: &str, limit: usize) -> Vec<String> {
         let here: HashSet<&str> = self.local_names().collect();
         // The plain name of a remote branch makes a local one that tracks it.
@@ -96,10 +96,11 @@ impl WorktreeRefs {
                 *elsewhere.entry(name).or_default() += 1;
             }
         }
+        let names_remote = self.of_remote(typed.trim()).is_some();
         let remote = self.refs.remote.iter().filter_map(|reference| {
             let (_, name) = configured_remote_branch(reference, &self.remotes)?;
             match elsewhere.get(name)? {
-                1 => Some(name),
+                1 if !names_remote => Some(name),
                 // It takes the remote's name to say which is meant.
                 _ => Some(reference.name.short_name()),
             }
@@ -115,7 +116,7 @@ impl WorktreeRefs {
     }
 
     /// Up to `limit` branches to start from that `typed` could mean, the best
-    /// match first, or none once it is one's whole name.
+    /// match first.
     pub fn bases_like(&self, typed: &str, limit: usize) -> Vec<String> {
         let remote = self
             .refs
@@ -256,17 +257,18 @@ impl WorktreeRefs {
 /// The names that hold `typed`, as [`crate::search_match`] ranks them, and the
 /// shorter one first among equals.
 fn like<'a>(typed: &str, names: impl Iterator<Item = &'a str>, limit: usize) -> Vec<String> {
-    let typed = typed.trim().to_lowercase();
+    let typed = typed.trim();
     if typed.is_empty() {
         return Vec::new();
     }
-    let query = crate::search_match::PreparedQuery::new(&typed);
+    let query = typed.to_lowercase();
+    let query = crate::search_match::PreparedQuery::new(&query);
     let mut found = Vec::new();
     for name in names {
-        let folded = name.to_lowercase();
-        if folded == typed {
-            return Vec::new();
+        if name == typed {
+            continue;
         }
+        let folded = name.to_lowercase();
         // Letters scattered over a long name are no match worth offering
         // someone who is most likely typing a new one.
         if query.contiguous_range(&folded).is_some()
@@ -402,7 +404,17 @@ mod tests {
         assert_eq!(refs.checkouts_like("logi", 1), ["Login"]);
         // Only on the remote, by the name it gets here.
         assert_eq!(refs.checkouts_like("the", 9), ["theirs"]);
-        for whole in ["fix/login", "fix/login-form", "theirs", " ", "fxlg"] {
+        assert_eq!(refs.checkouts_like("origin/th", 9), ["origin/theirs"]);
+        // Git tells names apart by case.
+        assert_eq!(refs.checkouts_like("login", 1), ["Login"]);
+        for whole in [
+            "fix/login",
+            "fix/login-form",
+            "theirs",
+            "origin/theirs",
+            " ",
+            "fxlg",
+        ] {
             assert_eq!(refs.checkouts_like(whole, 9), [""; 0], "{whole:?}");
         }
 
@@ -412,7 +424,8 @@ mod tests {
             refs.bases_like("origin/", 9),
             ["origin/main", "origin/theirs"]
         );
-        assert_eq!(refs.bases_like("main", 9), [""; 0]);
+        // The remote's copy may be the better one.
+        assert_eq!(refs.bases_like("main", 9), ["origin/main"]);
     }
 
     #[test]

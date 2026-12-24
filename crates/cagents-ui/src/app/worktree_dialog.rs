@@ -241,7 +241,9 @@ pub struct WorktreeDialog {
     create_when_answered: bool,
     /// The branches there were when the dialog opened, once they are read.
     refs: Option<Box<WorktreeRefs>>,
-    /// The branches the field edited last could mean.
+    /// The field typed in last.
+    edited: Option<WorktreeField>,
+    /// The branches it could mean.
     suggested: Option<(WorktreeField, Vec<String>)>,
     /// How far local branches are ahead of and behind their remote copies,
     /// as each was asked about, `None` until or unless Git says.
@@ -277,6 +279,7 @@ impl WorktreeDialog {
             refs_settled: false,
             create_when_answered: false,
             refs: None,
+            edited: None,
             suggested: None,
             compared: HashMap::new(),
             error: None,
@@ -303,7 +306,11 @@ impl WorktreeDialog {
             return;
         }
         let value = match field {
-            WorktreeField::Branch => branch_field::branch_text(value),
+            WorktreeField::Branch
+                if self.draft.branch.is_empty() && value.chars().nth(1).is_some() =>
+            {
+                branch_field::pasted_name(&value)
+            }
             _ => value,
         };
         // What was asked for is being changed.
@@ -320,13 +327,14 @@ impl WorktreeDialog {
         {
             self.error = None;
         }
-        self.suggest(field);
+        self.edited = Some(field);
+        self.suggest();
     }
 
     /// Starts from `base`, and shows the options that say so.
     pub fn use_base(&mut self, base: String) {
         self.edit(WorktreeField::Base, base);
-        self.suggested = None;
+        self.settle_suggestions();
         self.advanced |= self.draft.uses_options();
     }
 
@@ -476,7 +484,7 @@ impl Cagents {
                 dialog.refs = Some(refs);
                 dialog.keep_existing_branch();
                 // What was typed while they were read.
-                dialog.suggest(WorktreeField::Branch);
+                dialog.suggest();
             }
             // The request itself reads them again and reports what is wrong.
             Err(error) => {

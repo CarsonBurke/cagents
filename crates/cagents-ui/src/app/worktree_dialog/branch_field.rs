@@ -3,18 +3,22 @@
 use super::*;
 
 /// How many branches are offered at once.
-const OFFERED: usize = 5;
+const OFFERED: usize = 4;
 /// The Branch field mostly takes new names, so one letter offers nothing yet.
 const ENOUGH: usize = 2;
 
-/// `typed` without what no branch name can have, so that a pasted title makes
-/// one: `Fix login: the form` is `Fix-login-the-form`. A link stays as it is.
-pub(super) fn branch_text(typed: String) -> String {
-    if typed.contains("://") {
-        return typed;
+/// `pasted` without what no branch name can have, so that a title makes one:
+/// `Fix login: the form` is `Fix-login-the-form`. A link stays as it is.
+///
+/// Only for text that filled the empty field at once. Changing it while
+/// someone types would move letters away from the cursor.
+pub(super) fn pasted_name(pasted: &str) -> String {
+    let pasted = pasted.trim();
+    if pasted.contains("://") {
+        return pasted.to_owned();
     }
-    let mut name = String::with_capacity(typed.len());
-    for character in typed.trim_start().chars() {
+    let mut name = String::with_capacity(pasted.len());
+    for character in pasted.chars() {
         if character.is_whitespace() {
             if !name.ends_with(['-', '/']) {
                 name.push('-');
@@ -29,16 +33,15 @@ pub(super) fn branch_text(typed: String) -> String {
 }
 
 impl WorktreeDialog {
-    /// Finds the branches `field` could mean as it reads now.
-    pub(super) fn suggest(&mut self, field: WorktreeField) {
+    /// Finds the branches the field edited last could mean as it reads now.
+    pub(super) fn suggest(&mut self) {
         self.suggested = None;
-        let Some(refs) = &self.refs else {
+        let (Some(refs), Some(field)) = (&self.refs, self.edited) else {
             return;
         };
         let names = match field {
             WorktreeField::Branch
                 if self.draft.recreates.is_none()
-                    && self.draft.issue.is_none()
                     && self.draft.branch.trim().chars().count() >= ENOUGH =>
             {
                 refs.checkouts_like(&self.draft.branch, OFFERED)
@@ -64,11 +67,17 @@ impl WorktreeDialog {
             self.edit(field, name);
             Task::none()
         };
-        self.suggested = None;
+        self.settle_suggestions();
         Task::batch([asked, field.focus()])
     }
 
-    /// The branches offered under `field`.
+    /// Offers nothing until a field is typed in again.
+    pub(super) fn settle_suggestions(&mut self) {
+        self.edited = None;
+        self.suggested = None;
+    }
+
+    /// The branches offered under `field`, unless it names a Linear issue.
     pub(super) fn suggestions(
         &self,
         field: WorktreeField,
@@ -77,12 +86,14 @@ impl WorktreeDialog {
         let (_, names) = self
             .suggested
             .as_ref()
-            .filter(|(of, _)| *of == field && self.checkout_notice.is_none())?;
+            .filter(|(of, _)| *of == field && self.checkout_notice.is_none())
+            .filter(|_| field != WorktreeField::Branch || !self.draft.awaits_or_has_issue())?;
         let rows = names.iter().enumerate().map(|(index, name)| {
             crate::ui_controls::list_row(Some(Icon::Branch), name.as_str())
                 .id(widget::Id::from(format!(
                     "dialog.worktree.suggestion.{index}"
                 )))
+                .dense()
                 .on_press_maybe(editable.then(|| Message::PickWorktreeBranch(field, name.clone())))
                 .into()
         });
@@ -101,18 +112,29 @@ mod tests {
 
     #[test]
     fn a_pasted_title_becomes_a_branch_name() {
-        for (typed, name) in [
-            ("Fix login: the form?", "Fix-login-the-form"),
+        for (pasted, name) in [
+            ("Fix login: the form?\n", "Fix-login-the-form"),
             ("  feature/new  thing", "feature/new-thing"),
             ("fix/ login", "fix/login"),
             ("feature/one", "feature/one"),
-            ("https://linear.app/a b", "https://linear.app/a b"),
+            (" ENG-123 ", "ENG-123"),
+            (" https://linear.app/a", "https://linear.app/a"),
         ] {
-            assert_eq!(branch_text(typed.into()), name, "{typed:?}");
+            let mut dialog = WorktreeDialog::new(
+                ProjectId::new(),
+                PathBuf::from("/repository"),
+                WorktreeDraft::default(),
+            );
+            dialog.edit(WorktreeField::Branch, pasted.into());
+            assert_eq!(dialog.draft.branch, name, "{pasted:?}");
+            // What is typed after it stays as typed.
+            let typed = format!("{name}: ");
+            dialog.edit(WorktreeField::Branch, typed.clone());
+            assert_eq!(dialog.draft.branch, typed);
         }
     }
 
-    /// A clone of a repository whose branches the dialog has read.
+    /// A dialog for a repository whose branches the dialog has read.
     fn dialog() -> (tempfile::TempDir, WorktreeDialog) {
         use crate::repository::test_fixture::git::{git, service};
         let root = tempfile::tempdir().unwrap();
@@ -146,6 +168,9 @@ mod tests {
             assert_eq!(dialog.suggested, None);
         }
         assert_eq!(dialog.draft.branch, "release/1.2");
+        // Reading the branches again offers nothing nobody typed for.
+        dialog.suggest();
+        assert_eq!(dialog.suggested, None);
         assert_eq!(dialog.draft.base, "release/1.2");
 
         // A new name, and one letter, offer nothing.

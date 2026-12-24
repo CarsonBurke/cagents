@@ -78,6 +78,14 @@ impl WorktreeDraft {
             .map(|lookup| &lookup.answer)
     }
 
+    /// Whether the text names an issue Linear knows, or was just asked about.
+    pub(super) fn awaits_or_has_issue(&self) -> bool {
+        matches!(
+            self.answer(),
+            Some(IssueAnswer::Asking | IssueAnswer::Found(_))
+        )
+    }
+
     /// The issue the worktree is made for.
     pub(in crate::app) fn found_issue(&self) -> Option<&IssuePreview> {
         match self.answer()? {
