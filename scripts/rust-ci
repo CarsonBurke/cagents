@@ -300,6 +300,14 @@ def lane_command(root, lane, *options):
     return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
+def shipped_command(root, lane):
+    """Checks the lane's executable as a release builds it: without tests, whose
+    dev-dependencies turn on features in the packages it is made of, and with the
+    product's own identity."""
+    package, executable = lane_manifest.PRODUCTS[lane]
+    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", "--package", package, "--bin", executable]
+
+
 def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
@@ -545,7 +553,7 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "shipped", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
@@ -595,6 +603,8 @@ def main(arguments=None):
                 return status
             helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
             return run(helper, out / "build.log", environment, answer=out / "host-helper")
+        if options.command == "shipped":
+            return run(shipped_command(ROOT, options.lane), out / "shipped.log", lane_environment(options.lane))
         if options.command == "test":
             environment = lane_environment(options.lane)
             if options.lane == "host":
