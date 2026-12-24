@@ -1437,6 +1437,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     let fenced = crate::chat::Request {
         title: "Run".into(),
         description: "```sh\nls\n```".into(),
+        subject: None,
         ..request.clone()
     };
     for asked in [&request, &fenced] {
