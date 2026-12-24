@@ -105,6 +105,7 @@ impl Request {
         git.env("LC_ALL", "C")
             .arg("-C")
             .arg(&*self.0)
+            .args(crate::repository::git_read::ANYWHERE)
             .args(crate::repository::MENTION_FILES_ARGUMENTS);
         git
     }
@@ -479,6 +480,16 @@ mod tests {
             "git {args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn a_listing_only_reads_the_working_directory() {
+        use crate::repository::git_read::ANYWHERE;
+        let request = Request(Arc::new("/checkout".into()), None);
+        let command = request.command();
+        let arguments = command.as_std().get_args().collect::<Vec<_>>();
+        assert_eq!(arguments[..2], ["-C", "/checkout"]);
+        assert_eq!(arguments[2..2 + ANYWHERE.len()], ANYWHERE);
     }
 
     fn rows<'a>(state: &'a State, checkout: &Path, query: &str) -> Vec<&'a str> {

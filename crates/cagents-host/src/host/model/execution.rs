@@ -1520,10 +1520,7 @@ impl Registry {
         &mut self,
         saved: &crate::chat::Session,
     ) -> Result<bool, String> {
-        if !matches!(
-            saved.launch.provider,
-            Provider::Codex | Provider::Antigravity | Provider::Muse
-        ) || saved.launch.session_id.is_none()
+        if saved.launch.session_id.is_none()
             || !super::views::store::chat_pane_lacks_identity(&self.db, saved.id)?
         {
             return Ok(false);
@@ -3035,15 +3032,7 @@ impl Registry {
         // It is a repair, so a pane that cannot be read or written leaves the
         // binding to stand without it; the sequence advances below.
         if let HostedSession::Chat(bound) = &session {
-            let pane = tx.savepoint().map_err(|error| error.to_string())?;
-            match super::views::learn_saved_chat_pane_identity(&pane, bound) {
-                Ok(_) => pane.commit().map_err(|error| error.to_string())?,
-                Err(error) => tracing::warn!(
-                    %error,
-                    chat = %bound.id,
-                    "cannot save the agent's conversation ID to its pane"
-                ),
-            }
+            save_pane_identity_aside(&mut tx, bound)?;
         }
         agent.session = Some(session);
         tx.execute(
@@ -3553,7 +3542,7 @@ impl Registry {
         end: ProcessEnd,
         completed: Option<(&Agent, &Run)>,
     ) -> Result<bool, String> {
-        let tx = self
+        let mut tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
@@ -3743,6 +3732,12 @@ impl Registry {
                         )
                         .map_err(|e| e.to_string())?
                         > 0;
+                    // A finished run's pane that a window wrote without its
+                    // conversation takes it now, or the next daemon would
+                    // find no transcript to open there and resume the run.
+                    if let Some(HostedSession::Chat(bound)) = &agent.session {
+                        changed |= save_pane_identity_aside(&mut tx, bound)?;
+                    }
                 }
                 // Repeating a stop (startup reconciles every same-boot receipt)
                 // changes nothing public and announces nothing.
@@ -4989,6 +4984,30 @@ fn learn_saved_pane_identity_in(
         .map_err(|error| error.to_string())?;
     }
     Ok(changed)
+}
+
+/// Saves `bound`'s conversation ID to its pane within the caller's
+/// transaction, which stands without it where the pane cannot be read or
+/// written. Returns whether the pane changed.
+fn save_pane_identity_aside(
+    tx: &mut rusqlite::Transaction<'_>,
+    bound: &crate::chat::Session,
+) -> Result<bool, String> {
+    let pane = tx.savepoint().map_err(|error| error.to_string())?;
+    match super::views::learn_saved_chat_pane_identity(&pane, bound) {
+        Ok(changed) => {
+            pane.commit().map_err(|error| error.to_string())?;
+            Ok(changed)
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                chat = %bound.id,
+                "cannot save the agent's conversation ID to its pane"
+            );
+            Ok(false)
+        }
+    }
 }
 
 /// The live agent bound to session `id`.

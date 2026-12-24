@@ -222,7 +222,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::List { .. } => "Loading automations…",
         Pending::Show { .. } => "Loading automation…",
         Pending::Reload => "Loading automation…",
-        Pending::Save => "Saving automation…",
+        Pending::Save | Pending::Resave => "Saving automation…",
         Pending::Mutate => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",

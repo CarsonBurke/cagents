@@ -4305,6 +4305,53 @@ fn a_claude_pane_that_drops_its_conversation_is_not_given_it_back() {
     assert_eq!(saved_chat_pane(&registry, pane), (cleared, None));
 }
 
+/// An automation's run that stopped is only read again, so its pane names its
+/// conversation. One a person took over may have been cleared since its agent
+/// last saved an ID, so that ID may name the conversation they left.
+#[test]
+fn a_stopped_run_names_its_conversation_unless_a_person_took_it_over() {
+    use crate::workspace_model::views::Scope;
+    for taken_over in [false, true] {
+        let (mut registry, _directory, request) = fixture();
+        let automation = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let accepted = registry.submit_agent(&automation, &request, 1).unwrap();
+        let HostedSession::Chat(mut named) = source() else {
+            unreachable!()
+        };
+        named.native_continuity =
+            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let bound = HostedSession::Chat(named.clone());
+        registry
+            .bind_agent(accepted.agent.id, None, bound.clone())
+            .unwrap();
+        let mut unnamed = named.clone();
+        unnamed.launch.session_id = None;
+        let pane = crate::model::CardId::from_uuid(accepted.agent.id.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, &unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        if taken_over {
+            registry
+                .claim_agent_interaction(accepted.agent.id, None)
+                .unwrap();
+        }
+        assert_eq!(saved_chat_pane(&registry, pane).1, None);
+        assert!(registry.stop_agent_process(&bound, 2).unwrap());
+        assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+        let expected = if taken_over { unnamed } else { named.clone() };
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+        // Nor does the next start bring it back.
+        assert_eq!(registry.save_agent_pane_identities().written, Vec::new());
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+    }
+}
+
 /// The provider can name the thread while the launch is still pending,
 /// with a pane already showing that launch; binding saves the ID to both.
 #[test]

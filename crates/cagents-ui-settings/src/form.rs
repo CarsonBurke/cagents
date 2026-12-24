@@ -1533,7 +1533,7 @@ pub fn settings_update(
         SettingsField::UseProvider(provider) => value
             .parse::<bool>()
             .map(|used| next.set_uses_provider(provider, used))
-            .map_err(|_| "Choose whether this provider is used.".to_owned()),
+            .map_err(|_| "Choose whether this agent is used.".to_owned()),
         SettingsField::Experiment(experiment) => value
             .parse::<bool>()
             .map(|enabled| next.set_experiment(experiment, enabled))
