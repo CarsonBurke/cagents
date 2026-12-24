@@ -491,6 +491,11 @@ file shows its diff instead; **Description**, above the files, leads back.
 Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
+The box beneath a description takes a comment, or what an agent should do. Typing
+while the pane is focused goes into it, so nothing needs pressing first. **Ask an
+agent** puts the text in a chat, where you send it, and **Comment on GitHub**
+posts it.
+
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
 opening reviews in another workspace or moving focus to them.

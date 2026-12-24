@@ -1353,17 +1353,29 @@ impl State {
             })
     }
 
+    /// What the comment box holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn answer_text(&self) -> String {
+        self.discussion.comment.text()
+    }
+
+    /// Whether the popover that submits a review is open.
+    pub(super) fn is_submitting_review(&self) -> bool {
+        self.discussion.review_open
+    }
+
     /// Whether the comment box takes text: not while what is in it is, or may
     /// have been, posted, nor before the text kept from last time is back in it.
-    fn can_write_comment(&self) -> bool {
+    pub(super) fn can_write_comment(&self) -> bool {
         self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
     }
 
     /// One place to answer the pull request from, whether GitHub or an agent
     /// is to have what is written.
-    pub(super) fn comment_box(&self) -> Option<Element<'_, super::Action>> {
+    pub(super) fn comment_box(&self, id: widget::Id) -> Option<Element<'_, super::Action>> {
         let target = self.target.as_ref()?;
         let mut editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+            .id(id)
             .placeholder("Write a comment, or what an agent should do")
             .height(COMMENT_BOX_HEIGHT);
         if self.can_write_comment() {
