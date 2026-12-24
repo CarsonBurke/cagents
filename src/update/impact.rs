@@ -323,12 +323,16 @@ pub struct SessionReview {
     pub wait_reason: Option<WaitReason>,
     pub reason: String,
     pub warns_about_agent_run: bool,
+    /// It waits for background tasks nothing the update sends can stop.
+    pub waits_for_tasks: bool,
 }
 
 impl SessionReview {
     pub fn label(&self) -> &'static str {
         if self.wait_reason == Some(WaitReason::TerminalInput) {
             "Waits for input"
+        } else if self.waits_for_tasks {
+            "Waits for tasks"
         } else {
             self.disposition.label()
         }
@@ -363,6 +367,13 @@ impl SessionImpact {
 
     pub fn waits_for_work(&self) -> bool {
         self.disposition == Disposition::WaitsForIdle || self.settles_terminal_input()
+    }
+
+    /// Whether it waits for background tasks nothing the update sends can
+    /// stop, rather than for a turn an interruption would end.
+    pub fn waits_for_tasks(&self) -> bool {
+        self.wait_reason() == Some(WaitReason::FinishingTurn)
+            && self.reason == SessionCause::BackgroundUnstoppable
     }
 
     fn input_only_consent(&self) -> bool {
@@ -539,6 +550,7 @@ impl SessionImpact {
             wait_reason,
             reason,
             warns_about_agent_run,
+            waits_for_tasks: self.waits_for_tasks(),
         }
     }
 }
@@ -705,6 +717,28 @@ impl DaemonImpact {
             }
         }
         notices
+    }
+
+    /// What waiting for background tasks means for the whole update: no
+    /// other chat is interrupted while it lasts, and it doesn't last forever.
+    pub fn task_wait_notice(&self) -> Option<String> {
+        if self.blocked() || !self.sessions.iter().any(SessionImpact::waits_for_tasks) {
+            return None;
+        }
+        let hours = super::confirmation::DRAIN_LIMIT.as_secs() / 3600;
+        let interrupts = self
+            .sessions
+            .iter()
+            .any(|session| session.disposition == Disposition::Interrupted);
+        Some(if interrupts {
+            format!(
+                "Nothing is interrupted until the background tasks this update is waiting for have finished. If they're still running after {hours} hours, the update gives up without interrupting anything."
+            )
+        } else {
+            format!(
+                "The update starts once the background tasks it's waiting for have finished. If they're still running after {hours} hours, it gives up."
+            )
+        })
     }
 
     /// Whether something holds the update back that waiting never clears,
@@ -1840,6 +1874,33 @@ pub(super) mod tests {
         interrupted.sessions[0].disposition = Disposition::Interrupted;
         interrupted.sessions[0].interrupted_subagents = vec!["late".into()];
         assert!(!waits.covers(&interrupted));
+    }
+
+    #[test]
+    fn a_wait_for_background_tasks_says_what_it_holds_and_for_how_long() {
+        let mut daemon = waiting();
+        assert_eq!(daemon.task_wait_notice(), None);
+        assert_eq!(daemon.sessions[0].review().label(), "Waits for idle");
+
+        daemon.policy = Policy::Interrupt;
+        daemon.sessions[0].reason = SessionCause::BackgroundUnstoppable;
+        assert_eq!(daemon.sessions[0].review().label(), "Waits for tasks");
+        assert_eq!(
+            daemon.task_wait_notice().unwrap(),
+            "The update starts once the background tasks it's waiting for have finished. If they're still running after 2 hours, it gives up."
+        );
+
+        let mut interrupted = waiting().sessions.remove(0);
+        interrupted.id = TerminalId::new();
+        interrupted.disposition = Disposition::Interrupted;
+        daemon.sessions.push(interrupted);
+        assert_eq!(
+            daemon.task_wait_notice().unwrap(),
+            "Nothing is interrupted until the background tasks this update is waiting for have finished. If they're still running after 2 hours, the update gives up without interrupting anything."
+        );
+        // An update held back isn't waiting for anything yet.
+        daemon.sessions[1].disposition = Disposition::Blocked;
+        assert_eq!(daemon.task_wait_notice(), None);
     }
 
     /// A conversation reviewed as waiting because nothing can stop its

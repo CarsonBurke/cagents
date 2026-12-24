@@ -1232,6 +1232,27 @@ fn a_running_conversations_row_agrees_with_both_update_choices() {
     assert!(!details.contains("its turn; the update waits"), "{details}");
 }
 
+/// The copied details say what the dialog does: the interruptions listed
+/// beside a wait for background tasks come after it.
+#[test]
+fn a_wait_for_background_tasks_says_nothing_is_interrupted_yet() {
+    use crate::update::impact::{Disposition, Policy, SessionCause};
+
+    let mut waiting = session("Index", Disposition::WaitsForIdle);
+    waiting.reason = SessionCause::BackgroundUnstoppable;
+    let mut confirmation = daemon_preview(vec![
+        waiting,
+        session("Code review", Disposition::Interrupted),
+    ]);
+    confirmation.preview.daemon.as_mut().unwrap().policy = Policy::Interrupt;
+    let details = preview_details(&confirmation.preview);
+    assert!(details.contains("Index — Waits for tasks"), "{details}");
+    assert!(
+        details.contains("Nothing is interrupted until the background tasks"),
+        "{details}"
+    );
+}
+
 #[test]
 fn paired_terminal_input_offers_no_interruption_choice() {
     use crate::update::impact::Disposition;
