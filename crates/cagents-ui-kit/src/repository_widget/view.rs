@@ -3742,7 +3742,9 @@ pub(super) fn diff_model_view<'a>(
                 ),
                 move |key| runtime.diff_text_key(card, key),
             );
-            crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
+            crate::interaction::context_menu_lazy(body, move || {
+                runtime.diff_text_menu(card, context)
+            })
         })
         .into()
     };
@@ -3779,13 +3781,14 @@ fn hunk_controls<'a>(
             button
         }
     };
+    let lines = hunk_lines(&hunk.hunk);
     let mut actions: Vec<Element<'a, RepositoryAction>> = Vec::new();
     if offers.revert {
         actions.push(
             explained(
                 icon_button(
                     Icon::Undo,
-                    "Revert this change in the file · Undo restores it",
+                    format!("Revert this change in the file · {lines} · Undo restores it"),
                 ),
                 "Show whitespace to revert one change",
             )
@@ -3816,7 +3819,7 @@ fn hunk_controls<'a>(
             )
         };
         actions.push(
-            explained(icon_button(icon, label), reason)
+            explained(icon_button(icon, format!("{label} · {lines}")), reason)
                 .compact()
                 .on_press_maybe(
                     runtime
@@ -3853,6 +3856,21 @@ fn hunk_controls<'a>(
         .align_y(Alignment::Center)
         .padding([0.0, space::S]);
     iced::widget::Stack::with_children([code, overlay.into()]).into()
+}
+
+/// Where a hunk is, to tell its buttons from another hunk's: its new lines, or
+/// the ones it removed when it has none.
+pub(super) fn hunk_lines(hunk: &crate::diff_view::DiffHunk) -> String {
+    let (removed, lines) = if hunk.after.is_empty() {
+        ("removed ", &hunk.before)
+    } else {
+        ("", &hunk.after)
+    };
+    if lines.len() > 1 {
+        format!("{removed}lines {}–{}", lines.start + 1, lines.end)
+    } else {
+        format!("{removed}line {}", lines.start + 1)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3946,18 +3964,45 @@ impl<'a> DiffReviewContext<'a> {
         new: Option<u32>,
     ) -> Option<RepositoryAction> {
         use crate::github::ReviewDiffSide;
-        if !self.takes_comments {
-            return None;
-        }
         let (side, line) = match self.lines(old, new) {
             [_, Some(line)] => (ReviewDiffSide::Right, line),
             [old, None] => (ReviewDiffSide::Left, old?),
         };
+        self.comment_action(side, line, line)
+    }
+
+    /// Why the lines of `side` take no comment, if they don't.
+    pub(super) fn comment_refusal(
+        self,
+        side: crate::github::ReviewDiffSide,
+    ) -> Option<&'static str> {
+        let [olds, _] = self.line_counts;
+        if !self.review.has_discussion_authority() {
+            Some(crate::pull_request_review::discussion_ui::READ_ONLY_UNTIL_ANSWERED)
+        } else if !self.takes_comments {
+            Some("These lines are from an earlier version")
+        } else if side == crate::github::ReviewDiffSide::Left && olds == 0 {
+            Some("Removed lines take comments only among all changes")
+        } else {
+            None
+        }
+    }
+
+    /// Begins a comment on the lines of `side` from `first` to `last`.
+    pub(super) fn comment_action(
+        self,
+        side: crate::github::ReviewDiffSide,
+        first: u32,
+        last: u32,
+    ) -> Option<RepositoryAction> {
+        if self.comment_refusal(side).is_some() {
+            return None;
+        }
         let anchor = crate::pull_request_review::discussion::Anchor {
             path: self.path.to_owned(),
             side,
-            start_line: u64::from(line),
-            line: u64::from(line),
+            start_line: u64::from(first),
+            line: u64::from(last),
         };
         Some(RepositoryAction::ReviewLine {
             identity: self
@@ -4529,16 +4574,21 @@ fn diff_review_gutter(
     typography: DiffTypography,
 ) -> Element<'static, RepositoryAction> {
     let label = diff_gutter(line, width, typography);
-    match action {
-        Some(action) => crate::interaction::tooltip(
-            widget::button::custom(label)
-                .on_press(action)
-                .padding(0)
-                .width(width)
-                .height(typography.line_height)
-                .class(cosmic::theme::Button::Text),
-            "Comment on this line · Shift-click to select a range",
-        ),
+    match action.zip(line) {
+        // One for every line, so the keyboard takes the menu of the lines
+        // instead.
+        Some((action, line)) => {
+            crate::ui_controls::listbox::passed_by_tab(crate::interaction::tooltip(
+                widget::button::custom(label)
+                    .name(format!("Comment on line {line}"))
+                    .on_press(action)
+                    .padding(0)
+                    .width(width)
+                    .height(typography.line_height)
+                    .class(cosmic::theme::Button::Text),
+                "Comment on this line · Shift-click to select a range",
+            ))
+        }
         None => label,
     }
 }

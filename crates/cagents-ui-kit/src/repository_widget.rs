@@ -41,9 +41,9 @@ pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
-    DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
+    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
+    editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -55,7 +55,7 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
     local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
@@ -1291,6 +1291,11 @@ pub enum DiffTextCommand {
     RevertLines,
     OpenInEditor,
     AskAgent,
+    /// Begins a review comment on the lines.
+    Comment,
+    /// Stages the change the caret is in, or unstages it when false.
+    StageChange(bool),
+    RevertChange,
     SelectAll,
     Find,
 }

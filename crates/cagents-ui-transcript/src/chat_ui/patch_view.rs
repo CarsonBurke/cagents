@@ -778,6 +778,9 @@ impl PatchModel {
             | DiffTextCommand::RevertLines
             | DiffTextCommand::OpenInEditor
             | DiffTextCommand::AskAgent
+            | DiffTextCommand::Comment
+            | DiffTextCommand::StageChange(_)
+            | DiffTextCommand::RevertChange
             | DiffTextCommand::SelectAll
             | DiffTextCommand::Find => None,
         }

@@ -2609,7 +2609,7 @@ impl State {
 
 /// Why a cached review's thread controls are disabled, in the words of its
 /// "read only until GitHub answers" notice.
-const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
+pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;

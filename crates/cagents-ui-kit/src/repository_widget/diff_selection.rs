@@ -526,6 +526,19 @@ impl RepositoryRuntime {
                     Task::done(RepositoryAction::AskAboutLines { card, text })
                 });
             }
+            // The menu begins the comment itself, with the review it is part of.
+            DiffTextCommand::Comment => None,
+            DiffTextCommand::StageChange(stage) => {
+                return self.hunk_at_caret().map_or_else(Task::none, |hunk| {
+                    Task::done(RepositoryAction::StageHunk { card, hunk, stage })
+                });
+            }
+            DiffTextCommand::RevertChange => {
+                return match self.hunk_at_caret() {
+                    Some(hunk) => self.revert_hunk(card, &hunk),
+                    None => Task::none(),
+                };
+            }
             DiffTextCommand::SelectAll => {
                 let side = self.selection().map_or(
                     if self.diff_mode == DiffMode::Split {
@@ -565,8 +578,88 @@ impl RepositoryRuntime {
         })
     }
 
-    /// The comparison's menu, for the lines selected as it opens.
-    pub(super) fn diff_text_menu(&self, card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
+    /// The change that has the caret's line.
+    fn hunk_at_caret(&self) -> Option<HunkRef> {
+        let (model, selection) = (self.diff_model()?, self.selection()?);
+        let (old, new) = diff_row_lines(model, self.diff_mode, selection.head.row);
+        // A row's lines count from 1, and a hunk's from 0.
+        let has = |lines: &Range<u32>, line: Option<u32>| {
+            line.is_some_and(|line| lines.start < line && line <= lines.end)
+        };
+        let hunk = model
+            .hunks
+            .iter()
+            .position(|hunk| has(&hunk.before, old) || has(&hunk.after, new))?;
+        model.hunk_ref(hunk)
+    }
+
+    /// What the menu does with the change that has the caret's line, where
+    /// this comparison offers it.
+    fn hunk_entries(&self) -> Vec<Entry> {
+        let offers = self.hunk_offers();
+        let unchanged = if self.selection().is_none() {
+            Some("Nothing is selected")
+        } else if self.hunk_at_caret().is_none() {
+            Some("This line hasn’t changed")
+        } else {
+            None
+        };
+        let waiting = if self.is_saving() {
+            "The file is being saved"
+        } else {
+            "The changes are still being read"
+        };
+        let mut entries = Vec::new();
+        if let Some(stage) = offers.stage {
+            let label = if stage {
+                "Stage this change"
+            } else {
+                "Unstage this change"
+            };
+            let refusal = unchanged.or_else(|| {
+                (!self.can_stage_hunks()).then_some(if self.is_dirty() && !self.is_saving() {
+                    "Save the file first"
+                } else {
+                    waiting
+                })
+            });
+            entries.push((label, DiffTextCommand::StageChange(stage), refusal));
+        }
+        if offers.revert {
+            let refusal = unchanged.or((!self.can_revert_hunks()).then_some(waiting));
+            entries.push(("Revert this change", DiffTextCommand::RevertChange, refusal));
+        }
+        entries
+    }
+
+    /// The selected lines as a review comment names them, all on one side: the
+    /// new one, unless only removed lines are selected.
+    fn commented_lines(&self) -> Option<(crate::github::ReviewDiffSide, u32, u32)> {
+        use crate::github::ReviewDiffSide;
+        let (model, selection) = (self.diff_model()?, self.selection()?);
+        let span = |line: fn((Option<u32>, Option<u32>)) -> Option<u32>| {
+            let mut lines = selection
+                .rows()
+                .filter_map(|row| line(diff_row_lines(model, self.diff_mode, row)));
+            let first = lines.next()?;
+            Some((first, lines.next_back().unwrap_or(first)))
+        };
+        let new = (selection.side != OLD).then(|| span(|(_, new)| new));
+        if let Some((first, last)) = new.flatten() {
+            return Some((ReviewDiffSide::Right, first, last));
+        }
+        let old = (selection.side != NEW).then(|| span(|(old, _)| old));
+        old.flatten()
+            .map(|(first, last)| (ReviewDiffSide::Left, first, last))
+    }
+
+    /// The comparison's menu, for the lines selected as it opens. `review` is
+    /// the pull request it is part of, if any.
+    pub(super) fn diff_text_menu(
+        &self,
+        card: CardId,
+        review: Option<DiffReviewContext<'_>>,
+    ) -> Vec<widget::menu::Tree<RepositoryAction>> {
         let lines = self.selected_diff_lines();
         let nothing = lines.is_none().then_some("Nothing is selected");
         let changes = lines.is_some_and(|(lines, _)| lines.has_change());
