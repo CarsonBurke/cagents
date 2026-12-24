@@ -13,6 +13,8 @@ pub(super) mod background_close;
 pub(super) mod capacity;
 pub(super) use capacity::open_saved_history;
 mod codex_owners;
+mod end_codex;
+pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
 use publish::*;

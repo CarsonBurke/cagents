@@ -38,6 +38,24 @@ pub fn exact_session(
     }
 }
 
+/// What the Codex process `process` is doing, read now from the conversations
+/// it holds open. `None` when it holds none.
+pub fn codex_activity(
+    process: &crate::model::agent_recovery::AgentProcess,
+) -> Option<ActivityState> {
+    rollout::Rollouts::default()
+        .observe(process.pid, process.start, started_unix(process))
+        .map(|(state, _)| state)
+}
+
+/// The unix second `process` started at, where the system says.
+fn started_unix(process: &crate::model::agent_recovery::AgentProcess) -> Option<u64> {
+    crate::process::clock::started_at(u32::try_from(process.pid).ok()?, process.start)?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|started| started.as_secs())
+}
+
 pub fn codex_preview(recipe: &LaunchRecipe, id: &str) -> Result<(String, PathBuf), String> {
     let key = key(Provider::Codex, recipe)
         .map_err(|_| "Cannot verify this Codex account and local endpoint.")?;
@@ -324,15 +342,9 @@ impl Observer {
         // the rollouts it holds open; only one that holds none can be a client
         // of the shared server the census asks.
         if provider == Provider::Codex
-            && let Some((state, edges)) = self.rollouts.observe(
-                process.pid,
-                process.start,
-                u32::try_from(process.pid)
-                    .ok()
-                    .and_then(|pid| crate::process::clock::started_at(pid, process.start))
-                    .and_then(|started| started.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|started| started.as_secs()),
-            )
+            && let Some((state, edges)) =
+                self.rollouts
+                    .observe(process.pid, process.start, started_unix(process))
         {
             return Ok(Observation {
                 activity: (state != ActivityState::Unknown)

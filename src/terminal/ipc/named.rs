@@ -217,6 +217,29 @@ impl Operation for ChatContinueOn {
     type Reply = ChatContinueOnReply;
 }
 
+/// Ends the Codex that a person runs by hand in `terminal`, so that its
+/// conversation can go on in chat, as quitting it there would. Codex run that
+/// way keeps its conversation in its own process, which chat can't join. The
+/// daemon refuses, and leaves it running, while it works or where it can't
+/// tell which one conversation it holds.
+///
+/// The answer comes once it ended, with what resumes the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChat {
+    pub terminal: TerminalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChatReply {
+    /// As [`crate::model::TerminalSession::resume_hint`] saves it.
+    pub resume_hint: String,
+}
+
+impl Operation for EndCodexForChat {
+    const CAPABILITY: Capability = Capability::EndCodexForChat;
+    type Reply = EndCodexForChatReply;
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -2179,6 +2202,51 @@ mod tests {
             frames.insert(name.into(), hex(&bytes).into());
         }
         let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn end_codex_for_chat_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/terminal.end_codex_for_chat.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = EndCodexForChat::CAPABILITY;
+        let asked = EndCodexForChat {
+            terminal: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+        };
+        let ended = EndCodexForChatReply {
+            resume_hint: "hint".into(),
+        };
+        let request = NamedEnvelope::new(319, 41, proof.clone(), feature, asked).unwrap();
+        assert_eq!(request.decode_payload::<EndCodexForChat>().unwrap(), asked);
+        let response = NamedEnvelope::new(319, 41, proof, feature, &ended).unwrap();
+        assert_eq!(
+            response.decode_payload::<EndCodexForChatReply>().unwrap(),
+            ended
+        );
+        let bytes = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "request": bytes(request),
+            "response": bytes(response),
+        });
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
             let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
             std::fs::write(&path, &text).unwrap();

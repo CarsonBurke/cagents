@@ -995,6 +995,33 @@ pub fn antigravity_live_conversation(
     }
 }
 
+/// Why a Codex process names no conversation of its own to go on with.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexConversationRefusal {
+    /// It holds none open: nothing was said in it yet.
+    None,
+    /// It holds several, or what it holds could not be read.
+    Unclear,
+}
+
+/// The one conversation the live Codex `process` keeps in itself, by the file
+/// it holds open to write it.
+#[cfg(feature = "host")]
+pub fn codex_live_conversation(process: &AgentProcess) -> Result<String, CodexConversationRefusal> {
+    let view = ProcessView::native(process.pid);
+    let identity = process_runtime_identity(&view, process.pid, &process.launch, process.start);
+    // What a reused pid holds is another process's.
+    if view.identity().map(|(_, start)| start) != Some(process.start) {
+        return Err(CodexConversationRefusal::Unclear);
+    }
+    match identity {
+        Some(SessionIdentity::Exact(id)) => Ok(id),
+        None => Err(CodexConversationRefusal::None),
+        Some(_) => Err(CodexConversationRefusal::Unclear),
+    }
+}
+
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 fn antigravity_conversation_at(
     proc_root: &Path,

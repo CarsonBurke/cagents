@@ -863,6 +863,41 @@ fn antigravity_recovery_changes_only_the_selected_home() {
     assert!(!is_account_recovery(&source, &replacement));
 }
 
+/// A Codex chat that a person began by hand names no server, and on another
+/// account it can be given one of its own.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn a_codex_chat_begun_by_hand_is_recovered_on_another_account_with_its_own_server() {
+    let provider = Provider::Codex;
+    let account = crate::account::Account::system(provider);
+    let mut source = fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        "/work".into(),
+        &account,
+    )
+    .unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    source.launch.session_id = Some(thread.clone());
+    source.launch.recipe.arguments = vec!["resume".into(), thread];
+    let mut replacement = source.account_successor();
+    let account = crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+    account.bind_home(&mut replacement.launch.recipe).unwrap();
+    assert!(is_account_recovery(&source, &replacement));
+    let allocator = crate::model::HostSessionProof {
+        host_session_id: "session".into(),
+        boot_id: "boot".into(),
+        host_incarnation: "incarnation".into(),
+    };
+    assert!(replacement.claim_owned_codex_listener_for_unserved_thread(
+        std::path::Path::new("/run/cagents"),
+        &allocator
+    ));
+    assert!(is_account_recovery(&source, &replacement));
+    replacement.launch.recipe.arguments.push("--search".into());
+    assert!(!is_account_recovery(&source, &replacement));
+}
+
 /// A conversation on the system login exports the home its sign-in
 /// does, and its probe reads: none unless cagents was started with one,
 /// so the CLI keeps one record of who the login is, in `~/.claude.json`.
