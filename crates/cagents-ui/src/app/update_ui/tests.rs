@@ -1759,6 +1759,19 @@ fn the_review_names_panes_as_the_sidebar_does_and_says_which_come_back_paused() 
     assert!(!details.contains("Codex · project"), "{details}");
     assert!(!details.contains("saved name"), "{details}");
 
+    // What else holds the update back changes nothing of that.
+    let daemon = preview.daemon.as_mut().unwrap();
+    daemon
+        .blockers
+        .push("Wait for starting sessions to finish opening.".into());
+    let details = preview_details(preview);
+    assert!(
+        details.contains(&format!(
+            "\nWrite the docs — Comes back paused\n{recovery}\n"
+        )),
+        "{details}"
+    );
+
     // Without a daemon to replace, a pane may still need its hand.
     preview.daemon = None;
     let details = preview_details(preview);

@@ -361,7 +361,9 @@ fn release_notes_button<'a>(url: &str) -> Element<'a, Message> {
 
 /// What the update does to the application as a whole.
 fn preview_summary(preview: &crate::update::impact::Preview) -> &'static str {
-    if preview.replaces_daemon {
+    if preview.replaces_daemon && !preview.stopped.is_empty() {
+        "The background service will be replaced. Your windows and tabs will reopen automatically, except those the list says come back paused."
+    } else if preview.replaces_daemon {
         "The background service will be replaced. Your windows and tabs will reopen automatically."
     } else {
         "Your windows will reopen with the new build. The background service and its chats and terminals stay running."

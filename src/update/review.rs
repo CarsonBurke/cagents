@@ -213,16 +213,16 @@ pub(super) struct Review {
     notices: Vec<String>,
 }
 
-impl From<&Preview> for Review {
-    fn from(preview: &Preview) -> Self {
-        let mut notices = preview.labels.details.notices.clone();
-        notices.extend(
-            preview
-                .stopped_windows
-                .iter()
-                .map(|window| recovery_detail(&window.reason, &window.recovery)),
-        );
-        notices.extend(preview.editors.iter().filter_map(|editor| {
+/// What to know of the saved workspace and the editors beside its panes.
+fn workspace_notices(preview: &Preview) -> Vec<String> {
+    let mut notices = preview.labels.details.notices.clone();
+    notices.extend(
+        preview
+            .stopped_windows
+            .iter()
+            .map(|window| recovery_detail(&window.reason, &window.recovery)),
+    );
+    notices.extend(preview.editors.iter().filter_map(|editor| {
             let relation = match editor.protocol {
                 Some(protocol) if protocol == preview.candidate.protocol => return None,
                 Some(protocol) if protocol > preview.candidate.protocol => "a newer",
@@ -238,6 +238,12 @@ impl From<&Preview> for Review {
                 name = editor.name
             ))
         }));
+    notices
+}
+
+impl From<&Preview> for Review {
+    fn from(preview: &Preview) -> Self {
+        let mut notices = workspace_notices(preview);
         let sessions = if let Some(daemon) = &preview.daemon {
             notices.extend(daemon.task_wait_notice());
             notices.extend(daemon.review_notices());
@@ -277,17 +283,26 @@ impl Preview {
     /// The panes that need a hand after the update, in the review's order and
     /// words, whether or not the daemon still holds a session for them.
     pub fn recoveries(&self) -> Vec<Recovery> {
-        let stopped: BTreeSet<_> = self.stopped.iter().map(|pane| pane.pane).collect();
+        let stopped: BTreeMap<_, _> = self.stopped.iter().map(|pane| (pane.pane, pane)).collect();
         items(self)
             .into_iter()
-            .filter(|item| item.outcome == Outcome::Paused || stopped.contains(&item.id))
-            // What the service stops is told as that alone.
-            .filter(|item| !item.detail.is_empty())
-            .map(|item| Recovery {
-                id: item.id,
-                label: item.label,
-                detail: sentence(&item.detail),
-                paused: item.outcome == Outcome::Paused,
+            .filter_map(|item| {
+                let (detail, paused) = match (stopped.get(&item.id), item.outcome) {
+                    // The terminal's review only says that stopping the service
+                    // ends it. It still comes back paused afterwards.
+                    (Some(pane), Outcome::Stops) if item.detail.is_empty() => {
+                        (pane.recovery_notice(), true)
+                    }
+                    (_, Outcome::Paused) => (sentence(&item.detail), true),
+                    (Some(_), _) => (sentence(&item.detail), false),
+                    (None, _) => return None,
+                };
+                Some(Recovery {
+                    id: item.id,
+                    label: item.label,
+                    detail,
+                    paused,
+                })
             })
             .collect()
     }
@@ -304,16 +319,11 @@ impl Preview {
     /// What the review says beside its panes, except how long it waits for
     /// tasks, which [`super::impact::DaemonImpact::task_wait_notice`] has.
     pub fn notices(&self) -> Vec<String> {
-        let waits = self
-            .daemon
-            .as_ref()
-            .and_then(super::impact::DaemonImpact::task_wait_notice);
-        Review::from(self)
-            .notices
-            .into_iter()
-            .filter(|notice| Some(notice) != waits.as_ref())
-            .map(|notice| sentence(&notice))
-            .collect()
+        let mut notices = workspace_notices(self);
+        if let Some(daemon) = &self.daemon {
+            notices.extend(daemon.review_notices());
+        }
+        notices.iter().map(|notice| sentence(notice)).collect()
     }
 }
 
@@ -629,12 +639,19 @@ pub(super) fn recovery_detail(reason: &str, recovery: &str) -> String {
     format!("{reason}. {recovery}")
 }
 
-/// `detail`, which may begin as the clause after a pane's name, by itself.
+/// `detail`, which may begin as the clause after a pane's name and end
+/// without a full stop, by itself.
 pub(super) fn sentence(detail: &str) -> String {
     let mut chars = detail.chars();
-    chars.next().map_or_else(String::new, |first| {
-        format!("{}{}", first.to_uppercase(), chars.as_str())
-    })
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let end = if detail.ends_with(['.', '!', '?', '…']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{}{}{end}", first.to_uppercase(), chars.as_str())
 }
 
 fn group(output: &mut String, name: &str, count: usize, description: &str, members: &[String]) {
