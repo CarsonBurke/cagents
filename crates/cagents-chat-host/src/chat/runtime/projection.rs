@@ -10,11 +10,7 @@ pub(super) fn recover_login_error(
     match event {
         Event::LoginVerificationFailed { failure, detail } => {
             if pending.as_ref() == Some(failure) && error.as_ref() == Some(failure) {
-                // Antigravity keeps the original sign-in advice on an
-                // inconclusive check. Codex can describe its specific mismatch.
-                if !detail.is_empty() {
-                    *error = Some(super::super::sign_in_verification_failure(failure, detail));
-                }
+                *error = Some(super::super::sign_in_verification_failure(failure, detail));
                 *pending = None;
             }
         }

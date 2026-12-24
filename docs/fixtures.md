@@ -2335,7 +2335,8 @@ wrapper might. Each keeps its sessions in the fixture's `acp/agy` or
 can read which settings and prompts cagents sent. Muse starts signed in, with
 the fixture's `config/muse/auth.json`. While `acp/agy/signed-out` exists,
 `agy` answers every new or loaded session that sign-in is required, and the
-app's sign-in, `agy acp --login`, removes it:
+app's sign-in, `agy acp --login`, removes it and writes the sign-in file that
+**Resume chat** checks:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
