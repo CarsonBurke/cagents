@@ -713,7 +713,12 @@ stores, so an old copy can never feed a later upgrade or seed.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
-  it saves. Without it, runs hold to that account as they did before. Protocol
+  it saves. It saves an automation each time it starts a run, so after going
+  back a release, one run is enough to lose the choice. Without it, an
+  automation that names the default account counts as saved before: once
+  updated again, its runs may move to another account while that one can't take
+  them, until someone chooses the account again. On any other account, runs
+  hold to it as they did before. Protocol
   326's
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325
