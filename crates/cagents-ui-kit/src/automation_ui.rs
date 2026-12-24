@@ -1451,6 +1451,14 @@ pub struct State {
     list_unconfirmed: bool,
 }
 
+/// The run that keeps a blocked `automation` from starting others. Of several
+/// it holds, nothing says which.
+fn blocking_run(automation: &Automation) -> Option<Uuid> {
+    let mut held = automation.held();
+    let run = held.next().filter(|_| held.next().is_none());
+    run.filter(|_| automation.blocked.is_some())
+}
+
 impl State {
     /// Which of the Automations pane's three peer views is shown (#7937).
     pub fn section(&self) -> Section {
@@ -4442,17 +4450,13 @@ impl State {
                         ));
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
+                            // It may be far down the history.
+                            if let Some(run) = blocking_run(selected) {
+                                content =
+                                    content.push(button("See the run", Action::Run(run), !busy));
+                            }
                         }
-                        let mut actions: Vec<Element<'_, Action>> = Vec::with_capacity(6);
-                        // Nothing else here can be done before that run is
-                        // seen to, and it may be far down the history.
-                        if let Some(run) = selected
-                            .active_firing
-                            .filter(|_| selected.blocked.is_some())
-                        {
-                            actions.push(button("See the run", Action::Run(run), !busy));
-                        }
-                        actions.extend([
+                        let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
                             // Pausing, enabling or running relabels its
                             // button; the buttons after it stay put.
@@ -4465,7 +4469,7 @@ impl State {
                                     (!busy && selected.blocked.is_none()).then_some(Action::Enable)
                                 })
                                 .into(),
-                        ]);
+                        ];
                         // An event starts it; nothing runs it by hand.
                         if !evented {
                             actions.push(
@@ -4739,9 +4743,15 @@ impl State {
                     )));
                 }
                 if run.firing.release_pending {
-                    content = content.push(crate::design::body(
+                    // Where that got stuck, what to do about it.
+                    let stuck = self
+                        .selected
+                        .as_ref()
+                        .filter(|selected| blocking_run(selected) == Some(run.firing.id))
+                        .and_then(|selected| selected.blocked.as_deref());
+                    content = content.push(crate::design::body(stuck.unwrap_or(
                         "Session release pending. New runs cannot start until cleanup finishes.",
-                    ));
+                    )));
                 }
                 if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
                     content = content.push(crate::design::body(on));

@@ -5965,6 +5965,9 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
     assert!(!shown(&stuck), "a run that goes on is in the history");
     stuck.blocked = Some("Its session could not be closed".into());
     assert!(shown(&stuck));
+    assert_eq!(blocking_run(&stuck), stuck.active_firing);
+    stuck.also_active = vec![Uuid::new_v4()];
+    assert!(!shown(&stuck), "nothing says which of them it is");
 }
 
 #[test]
