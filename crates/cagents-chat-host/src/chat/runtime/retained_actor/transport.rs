@@ -384,6 +384,10 @@ pub struct Resident {
     /// reports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_turn: Option<bool>,
+    /// The last confirmed turn known to have ended. A helper that predates
+    /// it reports none, so no Stop is held back from its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_turn: Option<chat::EndedTurn>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -942,6 +946,7 @@ impl RemoteActor {
             stops_schedule: false,
             scheduled_turn: Some(false),
             parent_turn: Some(false),
+            ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),

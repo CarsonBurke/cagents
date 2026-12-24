@@ -1370,6 +1370,61 @@ fn a_shell_keeps_the_conversation_of_the_agent_that_left_it() {
     });
 }
 
+/// Nothing tells which conversation the second agent in a shell is in, and
+/// the first one's is not taken for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_never_shows_the_conversation_of_one_agent_as_the_next_ones() {
+    if isolated("host::agent_execution::tests::transcript::a_shell_never_shows_the_conversation_of_one_agent_as_the_next_ones").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let agy = install_agy_terminal(root);
+    let agy = agy.to_string_lossy();
+    let home = root.join("home");
+    let (id, terminal) = open_terminal(&host, root, "/bin/sh", &["-i"]);
+    let say = |text: &str| terminal.input(format!("{text}\r")).unwrap();
+    let session = id.to_string();
+    let exited = |reading: Result<Page, String>| match reading {
+        Ok(page) if page.session.exited => Ok(page),
+        other => Err(other),
+    };
+
+    say(&agy);
+    eventually(
+        || matches!(terminal.observe_agent(), Ok(Some(_))),
+        "agy was never recognized",
+    );
+    say("Inspect the started conversation");
+    eventually(|| agy_conversations(&home).len() == 1, "agy never started");
+    let started = agy_conversations(&home).remove(0);
+    eventually(|| agy_steps(&home, &started) == 2, "agy never answered");
+    let first = texts(&read_until(&host, &session, |reading| reading.map_err(Err)));
+    say("/exit");
+    assert_eq!(texts(&read_until(&host, &session, exited)), first);
+
+    // Escaped in a resume hint, its command line is longer than one may be.
+    say(&format!(
+        r#"{agy} --model "$(printf '%3000s' '' | tr ' ' '\002')""#
+    ));
+    eventually(
+        || matches!(terminal.observe_conversation(), Ok(seen) if seen.agent.is_some()),
+        "the second agy was never recognized",
+    );
+    assert_eq!(terminal.observe_conversation().unwrap().hint, None);
+    let refusal = read_until(&host, &session, |reading| match reading {
+        Err(error) if error.starts_with("cagents can't tell which") => Ok(error),
+        other => Err(other),
+    });
+    assert!(refusal.contains("Antigravity"), "{refusal}");
+    assert_eq!(super::super::transcript::latest_item(&host, id), None);
+
+    // Once it has left, too, the shell still has the first one's.
+    say("/exit");
+    assert_eq!(texts(&read_until(&host, &session, exited)), first);
+}
+
 /// An agent on its way out lets go of its conversation before it is gone. A
 /// look in between finds it in none, or in the one its command line names,
 /// and must not lose the one it was in.

@@ -118,6 +118,15 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
             prefs.edit().putStringSet(SHOWN, value).apply()
         }
 
+    /** The keys of the alerts the person has seen in the app: the lock screen's notice is for others. */
+    @get:Synchronized
+    @set:Synchronized
+    var seen: Set<String>
+        get() = prefs.getStringSet(SEEN, emptySet()).orEmpty().toSet()
+        set(value) {
+            if (value != seen) prefs.edit().putStringSet(SEEN, value).apply()
+        }
+
     /** Forgets it all, as once the computer is removed from the phone. */
     @Synchronized
     fun clear() = prefs.edit().clear().apply()
@@ -159,5 +168,6 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
         const val CHECKED_THROUGH = "wakes.checkedThrough"
         const val LAST_CHECK_AT = "wakes.lastCheckAt"
         const val SHOWN = "alerts.shown"
+        const val SEEN = "alerts.seen"
     }
 }

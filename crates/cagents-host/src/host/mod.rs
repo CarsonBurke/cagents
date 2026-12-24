@@ -1656,6 +1656,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
     }
+    // Read while the update's own record is there, before a conversation it
+    // interrupted opens again and shows who stopped it.
+    if saved_state_claim.is_some()
+        && let Err(error) = crate::update::stopped_turns::keep()
+    {
+        tracing::warn!(%error, "could not keep which turns the update stopped");
+    }
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]
     let mut installed_restoration = None;

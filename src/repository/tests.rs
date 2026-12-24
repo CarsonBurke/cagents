@@ -3654,12 +3654,55 @@ fn an_untracked_file_compares_against_an_absent_index_side() {
             old: DiffSide::Absent,
             new: DiffSide::Text {
                 text: "fresh\n".into(),
-                bytes: 6
+                bytes: 6,
+                executable: false,
             },
             old_label: "Index".into(),
             new_label: "Working tree".into(),
         }
     );
+}
+
+/// Both an object's recorded mode and a worktree file's own say whether it
+/// can be run.
+#[test]
+fn a_text_side_says_whether_its_file_can_be_run() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let worktree = tempfile::tempdir().unwrap();
+    let script = worktree.path().join("run.sh");
+    fs::write(&script, b"echo\n").unwrap();
+    for (index, disk) in [(0o755, 0o644), (0o644, 0o755)] {
+        fs::set_permissions(&script, fs::Permissions::from_mode(disk)).unwrap();
+        let service = fake_service(vec![
+            success(format!("100{index:o} {} 0\trun.sh\0", oid(1)).as_bytes()),
+            success(format!("{} blob 5\necho\n\n", oid(1)).as_bytes()),
+        ]);
+        let content = service
+            .diff(
+                &DiffRequest {
+                    worktree: worktree.path().to_path_buf(),
+                    basis: DiffBasis::IndexToWorktree,
+                    path: path("run.sh"),
+                    old_path: None,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let side = |mode: u32| DiffSide::Text {
+            text: "echo\n".into(),
+            bytes: 5,
+            executable: mode == 0o755,
+        };
+        assert_eq!(
+            content,
+            DiffContent::Comparison {
+                old: side(index),
+                new: side(disk),
+                old_label: "Index".into(),
+                new_label: "Working tree".into(),
+            }
+        );
+    }
 }
 
 #[test]
@@ -3701,18 +3744,19 @@ fn binary_and_submodule_sides_are_reported_as_metadata() {
     assert_eq!(service.executor.commands.lock().unwrap().len(), 1);
 
     assert_eq!(
-        classify_bytes(b"text\n".to_vec()),
+        classify_bytes(b"text\n".to_vec(), 0o100_644),
         DiffSide::Text {
             text: "text\n".into(),
-            bytes: 5
+            bytes: 5,
+            executable: false,
         }
     );
     assert_eq!(
-        classify_bytes(b"bin\0ary".to_vec()),
+        classify_bytes(b"bin\0ary".to_vec(), 0o100_644),
         DiffSide::Binary { bytes: 7 }
     );
     assert_eq!(
-        classify_bytes(b"invalid \xff utf8".to_vec()),
+        classify_bytes(b"invalid \xff utf8".to_vec(), 0o100_644),
         DiffSide::InvalidUtf8 { bytes: 14 }
     );
 }
