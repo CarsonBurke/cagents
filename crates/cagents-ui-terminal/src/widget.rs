@@ -2842,19 +2842,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         self.synchronize_size(state, geometry, shell);
         if state.select_all_request != self.select_all_request {
             state.select_all_request = self.select_all_request;
-            let whole = (
-                SelectionCell {
-                    row: snapshot.scroll.pruned,
-                    column: 0,
-                },
-                SelectionCell {
-                    row: snapshot.scroll.end().saturating_sub(1),
-                    column: snapshot.columns.saturating_sub(1),
-                },
-            );
+            let line = |row| {
+                let last = snapshot.columns.saturating_sub(1);
+                (
+                    SelectionCell { row, column: 0 },
+                    SelectionCell { row, column: last },
+                )
+            };
             state.selection = Some(Selection {
-                anchor: whole,
-                head: whole,
+                anchor: line(snapshot.scroll.pruned),
+                head: line(snapshot.scroll.end().saturating_sub(1)),
                 mode: SelectionMode::Line,
             });
         }
