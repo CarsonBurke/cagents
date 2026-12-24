@@ -152,7 +152,7 @@ fn a_stopping_daemons_refusal_shows_only_its_sentence() {
 
 /// Every caller that formats a refusal (CLI, tray, stop dialog, update)
 /// shows a busy daemon as busy, not as a rejected request with an
-/// internal-error code. Anything else keeps its code.
+/// internal-error code. Any other failure reads in the daemon's own words too.
 #[test]
 fn a_busy_refusal_displays_as_the_daemons_wait_and_retry_sentence() {
     use cagents::terminal_ipc::{DAEMON_BUSY, ProtocolErrorCode};
@@ -175,13 +175,7 @@ fn a_busy_refusal_displays_as_the_daemons_wait_and_retry_sentence() {
     ] {
         assert!(!other.is_daemon_busy());
 
-        assert!(
-            other
-                .to_string()
-                .starts_with("daemon rejected the request (Internal): "),
-            "{other}"
-        );
-        let shown = other.to_string();
+        let shown = other.reason();
         assert_eq!(RequestError::from(other), RequestError::Failed(shown));
     }
 }
