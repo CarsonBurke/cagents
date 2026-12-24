@@ -2095,12 +2095,16 @@ impl Application for Cagents {
             )
             .map(|activation| match activation.update {
                 Some(request) => Message::UiUpdate(request),
-                None => match activation.session {
-                    Some(session) => Message::ActivateSession {
+                None => match (activation.session, activation.notice) {
+                    (Some(session), _) => Message::ActivateSession {
                         session,
                         token: activation.token,
                     },
-                    None => Message::ActivateUi {
+                    (None, Some(notice)) => Message::ActivateNotice {
+                        notice,
+                        token: activation.token,
+                    },
+                    (None, None) => Message::ActivateUi {
                         token: activation.token,
                     },
                 },
@@ -2157,6 +2161,21 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        if self.refresh_ui.focused && self.left_in_front() {
+            // Whatever takes the press, someone is here again.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                        | iced::Event::Mouse(
+                            iced::mouse::Event::ButtonPressed(_)
+                                | iced::mouse::Event::WheelScrolled { .. }
+                        )
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::NotificationUi(notification_ui::Action::Used))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {

@@ -30,6 +30,7 @@ pub use peer_scope::peer_requires_session_authority;
 pub use peer_scope::{HostedAncestry, hosted_ancestry};
 #[cfg(feature = "host")]
 pub mod process_scope;
+pub mod restart;
 #[doc(hidden)]
 pub mod standby;
 
@@ -1170,7 +1171,6 @@ fn remove_exited_owner_socket(lock: &File, paths: &RuntimePaths) -> Result<(), P
 
 /// A confirmation pins the process before it is displayed. A successor cannot
 /// inherit the person's approval merely by acquiring the same lock pathname.
-#[cfg(feature = "ui")]
 #[derive(Debug)]
 pub struct RestartTarget {
     /// `None` only for the inert UI fixture, which can name no process.
@@ -1181,12 +1181,10 @@ pub struct RestartTarget {
 /// Pins the running daemon so a confirmation dialog can stop that exact
 /// process before starting a replacement, or returns `Ok(None)` when confirmed
 /// that no daemon is running and only starting one is needed.
-#[cfg(feature = "ui")]
 pub fn restart_target() -> Result<Option<RestartTarget>, PlatformError> {
     restart_target_at(&RuntimePaths::discover()?)
 }
 
-#[cfg(feature = "ui")]
 fn restart_target_at(paths: &RuntimePaths) -> Result<Option<RestartTarget>, PlatformError> {
     #[derive(Deserialize)]
     struct Metadata {
@@ -1220,7 +1218,6 @@ fn restart_target_at(paths: &RuntimePaths) -> Result<Option<RestartTarget>, Plat
     }))
 }
 
-#[cfg(feature = "ui")]
 impl RestartTarget {
     /// An inert UI state-machine fixture. It names no process and cannot
     /// signal one; tests must drop restart tasks without polling them.
@@ -1235,6 +1232,11 @@ impl RestartTarget {
                 host_incarnation: crate::model::HostIncarnation::new("inert-ui-test"),
             },
         }
+    }
+
+    /// Which daemon this pins, for a confirmation given to another process.
+    pub fn proof(&self) -> &HostSessionProof {
+        &self.proof
     }
 
     /// Try graceful termination, then finish the same confirmed process if it
@@ -1414,7 +1416,6 @@ fn validate_owner(
 /// Read-only check used during dialog preparation when no lock file exists:
 /// verifies no live daemon is listening on `path` without mutating the
 /// filesystem (locked stale-socket cleanup happens when starting the daemon).
-#[cfg(feature = "ui")]
 fn verify_no_socket_running(path: &Path) -> Result<(), PlatformError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,

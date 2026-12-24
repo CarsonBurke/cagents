@@ -37,6 +37,7 @@ mod chat;
 mod commands;
 mod compact;
 mod completions;
+mod daemon_restart;
 #[cfg(test)]
 mod daemon_stop_tests;
 mod devices;
@@ -526,6 +527,7 @@ where
                 DaemonCommand::Bridge { .. }
                 | DaemonCommand::Start
                 | DaemonCommand::Stop { .. }
+                | DaemonCommand::Restart { .. }
                 | DaemonCommand::Preflight
                 | DaemonCommand::CaptureUpdateCensus { .. }
                 | DaemonCommand::VerifyUpdateCensus { .. }
@@ -625,6 +627,7 @@ where
                     | DaemonCommand::VerifyUpdateCensus { .. }
                     | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::StopForRebuild { .. }
+                    | DaemonCommand::Restart { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
             } | TopCommand::Mobile { .. }
@@ -1193,6 +1196,9 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     | DaemonCommand::RecoverUpdate { .. }
                 | DaemonCommand::ReopenUpdateWindows { .. }
                     | DaemonCommand::StopForRebuild { .. }
+                    // Its own start routes to the owner; an older owner's
+                    // CLI has no verb for the rest.
+                    | DaemonCommand::Restart { .. }
                     | DaemonCommand::Upgrade { .. }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
@@ -2156,6 +2162,7 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                 DAEMON_STOP_TIMEOUT,
             )
         }
+        DaemonCommand::Restart { check, confirm } => daemon_restart::execute(check, confirm),
         DaemonCommand::Preflight => {
             let socket =
                 daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
