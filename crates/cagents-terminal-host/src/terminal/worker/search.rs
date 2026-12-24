@@ -1,6 +1,11 @@
 //! Bounded scrollback search on the terminal-owner thread: the matcher the
 //! live emulator and completed rows share, and Ghostty selection text.
 use crate::terminal::SearchMatch;
+use std::collections::VecDeque;
+
+/// The matches one search reports. Past this many it keeps the newest, which
+/// are nearest to where a terminal is read.
+const MATCH_LIMIT: usize = 10_000;
 
 /// Streaming matching shared by the live emulator and immutable completed rows.
 pub(super) struct Matcher {
@@ -9,7 +14,7 @@ pub(super) struct Matcher {
     text: String,
     starts: Vec<Option<(u64, u16)>>,
     ends: Vec<Option<(u64, u16)>>,
-    matches: Vec<SearchMatch>,
+    matches: VecDeque<SearchMatch>,
     truncated: bool,
 }
 
@@ -26,7 +31,7 @@ impl Matcher {
             text: String::new(),
             starts: Vec::new(),
             ends: Vec::new(),
-            matches: Vec::new(),
+            matches: VecDeque::new(),
             truncated: false,
         }
     }
@@ -64,12 +69,12 @@ impl Matcher {
             .extend((0..text.len()).map(|column| Some((row, column as u16 + 1))));
     }
 
-    pub(super) fn finish_row(&mut self, wrapped: bool) -> bool {
+    pub(super) fn finish_row(&mut self, wrapped: bool) {
         if self.query.is_empty() {
             self.text.clear();
             self.starts.clear();
             self.ends.clear();
-            return true;
+            return;
         }
         let mut offset = 0;
         while offset + self.query.len() <= self.text.len() {
@@ -91,11 +96,11 @@ impl Matcher {
             if let (Some((start_row, start_column)), Some((end_row, end_column))) =
                 (self.starts[start], self.ends[end - 1])
             {
-                if self.matches.len() == 10_000 {
+                if self.matches.len() == MATCH_LIMIT {
                     self.truncated = true;
-                    return false;
+                    self.matches.pop_front();
                 }
-                self.matches.push(SearchMatch {
+                self.matches.push_back(SearchMatch {
                     start_row,
                     start_column,
                     end_row,
@@ -121,11 +126,10 @@ impl Matcher {
             self.starts.clear();
             self.ends.clear();
         }
-        true
     }
 
     pub(super) fn results(self) -> (Vec<SearchMatch>, bool) {
-        (self.matches, self.truncated)
+        (self.matches.into(), self.truncated)
     }
 }
 
@@ -259,9 +263,7 @@ pub(super) fn search(
                 }
             }
             let wrapped = reference(row, 0)?.row()?.is_wrapped()? && row + 1 < total;
-            if !matcher.finish_row(wrapped) {
-                return Ok(Some(matcher.results()));
-            }
+            matcher.finish_row(wrapped);
         }
     }
     Ok(Some(matcher.results()))
@@ -358,7 +360,7 @@ mod tests {
                                         column as u16 + 1,
                                     );
                                 }
-                                assert!(matcher.finish_row(*wrap));
+                                matcher.finish_row(*wrap);
                             }
                             assert_eq!(
                                 matcher.results(),
@@ -376,7 +378,7 @@ mod tests {
             for (column, character) in text.chars().enumerate() {
                 matcher.append(character, row as u64, column as u16, column as u16 + 1);
             }
-            assert!(matcher.finish_row(*wrapped));
+            matcher.finish_row(*wrapped);
         }
         assert_eq!(
             matcher.results().0,
@@ -385,15 +387,17 @@ mod tests {
     }
 
     #[test]
-    fn result_limit_requires_an_additional_valid_match_to_truncate() {
-        for count in [10_000, 10_001] {
+    fn past_the_result_limit_the_newest_matches_are_kept() {
+        for count in [10_000, 10_001, 10_500] {
             let mut matcher = Matcher::new("ss", false);
             for row in 0..count {
                 matcher.append('ß', row, 0, 1);
-                assert_eq!(matcher.finish_row(false), row < 10_000);
+                matcher.finish_row(false);
             }
             let (matches, truncated) = matcher.results();
             assert_eq!(matches.len(), 10_000);
+            assert_eq!(matches[0].start_row, count - 10_000);
+            assert_eq!(matches[9_999].start_row, count - 1);
             assert_eq!(truncated, count > 10_000);
         }
     }
@@ -418,8 +422,8 @@ mod tests {
                     assert_eq!(batched.text, scalar.text);
                     assert_eq!(batched.starts, scalar.starts);
                     assert_eq!(batched.ends, scalar.ends);
-                    assert!(batched.finish_row(true));
-                    assert!(scalar.finish_row(true));
+                    batched.finish_row(true);
+                    scalar.finish_row(true);
                 }
                 assert_eq!(batched.results(), scalar.results());
             }
@@ -489,9 +493,7 @@ mod tests {
                             matcher.append(character, row, column as u16, column as u16 + 1);
                         }
                     }
-                    if !matcher.finish_row(wrapped) {
-                        break;
-                    }
+                    matcher.finish_row(wrapped);
                 }
                 let (matches, truncated) = matcher.results();
                 let count = matches.len();

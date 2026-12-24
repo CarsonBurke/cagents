@@ -53,11 +53,12 @@ Upstream keeps the overlay layout made at the start of `update` and hands it to
 whatever overlay the widgets raise when `draw` or `operate` runs. A widget that
 raises another one in between without invalidating the layout, as message
 actions shown on hover do when the pointer moves to the next message and a
-hover card does when its delay ends, was then walked with a layout of another
+hover card does when it closes, was then walked with a layout of another
 shape. The button and container widgets unwrap a child it did not have, which
 ended the application. `UserInterface` now keeps only the overlay's pointer
 interaction, and `draw` and `operate` lay out the overlay they collect.
 
 `the_actions_the_pointer_moves_to_are_laid_out_as_themselves` in
-`crates/cagents-ui-transcript/src/chat_ui/hover.rs` covers both. Remove this
+`crates/cagents-ui-transcript/src/chat_ui/hover.rs` covers both, for a button
+and for a container. Remove this
 when upstream lays out the overlay it draws.

@@ -3270,6 +3270,139 @@ fn process_retirement_commits_closed_agent_and_moved_pane_together() {
 }
 
 #[test]
+fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    registry.claim_agent_dispatch(&accepted, 2).unwrap();
+    let session = source();
+    let found = |registry: &Registry| {
+        registry
+            .agent_of_session(session.id())
+            .unwrap()
+            .map(|agent| agent.id)
+    };
+    assert_eq!(found(&registry), None);
+    registry
+        .reserve_agent_launch(accepted.agent.id, &session)
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+    registry
+        .bind_agent(accepted.agent.id, None, session.clone())
+        .unwrap();
+    assert_eq!(found(&registry), Some(accepted.agent.id));
+
+    // Resumed, the conversation starts in a session its agent isn't in yet.
+    let HostedSession::Chat(chat) = &session else {
+        unreachable!()
+    };
+    let successor = TerminalId::new();
+    registry
+        .prepare_chat_successor(successor, chat, None, |_| false)
+        .unwrap();
+    assert_eq!(
+        registry
+            .agent_of_session(successor)
+            .unwrap()
+            .map(|agent| agent.id),
+        Some(accepted.agent.id)
+    );
+}
+
+/// Reopened from the provider's own history, a conversation has a session
+/// that nothing links to the agent it was started for.
+#[test]
+fn an_agent_another_started_is_found_by_its_providers_conversation() {
+    use crate::model::{CardId, CardKind, TerminalContinuity, TerminalSession};
+
+    enum Kept {
+        Chat,
+        /// A terminal started to resume it.
+        Command,
+        /// A terminal seen in it after it started.
+        Pane,
+    }
+    let child = Origin::Child {
+        parent: Lineage(TerminalId::new()),
+    };
+    for (origin, kept) in [
+        (child.clone(), Kept::Chat),
+        (child.clone(), Kept::Command),
+        (child.clone(), Kept::Pane),
+        (Origin::User, Kept::Chat),
+        (Origin::User, Kept::Command),
+        (Origin::User, Kept::Pane),
+    ] {
+        let found = origin == child;
+        let (mut registry, _directory, request) = fixture();
+        let accepted = registry.submit_agent(&origin, &request, 1).unwrap();
+        registry.claim_agent_dispatch(&accepted, 2).unwrap();
+        let HostedSession::Chat(chat) = source() else {
+            unreachable!()
+        };
+        let conversation = chat.launch.session_id.clone().unwrap();
+        let mut terminal = TerminalSession {
+            id: chat.id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: chat.launch.recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: chat.proof.as_ref().unwrap().host_session_id.clone(),
+                boot_id: chat.proof.as_ref().unwrap().boot_id.clone(),
+                host_incarnation: chat.proof.as_ref().unwrap().host_incarnation.clone(),
+            },
+        };
+        let resume = vec!["--resume".into(), conversation.clone()];
+        terminal.launch.arguments = match kept {
+            Kept::Command => resume,
+            _ => Vec::new(),
+        };
+        let session = match kept {
+            Kept::Chat => HostedSession::Chat(chat),
+            _ => HostedSession::Terminal(terminal.clone()),
+        };
+        registry
+            .reserve_agent_launch(accepted.agent.id, &session)
+            .unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, session)
+            .unwrap();
+        if matches!(kept, Kept::Pane) {
+            assert_eq!(registry.agent_started_with(&conversation).unwrap(), None);
+            terminal.resume_hint = Some(format!("claude --resume {conversation}"));
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: accepted.agent.placement.clone(),
+                    panes: vec![crate::workspace_model::views::Pane {
+                        id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+                        title: "Review".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        kind: CardKind::Terminal(terminal),
+                        scope: None,
+                    }],
+                    closed: vec![],
+                })
+                .unwrap();
+        }
+        assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
+        assert_eq!(
+            registry
+                .agent_started_with(&conversation.to_uppercase())
+                .unwrap()
+                .map(|agent| agent.id),
+            found.then_some(accepted.agent.id)
+        );
+        assert_eq!(registry.agent_started_with("another").unwrap(), None);
+        assert_eq!(registry.agent_started_with("").unwrap(), None);
+    }
+}
+
+#[test]
 fn automatic_cleanup_waits_for_accepted_dispatch_and_bound_ownership_retirement() {
     let (mut registry, _directory, request) = fixture();
     assert!(registry.cleanup_execution_is_quiescent().unwrap());
