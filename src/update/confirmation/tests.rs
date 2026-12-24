@@ -252,6 +252,49 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
     }
 }
 
+/// A turn a confirmed wait lets finish may start background tasks, which the
+/// review lists as what interrupting would stop. Waiting stops none of them,
+/// so the answer stands, whether or not the chat was working when reviewed.
+/// The review is a new one all the same: interrupting instead was offered
+/// without them.
+#[test]
+fn a_confirmed_idle_wait_goes_on_when_a_turn_starts_background_tasks() {
+    for reviewed_as in [
+        impact::Disposition::WaitsForIdle,
+        impact::Disposition::Resumes,
+    ] {
+        let mut reviewed = working_preview();
+        let daemon = reviewed.daemon.as_mut().unwrap();
+        daemon.policy = impact::Policy::WhenIdle;
+        daemon.sessions[0].kind = impact::SessionKind::NativeChat;
+        daemon.sessions[0].disposition = reviewed_as;
+        let mut spawned = reviewed.clone();
+        let session = &mut spawned.daemon.as_mut().unwrap().sessions[0];
+        session.disposition = impact::Disposition::WaitsForIdle;
+        session.interrupted_subagents = vec!["started since".into()];
+        for approval in [Approval::Granted, Approval::Required] {
+            let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);
+            let nonce = review.nonce.clone();
+            review.observe(spawned.clone());
+            assert_eq!(review.approval, approval);
+            assert_ne!(
+                review.nonce, nonce,
+                "an earlier review never listed the task"
+            );
+            assert_eq!(review.preview, spawned);
+            let nonce = review.nonce.clone();
+            review.observe(spawned.clone());
+            assert_eq!(
+                review.nonce, nonce,
+                "the same task asks for no further review"
+            );
+            assert!(!review.can_finish_review(&review.preview));
+        }
+        // Its tasks are stopped only by a review that names them.
+        assert!(!reviewed.covers(&spawned));
+    }
+}
+
 /// The person can answer while the worker is between two looks, and a chat
 /// can start its next turn there too. The answer stands: the update holds
 /// new turns and waits for that one.
