@@ -503,7 +503,7 @@ fn retire_reuse_under_control(
     )? {
         agent_execution::Reconciliation::Closed => Ok(()),
         agent_execution::Reconciliation::Idle => Err("The provider did not confirm its close".into()),
-        agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
+        agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::StoppingSubagents | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
         agent_execution::Reconciliation::UserOwned => Err("Interactive work owns this provider. Close it before changing or removing the automation.".into()),
     }
 }
@@ -581,7 +581,11 @@ pub(in crate::host) fn retire_expired_reuse(
                     done.failed.push((run.agent, error));
                 }
             }
-            Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
+            Ok(
+                Reconciliation::Busy
+                | Reconciliation::StoppingSubagents
+                | Reconciliation::AwaitingConsoleOutput,
+            ) => {
                 done.settling = true;
             }
             // The person took it over: it is theirs now, not reused.

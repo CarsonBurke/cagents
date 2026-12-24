@@ -1404,11 +1404,14 @@ impl Registry {
         let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         let says = |note: &String| note != SLOT_WAITED;
-        // Why it failed matters more.
-        if !automation.holds(firing.id) || firing.diagnostic.as_ref().is_some_and(says) {
+        // How a run that was stopped or failed ended matters more.
+        if !automation.holds(firing.id)
+            || firing.state != FiringState::Succeeded
+            || firing.diagnostic.as_ref().is_some_and(says)
+        {
             return Ok(());
         }
-        let mut note = format!("{STOPPED_WITH_IT}{}", commands.join(", "));
+        let mut note = format!("{}{}", crate::automations::STOPPED_WITH_IT, commands.join(", "));
         if crate::agent_execution::truncate(&mut note, 400) {
             note.push('…');
         }
@@ -2702,8 +2705,9 @@ fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<()
     Ok(())
 }
 
-/// The run under way that the list tells of: one that needs the person, or else
-/// one kept from going on, or else the newest.
+/// The run the automation holds that the list tells of: one that needs the
+/// person, or else one kept from going on, or else the newest under way, before
+/// one that is over and only has its chat to close.
 fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, String> {
     let held = encode(&automation.held().collect::<Vec<_>>())?;
     let records: Vec<String> = db
@@ -2725,6 +2729,7 @@ fn told_of(db: &Connection, automation: &Automation) -> Result<Option<Firing>, S
         (
             firing.state == FiringState::Waiting,
             firing.waits_for().is_some(),
+            firing.state.is_active(),
             firing.created_ms,
             firing.id,
         )
@@ -3560,10 +3565,6 @@ pub(crate) struct AccountWait {
 /// What a firing that waited for an agent slot keeps once it starts, unless
 /// its run ends with a diagnostic of its own.
 pub(super) const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
-
-/// What a run's note starts with that lists what ended with its chat.
-pub(super) const STOPPED_WITH_IT: &str =
-    "What its agent had left running in the background stopped with it: ";
 
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.

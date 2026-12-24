@@ -516,7 +516,7 @@ mod steward {
         // It ended, but its automation holds it until its agent is let go of.
         let ended = queue.registry.stewards().unwrap()[0].holds_ended_ms;
         assert_eq!(ended, Some(queue.now));
-        let said = "Its agent said: “Waiting for the checks before I merge.”";
+        let said = "When its run ended, its agent said: “Waiting for the checks before I merge.”";
         assert_eq!(queue.entry("a").note.as_deref(), Some(said));
 
         queue
@@ -715,12 +715,17 @@ mod steward {
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else"])
+            .steward_items_unsay(None, &["Something else"])
             .unwrap();
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else", "Waits"])
+            .steward_items_unsay(Some(Uuid::new_v4()), &["Waits"])
+            .unwrap();
+        assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
+        queue
+            .registry
+            .steward_items_unsay(Some(attempt), &["Something else", "Waits"])
             .unwrap();
         assert_eq!(queue.entry("a").note, None);
         queue

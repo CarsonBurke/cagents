@@ -1575,7 +1575,11 @@ chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows
+are skipped, and the finished prompt is never resent. A fresh chat's subagents may work on for up to six hours after its run ends. One
+that by then only waits for something it started, such as a server, is stopped
+after an hour, and those of a run you stopped, or that failed, are stopped at
+once. If one can't be stopped, the automation pauses and says which. History
+shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the chat, automatic cleanup and reuse
@@ -1837,8 +1841,8 @@ because its run asks something, or was cut off and may have left work half done.
 One marked **Steward and merge** whose run finished without merging its pull
 request says **Finished · not merged**. Once it merges, its work leaves the list,
 and its pull request says **Merged**. Hovering over a finished row shows the
-last thing its agent said, and what it had left running in the background, which
-stops when the run's chat closes.
+last thing its agent said when the run ended, and what it had left running in the
+background, which stops when the run's chat closes.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and

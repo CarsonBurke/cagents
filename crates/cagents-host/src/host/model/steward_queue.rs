@@ -408,8 +408,8 @@ impl Standing {
             // what its agent said is given as its own words.
             FiringState::Succeeded => {
                 let stopped =
-                    note.filter(|note| note.starts_with(super::automations::STOPPED_WITH_IT));
-                let said = said.map(|said| format!("Its agent said: “{said}”"));
+                    note.filter(|note| note.starts_with(crate::automations::STOPPED_WITH_IT));
+                let said = said.map(|said| format!("When its run ended, its agent said: “{said}”"));
                 let notes: Vec<_> = stopped.into_iter().chain(said).collect();
                 ended(State::Done, (!notes.is_empty()).then(|| notes.join(". ")))
             }
@@ -752,18 +752,23 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Takes back any of `notes` that [`steward_item_says`] had an item still
-    /// waiting say.
+    /// Takes back any of `notes` that [`steward_item_says`] had the item waiting
+    /// as `attempt` say, or every item still waiting.
     ///
     /// [`steward_item_says`]: Self::steward_item_says
-    pub(crate) fn steward_items_unsay(&mut self, notes: &[&str]) -> Result<(), String> {
+    pub(crate) fn steward_items_unsay(
+        &mut self,
+        attempt: Option<Uuid>,
+        notes: &[&str],
+    ) -> Result<(), String> {
         let notes = serde_json::to_string(notes).map_err(|error| error.to_string())?;
         self.db
             .execute(
                 "UPDATE automation_steward_queue SET note = NULL
                      WHERE firing IS NULL AND finished_ms IS NULL
-                       AND note IN (SELECT value FROM json_each(?1))",
-                [notes],
+                       AND note IN (SELECT value FROM json_each(?1))
+                       AND (?2 IS NULL OR attempt = ?2)",
+                params![notes, attempt.map(|attempt| attempt.to_string())],
             )
             .map(drop)
             .map_err(|error| error.to_string())

@@ -13,6 +13,9 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
+    /// The run is over and its subagents still at work were asked to stop; the
+    /// provider can close once they have.
+    StoppingSubagents,
     /// The provider finished and its console still has time to print the result.
     AwaitingConsoleOutput,
     UserOwned,
@@ -337,6 +340,36 @@ pub(in crate::host) enum AutomationRelease {
     Reuse,
 }
 
+/// What becomes of the subagents a run's turn left at work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lingering {
+    /// They end by themselves, and the run is let go of then.
+    Wait,
+    /// Nobody waits for what they make any more.
+    Stop,
+    /// They ought to have ended. The person is told what still runs.
+    GiveUp,
+}
+
+/// `waiting` says that each only waits on background work of its own, such as
+/// a server it started, which may never end.
+fn lingering(ended: State, waiting: bool, since_ms: u64) -> Lingering {
+    const MINUTE_MS: u64 = 60_000;
+    let (wait, give_up) = match ended {
+        State::Succeeded if waiting => (60 * MINUTE_MS, 6 * 60 * MINUTE_MS),
+        State::Succeeded => (6 * 60 * MINUTE_MS, 6 * 60 * MINUTE_MS),
+        // Stopped or failed: they would go on changing files for no one.
+        _ => (0, 5 * MINUTE_MS),
+    };
+    if since_ms >= give_up {
+        Lingering::GiveUp
+    } else if since_ms >= wait {
+        Lingering::Stop
+    } else {
+        Lingering::Wait
+    }
+}
+
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
@@ -503,11 +536,25 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
             }
-            // A turn can end with subagents still at work, which end by
-            // themselves: a run is let go of then, not reported as one that
-            // couldn't be closed. A removal is told of them instead, below.
+            // A turn can end with subagents still at work. A removal, or a run
+            // they hold for too long, is told of them by the close below.
             if release == AutomationRelease::Fresh && snapshot.holds_work() {
-                return Ok(Reconciliation::Busy);
+                let live = || snapshot.subagents.iter().filter(|agent| agent.is_live());
+                let waiting = live().all(|agent| agent.status == chat::ToolStatus::Waiting);
+                let since = now().saturating_sub(expected.finished_ms.unwrap_or_default());
+                match lingering(expected.state, waiting, since) {
+                    Lingering::Wait => return Ok(Reconciliation::Busy),
+                    Lingering::Stop if snapshot.capabilities.stop_subagent => {
+                        let subagents = live().map(|agent| agent.id.clone()).collect();
+                        // One may have ended since. Any that goes on is asked
+                        // again, until it is given up on.
+                        if let Err(error) = stop_subagents(&handle, subagents) {
+                            tracing::debug!(run = %expected.id, %error, "a finished run's subagent was not stopped");
+                        }
+                        return Ok(Reconciliation::StoppingSubagents);
+                    }
+                    Lingering::Stop | Lingering::GiveUp => {}
+                }
             }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {
@@ -696,4 +743,27 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         handle.interrupt_run(expected.id)
     })
     .map_err(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_run_left_at_work_is_waited_for_stopped_or_told_of() {
+        const HOUR_MS: u64 = 60 * 60_000;
+        for (ended, waiting, since, then) in [
+            (State::Succeeded, false, 5 * HOUR_MS, Lingering::Wait),
+            (State::Succeeded, false, 6 * HOUR_MS, Lingering::GiveUp),
+            // One that only waits may do so for ever, as on a server.
+            (State::Succeeded, true, HOUR_MS / 2, Lingering::Wait),
+            (State::Succeeded, true, HOUR_MS, Lingering::Stop),
+            (State::Succeeded, true, 6 * HOUR_MS, Lingering::GiveUp),
+            (State::Cancelled, false, 0, Lingering::Stop),
+            (State::Failed, true, 0, Lingering::Stop),
+            (State::Cancelled, false, HOUR_MS, Lingering::GiveUp),
+        ] {
+            assert_eq!(lingering(ended, waiting, since), then, "{ended:?} {since}");
+        }
+    }
 }

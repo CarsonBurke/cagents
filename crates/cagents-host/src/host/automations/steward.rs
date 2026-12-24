@@ -44,7 +44,7 @@ pub(super) fn tick(
     let mut stewards = registry().stewards()?;
     if stewards.is_empty() {
         // What they waited for means nothing with no automation to start.
-        registry().steward_items_unsay(&WAITS)?;
+        registry().steward_items_unsay(None, &WAITS)?;
         return Ok((false, None));
     }
     let waiting = registry().waiting_for_steward()?;
@@ -67,12 +67,13 @@ pub(super) fn tick(
     let mut held_up = Vec::new();
     for item in &waiting {
         let project = &item.item.project;
-        let Some(steward) = taker(&stewards, project) else {
+        let steward = taker(&stewards, project).filter(|steward| !held_up.contains(&steward.id));
+        let Some(steward) = steward else {
+            // Not looked at, so what it waited for before may be over. A closed
+            // project is closed still.
+            registry().steward_items_unsay(Some(item.attempt), &WAITS[1..])?;
             continue;
         };
-        if held_up.contains(&steward.id) {
-            continue;
-        }
         if !steward.has_room {
             // Without either, only its turn is missing, whatever it said before.
             let now = super::service::now()?;

@@ -10,7 +10,7 @@ use crate::{
     },
     host::{agent_execution::registry, automations::steward, state::SharedHost},
     terminal_ipc::ProtocolError,
-    work::{Board, Scope},
+    work::{Board, PullRequestState, Scope},
 };
 
 use super::{
@@ -101,7 +101,12 @@ fn opened(host: &SharedHost, queue: &Queue, now_ms: u64) -> Vec<(uuid::Uuid, Str
                     read.ok().map(|(board, _)| board)
                 })
                 .as_ref()?;
-            let card = steward::find(&board.items, &entry.item)?;
+            // One that is over may be of earlier work on a branch of that name.
+            let card = steward::find(&board.items, &entry.item).filter(|card| {
+                card.pull_request
+                    .as_ref()
+                    .is_some_and(|shown| shown.state == PullRequestState::Open)
+            })?;
             Some((entry.id, ItemRef::of(card).pull_request?))
         })
         .collect()

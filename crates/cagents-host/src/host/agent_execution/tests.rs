@@ -2293,8 +2293,11 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
     dispatch_accepted(&host, accepted.clone()).unwrap();
     let agent = accepted.agent.id;
     let run = settled(&host, accepted.run.id);
-    let session = chat_of(&host, agent);
-    let handle = host.lock().unwrap().chats[&session].handle();
+    let agent = registry(&host).unwrap().lock().unwrap().agent(agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the automation's chat");
+    };
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     eventually(
         || !handle.background_stops().turn,
         "the turn never came to rest",
@@ -2308,17 +2311,7 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
         assert_eq!(release(), Ok(Reconciliation::Busy));
     }
 
-    process(
-        &host,
-        Authority::default(),
-        Operation::Control {
-            agent,
-            command: Control::Interrupt {
-                including_subagents: true,
-            },
-        },
-    )
-    .unwrap();
+    stop_subagents(&handle, handle.background_stops().subagents).unwrap();
     let hang_guard = Instant::now() + Duration::from_secs(60);
     let released = loop {
         match release().unwrap() {

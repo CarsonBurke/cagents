@@ -2161,7 +2161,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         );
         for text in [
             "This result was shortened to keep history bounded.",
-            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+            "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
             "Open agent",
             "Run history",
         ] {
@@ -7760,9 +7760,15 @@ fn a_finished_run_says_what_came_of_it() {
     failed.diagnostic = Some("Claude Code exited\nwith status 1".into());
     let mut running = history_firing(100, FiringState::Running);
     running.diagnostic = Some("Waited for an agent slot before starting.".into());
+    let mut cut_short = finished.clone();
+    cut_short.id = Uuid::new_v4();
+    cut_short.diagnostic = Some(format!(
+        "{}npm test",
+        crate::automations::STOPPED_WITH_IT
+    ));
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running].into(),
+        history: vec![finished, failed, running, cut_short].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7777,6 +7783,10 @@ fn a_finished_run_says_what_came_of_it() {
             Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
             Some("Claude Code exited with status 1".to_owned()),
             None,
+            Some(
+                "What its agent had left running in the background stopped with it: npm test"
+                    .to_owned()
+            ),
         ]
     );
     let named = buttons(&state, 900.0);

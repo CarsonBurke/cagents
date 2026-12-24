@@ -1567,14 +1567,17 @@ impl Handle {
             _ => false,
         };
         // Read while its chat still runs: closing it ends these with it.
-        let left_running = if release == AutomationRelease::Fresh && !agent.closed {
+        let (mut left_running, subagents) = if release == AutomationRelease::Fresh && !agent.closed {
             let handle = agent.session.as_ref().and_then(|session| {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 Some(state.chats.get(&session.id())?.handle())
             });
-            handle.map_or_else(Vec::new, |handle| handle.background_commands())
+            handle.map_or_else(Default::default, |handle| {
+                let subagents = handle.work_hold().subagents().names();
+                (handle.background_commands(), subagents)
+            })
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
@@ -1596,11 +1599,21 @@ impl Handle {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        // Noted as they are stopped: they are gone by the time it closes.
+        let stopping = matches!(
+            disposition,
+            Ok(agent_execution::Reconciliation::StoppingSubagents)
+        );
+        if stopping {
+            left_running.extend(subagents);
+        }
         if !left_running.is_empty()
-            && matches!(
-                disposition,
-                Ok(agent_execution::Reconciliation::Closed | agent_execution::Reconciliation::Idle)
-            )
+            && (stopping
+                || matches!(
+                    disposition,
+                    Ok(agent_execution::Reconciliation::Closed
+                        | agent_execution::Reconciliation::Idle)
+                ))
             && let Err(error) = registry.automation_left_running(firing.id, &left_running, now)
         {
             tracing::warn!(run = %run.id, %error, "what a run left running could not be noted");
@@ -1624,7 +1637,10 @@ impl Handle {
                 registry.finish_automation_release(firing.id, &current, now)
             }
             Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
-            Ok(agent_execution::Reconciliation::Busy) => {
+            Ok(
+                agent_execution::Reconciliation::Busy
+                | agent_execution::Reconciliation::StoppingSubagents,
+            ) => {
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.
                 // Retry on the ordinary scheduler cadence without replaying
