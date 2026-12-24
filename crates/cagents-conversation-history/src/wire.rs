@@ -113,10 +113,17 @@ pub struct Heard {
     pub words: u64,
     /// Whether one message has the query as typed.
     pub whole: bool,
-    /// What the closest message says around it, in one line.
-    pub passage: Option<String>,
-    /// Whether the person wrote that message, rather than the agent.
+    /// What was said around the query as typed, or else around its words, the
+    /// first few that were said apart each on its own.
+    pub passages: Vec<Passage>,
+}
+
+/// A line of a message around what was looked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passage {
+    /// Whether the person wrote the message, rather than the agent.
     pub by_reader: bool,
+    pub text: String,
 }
 
 /// A remembered mode can enter the launch only if the device checked it.

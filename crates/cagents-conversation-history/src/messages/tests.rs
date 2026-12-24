@@ -72,6 +72,14 @@ fn heard(store: &Path, query: &str) -> Vec<Heard> {
     store::search(store, &Query::new(query)).unwrap()
 }
 
+/// What `heard` tells was said, and whether the person said it.
+fn told(heard: &Heard) -> Vec<(bool, &str)> {
+    let passages = heard.passages.iter();
+    passages
+        .map(|passage| (passage.by_reader, passage.text.as_str()))
+        .collect()
+}
+
 fn found(store: &Path, query: &str) -> Vec<String> {
     heard(store, query)
         .into_iter()
@@ -158,8 +166,8 @@ fn every_message_is_found_and_nothing_else_a_transcript_records() {
 
     let clause = &heard(&store, "marmalade  clause")[0];
     assert_eq!(clause.provider, Provider::Claude);
-    assert!(clause.whole && clause.by_reader);
-    assert_eq!(clause.passage.as_deref(), Some("Mind the marmalade clause"));
+    assert!(clause.whole);
+    assert_eq!(told(clause), [(true, "Mind the marmalade clause")]);
     assert_eq!(clause.words, 0b11);
 }
 
@@ -198,14 +206,38 @@ fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first()
         ]
     );
     assert_eq!(
-        heard[0].passage.as_deref(),
-        Some("so much text about invoice rounding")
+        told(&heard[0]),
+        [(true, "so much text about invoice rounding")]
     );
+    // The latest message with both words says enough of each.
+    assert_eq!(told(&heard[1]), [(false, "its rounding of invoice totals")]);
+    assert_eq!(told(&heard[2]), [(true, "the invoice")]);
+}
+
+/// A title may have one of the words already, so each is told on its own.
+#[test]
+fn words_said_apart_are_each_told_with_who_said_them() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    std::fs::write(
+        folder.join(format!("{}.jsonl", id(0))),
+        lines(&[
+            asks("send an invoice"),
+            answers("the rounding is off"),
+            asks("invoice them again"),
+        ]),
+    )
+    .unwrap();
+    read(&store, &[claude], STRETCH);
+    let [heard] = heard(&store, "invoice rounding missing")
+        .try_into()
+        .unwrap();
+    assert_eq!((heard.words, heard.whole), (0b011, false));
     assert_eq!(
-        heard[1].passage.as_deref(),
-        Some("its rounding of invoice totals")
+        told(&heard),
+        [(true, "invoice them again"), (false, "the rounding is off")]
     );
-    assert!(!heard[1].by_reader);
 }
 
 #[test]
@@ -225,7 +257,7 @@ fn a_match_deep_in_a_long_message_is_shown_with_the_words_around_it() {
     .unwrap();
     read(&store, &[claude], STRETCH);
     let [heard] = heard(&store, "needle").try_into().unwrap();
-    let passage = heard.passage.unwrap();
+    let passage = &heard.passages[0].text;
     assert!(passage.starts_with('…') && passage.ends_with('…'));
     assert!(passage.contains("remarkable préalable needle here tail"));
     assert!(passage.chars().count() < 250);

@@ -10,7 +10,7 @@ use super::Unread;
 use crate::agent::Provider;
 use crate::scan::{Scan, Stretch};
 use crate::search::Query;
-use crate::wire::Heard;
+use crate::wire::{Heard, Passage};
 use regex::Regex;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension as _, TransactionBehavior, params,
@@ -29,10 +29,12 @@ const SHARE: i64 = 4_096;
 /// The words of a query that are looked for, each a bit of
 /// [`Heard::words`].
 const MAX_WORDS: usize = 64;
-/// Conversations a search answers with at most, the best of them with what
-/// was said in them.
+/// Conversations a search answers with at most, and how many of the best with
+/// what was said in them.
 const MAX_HEARD: usize = 16_384;
-const MAX_PASSAGES: usize = 1_000;
+const MAX_TOLD: usize = 1_000;
+/// Lines told of one conversation at most.
+const MAX_PASSAGES: usize = 4;
 /// Bytes of a message around a match that its passage is cut from.
 const AROUND: usize = 2_048;
 
@@ -275,18 +277,12 @@ impl<'a> Terms<'a> {
         Some((words, self.whole.is_match(text)))
     }
 
-    /// What `text` says around the query as typed, or else around the
-    /// longest of its words there, which says most about why it was found.
-    fn passage(&self, text: &str) -> Option<String> {
-        let (found, words) = if self.whole.is_match(text) {
-            (&self.whole, self.text.join(" "))
-        } else {
-            self.words
-                .iter()
-                .zip(self.text)
-                .filter(|(word, _)| word.is_match(text))
-                .max_by_key(|(_, text)| text.chars().count())
-                .map(|(word, text)| (word, text.clone()))?
+    /// What `text` says around the word at `index`, or around the query as
+    /// typed for `None`.
+    fn passage(&self, text: &str, index: Option<usize>) -> Option<String> {
+        let (found, words) = match index {
+            Some(index) => (&self.words[index], self.text[index].clone()),
+            None => (&self.whole, self.text.join(" ")),
         };
         let starts_word = |at: &usize| {
             text[..*at]
@@ -312,16 +308,43 @@ type Best = (bool, u32, i64);
 
 #[derive(Default)]
 struct Match {
-    words: u64,
-    whole: bool,
-    best: Best,
+    /// The best message for each of the query's words, if any has it.
+    best: Vec<Best>,
 }
 
 impl Match {
-    fn add(&mut self, other: &Self) {
-        self.words |= other.words;
-        self.whole |= other.whole;
-        self.best = self.best.max(other.best);
+    /// Adds the message `id`, which has `words`, and the query as typed when
+    /// `whole`.
+    fn add(&mut self, words: u64, whole: bool, id: i64) {
+        let new = (whole, words.count_ones(), id);
+        let last = u64::BITS - words.leading_zeros();
+        self.best
+            .resize(self.best.len().max(last as usize), Best::default());
+        for (index, best) in self.best.iter_mut().enumerate() {
+            if (words >> index) & 1 == 1 {
+                *best = new.max(*best);
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        let length = self.best.len().max(other.best.len());
+        self.best.resize(length, Best::default());
+        for (best, other) in self.best.iter_mut().zip(&other.best) {
+            *best = (*other).max(*best);
+        }
+    }
+
+    fn words(&self) -> u64 {
+        self.best
+            .iter()
+            .enumerate()
+            .filter(|(_, best)| best.1 > 0)
+            .fold(0, |words, (index, _)| words | (1 << index))
+    }
+
+    fn whole(&self) -> bool {
+        self.best.iter().any(|best| best.0)
     }
 }
 
@@ -361,21 +384,18 @@ pub(super) fn search(path: &Path, query: &Query) -> Result<Vec<Heard>, String> {
         let conversation = (row.get(1).map_err(failed)?, row.get(2).map_err(failed)?);
         // An account's copy of a conversation is the same one.
         let (merged, modified) = conversations.entry(conversation).or_default();
-        merged.add(found);
+        merged.merge(found);
         *modified = (*modified).max(row.get(3).map_err(failed)?);
     }
     let mut ranked: Vec<_> = conversations.into_iter().collect();
     ranked.sort_by_cached_key(|((_, conversation), (found, modified))| {
         Reverse((
-            found.whole,
-            found.words.count_ones(),
+            found.whole(),
+            found.words().count_ones(),
             *modified,
             conversation.clone(),
         ))
     });
-    let mut message = db
-        .prepare("SELECT by_reader, text FROM messages WHERE id = ?1")
-        .map_err(failed)?;
     let mut heard = Vec::with_capacity(ranked.len().min(MAX_HEARD));
     for ((provider, conversation), (found, _)) in ranked.into_iter().take(MAX_HEARD) {
         let Some(provider) = Provider::ALL
@@ -384,25 +404,50 @@ pub(super) fn search(path: &Path, query: &Query) -> Result<Vec<Heard>, String> {
         else {
             continue;
         };
-        let said: Option<(bool, String)> = if heard.len() < MAX_PASSAGES {
-            // It may have been forgotten since it was found.
-            message
-                .query_row([found.best.2], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()
-                .map_err(failed)?
+        let passages = if heard.len() < MAX_TOLD {
+            passages(&db, &terms, &found).map_err(failed)?
         } else {
-            None
+            Vec::new()
         };
         heard.push(Heard {
             provider,
             conversation,
-            words: found.words,
-            whole: found.whole,
-            by_reader: said.as_ref().is_some_and(|(by_reader, _)| *by_reader),
-            passage: said.and_then(|(_, text)| terms.passage(&text)),
+            words: found.words(),
+            whole: found.whole(),
+            passages,
         });
     }
     Ok(heard)
+}
+
+/// What the best messages of a conversation say of the query as typed, or
+/// else of its words, without repeating one that another's line has.
+fn passages(db: &Connection, terms: &Terms<'_>, found: &Match) -> rusqlite::Result<Vec<Passage>> {
+    let mut message = db.prepare_cached("SELECT by_reader, text FROM messages WHERE id = ?1")?;
+    let mut line = |id: i64, index: Option<usize>| -> rusqlite::Result<Option<Passage>> {
+        // It may have been forgotten since it was found.
+        let said: Option<(bool, String)> = message
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        Ok(said.and_then(|(by_reader, text)| {
+            let text = terms.passage(&text, index)?;
+            Some(Passage { by_reader, text })
+        }))
+    };
+    if let Some(best) = found.best.iter().filter(|best| best.0).max() {
+        return Ok(line(best.2, None)?.into_iter().collect());
+    }
+    let mut passages: Vec<Passage> = Vec::new();
+    for (index, best) in found.best.iter().enumerate() {
+        if passages.len() == MAX_PASSAGES {
+            break;
+        }
+        let told = |passage: &Passage| terms.words[index].is_match(&passage.text);
+        if best.1 > 0 && !passages.iter().any(told) {
+            passages.extend(line(best.2, Some(index))?);
+        }
+    }
+    Ok(passages)
 }
 
 /// What each transcript's messages from `first` to `last` have of `terms`,
@@ -438,7 +483,7 @@ fn look_through(
                 .join()
                 .map_err(|_| failed("a search of them stopped"))??;
             for (transcript, new) in looked {
-                found.entry(transcript).or_default().add(&new);
+                found.entry(transcript).or_default().merge(&new);
             }
         }
         Ok(found)
@@ -457,11 +502,11 @@ fn look(
     let mut rows = statement.query([from, until])?;
     while let Some(row) = rows.next()? {
         if let Some((words, whole)) = terms.within(row.get_ref(2)?.as_str()?) {
-            found.entry(row.get(1)?).or_default().add(&Match {
-                words,
-                whole,
-                best: (whole, words.count_ones(), row.get(0)?),
-            });
+            let message = row.get(0)?;
+            found
+                .entry(row.get(1)?)
+                .or_default()
+                .add(words, whole, message);
         }
     }
     Ok(found)
