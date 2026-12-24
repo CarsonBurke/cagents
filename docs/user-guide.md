@@ -1983,6 +1983,11 @@ homes, including conversations started outside Cagents. A provider's own
 settings and actions still govern its files. A saved descriptor can identify a
 conversation after its provider history has gone, but cannot recreate it.
 
+For each chat, the daemon also keeps the last line the agent was asked and the
+last it said, beside its other chat records on this computer. They go when you
+end the chat, or after 180 days for one that ended with its project, channel or
+worktree. Nothing is kept this way for an agent in a terminal.
+
 Use **Resume chat** to inspect the saved conversations Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
 --tools` exports a page of messages and tool output. Follow `--before` with the
