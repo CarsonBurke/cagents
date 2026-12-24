@@ -281,7 +281,7 @@ fn an_agents_page_is_titled_for_its_agent() {
     // Closed or forgotten, it is an ordinary page again.
     app.workspace_model.browser_agents.clear();
     drop(app.settle_browser_agents());
-    assert_eq!(app.card_display_title(&state), browser_host::TITLE);
+    assert_eq!(app.card_display_title(&state), "example.test");
     assert!(app.browser_agent_indicator(card, browser).is_none());
 }
 

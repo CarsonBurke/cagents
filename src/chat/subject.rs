@@ -103,6 +103,12 @@ fn has_changed_line(diff: &str) -> bool {
     })
 }
 
+/// Says that `agent` sent something with a request that this version doesn't
+/// know, on the card and in the text of those without one.
+pub fn sent_unknown(agent: &str) -> String {
+    format!("{agent} also sent something this version of cagents doesn\u{2019}t know.")
+}
+
 impl Subject {
     /// Whether the parts show the whole request. Only then may a card make
     /// allowing it the main answer.
@@ -143,9 +149,7 @@ impl Subject {
         if !self.unshown.is_empty() {
             self.unshown.push(' ');
         }
-        self.unshown.push_str(&format!(
-            "{agent} also sent something this version of cagents doesn\u{2019}t know."
-        ));
+        self.unshown.push_str(&sent_unknown(agent));
     }
 
     /// "Codex wants to edit a file", for the changes it asks to make.

@@ -111,23 +111,34 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
 /// retain a short code excerpt when the response consists entirely of code.
 /// Never inspect more than 8 KiB, even for an adversarial long provider item.
 pub fn preview(text: &str) -> String {
+    excerpt(text, true)
+}
+
+/// [`preview`] for a list of results, where a table's cells say little without
+/// their columns: they are read only when the response has nothing else.
+pub fn result_line(text: &str) -> String {
+    excerpt(text, false)
+}
+
+fn excerpt(text: &str, tables: bool) -> String {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let clean = without_controls(text);
     let mut prose = String::new();
-    let mut code = String::new();
-    let mut code_block = false;
+    let mut aside = String::new();
+    let mut in_aside = false;
     let options =
         Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
     for event in Parser::new_ext(&clean, options) {
         match event {
-            Event::Start(Tag::CodeBlock(_)) => code_block = true,
-            Event::End(TagEnd::CodeBlock) => {
-                code_block = false;
-                code.push(' ');
+            Event::Start(Tag::CodeBlock(_)) => in_aside = true,
+            Event::Start(Tag::Table(_)) if !tables => in_aside = true,
+            Event::End(TagEnd::CodeBlock | TagEnd::Table) => {
+                in_aside = false;
+                aside.push(' ');
             }
             Event::Text(text) | Event::Code(text) => {
-                if code_block {
-                    code.push_str(&text);
+                if in_aside {
+                    aside.push_str(&text);
                 } else {
                     prose.push_str(&text);
                 }
@@ -142,11 +153,10 @@ pub fn preview(text: &str) -> String {
                 | TagEnd::Item
                 | TagEnd::TableCell
                 | TagEnd::TableRow
-                | TagEnd::TableHead
-                | TagEnd::Table,
+                | TagEnd::TableHead,
             ) => {
-                if code_block {
-                    code.push(' ');
+                if in_aside {
+                    aside.push(' ');
                 } else {
                     prose.push(' ');
                 }
@@ -158,7 +168,7 @@ pub fn preview(text: &str) -> String {
     }
     bounded_words(
         if prose.trim().is_empty() {
-            &code
+            &aside
         } else {
             &prose
         },
@@ -455,6 +465,23 @@ mod tests {
         assert_eq!(
             preview(input),
             "Finished Updated authentication. Tests passed."
+        );
+    }
+
+    #[test]
+    fn prose_wins_over_a_table_in_a_list_of_results() {
+        let table = "| Issue | What I did |\n| --- | --- |\n| [#311](https://private.example) Tiles flicker | Labelled `bug` |\n";
+        assert_eq!(
+            result_line(&format!("## New issues: 1\n\n{table}\n**#311 needs you.**")),
+            "New issues: 1 #311 needs you."
+        );
+        assert_eq!(
+            result_line(table),
+            "Issue What I did #311 Tiles flicker Labelled bug"
+        );
+        assert_eq!(
+            preview(&format!("Delete these?\n\n{table}")),
+            "Delete these? Issue What I did #311 Tiles flicker Labelled bug"
         );
     }
 
