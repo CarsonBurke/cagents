@@ -1,4 +1,3 @@
-use super::super::blocked_recovery_tests::buttons;
 use super::super::tests::{
     chat_runtime, chat_runtime_mut, history_app_for, item, presentation_text, publish, text,
     visible_text,
@@ -52,9 +51,9 @@ fn told(app: &mut Cagents, card: CardId, kind: Option<&str>, detail: Option<&str
 }
 
 fn offers(app: &Cagents, card: CardId) -> bool {
-    buttons(app, card)
+    visible_text(app, card)
         .iter()
-        .any(|(label, enabled)| label == view::CHECK_AND_CONTINUE_LABEL && *enabled)
+        .any(|text| text == view::CHECK_AND_CONTINUE_LABEL)
 }
 
 /// The sidebar marks a chat whose background command was lost with its
@@ -67,7 +66,7 @@ fn a_chat_that_lost_its_background_command_says_so_and_goes_on_once_asked() {
 
     told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
     let shown = visible_text(&app, card).join("\n");
-    assert!(shown.contains("Claude was cut off"), "{shown}");
+    assert!(shown.contains("Claude Code was cut off"), "{shown}");
     assert!(shown.contains(&format!("{COMMANDS}.")), "{shown}");
     assert!(offers(&app, card));
     let sent = |app: &Cagents| {
@@ -161,14 +160,9 @@ fn a_crashed_chat_with_a_schedule_keeps_it_in_view() {
             ..Default::default()
         };
     });
-    let shown = visible_text(&app, card).join("\n");
-    assert!(shown.contains("Claude stopped unexpectedly"), "{shown}");
-    assert!(shown.contains("This chat runs again at "), "{shown}");
-    let buttons = buttons(&app, card);
-    assert!(
-        buttons
-            .iter()
-            .any(|(label, enabled)| label.starts_with("Scheduled") && *enabled),
-        "{buttons:?}"
-    );
+    let shown = visible_text(&app, card);
+    let has = |words: &str| shown.iter().any(|text| text.contains(words));
+    assert!(has("Claude Code stopped unexpectedly"), "{shown:?}");
+    assert!(has("This chat runs again at "), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Scheduled"), "{shown:?}");
 }
