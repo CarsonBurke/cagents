@@ -89,7 +89,8 @@ again.
 ## Debian packages
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
-doesn't update inside the app: run the same command for each new release. If APT says
+doesn't update inside the app, and `apt upgrade` doesn't find new releases. **Settings →
+About** says when there is one: run the same command again to install it. If APT says
 the upgrade is deferred, finish your chats and terminals, run
 `cagents daemon stop --require-empty`, and try again.
 
@@ -310,8 +311,8 @@ stop them and resume them afterwards. Windows save and reopen. Unsaved files, un
 messages or work in progress on a repository hold the update until you deal with them.
 
 If an update fails, the notice says why and offers **Try again**, and About offers
-**Open update log**. A build that can't update itself, such as a Debian package, says
-so in About.
+**Open update log**. A copy that can't update itself says so in About. For the Debian
+package, About also says when a new release is out and where to get it.
 
 ### From the command line
 
