@@ -1315,8 +1315,6 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
                 super::retained_resolution_tests::stop_fixture_process(process);
                 wait(|| !process.is_current(), "the killed helper stayed alive");
             }
-        } else {
-            let_the_provider_go_on(&root);
         }
         let console = successor
             .lock()
@@ -1351,6 +1349,9 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
                 drop(retired);
             }
             _ => {}
+        }
+        if !helper_died {
+            let_the_provider_go_on(&root);
         }
         let closed = super::super::agent_execution::process(
             &successor,
@@ -1410,7 +1411,8 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
             Some(HostedSession::Chat(conversation)) => conversation,
             other => panic!("the agent has no conversation: {other:?}"),
         };
-        let_the_provider_go_on(&root);
+        // The provider stays held, so it never ends the turn it is asked to, and
+        // only its forced stop lets this close.
         super::close_retained_from_pane(&successor, &conversation).unwrap();
         assert!(!successor.lock().unwrap().terminals.contains_key(&id));
         assert!(successor.lock().unwrap().held_agent(id).is_none());

@@ -571,9 +571,22 @@ mod tests {
         broker
     }
 
-    /// Sweeps until the outdated provider of chat `id` has stopped. A run can be
-    /// recorded as finished before its conversation is at rest, and the helper
-    /// refuses one that moved on; the app then sweeps again later.
+    /// Waits for chat `id` to be at rest, which it can be a moment after its run
+    /// is recorded as finished.
+    fn at_rest(host: &SharedHost, id: TerminalId) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while {
+            let state = host.lock().unwrap();
+            idle_candidate(&state, id, &state.chats[&id]).is_none()
+        } {
+            assert!(Instant::now() < deadline, "the conversation never rested");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Sweeps until the outdated provider of chat `id` has stopped. The helper
+    /// refuses a conversation that moved on since the daemon last read it, and
+    /// the app then sweeps again later. One that doesn't answer is a failure.
     fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut met = Vec::new();
@@ -584,9 +597,13 @@ mod tests {
             if handle.is_completed() {
                 return;
             }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the helper gave no answer within its limit, after {met:?}"
+            );
             let state = host.lock().unwrap();
             let found = if sweep.retry_at.contains_key(&id) {
-                "its helper refused"
+                "its helper refused or failed"
             } else if idle_candidate(&state, id, &state.chats[&id]).is_none() {
                 "it was not at rest"
             } else {
@@ -1919,6 +1936,8 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let current = host.lock().unwrap().chats[&source.id].current_session();
         let handed = agent_execution::tests::HandedOver::record(&host, &current);
 
+        at_rest(&host, source.id);
+
         // Even with stale terminal-origin metadata (no live terminal attached),
         // an outdated idle actor is eligible immediately on startup. Restore
         // the real helper's issued session before retiring so final receipt
@@ -2154,6 +2173,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
         let _outdated = super::outdated_test_override::mark(source.id);
+        at_rest(&host, source.id);
 
         {
             let mut state = host.lock().unwrap();

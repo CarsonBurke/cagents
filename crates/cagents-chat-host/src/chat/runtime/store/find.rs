@@ -619,6 +619,12 @@ mod tests {
         let store = store(items, false);
         let whole = unhurried(&store, &request("bold word", Start::Newest), ANSWER_BYTES);
         assert!(whole.done);
+        // A person's search gets as much of this as its time allows.
+        let hurried = store
+            .reader()
+            .find(&request("bold word", Start::Newest))
+            .unwrap();
+        assert!(ids(&whole).starts_with(&ids(&hurried)));
         assert_eq!(
             ids(&whole),
             [
