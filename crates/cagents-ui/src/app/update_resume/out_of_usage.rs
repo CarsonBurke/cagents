@@ -183,12 +183,12 @@ impl Cagents {
             .min()
     }
 
-    /// What a row says of each open chat that waits for usage, by its pane. A
+    /// What a row says of each open chat that waits for usage, with its pane. A
     /// chat reopened since its limit hasn't hit it again, so only the daemon
     /// knows of the wait.
     pub(in crate::app) fn waiting_facts(
         &self,
-    ) -> impl Iterator<Item = (CardId, crate::chat::unfinished::Fact)> + '_ {
+    ) -> impl Iterator<Item = (CardId, TerminalId, crate::chat::unfinished::Fact)> + '_ {
         let now = crate::chat::now_ms().unwrap_or_default();
         self.waiting_cards()
             .filter(|(card, _)| {
@@ -199,7 +199,7 @@ impl Cagents {
             })
             .map(move |(card, wait)| {
                 let fact = crate::usage_limit::waiting_fact(wait.until_ms, wait.back, now);
-                (card, fact)
+                (card, wait.chat, fact)
             })
     }
 

@@ -121,9 +121,7 @@ impl Cagents {
                 self.sidebar_state.settle_failed_agent(card, &placement);
             }
         }
-        self.refresh_sidebar_channels();
-        self.refresh_candidate_halts();
-        self.sync_decision_inbox_summary();
+        self.refresh_limit_rows();
     }
 
     /// What the daemon says of the agent whose console the pane `card` shows,
@@ -332,6 +330,7 @@ impl Cagents {
     pub(in crate::app) fn window_facts(&self) -> BTreeMap<CardId, Fact> {
         // A later one stands for a pane an earlier one names too.
         self.waiting_facts()
+            .map(|(card, _, fact)| (card, fact))
             .chain(
                 self.cards
                     .iter()
@@ -349,10 +348,12 @@ impl Cagents {
             .collect()
     }
 
-    /// Every row that speaks for a chat whose usage limit changed says so.
+    /// Every row that speaks for a chat whose usage limit changed says so, and
+    /// the count of failed agents leaves out one its limit stopped.
     pub(in crate::app) fn refresh_limit_rows(&mut self) {
         self.refresh_sidebar_channels();
         self.refresh_candidate_halts();
+        self.sync_decision_inbox_summary();
     }
 
     /// Every open chat that left something unfinished, by its pane.

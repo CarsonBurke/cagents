@@ -3818,10 +3818,18 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     );
     assert_eq!(Unfinished::news(Some(&left), attention), "");
     assert!(!left.settles);
-    let both = [fact, left_fact("cut off", None)];
+    // Another stop's words never stand beside the mark, whichever is first.
+    let both = [left_fact("cut off", None), fact.clone()];
     let both = Unfinished::of(&both).unwrap();
     assert!(both.settles);
-    assert_eq!(Unfinished::shown(Some(&both), attention), None);
+    assert_eq!(
+        Unfinished::shown(Some(&both), attention),
+        Some(fact.words.as_str())
+    );
+    assert_eq!(
+        Unfinished::shown(left_words("cut off", None).as_ref(), attention),
+        None
+    );
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.

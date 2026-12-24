@@ -339,6 +339,10 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
         let row = &window.app.sidebar_model.projects[0].channels[0];
         let tab = window.app.sidebar_state.card_attention(window.card);
         assert_eq!(row.attention.state(), tab.state(), "row and tab agree");
+        assert_eq!(
+            window.app.sidebar_state.decisions().failed,
+            usize::from(tab.failure().is_some()),
+        );
         let words = row.unfinished.as_ref().and_then(|left| left.words.clone());
         (tab.state(), words)
     };
