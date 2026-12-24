@@ -83,10 +83,16 @@ impl Transfer {
         event: impl FnOnce(&Registry, &Entry) -> Result<Event, String>,
     ) -> Result<Option<Duration>, String> {
         let unread = notifications.unread_automation_notices();
-        if !unread.is_empty() {
+        let failures = notifications.unread_run_failures();
+        if !unread.is_empty() || !failures.is_empty() {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             for (notice, automation, sequence) in unread {
                 if registry.automation_attention_resolved(automation, sequence)? {
+                    notifications.acknowledge(notice);
+                }
+            }
+            for (notice, run) in failures {
+                if registry.automation_failure_is_past(run)? {
                     notifications.acknowledge(notice);
                 }
             }

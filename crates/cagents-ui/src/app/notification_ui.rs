@@ -99,6 +99,20 @@ fn lifecycle_backend() -> Option<(String, String, String)> {
 // bounded working set of explicit reads for the notification watcher.
 const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
 
+/// What unread journal news says about the agents the sidebar shows, and about
+/// those it doesn't.
+#[derive(Default)]
+struct AttentionUpdates {
+    /// The cards with news.
+    unread: BTreeSet<CardId>,
+    /// For each card whose news says a run failed or ended without an
+    /// outcome, the worst it says.
+    concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
+    /// The notices of failed runs that no card shows, each with the automation
+    /// that ran it, or with the run itself when its automation isn't known.
+    background_failures: BTreeMap<uuid::Uuid, uuid::Uuid>,
+}
+
 struct ViewedRun {
     run: RunRead,
     host: HostSessionProof,
@@ -238,6 +252,8 @@ pub(super) struct State {
     visible_notices: BTreeSet<uuid::Uuid>,
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
+    /// See [`AttentionUpdates::background_failures`].
+    background_failures: BTreeMap<uuid::Uuid, uuid::Uuid>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
@@ -287,6 +303,7 @@ impl Default for State {
             visible_notices: BTreeSet::new(),
             visible_acknowledged: false,
             acknowledged: BTreeSet::new(),
+            background_failures: BTreeMap::new(),
             shown_merged_worktrees: BTreeSet::new(),
             testing: false,
             lifecycle_activation: None,
@@ -797,19 +814,24 @@ impl Cagents {
             })
             .map(|notice| notice.id)
             .collect();
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             self.notification_ui.acknowledge(id);
         }
+        self.refresh_automation_attention();
     }
 
     /// Counts on Automations the automations the system paused until the
-    /// user acts, that wait for a sign-in or that skipped a scheduled run,
-    /// which nobody has looked at and no channel or pane row can show: one per
-    /// automation, however often it happened. The Automations list marks the paused ones. The daemon
-    /// retires their notices once the automation is edited, enabled or removed,
-    /// and opening the automation in the list acknowledges them; see
-    /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
-    /// doesn't.
+    /// user acts, that wait for a sign-in, that skipped a scheduled run or
+    /// whose run failed, which nobody has looked at and no channel or pane row
+    /// can show: one per automation, however often it happened. The Automations
+    /// list marks the paused ones. The daemon retires their notices once the
+    /// automation is edited, enabled or removed, and opening the automation in
+    /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
+    /// Opening a historical receipt doesn't. A failed run counts until it is
+    /// opened, or a later run of its automation ends.
     fn refresh_automation_attention(&mut self) {
         let state = &self.notification_ui;
         let unseen = state
@@ -822,7 +844,19 @@ impl Cagents {
                 _ => None,
             })
             .collect::<BTreeSet<_>>();
-        self.sidebar_state.set_automation_attention(unseen.len());
+        let failed = state
+            .background_failures
+            .iter()
+            .filter(|(notice, _)| !state.acknowledged.contains(notice))
+            .map(|(_, automation)| *automation);
+        self.sidebar_state.set_automation_attention(
+            unseen
+                .iter()
+                .copied()
+                .chain(failed)
+                .collect::<BTreeSet<_>>()
+                .len(),
+        );
         self.automation_ui.set_unseen_pauses(unseen);
     }
 
@@ -1313,11 +1347,15 @@ impl Cagents {
                 });
                 self.notification_ui.snapshot = snapshot;
                 self.sync_read_run_attention();
-                self.refresh_automation_attention();
                 self.sync_merged_worktree_notices();
-                let (unread, concerns) =
-                    self.notification_attention_updates(&self.notification_ui.snapshot);
+                let AttentionUpdates {
+                    unread,
+                    concerns,
+                    background_failures,
+                } = self.notification_attention_updates(&self.notification_ui.snapshot);
                 self.sidebar_state.set_update_concerns(concerns);
+                self.notification_ui.background_failures = background_failures;
+                self.refresh_automation_attention();
                 for card in unread {
                     self.observe_agent_update_for_card(card);
                 }
@@ -1798,53 +1836,76 @@ impl Cagents {
         opened
     }
 
-    /// The cards with unread journal news, and for each whose news says a
-    /// run failed or ended without an outcome, the worst it says.
-    fn notification_attention_updates(
-        &self,
-        snapshot: &Snapshot,
-    ) -> (
-        BTreeSet<CardId>,
-        BTreeMap<CardId, crate::sidebar::UpdateConcern>,
-    ) {
+    fn notification_attention_updates(&self, snapshot: &Snapshot) -> AttentionUpdates {
         use crate::{notifications::Kind, sidebar::UpdateConcern};
-        let mut unread = BTreeSet::new();
-        let mut concerns = BTreeMap::new();
+        let mut updates = AttentionUpdates::default();
         if snapshot.notices.is_empty() {
-            return (unread, concerns);
+            return updates;
         }
         let cards = self.notification_attention_cards();
         for notice in &snapshot.notices {
             if notice.acknowledged || self.notification_ui.acknowledged.contains(&notice.id) {
                 continue;
             }
-            let Some(card) = notice
-                .event
-                .source_session()
-                .and_then(|session| cards.get(&session).copied().flatten())
+            let session = notice.event.source_session();
+            let Some(card) = session.and_then(|session| cards.get(&session).copied().flatten())
             else {
+                if let Target::AgentRun(run) = notice.event.target
+                    && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
+                {
+                    let automation = session.and_then(|session| self.automation_of(session));
+                    updates
+                        .background_failures
+                        .insert(notice.id, automation.unwrap_or(run.as_uuid()));
+                }
                 continue;
             };
-            unread.insert(card);
+            updates.unread.insert(card);
             let concern = match notice.event.evidence.kind {
                 Kind::Failed => UpdateConcern::Failed,
                 Kind::Interrupted => UpdateConcern::Unconfirmed,
                 _ => continue,
             };
-            concerns
+            updates
+                .concerns
                 .entry(card)
-                .and_modify(|kept: &mut UpdateConcern| *kept = (*kept).max(concern))
+                .and_modify(|kept| *kept = (*kept).max(concern))
                 .or_insert(concern);
         }
-        (unread, concerns)
+        updates
+    }
+
+    /// The automation whose agent holds `session`, when the workspace lists it.
+    fn automation_of(&self, session: TerminalId) -> Option<uuid::Uuid> {
+        self.workspace_model
+            .agents
+            .iter()
+            .filter(|agent| {
+                agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|owner| owner.id() == session)
+            })
+            .find_map(|agent| match agent.origin {
+                crate::agent_execution::Origin::Automation { id } => Some(id),
+                _ => None,
+            })
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained
     /// unread evidence after canonical pane/scope reconciliation, without
     /// waiting for a second journal snapshot or adopting/reading a pane.
     pub(super) fn reproject_notification_unread(&mut self) {
-        let (cards, concerns) = self.notification_attention_updates(&self.notification_ui.snapshot);
+        let AttentionUpdates {
+            unread: cards,
+            concerns,
+            background_failures,
+        } = self.notification_attention_updates(&self.notification_ui.snapshot);
         let concerns_changed = self.sidebar_state.set_update_concerns(concerns);
+        if self.notification_ui.background_failures != background_failures {
+            self.notification_ui.background_failures = background_failures;
+            self.refresh_automation_attention();
+        }
         if cards.is_empty() && !concerns_changed {
             return;
         }

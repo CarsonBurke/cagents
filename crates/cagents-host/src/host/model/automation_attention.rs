@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use super::{ExecutionError, Registry};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::Firing,
+    automations::{Firing, Trigger},
     model::RunId,
     notifications::{Event, Evidence, Kind, Target},
 };
@@ -175,6 +175,56 @@ fn repeats_failure(
 }
 
 impl Registry {
+    /// Whether nobody needs to look at `run`'s failure any more: its automation
+    /// was removed, history no longer keeps the run, or a later run of the same
+    /// work ended and says how it goes now. Only runs kept in the background
+    /// that a schedule or the person started are the same work each time. One
+    /// an event started had a pull request or question of its own, and one with
+    /// a pane says so there.
+    pub(in crate::host) fn automation_failure_is_past(&self, run: RunId) -> Result<bool, String> {
+        let failed: Option<(String, bool, bool)> = self
+            .db
+            .query_row(
+                "SELECT f.record, COALESCE(f.auto_open, 1), a.deleted_ms IS NOT NULL
+                 FROM automation_firings f JOIN automations a ON a.id=f.automation
+                 WHERE f.run_id=?1",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((firing, opens_a_pane, removed)) = failed else {
+            return Ok(true);
+        };
+        if removed {
+            return Ok(true);
+        }
+        let firing: Firing = decode(&firing)?;
+        if opens_a_pane
+            || !matches!(
+                firing.trigger,
+                Trigger::Scheduled { .. } | Trigger::Manual { .. }
+            )
+        {
+            return Ok(false);
+        }
+        self.db
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
+                    WHERE f.automation=?1 AND (f.created_ms, f.id) > (?2, ?3)
+                      AND r.state IN ('succeeded', 'failed', 'interrupted')
+                )",
+                params![
+                    firing.automation.to_string(),
+                    firing.created_ms,
+                    firing.id.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// Snapshot for inspection/tests. Transfer must use the short transaction
     /// below: another execution connection can commit behind this mutex.
     #[cfg(test)]
@@ -603,6 +653,90 @@ mod tests {
         assert!(end(State::Cancelled).is_empty());
         // Nor does one start a streak.
         assert_eq!(end(State::Failed), [Kind::Failed]);
+    }
+
+    /// A failure stops asking for a look once a later run of the same work
+    /// ends, however it does, or the automation is gone. One that opened a pane
+    /// or that an event started waits for the person.
+    #[test]
+    fn a_background_failure_is_past_once_a_later_run_ends() {
+        let (mut registry, _directory, first) = fixture();
+        let Origin::Automation { id } = first.agent.origin else {
+            unreachable!()
+        };
+        let mut now = 1_000;
+        let mut finish = |registry: &mut Registry, accepted: &Accepted, state| {
+            now += 100;
+            let run = start(registry, &accepted.run);
+            let firing = registry.automation_detail_for_run(run.id).unwrap().firing;
+            let update = Update::Finished {
+                state,
+                result: ResultSummary::default(),
+            };
+            registry
+                .update_agent_run(run.id, run.revision, update, now)
+                .unwrap();
+            registry.reconcile_automation_run(run.id, now + 1).unwrap();
+            let closed = registry
+                .close_agent(&accepted.agent.origin, accepted.agent.id)
+                .unwrap();
+            registry
+                .finish_automation_release(firing.id, &closed, now + 2)
+                .unwrap();
+            run.id
+        };
+        let again = |registry: &mut Registry, now| {
+            let revision = registry.automation(id).unwrap().execution_revision;
+            let trigger = Trigger::Manual {
+                request: Uuid::new_v4(),
+            };
+            registry
+                .claim_automation(id, revision, None, trigger, None, true, None, now)
+                .unwrap()
+                .accepted
+                .unwrap()
+        };
+        let set = |registry: &Registry, run: RunId, change: &str| {
+            let sql = format!("UPDATE automation_firings SET {change} WHERE run_id=?1");
+            assert_eq!(registry.db.execute(&sql, [run.to_string()]).unwrap(), 1);
+        };
+
+        let failed = finish(&mut registry, &first, State::Failed);
+        set(&registry, failed, "auto_open=0");
+        assert!(!registry.automation_failure_is_past(failed).unwrap());
+
+        // One the person stopped says nothing about the work.
+        let stopped = again(&mut registry, 2_000);
+        finish(&mut registry, &stopped, State::Cancelled);
+        assert!(!registry.automation_failure_is_past(failed).unwrap());
+
+        let second = again(&mut registry, 3_000);
+        assert!(!registry.automation_failure_is_past(failed).unwrap());
+        let second = finish(&mut registry, &second, State::Failed);
+        set(&registry, second, "auto_open=0");
+        assert!(registry.automation_failure_is_past(failed).unwrap());
+        assert!(!registry.automation_failure_is_past(second).unwrap());
+
+        set(&registry, failed, "auto_open=1");
+        assert!(!registry.automation_failure_is_past(failed).unwrap());
+        let event = serde_json::to_string(&Trigger::PullRequestMerged {
+            request: Uuid::new_v4(),
+            repository: "owner/name".into(),
+            number: 1,
+        })
+        .unwrap();
+        set(
+            &registry,
+            failed,
+            &format!("auto_open=0, record=json_set(record, '$.trigger', json('{event}'))"),
+        );
+        assert!(!registry.automation_failure_is_past(failed).unwrap());
+
+        let revision = registry.automation(id).unwrap().revision;
+        registry.remove_automation(id, revision, 9_000).unwrap();
+        assert!(registry.automation_failure_is_past(failed).unwrap());
+        assert!(registry.automation_failure_is_past(second).unwrap());
+        assert!(registry.automation_failure_is_past(RunId::new()).unwrap());
     }
 
     #[test]
