@@ -1370,6 +1370,7 @@ impl Cagents {
             Message::SettingsFileReady(ready) => self.settings_file_ready(ready),
             Message::SettingsSaved { generation, result } => {
                 let mut effects = Task::none();
+                let mut failure = None;
                 match result {
                     Ok(saved) => {
                         let saved_generation = saved.generation;
@@ -1388,10 +1389,7 @@ impl Cagents {
                         }
                     }
                     Err(error) if generation >= self.settings_persistence.ack_generation => {
-                        let undone = self.undo_failed_reset();
-                        let message = if undone.is_some() {
-                            "Couldn't reset your settings, so they are as they were."
-                        } else if self.settings_path.is_none() {
+                        let message = if self.settings_path.is_none() {
                             "Couldn't find where to keep your settings, so changes won't be saved."
                         } else if self.settings_write_blocked {
                             // Nothing saves until the unreadable file is replaced.
@@ -1407,13 +1405,23 @@ impl Cagents {
                             "Couldn't save your settings. Change the setting again to retry."
                         };
                         self.status = Some(TransientNotice::warning(Raised::Asked, message).with_cause(&error));
-                        if let Some(undone) = undone {
-                            effects = undone;
-                        } else {
-                            self.settings_ui.save_error = Some(message.to_owned());
-                        }
+                        self.settings_ui.save_error = Some(message.to_owned());
+                        failure = Some(error);
                     }
                     Err(_) => {}
+                }
+                if let Some(undone) = self.undo_failed_reset() {
+                    effects = undone;
+                    self.settings_ui.save_error = None;
+                    let mut notice = TransientNotice::warning(
+                        Raised::Asked,
+                        "Couldn't reset your settings, so they are as they were.",
+                    )
+                    .with_key(NoticeKey::SettingsReset);
+                    if let Some(error) = &failure {
+                        notice = notice.with_cause(error);
+                    }
+                    self.status = Some(notice);
                 }
                 self.refresh_settings_feedback();
                 effects

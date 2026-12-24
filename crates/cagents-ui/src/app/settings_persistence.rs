@@ -17,6 +17,8 @@ pub(super) struct State {
     /// part of the app asked for it; see [`Self::is_settled_at`].
     pub(super) failed_generation: Arc<AtomicU64>,
     pub(super) reset_generation: Option<u64>,
+    /// The newest save that would make the pending reset.
+    reset_carried: u64,
     /// The last reset the person was told of. A later save can finish it, or
     /// be heard of before it.
     told_reset: u64,
@@ -50,6 +52,7 @@ impl State {
             ack_generation: 0,
             failed_generation: Default::default(),
             reset_generation: None,
+            reset_carried: 0,
             told_reset: 0,
             kept_copy: None,
             before_reset: None,
@@ -79,17 +82,10 @@ impl State {
         self.failed_generation.load(Ordering::Acquire)
     }
 
-    /// Gives up a reset whose save failed: it was reported, and a later save
-    /// must not replace the file because of it.
-    fn drop_failed_reset(&mut self) {
-        if self
-            .reset_generation
-            .is_some_and(|generation| generation <= self.failed_generation())
-        {
-            self.reset_generation = None;
-            self.kept_copy = None;
-            self.before_reset = None;
-        }
+    /// Whether no save can still make the pending reset: every one that
+    /// carried it failed.
+    fn reset_failed(&self) -> bool {
+        self.reset_generation.is_some() && self.failed_generation() >= self.reset_carried
     }
 
     pub(super) fn record_chat_preference(&mut self, preference: settings::ChatPreference) {
@@ -99,6 +95,7 @@ impl State {
 
     pub(super) fn mark_reset_pending(&mut self) {
         self.reset_generation = Some(self.save_generation + 1);
+        self.reset_carried = self.save_generation + 1;
     }
 
     pub(super) fn advance_save_generation(&mut self) -> u64 {
@@ -119,6 +116,8 @@ impl State {
         if self
             .reset_generation
             .is_some_and(|generation| saved.generation >= generation)
+            // One that failed is undone instead.
+            && !self.reset_failed()
         {
             self.reset_generation = None;
             self.kept_copy = None;
@@ -414,23 +413,37 @@ impl Cagents {
             Some(path) => path,
             None => settings::default_path().map_err(|error| error.to_string())?,
         };
-        self.settings_persistence.drop_failed_reset();
         self.prune_pane_title_overrides();
         let view = self.capture_window_view();
         let view_save = self.next_window_view_save();
         let generation = self.settings_persistence.advance_save_generation();
+        // A save must not write the defaults of a reset that failed, nor
+        // reset the file after all, before the window hears of the failure.
+        let undone = self
+            .settings_persistence
+            .reset_failed()
+            .then(|| self.settings_without_reset())
+            .flatten();
+        let reset_generation = if self.settings_persistence.reset_failed() {
+            None
+        } else {
+            self.settings_persistence.reset_generation
+        };
+        if reset_generation.is_some() {
+            self.settings_persistence.reset_carried = generation;
+        }
         Ok(SettingsSave {
             generation,
             path,
             base: Arc::clone(&self.settings_persistence.base),
-            desired: self.settings.clone(),
+            desired: undone.unwrap_or_else(|| self.settings.clone()),
             view,
             view_save,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_persistence.save_lane),
             failed: Arc::clone(&self.settings_persistence.failed_generation),
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
-            reset_generation: self.settings_persistence.reset_generation,
+            reset_generation,
             kept_copy: self.settings_persistence.kept_copy.clone(),
         })
     }
@@ -1311,19 +1324,29 @@ impl Cagents {
         self.status = Some(notice.with_key(NoticeKey::SettingsReset));
     }
 
+    /// The settings in force before the pending reset, with what the person
+    /// has changed since.
+    fn settings_without_reset(&self) -> Option<AppSettings> {
+        let (before, _) = self.settings_persistence.before_reset.as_ref()?;
+        settings::apply_changes(&AppSettings::default(), &self.settings, before)
+            .inspect_err(|error| tracing::warn!(%error, "changes made after a reset were dropped"))
+            .ok()
+            .or_else(|| Some((**before).clone()))
+    }
+
     /// Puts the settings in force before a reset back when the file could not
-    /// be replaced, so the window doesn't show, or later save, defaults that
-    /// nobody has. `None` when no reset failed.
+    /// be replaced, so the window doesn't show defaults that nobody has.
+    /// `None` while a save may still make the reset, or when none failed.
     pub(super) fn undo_failed_reset(&mut self) -> Option<Task<Message>> {
-        let state = &self.settings_persistence;
-        state
-            .reset_generation
-            .filter(|generation| *generation <= state.failed_generation())?;
-        let before = self.settings_persistence.before_reset.take();
-        self.settings_persistence.drop_failed_reset();
-        let (settings, write_blocked) = before?;
+        if !self.settings_persistence.reset_failed() {
+            return None;
+        }
+        let settings = self.settings_without_reset();
+        self.settings_persistence.reset_generation = None;
+        self.settings_persistence.kept_copy = None;
+        let (_, write_blocked) = self.settings_persistence.before_reset.take()?;
         self.settings_write_blocked = write_blocked;
-        let previous = std::mem::replace(&mut self.settings, *settings);
+        let previous = std::mem::replace(&mut self.settings, settings?);
         self.refresh_settings_draft();
         Some(self.synchronize_settings(&previous))
     }
@@ -1331,8 +1354,11 @@ impl Cagents {
     pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
         self.settings_persistence.kept_copy = kept;
         let previous = std::mem::take(&mut self.settings);
-        self.settings_persistence.before_reset =
-            Some((Box::new(previous.clone()), self.settings_write_blocked));
+        // A second reset asked for while the first is still being saved goes
+        // back to what was there before either.
+        self.settings_persistence
+            .before_reset
+            .get_or_insert_with(|| (Box::new(previous.clone()), self.settings_write_blocked));
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();

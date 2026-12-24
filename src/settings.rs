@@ -12,7 +12,7 @@ mod file;
 mod shortcuts;
 pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
 #[cfg(feature = "ui")]
-pub use file::{keep_copy, reset};
+pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use shortcuts::*;

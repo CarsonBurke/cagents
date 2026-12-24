@@ -87,7 +87,7 @@ it, without a restart:
 - Agent permissions and models in the file apply to chats you start afterwards,
   not to running ones, just as when they are chosen in a chat's menus.
 - Deleting the file changes nothing in open windows. The next save makes it
-  again from the defaults and what was changed in that window.
+  again from the settings of the window that saves.
 
 **Reset all settings**, at the end of Settings → About, first copies the file to
 `settings.toml.bak-` and the date and time, beside it, and says the name. It

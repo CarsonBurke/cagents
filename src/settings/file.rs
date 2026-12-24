@@ -270,6 +270,24 @@ pub fn adopt_file(
     Ok((settings.validate()?, new_base))
 }
 
+/// `onto` with what changed from `base` to `changed`, by the rule a save merges
+/// by.
+#[cfg(feature = "ui")]
+pub fn apply_changes(
+    base: &AppSettings,
+    changed: &AppSettings,
+    onto: &AppSettings,
+) -> Result<AppSettings, SettingsError> {
+    let mut merged = toml::Value::try_from(onto)?;
+    merge_changed_fields(
+        &toml::Value::try_from(base)?,
+        &toml::Value::try_from(changed)?,
+        &mut merged,
+        MergePolicy::Settings,
+    );
+    merged.try_into::<AppSettings>()?.validate()
+}
+
 /// Copies the settings file beside itself under a name of its own, readable
 /// only by its owner, and returns the copy's path once it is on disk. `None`
 /// when there is no file to copy.

@@ -3530,6 +3530,46 @@ fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
     assert!(settings_copies(directory.path()).is_empty());
 }
 
+/// A setting changed after a reset failed, but before the window heard so, is
+/// saved among the settings the person had, not among defaults.
+#[test]
+fn a_save_that_overtakes_a_failed_reset_writes_no_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    drop(app.reset_settings_keeping(None));
+    // The reset's own save, whose answer the window has yet to hear.
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    let generation = reset.generation;
+    let failed = reset.run();
+    assert!(failed.is_err());
+
+    std::fs::remove_dir(&path).unwrap();
+    app.settings.ui_scale = 1.25;
+    let overtaking = app.capture_settings_save().unwrap();
+    let overtaking = Message::SettingsSaved {
+        generation: overtaking.generation,
+        result: overtaking.run(),
+    };
+    let saved = settings::load(&path).unwrap();
+    assert_eq!((saved.terminal_font_size, saved.ui_scale), (20.0, 1.25));
+
+    drop(app.update(overtaking));
+    drop(app.update(Message::SettingsSaved {
+        generation,
+        result: failed,
+    }));
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings.ui_scale, 1.25);
+    app.save_settings_now().unwrap();
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 20.0);
+}
+
 #[test]
 fn a_custom_terminal_theme_added_by_hand_can_be_chosen_without_a_restart() {
     use crate::terminal::TerminalTheme;
