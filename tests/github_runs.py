@@ -182,6 +182,11 @@ class Reading(unittest.TestCase):
         self.assertEqual(entry["detail"].splitlines()[2:4],
                          ["Rust host: failed only for warnings; its tests passed", "  a.rs:1: warning: said"])
         self.assertEqual(entry["lanes"], ["host"])
+        # A test that skipped its purpose fails the run too.
+        verdict["skipped_tests"] = [{"test": "a::keyring", "says": "skipped: no keyring"}]
+        self.run_at(2, "failure")
+        self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
+        self.assertEqual(self.read()[0][RUST]["detail"].splitlines()[2], "Rust host: failed in Test")
 
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")
