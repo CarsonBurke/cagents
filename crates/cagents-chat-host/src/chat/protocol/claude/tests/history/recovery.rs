@@ -1094,7 +1094,7 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
     std::fs::remove_dir(&cwd).unwrap();
     assert!(matches!(
         create_for_start(&launch(id)),
-        Err(SetupError::Invalid(_))
+        Err(SetupError::Unavailable(message)) if message.starts_with("Cannot open")
     ));
 }
 
