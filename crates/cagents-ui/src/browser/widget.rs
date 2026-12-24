@@ -500,7 +500,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => {
                 let position = in_layout(*position);
                 state.last_cursor = Some(position);
-                let inside = bounds.contains(position);
+                // The part scrolled out of sight is not under the pointer,
+                // whatever else the window draws there.
+                let inside = bounds.contains(position) && viewport.contains(position);
                 if inside || !state.pointer_capture.is_empty() {
                     self.send(
                         BrowserInput::MouseMove {
@@ -550,6 +552,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if state.pointer_capture.remove(button) =>
             {
                 if let Some(position) = state.last_cursor {
+                    // Let go of over the part of the page scrolled out of
+                    // sight, what the pointer drags must not drop there: it
+                    // drops nothing once the pointer has left.
+                    if bounds.contains(position) && !viewport.contains(position) {
+                        state.cursor_inside = false;
+                        self.send(BrowserInput::MouseLeave, shell);
+                    }
                     self.send(
                         BrowserInput::MouseButton {
                             state: ButtonState::Released,
@@ -956,6 +965,70 @@ mod tests {
             )),
             "{commands:?}"
         );
+    }
+
+    #[test]
+    fn a_release_over_the_part_scrolled_out_of_sight_leaves_the_page_first() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<()>::new(&handle);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        let node = layout::Node::new(Size::new(400.0, 300.0));
+        // The pane's left half is scrolled under what is beside the strip.
+        let clip = Rectangle::new(Point::new(200.0, 0.0), Size::new(1000.0, 300.0));
+        let mut messages = Vec::new();
+        let mut inputs = |event: mouse::Event, at: Point| {
+            widget.update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &clip,
+            );
+            std::iter::from_fn(|| handle.mailbox.try_recv())
+                .filter_map(|command| match command {
+                    super::super::handle::Command::Input(input) => Some(input),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let moved = |position| mouse::Event::CursorMoved { position };
+        let released = |inputs: &[BrowserInput]| {
+            matches!(
+                inputs,
+                [BrowserInput::MouseButton {
+                    state: ButtonState::Released,
+                    ..
+                }]
+            )
+        };
+        let (seen, hidden) = (Point::new(300.0, 40.0), Point::new(100.0, 40.0));
+        inputs(moved(seen), seen);
+        inputs(mouse::Event::ButtonPressed(Button::Left), seen);
+        assert!(released(&inputs(
+            mouse::Event::ButtonReleased(Button::Left),
+            seen
+        )));
+        inputs(mouse::Event::ButtonPressed(Button::Left), seen);
+        inputs(moved(hidden), hidden);
+        let last = inputs(mouse::Event::ButtonReleased(Button::Left), hidden);
+        assert_eq!(last.first(), Some(&BrowserInput::MouseLeave));
+        assert!(released(&last[1..]), "{last:?}");
+        // With no button held, the pointer there isn't over the page.
+        inputs(moved(seen), seen);
+        assert_eq!(inputs(moved(hidden), hidden), [BrowserInput::MouseLeave]);
     }
 
     #[test]

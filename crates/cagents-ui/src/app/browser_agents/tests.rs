@@ -461,7 +461,7 @@ async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
     });
     assert!(app.browser_agents.notices.contains_key(&browser));
     assert_eq!(
-        app.browser_agents.notices[&browser].text,
+        app.browser_agents.notices[&browser][0].text,
         "Blocked a popup from this page"
     );
     // Nothing opens in the person's profile: the task only retires the
@@ -574,7 +574,7 @@ fn a_popup_refused_by_the_daemon_says_why_through_the_request_failure() {
             opener: browser,
             result: refused(message),
         }));
-        assert_eq!(app.browser_agents.notices[&browser].text, expected);
+        assert_eq!(app.browser_agents.notices[&browser][0].text, expected);
     }
 }
 
@@ -616,9 +616,25 @@ fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
         pressed: true,
         result: Ok(()),
     }));
-    let notice = &app.browser_agents.notices[&browser];
-    assert_eq!(notice.text, "You took over from Ada.");
-    assert!(notice.took_over);
+    let texts = |app: &Cagents| {
+        app.browser_agents.notices[&browser]
+            .iter()
+            .map(|notice| notice.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&app), ["You took over from Ada."]);
+    assert!(app.browser_agents.notices[&browser][0].took_over);
+    // What the page is refused next shows beside it, one refusal at a time,
+    // and each leaves by itself.
+    let took_over = app.browser_agents.last_notice;
+    drop(app.show_notice(browser, "Blocked one".into()));
+    drop(app.show_notice(browser, "Blocked another".into()));
+    assert_eq!(texts(&app), ["You took over from Ada.", "Blocked another"]);
+    drop(app.update_browser_agent(Action::NoticeExpired {
+        browser,
+        number: took_over,
+    }));
+    assert_eq!(texts(&app), ["Blocked another"]);
 }
 
 /// An agent's page in a running pane of the CEF engine, whose agent the
@@ -748,7 +764,7 @@ fn the_warning_holds_its_place_from_the_take_over_and_takes_in_its_notice() {
         result: Ok(()),
     }));
     set_control(&mut app, BrowserControl::Person);
-    assert!(app.browser_agents.notices[&browser].took_over);
+    assert!(app.browser_agents.notices[&browser][0].took_over);
     // "You took over from Ada." begins the one row.
     assert_eq!(app.browser_agent_notices(card, browser).len(), 1);
     // Refused, the request leaves no row behind.
@@ -1230,7 +1246,7 @@ async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
     drop(app.browser_navigation_refused(card, "file", false));
     let first = app.browser_agents.last_notice;
     drop(app.browser_navigation_refused(card, "file", false));
-    assert_eq!(app.browser_agents.notices.len(), 1);
+    assert_eq!(app.browser_agents.notices[&browser].len(), 1);
     // The first's expiry leaves the repeat showing.
     drop(app.update_browser_agent(Action::NoticeExpired {
         browser,

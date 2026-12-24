@@ -90,6 +90,13 @@ impl Drag {
         Some(step)
     }
 
+    /// The person pressed or let go of a modifier, which may change what a
+    /// drop would do: the page is asked again where the pointer is.
+    pub fn modifiers_changed(&self) -> Option<Step> {
+        let (x, y) = self.at;
+        self.over.then_some(Step::Over { x, y })
+    }
+
     /// The pointer left the view without a point, such as by leaving the
     /// window.
     pub fn left(&mut self) -> Option<Step> {
@@ -144,6 +151,40 @@ mod tests {
             drag.moved(12.0, 24.0, true),
             Some(Step::Over { x: 12.0, y: 24.0 })
         );
+    }
+
+    #[test]
+    fn a_modifier_asks_the_page_again_only_while_the_drag_is_over_it() {
+        let (mut drag, _) = Drag::start(EVERY, 10.0, 20.0);
+        drag.moved(12.0, 24.0, true);
+        assert_eq!(
+            drag.modifiers_changed(),
+            Some(Step::Over { x: 12.0, y: 24.0 })
+        );
+        drag.left();
+        assert_eq!(drag.modifiers_changed(), None);
+    }
+
+    /// The window says the pointer left before a release over the part of
+    /// the pane that is scrolled out of sight.
+    #[test]
+    fn a_release_right_after_leaving_drops_nothing_even_at_a_point_in_the_view() {
+        let (mut drag, _) = Drag::start(EVERY, 10.0, 20.0);
+        drag.moved(12.0, 24.0, true);
+        drag.set_operation(MOVE);
+        drag.left();
+        let steps = drag.released(12.0, 24.0, true);
+        assert!(
+            !steps.iter().any(|step| matches!(step, Step::Drop { .. })),
+            "{steps:?}"
+        );
+        assert!(matches!(
+            steps.last(),
+            Some(Step::End {
+                operation: NONE,
+                ..
+            })
+        ));
     }
 
     #[test]

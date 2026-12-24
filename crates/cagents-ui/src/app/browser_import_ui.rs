@@ -192,6 +192,28 @@ mod tests {
         assert_eq!(scan(Vec::new()).0, "No browser profiles found");
     }
 
+    #[test]
+    fn a_scan_counts_its_profiles_and_an_older_scans_count_is_ignored() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update_browser_import(Action::Open));
+        drop(app.update_browser_import(Action::Consent));
+        let generation = app.browser_import.generation;
+        assert_eq!(app.browser_import.reading, None);
+        let reading = |generation, at| Action::Reading {
+            generation,
+            at,
+            of: 8,
+        };
+        drop(app.update_browser_import(reading(generation, 3)));
+        assert_eq!(app.browser_import.reading, Some((3, 8)));
+        drop(app.update_browser_import(reading(generation - 1, 7)));
+        assert_eq!(app.browser_import.reading, Some((3, 8)));
+        // Scanning again starts its count over.
+        drop(app.update_browser_import(Action::Scanned(generation, Ok(vec![profile(1)]))));
+        drop(app.update_browser_import(Action::Consent));
+        assert_eq!(app.browser_import.reading, None);
+    }
+
     /// A stop the browser never confirmed is still a stop, not a failure.
     #[test]
     fn a_stopped_import_is_not_called_a_failure() {
@@ -578,6 +600,12 @@ impl std::fmt::Debug for Transfer {
 pub enum Action {
     Open,
     Consent,
+    /// Scan `generation` is reading its profile `at` of `of`, from 1.
+    Reading {
+        generation: u64,
+        at: usize,
+        of: usize,
+    },
     Scanned(u64, Result<Vec<Found>, String>),
     Site(usize, String, bool),
     Profile(usize, bool),
@@ -599,6 +627,8 @@ pub(super) struct State {
     reason: Option<crate::browser::ImportOffer>,
     phase: Phase,
     generation: u64,
+    /// The profile the scan is reading and how many there are, from 1.
+    reading: Option<(usize, usize)>,
     cancel: Arc<AtomicBool>,
     confirm_cancel: bool,
     found: Vec<Found>,
@@ -827,6 +857,39 @@ fn summary(report: Summary) -> Outcome {
     }
 }
 
+/// The sites of every browser profile on this computer, telling `reading` of
+/// each profile, from 1, and how many there are, before it is read.
+fn scan_profiles(
+    cancel: &AtomicBool,
+    mut reading: impl FnMut(usize, usize),
+) -> Result<Vec<Found>, String> {
+    let paths = directories::BaseDirs::new()
+        .ok_or("The local browser profile directories are unavailable.")?;
+    let profiles = cagents_browser_import::discover(paths.home_dir(), paths.config_dir());
+    let of = profiles.len();
+    Ok(profiles
+        .into_iter()
+        .enumerate()
+        .map(|(index, profile)| {
+            reading(index + 1, of);
+            match cagents_browser_import::scan(&profile, cancel) {
+                Ok(sites) => Found {
+                    selected: sites.iter().map(|site| site.host.clone()).collect(),
+                    profile,
+                    sites,
+                    error: None,
+                },
+                Err(error) => Found {
+                    profile,
+                    sites: Vec::new(),
+                    selected: BTreeSet::new(),
+                    error: Some(error.to_string()),
+                },
+            }
+        })
+        .collect())
+}
+
 fn message(action: Action) -> Message {
     Message::BrowserImport(action)
 }
@@ -897,47 +960,42 @@ impl Cagents {
                 self.browser_import.generation += 1;
                 self.browser_import.cancel = Arc::new(AtomicBool::new(false));
                 self.browser_import.phase = Phase::Scanning;
+                self.browser_import.reading = None;
                 self.browser_import.errors.clear();
                 let generation = self.browser_import.generation;
                 let cancel = self.browser_import.cancel.clone();
-                return cosmic::task::future(async move {
-                    let found = tokio::task::spawn_blocking(move || {
-                        let Some(paths) = directories::BaseDirs::new() else {
-                            return Err(
-                                "The local browser profile directories are unavailable.".into()
-                            );
-                        };
-                        Ok(
-                            cagents_browser_import::discover(paths.home_dir(), paths.config_dir())
-                                .into_iter()
-                                .map(|profile| {
-                                    match cagents_browser_import::scan(&profile, &cancel) {
-                                        Ok(sites) => Found {
-                                            selected: sites
-                                                .iter()
-                                                .map(|site| site.host.clone())
-                                                .collect(),
-                                            profile,
-                                            sites,
-                                            error: None,
-                                        },
-                                        Err(error) => Found {
-                                            profile,
-                                            sites: Vec::new(),
-                                            selected: BTreeSet::new(),
-                                            error: Some(error.to_string()),
-                                        },
-                                    }
-                                })
-                                .collect(),
-                        )
-                    })
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err("The scan of this computer's browsers stopped.".into())
-                    });
-                    message(Action::Scanned(generation, found))
-                });
+                return cosmic::task::stream(cosmic::iced::stream::channel(
+                    4,
+                    async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<
+                        Message,
+                    >| {
+                        use cosmic::iced::futures::SinkExt;
+                        let mut reading = output.clone();
+                        let found = tokio::task::spawn_blocking(move || {
+                            scan_profiles(&cancel, |at, of| {
+                                // One the window hasn't drained yet is only
+                                // replaced by the next.
+                                let _ = reading.try_send(message(Action::Reading {
+                                    generation,
+                                    at,
+                                    of,
+                                }));
+                            })
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err("The scan of this computer's browsers stopped.".into())
+                        });
+                        let _ = output
+                            .send(message(Action::Scanned(generation, found)))
+                            .await;
+                    },
+                ));
+            }
+            Action::Reading { generation, at, of }
+                if generation == self.browser_import.generation =>
+            {
+                self.browser_import.reading = Some((at, of));
             }
             Action::Scanned(generation, found) if generation == self.browser_import.generation => {
                 self.browser_import.confirm_cancel = false;
@@ -1291,15 +1349,20 @@ impl Cagents {
                                 16.0,
                                 crate::design::accent_color,
                             ),
-                            notice_body(match state.phase {
+                            notice_body(match (&state.phase, state.reading) {
                                 _ if stopping => {
-                                    "Stopping… If your desktop keyring is asking for access, close its prompt."
+                                    "Stopping… If your desktop keyring is asking for access, close its prompt.".to_owned()
                                 }
-                                Phase::Scanning => "Looking for browser profiles and their sites…",
-                                Phase::Extracting => {
-                                    "Reading the selected cookies. Your desktop keyring may ask for access…"
+                                (Phase::Scanning, Some((at, of))) => {
+                                    format!("Reading browser profile {at} of {of}…")
                                 }
-                                _ => "Importing into the in-app browser…",
+                                (Phase::Scanning, None) => {
+                                    "Looking for browser profiles and their sites…".to_owned()
+                                }
+                                (Phase::Extracting, _) => {
+                                    "Reading the selected cookies. Your desktop keyring may ask for access…".to_owned()
+                                }
+                                _ => "Importing into the in-app browser…".to_owned(),
                             }),
                         ])
                         .spacing(space::S)
@@ -1340,20 +1403,36 @@ impl Cagents {
                                             found.sites.len(),
                                         ),
                                     )
-                                    .label(format!(
-                                        "{} · {} selected",
-                                        found.profile.title(),
-                                        found.selected.len()
-                                    ))
-                                    .on_toggle(move |selected| {
-                                        message(Action::Profile(index, selected))
+                                    .label(if found.error.is_some() {
+                                        found.profile.title()
+                                    } else {
+                                        format!(
+                                            "{} · {} selected",
+                                            found.profile.title(),
+                                            found.selected.len()
+                                        )
                                     })
+                                    // A profile that couldn't be read has
+                                    // no sites to select.
+                                    .on_toggle_maybe(found.error.is_none().then_some(
+                                        move |selected| message(Action::Profile(index, selected)),
+                                    ))
                                     .into(),
                                 );
                             }
                             SelectionRow::Error(index) => {
                                 if let Some(error) = &state.found[index].error {
-                                    rows.push(crate::design::body(error.clone()).into());
+                                    rows.push(
+                                        widget::container(
+                                            crate::design::body(error.clone()).class(
+                                                cosmic::theme::Text::Custom(
+                                                    crate::design::warning_text,
+                                                ),
+                                            ),
+                                        )
+                                        .padding([0, 20])
+                                        .into(),
+                                    );
                                 }
                             }
                             SelectionRow::Site(index, site) => {
