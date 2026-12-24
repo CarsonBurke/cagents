@@ -229,7 +229,7 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
 
     /** Asks the person about merging it, the one press before the one that merges it. */
     fun openMerge() {
-        if (_merge.value?.doing == MergeQuestion.Doing.Merging) {
+        if (confirmed?.isActive == true) {
             merging = true
             return
         }
@@ -253,6 +253,16 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
     /** The one lookup or merge under way: a later lookup takes the place of an earlier one, whatever that was for. */
     private var asking: Job? = null
 
+    /** The merge under way, until the person is asked again or it is done. */
+    private var confirmed: Job? = null
+
+    /** The page is gone for good, and with it the sheet. */
+    private var left = false
+
+    override fun onCleared() {
+        left = true
+    }
+
     /** Changes what the person answers, except while the computer has it. */
     fun editMerge(change: MergeQuestion.() -> MergeQuestion) = _merge.update { if (it?.editable == true) it.change() else it }
 
@@ -262,13 +272,19 @@ internal class WorkItemModel(private val vm: MainViewModel) : ViewModel() {
         val call = held.confirmed(item.id) ?: return
         _merge.value = held.copy(doing = MergeQuestion.Doing.Merging)
         asking?.cancel()
-        asking = viewModelScope.launch {
-            val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge) ?: return@launch
+        // It goes on without the sheet or the page, and then a message says how it went.
+        asking = vm.viewModelScope.launch {
+            val done = mergeConfirmed(call, held, vm::takeStep, { vm.mergeQuestion(item.id, it) }, vm::mergeFailure, ::showMerge)
+            if (done == null) {
+                if (left || !merging) _merge.value?.let { vm.tell(mergeUnseen(it)) }
+                return@launch
+            }
             _merge.value = null
             merging = false
             vm.tell(done.text)
             refresh()
         }
+        confirmed = asking
     }
 
     private fun showMerge(question: MergeQuestion) {
@@ -351,7 +367,7 @@ fun WorkItemScreen(
                 val next = steps.next.takeIf { publishes && listed != null }
                 val merges = mergeButton.takeIf { link.merge } ?: MergeButton.None
                 if (next?.steps?.isNotEmpty() == true || merges != MergeButton.None) {
-                    StepBar(next, merges, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
+                    StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }
                 }
             },
             topBar = {
