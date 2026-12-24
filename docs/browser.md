@@ -311,7 +311,8 @@ Chromium's subprocesses.
   broken certificate. An answer is for one name, one port and one certificate,
   and lasts as long as the window; a changed certificate is asked about again.
   The toolbar says **Not verified** while such a page shows. An agent's pane
-  neither asks nor uses the person's answers: it has a profile of its own.
+  neither asks nor uses the person's answers. Chromium would have an agent's
+  profile inherit them, so each is given a refusal of its own for every server.
   Chromium records an exception for a name and a certificate on every port,
   and in the profile, so the host keeps the list that decides. It clears
   Chromium's when it starts and ends, and before a page opens on another port,

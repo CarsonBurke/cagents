@@ -15,10 +15,12 @@
 use cagents_browser::agent::Profile;
 use cef::*;
 
-/// A new in-memory request context for `profile`.
+/// A new in-memory request context for `profile`, which trusts no server the
+/// person let stand unverified.
 pub fn create(profile: &Profile) -> Option<RequestContext> {
     let settings = RequestContextSettings::default();
-    let context = request_context_create_context(Some(&settings), None);
+    let context = request_context_create_context(Some(&settings), None)
+        .filter(|context| keep_exceptions_out(context).is_some());
     if context.is_none() {
         eprintln!(
             "cagents-browser: could not create the request context for agent profile {}",
@@ -26,4 +28,22 @@ pub fn create(profile: &Profile) -> Option<RequestContext> {
         );
     }
     context
+}
+
+/// Has `context` find a decision of its own for the certificate of any server.
+/// Chromium has an in-memory profile inherit the person's where it has none:
+/// `SSL_CERT_DECISIONS` is `INHERIT_IN_INCOGNITO`. It reads a decision that
+/// isn't a dictionary as a refusal and, unlike a dictionary it finds expired
+/// or malformed, leaves it in place.
+fn keep_exceptions_out(context: &RequestContext) -> Option<()> {
+    let mut refused = value_create()?;
+    (refused.set_bool(0) == 1).then_some(())?;
+    // Without addresses it is for every server.
+    context.set_website_setting(
+        None,
+        None,
+        ContentSettingTypes::SSL_CERT_DECISIONS,
+        Some(&mut refused),
+    );
+    Some(())
 }

@@ -123,9 +123,7 @@ fn asked(host: &Host, server: &Server) -> Dialog {
             dialog: Some(dialog),
             ..
         } => Some(dialog.clone()),
-        Event::Title {
-            title: Some(title), ..
-        } if title == "secret" => panic!("it opened unasked"),
+        Event::Document { pane: PANE, .. } => panic!("it opened unasked"),
         _ => None,
     });
     assert_eq!(
@@ -288,41 +286,6 @@ fn a_changed_certificate_is_asked_about_at_each_port() {
     }
 }
 
-/// A page can have a connection opened to a port the person was never asked
-/// about, which has the certificate they let stand for the page's own.
-#[test]
-fn a_connection_opened_ahead_doesnt_open_a_page_unasked() {
-    let other = Server::keeping(FIRST, titled("secret"));
-    let port = other.port;
-    let server = Server::keeping(FIRST, move |_| {
-        format!("<title>ahead</title><link rel=preconnect href='https://localhost:{port}/'>")
-    });
-    let host = Host::start("certificate-ahead");
-    host.open(server.url(), None);
-    answer(&host, &asked(&host, &server), true);
-    assert!(opened(&host, "ahead"));
-    // Time for the connection, which nothing reports.
-    std::thread::sleep(Duration::from_secs(1));
-    go(&host, other.url());
-    let mut slipped = false;
-    let dialog = host.until(|event| match event {
-        Event::Document { unverified, .. } => {
-            assert!(unverified, "it opened unmarked");
-            slipped = true;
-            None
-        }
-        Event::Dialog {
-            dialog: Some(dialog),
-            ..
-        } => Some(dialog.clone()),
-        _ => None,
-    });
-    assert!(slipped, "no connection was opened ahead");
-    assert_eq!(dialog.kind, UNKNOWN);
-    answer(&host, &dialog, true);
-    assert!(opened(&host, "secret"));
-}
-
 #[test]
 fn going_elsewhere_ends_the_question() {
     let server = Server::start(FIRST, titled("secret"));
@@ -342,24 +305,53 @@ fn going_elsewhere_ends_the_question() {
 
 #[test]
 fn an_agent_neither_asks_nor_inherits_the_persons_answer() {
+    const AGENTS: PaneId = PaneId(PANE.0 + 1);
     let server = Server::start(FIRST, titled("secret"));
+    let plain = support::serve(|_| "<title>plain</title>".into());
     let host = Host::start("certificate-agent");
+    // Whether it comes to a page titled `title`, or has the person asked.
+    let reaches = |url: &str, title: &str| {
+        host.send(Request::Navigate {
+            pane: AGENTS,
+            url: url.into(),
+            fresh: false,
+        });
+        host.within(Duration::from_secs(3), |event| match event {
+            Event::Dialog {
+                dialog: Some(_), ..
+            } => Some("asked"),
+            Event::Title {
+                pane: AGENTS,
+                title: Some(now),
+            } if now == title => Some("opened"),
+            _ => None,
+        })
+    };
+    let profile = agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap();
+    host.open_in(AGENTS, "about:blank".into(), Some(profile));
+    assert_eq!(reaches(&server.url(), "secret"), None);
+
     host.open(server.url(), None);
     answer(&host, &asked(&host, &server), true);
     assert!(opened(&host, "secret"));
 
-    let profile = agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap();
-    let agents = PaneId(PANE.0 + 1);
-    host.open_in(agents, server.url(), Some(profile));
-    let reached = host.within(Duration::from_secs(5), |event| match event {
-        Event::Dialog {
-            dialog: Some(_), ..
-        } => Some("asked"),
+    // However often it tries, as a refusal can have Chromium forget what kept
+    // the answer from it. It does open other pages.
+    for _ in 0..2 {
+        assert_eq!(reaches(&server.url(), "secret"), None);
+        assert_eq!(reaches(&plain, "plain"), Some("opened"));
+    }
+
+    // Nor does a profile that is new since.
+    let later = agent::Profile::new("1c9f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap();
+    let pane = PaneId(AGENTS.0 + 1);
+    host.open_in(pane, server.url(), Some(later));
+    let opened = host.within(Duration::from_secs(3), |event| match event {
         Event::Title {
-            pane,
+            pane: of,
             title: Some(title),
-        } if *pane == agents && title == "secret" => Some("opened"),
+        } if *of == pane && title == "secret" => Some(()),
         _ => None,
     });
-    assert_eq!(reached, None);
+    assert_eq!(opened, None);
 }

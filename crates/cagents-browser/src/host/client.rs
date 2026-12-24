@@ -764,24 +764,18 @@ wrap_resource_request_handler! {
 }
 
 wrap_resource_request_handler! {
-    struct OwnResponseBuilder;
+    struct RefusedBuilder;
 
-    // What the person's page loads, while Chromium has an exception for a
-    // server on this computer: see `host::overreaching`.
+    // Refuses a request: see `host::overreaching`.
     impl ResourceRequestHandler {
         fn on_before_resource_load(
             &self,
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            request: Option<&mut cef::Request>,
+            _request: Option<&mut cef::Request>,
             _callback: Option<&mut Callback>,
         ) -> ReturnValue {
-            let url = request.map(|request| CefString::from(&request.url()).to_string());
-            if url.is_some_and(|url| host::overreaching(&url)) {
-                ReturnValue::CANCEL
-            } else {
-                ReturnValue::CONTINUE
-            }
+            ReturnValue::CANCEL
         }
     }
 }
@@ -907,13 +901,15 @@ wrap_request_handler! {
         }
 
         // An agent's pane hears its main frame's responses, to tell the UI
-        // of a PDF it won't show; the person's, only what their exceptions
-        // for certificates could reach too far for.
+        // of a PDF it won't show. The person's hears of nothing but what is
+        // refused: CEF gives a request that is heard its cookies itself, even
+        // one a page makes of another site without them. It asks here again
+        // where a request is redirected.
         fn resource_request_handler(
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
-            _request: Option<&mut cef::Request>,
+            request: Option<&mut cef::Request>,
             is_navigation: ::std::os::raw::c_int,
             _is_download: ::std::os::raw::c_int,
             _request_initiator: Option<&CefString>,
@@ -921,8 +917,12 @@ wrap_request_handler! {
         ) -> Option<ResourceRequestHandler> {
             let main = frame.is_some_and(|frame| frame.is_main() == 1);
             if !self.pane.1 {
-                return (!(is_navigation != 0 && main) && host::has_exceptions())
-                    .then(OwnResponseBuilder::new);
+                let refused = !(is_navigation != 0 && main)
+                    && host::has_exceptions()
+                    && request.is_some_and(|request| {
+                        host::overreaching(&CefString::from(&request.url()).to_string())
+                    });
+                return refused.then(RefusedBuilder::new);
             }
             (is_navigation != 0 && main)
                 .then(|| MainResponseBuilder::new(self.pdf.clone()))
