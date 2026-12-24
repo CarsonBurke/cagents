@@ -2793,8 +2793,9 @@ the files it tests always come from the same tree. There are at most six jobs,
 since everything the account runs shares its 20 hosted runners. Each job works
 out the same plan and runs its own part, five suites at once. The first, in
 `script-contracts.yml`, also makes the source checks: it refuses missing,
-symlinked or unlisted suites and shell syntax errors, then checks formatting and
-the protocol contract, before its suites start. The others are in
+symlinked or unlisted suites, scripts a suite loads undeclared and shell syntax
+errors, then checks formatting and the protocol contract, before its suites
+start. The others are in
 `script-contracts-more.yml`; one that the plan doesn't need ends as soon as it
 has planned.
 
@@ -2827,6 +2828,15 @@ lists or checks for, and a script it starts by a relative path other than as the
 program or its first operand, or without `subprocess`. `plan --base` leaves the
 suite out for a change to such a file alone. When a suite starts a script that loads another,
 declare both. `verify` refuses a glob that matches no file.
+
+`verify` also names the scripts that a suite loads undeclared, without running
+it, so you see most omissions in seconds. It follows the suite's imports and its
+calls to `scripts/script_loader.py`, `runpy.run_path` and
+`spec_from_file_location`, and then those of each script loaded, where the
+source spells the path out in one of the usual ways. In a loaded script it counts what loading runs: an
+import inside a function that loading doesn't call may never happen. Such an
+import, a path worked out as the suite runs and a file opened as data are found
+only by running the suite.
 
 Run the same steps locally:
 
