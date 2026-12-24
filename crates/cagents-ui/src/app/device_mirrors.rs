@@ -235,6 +235,8 @@ impl Cagents {
             }
             Err(error) => {
                 tracing::debug!(%error, "the saved devices could not be read to observe them");
+                // The copies kept may have left the list with the setting.
+                self.sync_elsewhere();
             }
         }
     }

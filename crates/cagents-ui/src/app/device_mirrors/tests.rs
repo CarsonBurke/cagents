@@ -221,7 +221,10 @@ fn each_device_keeps_its_own_registry() {
     assert_eq!(listed_project.away, None);
     let lost = |endpoint| device_activity::Arrived {
         endpoint,
-        told: device_activity::Told::Lost(device_activity::Topic::Sessions),
+        told: device_activity::Told::Lost(
+            device_activity::Topic::Sessions,
+            device_activity::Loss::Silent,
+        ),
     };
     app.device_activity_arrived(lost(studio));
     let away = &app.sidebar_model.elsewhere[0];
@@ -293,6 +296,21 @@ fn each_device_keeps_its_own_registry() {
     assert_eq!(refused.try_recv(), Ok(false));
     assert_eq!(app.device_registry(studio).unwrap().sequence, 5);
 
+    // A row of a computer no longer observed goes with the next news of any.
+    let mut twice = (*app.sidebar_model.elsewhere).clone();
+    let mut duplicate = (*twice[0]).clone();
+    duplicate.target = "again".into();
+    twice.push(Arc::new(duplicate));
+    app.sidebar_model.elsewhere = twice.into();
+    app.device_activity_arrived(lost(laptop));
+    assert!(
+        app.sidebar_model
+            .elsewhere
+            .iter()
+            .all(|project| project.target == "studio")
+            && !app.sidebar_model.elsewhere.is_empty()
+    );
+
     // Hidden behind the experiment, and kept across a failed read.
     app.settings
         .set_experiment(crate::settings::Experiment::MultiDeviceWindow, false);
@@ -302,6 +320,7 @@ fn each_device_keeps_its_own_registry() {
     show_devices(&mut app);
     app.device_mirrors_listed(Err("unreadable".into()));
     assert!(app.device_registry(studio).is_some());
+    assert!(!app.sidebar_model.elsewhere.is_empty());
 
     // Removed from the saved devices: forgotten.
     app.device_mirrors_listed(Ok(vec![laptop]));

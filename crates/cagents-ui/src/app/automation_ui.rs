@@ -678,6 +678,7 @@ impl Cagents {
                     return None;
                 };
                 self.sidebar_model.project(channel.project_id)?;
+                self.stop_awaiting_channel();
                 self.navigate_to_channel(*id)
             }
             crate::agent_execution::Placement::Worktree { path, .. } => {

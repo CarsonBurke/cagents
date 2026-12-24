@@ -241,7 +241,8 @@ or finished unread. Two computers with the same folder have two projects.
 Pressing a channel goes to it in that computer's own window, which opens if
 it's closed. Searching the sidebar finds these channels too. A computer that
 stops answering keeps its rows, dimmed, with what it had last. Its agents'
-state isn't shown until it answers again. cagents looks again by itself and
+state isn't shown until it answers again, nor for one whose cagents version
+this window can't talk to. cagents looks again by itself and
 never starts the background service of another computer only to list it. A
 computer appears once this window has reached it.
 

@@ -19,7 +19,7 @@ use crate::{
 
 use super::*;
 use super::{
-    device_activity::ChannelActivity,
+    device_activity::{ChannelActivity, Loss},
     device_ui::OpenFailure,
     notices::{NoticeKey, Raised, TransientNotice},
 };
@@ -187,8 +187,18 @@ impl Cagents {
         if self.sidebar_model.elsewhere.is_empty() {
             return;
         }
+        let observed = self.device_mirrors.observed();
+        // Learning whose daemon answered can show that two were one.
+        if self
+            .sidebar_model
+            .elsewhere
+            .iter()
+            .any(|project| observed.iter().all(|&one| target(one) != project.target))
+        {
+            self.relist_elsewhere(|_| false);
+        }
         let mut changed = Vec::new();
-        for endpoint in self.device_mirrors.observed() {
+        for endpoint in observed {
             if only.is_some_and(|only| only != endpoint) {
                 continue;
             }
@@ -213,17 +223,26 @@ impl Cagents {
 
     fn shown_elsewhere(&self, endpoint: DeviceEndpoint) -> Shown {
         let activity = self.device_activity(endpoint);
-        let away = self.device_known_unavailable(endpoint)
-            || activity.is_some_and(device_activity::Activity::lost);
+        let loss = activity
+            .and_then(device_activity::Activity::lost)
+            .or_else(|| {
+                self.device_known_unavailable(endpoint)
+                    .then_some(Loss::Silent)
+            });
         Shown {
             channels: activity
                 .map(device_activity::Activity::channels)
                 .unwrap_or_default(),
-            away: away.then(|| {
-                format!(
-                    "{} isn’t answering. This is what it had last.",
-                    named(target(endpoint))
-                )
+            away: loss.map(|loss| {
+                let device = named(target(endpoint));
+                match loss {
+                    Loss::Silent => {
+                        format!("{device} isn’t answering. This is what it had last.")
+                    }
+                    Loss::Incompatible => format!(
+                        "{device} runs another version of cagents, so what its agents do can’t be shown."
+                    ),
+                }
             }),
         }
     }
@@ -357,12 +376,12 @@ impl Cagents {
     }
 
     pub(super) fn channel_activation_expired(&mut self, wait: u64) {
-        // One that loaded waits only for what the person is doing to end.
+        // One that loaded was held by what the person is doing. They stay
+        // there, and nothing takes them away later.
         if self.elsewhere_ui.wait == wait
-            && let Some(channel) = self.elsewhere_ui.awaited
+            && let Some(channel) = self.elsewhere_ui.awaited.take()
             && self.channel_directory(channel).is_none()
         {
-            self.elsewhere_ui.awaited = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
                 "That channel isn’t here any more.",
