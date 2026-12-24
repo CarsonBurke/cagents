@@ -4702,6 +4702,34 @@ pub(in crate::host) fn interrupt(
     control(host, authority, agent, command).map(|(_, interrupted)| interrupted)
 }
 
+/// What each open agent the caller owns lost when it stopped; see
+/// [`crate::terminal_ipc::named::AgentsLost`].
+pub(in crate::host) fn lost(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<crate::terminal_ipc::named::AgentLost>, String> {
+    let origin = origin(host, authority)?;
+    let Some(unfinished) = host.services().unfinished() else {
+        return Ok(Vec::new());
+    };
+    let agents = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents(Some(&origin))?;
+    Ok(agents
+        .into_iter()
+        .filter_map(|agent| {
+            let Some(HostedSession::Chat(session)) = &agent.session else {
+                return None;
+            };
+            Some(crate::terminal_ipc::named::AgentLost {
+                agent: agent.id,
+                why: unfinished.lost(session.id)?,
+            })
+        })
+        .collect())
+}
+
 enum ConsoleError {
     Known(String),
     Uncertain(String),

@@ -151,6 +151,21 @@ impl Entry {
         self.failed || matches!(self.state, State::Left(_))
     }
 
+    /// What a chat that stopped lost, in a line, for a listing of stopped ones.
+    fn lost(&self) -> Option<String> {
+        let State::Left(left) = self.state else {
+            return None;
+        };
+        let how = match left {
+            Left::CutOff => "cut off",
+            Left::Crashed => "crashed",
+        };
+        Some(match still_running(&self.commands) {
+            Some(commands) => format!("{how}; {commands}"),
+            None => format!("{how} while it was working"),
+        })
+    }
+
     fn fact(&self) -> Option<Fact> {
         let (kind, words, detail) = match self.state {
             State::Left(Left::CutOff) => (CUT_OFF, "cut off", still_running(&self.commands)),
@@ -737,6 +752,12 @@ impl Handle {
         sessions
             .iter()
             .any(|id| inner.record.halted.contains_key(id))
+    }
+
+    /// What chat `id` lost when it stopped, in a line, until it works again
+    /// or the person settles it.
+    pub(super) fn lost(&self, id: TerminalId) -> Option<String> {
+        self.lock().record.entries.get(&id).and_then(Entry::lost)
     }
 
     /// `who` interrupted the chat.

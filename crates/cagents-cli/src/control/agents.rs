@@ -242,7 +242,12 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
 }
 
 /// A compact row for an agent, separate from the full record printed by `agent status`. `created_at` is in Unix seconds.
-fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> Value {
+fn summary_row(
+    summary: &Summary,
+    projects: &[ModelProject],
+    stopped: &StoppedAgents,
+    detail: Detail,
+) -> Value {
     use super::fields::{Row, seconds, word};
     let agent = &summary.agent;
     let target = &agent.spec.target;
@@ -262,6 +267,7 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
         .put("account", &agent.spec.account)
         .put("state", word(summary.state))
         .put("run", summary.run)
+        .put("stopped", stopped_note(summary, stopped))
         .put(
             "project",
             projects
@@ -282,7 +288,12 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
 /// tell their agent and run IDs apart. A project every agent works in is
 /// named once, after the rows, and their directories are shown relative to
 /// it; agents across projects each name theirs and show directories whole.
-fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -> String {
+fn list_human(
+    summaries: &[Summary],
+    projects: &[ModelProject],
+    stopped: &StoppedAgents,
+    program: &str,
+) -> String {
     use super::format;
     // Handles name an agent or a run, so a prefix must tell both apart.
     let handles = Handles::among(summaries, &[]);
@@ -330,6 +341,9 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
                     Some(root) if directory == root => String::new(),
                     root => format::location(directory, root),
                 },
+                stopped_note(summary, stopped)
+                    .map(format::plain)
+                    .unwrap_or_default(),
             ]
         })
         .collect();
@@ -342,6 +356,7 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "RUN",
             "PROJECT",
             "DIRECTORY",
+            "STOPPED",
         ],
         rows,
         "No open agents",
@@ -389,11 +404,46 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "lists what it asks",
         ));
     }
+    if let Some(agent) = handle(&|summary| {
+        // An uncertain run is continued by its own ID, as the refusal says.
+        summary.state != State::Interrupted && stopped_note(summary, stopped).is_some()
+    }) {
+        steps.push((
+            format!("{program} agent send {agent} PROMPT"),
+            "goes on with one that stopped",
+        ));
+    }
     if !steps.is_empty() {
         out.push('\n');
         out.push_str(&format::hint(&steps));
     }
     out
+}
+
+/// Why each agent whose provider stopped did.
+type StoppedAgents = std::collections::HashMap<AgentId, String>;
+
+/// How long a list or status may wait to learn why agents stopped.
+const STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Why the agent of `summary` stopped, once its run is over: one still going
+/// is taken up by itself.
+fn stopped_note<'a>(summary: &Summary, stopped: &'a StoppedAgents) -> Option<&'a str> {
+    summary
+        .state
+        .is_terminal()
+        .then(|| stopped.get(&summary.agent.id))
+        .flatten()
+        .map(String::as_str)
+}
+
+/// A status with why its agent's provider stopped, after its first line.
+fn with_stop(lines: &str, why: &str) -> String {
+    let (head, rest) = match lines.split_once('\n') {
+        Some((head, rest)) => (head, format!("\n{rest}")),
+        None => (lines, String::new()),
+    };
+    format!("{head}\nStopped: {}{rest}", super::format::plain(why))
 }
 
 /// How long naming an accepted run may wait on the agent list.
@@ -1023,6 +1073,30 @@ impl Session {
         )
     }
 
+    /// Why the caller's stopped agents stopped, where the daemon knows. A run
+    /// that succeeded says nothing of the command its agent had left running,
+    /// which ended with the daemon or the computer. Read only briefly, and a
+    /// late reply must not answer this session's next request.
+    fn stopped(&mut self) -> StoppedAgents {
+        let authority = self.context.authority.clone();
+        let deadline = Instant::now() + STOPPED_TIMEOUT;
+        let read = self
+            .client()
+            .ok()
+            .map(|client| client.agents_lost(authority, deadline));
+        match read {
+            Some(Ok(Some(lost))) => lost
+                .into_iter()
+                .map(|lost| (lost.agent, lost.why))
+                .collect(),
+            Some(Err(_)) => {
+                self.connection = None;
+                StoppedAgents::new()
+            }
+            _ => StoppedAgents::new(),
+        }
+    }
+
     fn summaries(&mut self) -> Result<&[Summary], AppError> {
         if self.summaries.is_none() {
             let Reply::Listed(summaries) = self.call(Operation::List)? else {
@@ -1535,10 +1609,16 @@ pub(super) fn execute_with_context(
             let members = session.members(&[status.agent.id]);
             let member = member_of(&members, status.agent.id);
             let now = super::sessions::now_ms();
-            let human = with_standing(status.lines(false, show, handles, true), member, now);
+            let mut human = with_standing(status.lines(false, show, handles, true), member, now);
             let mut data = status.data();
             data["timed_out"] = json!(false);
             standing_json(&mut data, member, now);
+            if status.run.state.is_terminal()
+                && let Some(why) = session.stopped().remove(&status.agent.id)
+            {
+                human = with_stop(&human, &why);
+                data["stopped"] = json!(why);
+            }
             Ok(CommandOutput {
                 command: "agent.status",
                 data,
@@ -1559,12 +1639,17 @@ pub(super) fn execute_with_context(
                     .map(|(_, projects)| projects)
                     .unwrap_or_default()
             };
-            let human = list_human(&summaries, &projects, &super::format::program());
+            let stopped = if summaries.iter().any(|summary| summary.state.is_terminal()) {
+                session.stopped()
+            } else {
+                StoppedAgents::new()
+            };
+            let human = list_human(&summaries, &projects, &stopped, &super::format::program());
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries
                 .iter()
-                .map(|summary| summary_row(summary, &projects, detail))
+                .map(|summary| summary_row(summary, &projects, &stopped, detail))
                 .collect();
             let data = match detail {
                 Detail::Sparse => json!({ "agents": rows }),

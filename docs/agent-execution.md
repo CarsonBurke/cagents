@@ -74,6 +74,12 @@ column shows each directory relative to it, leaving it out when every agent
 works in the checkout itself. Agents from several projects get a PROJECT
 column and full directories instead.
 
+A run that succeeded may have left a command running, and the agent waiting for
+it. When the computer or cagents stops before that command ends, a STOPPED
+column says so (`stopped` with `--json`, and a `Stopped:` line in
+`agent status`), as does the list `cagents resume` prints. Nothing restarts the
+command. `cagents agent send` reopens the conversation and goes on.
+
 In a terminal you opened you can also read and answer an agent you didn't start,
 one that another agent or an automation did: `agent status`, `requests` and
 `answer` take its ID, which `cagents automation run` and `cagents work steward`

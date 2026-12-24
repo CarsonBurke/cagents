@@ -508,6 +508,38 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
     );
 }
 
+/// An agent whose run had succeeded, but whose command still ran when the
+/// computer stopped, is listed with what it lost, shown in a pane or not.
+#[test]
+fn a_stopped_agent_says_which_command_was_cut_off() {
+    if in_child("a_stopped_agent_says_which_command_was_cut_off") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let session = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let why = || {
+        let found = stopped_in(&host, Scope::Sessions(Sessions::All)).sessions;
+        assert_eq!(found.len(), 1);
+        found[0].failure.clone()
+    };
+    let _writer = records_chats(&host, &root);
+    assert_eq!(why(), None, "nothing was running");
+    crate::host::unfinished::commands(&host, &session, &["Run host tests".into()]);
+    assert_eq!(why(), None, "the command still runs");
+    crate::host::unfinished::restored(&host);
+    assert_eq!(
+        why().as_deref(),
+        Some("cut off; 1 command was still running: Run host tests")
+    );
+    let lost = super::super::lost(&host, &Authority::default()).unwrap();
+    assert_eq!(lost.len(), 1);
+    assert_eq!(
+        (lost[0].agent, Some(&lost[0].why)),
+        (accepted.agent.id, why().as_ref())
+    );
+}
+
 /// An agent no pane shows is listed in the scope it was placed in, and only
 /// while its session is the one its lineage last continued.
 #[test]
