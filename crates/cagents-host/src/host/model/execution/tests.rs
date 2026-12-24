@@ -3202,6 +3202,45 @@ fn an_agent_is_found_by_its_conversation_before_and_after_it_started() {
     );
 }
 
+/// Reopened from the provider's own history, a conversation has a session
+/// that nothing links to the agent it was started for.
+#[test]
+fn an_agent_another_started_is_found_by_its_providers_conversation() {
+    for (origin, found) in [
+        (
+            Origin::Child {
+                parent: Lineage(TerminalId::new()),
+            },
+            true,
+        ),
+        (Origin::User, false),
+    ] {
+        let (mut registry, _directory, request) = fixture();
+        let accepted = registry.submit_agent(&origin, &request, 1).unwrap();
+        registry.claim_agent_dispatch(&accepted, 2).unwrap();
+        let session = source();
+        registry
+            .reserve_agent_launch(accepted.agent.id, &session)
+            .unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, session.clone())
+            .unwrap();
+        let HostedSession::Chat(chat) = &session else {
+            unreachable!()
+        };
+        let conversation = chat.launch.session_id.clone().unwrap();
+        assert_eq!(registry.agent_of_session(TerminalId::new()).unwrap(), None);
+        assert_eq!(
+            registry
+                .agent_started_with(&conversation.to_uppercase())
+                .unwrap()
+                .map(|agent| agent.id),
+            found.then_some(accepted.agent.id)
+        );
+        assert_eq!(registry.agent_started_with("another").unwrap(), None);
+    }
+}
+
 #[test]
 fn automatic_cleanup_waits_for_accepted_dispatch_and_bound_ownership_retirement() {
     let (mut registry, _directory, request) = fixture();

@@ -2054,6 +2054,32 @@ impl Registry {
         }
     }
 
+    /// An agent that another agent started and whose conversation the
+    /// provider knows as `conversation`, closed or not. Reopened from the
+    /// provider's history, a conversation has a session no agent is in.
+    pub(in crate::host) fn agent_started_with(
+        &self,
+        conversation: &str,
+    ) -> Result<Option<Agent>, String> {
+        self.db
+            .prepare_cached(&format!(
+                "SELECT record FROM agents WHERE {CONSOLE_PROVIDER_ID} = CAST(lower(?1) AS BLOB)"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_map([conversation], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|record| decode::<Agent>(record))
+            .find(|agent| match agent {
+                Ok(agent) => matches!(agent.origin, Origin::Child { .. }),
+                Err(_) => true,
+            })
+            .transpose()
+    }
+
     pub(crate) fn pending_agent_launch(
         &self,
         id: AgentId,

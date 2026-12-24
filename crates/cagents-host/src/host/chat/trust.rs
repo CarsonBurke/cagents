@@ -67,7 +67,12 @@ fn apply_with(
     let read = || {
         let registry = super::super::agent_execution::registry(host).map_err(|e| e.to_string())?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let agent = registry.agent_of_session(session.id);
+        let agent = registry.agent_of_session(session.id).and_then(|agent| {
+            match (agent, &launch.session_id) {
+                (None, Some(conversation)) => registry.agent_started_with(conversation),
+                (agent, _) => Ok(agent),
+            }
+        });
         Ok::<_, String>((registry.projects().map_err(|e| e.to_string())?, agent))
     };
     let (projects, agent) = match read() {

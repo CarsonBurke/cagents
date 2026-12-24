@@ -123,6 +123,23 @@ impl Place {
         directories.reverse();
         directories
     }
+
+    /// The names a provider's record may know one of `directories` by: its
+    /// own, and the way `written` spells it through a symbolic link.
+    fn spellings(&self, written: &Path, directories: &[&Path]) -> BTreeSet<String> {
+        let linked = written
+            .ancestors()
+            .filter(|path| path.is_absolute())
+            .filter(|path| {
+                fs::canonicalize(path).is_ok_and(|path| directories.contains(&path.as_path()))
+            });
+        directories
+            .iter()
+            .copied()
+            .chain(linked)
+            .filter_map(|path| path.to_str().map(str::to_owned))
+            .collect()
+    }
 }
 
 /// What a chat does about the trust of its project.
@@ -146,7 +163,7 @@ pub fn decide(
 ) -> Decision {
     let answered = match provider {
         Provider::Claude => claude::recorded(recipe, place),
-        Provider::Codex => codex::recorded(recipe, place),
+        Provider::Codex => codex::recorded(recipe, place, Path::new(codex::SYSTEM)),
         Provider::Muse => muse::recorded(recipe, place),
         _ => return Decision::ProvidersOwn,
     };
@@ -193,7 +210,8 @@ pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<CodexT
         checkout,
         directory,
     };
-    (!codex::recorded(recipe, &place)).then(|| codex_trust(recipe, &place, false))
+    (!codex::recorded(recipe, &place, Path::new(codex::SYSTEM)))
+        .then(|| codex_trust(recipe, &place, false))
 }
 
 /// What settles a project's trust for one Codex thread.
@@ -211,8 +229,16 @@ pub struct CodexTrust {
 /// as trusted.
 pub fn codex_trust(recipe: &LaunchRecipe, place: &Place, trusted: bool) -> CodexTrust {
     let level = if trusted { "trusted" } else { "untrusted" };
+    // Codex decides for each directory whose configuration it reads.
+    let projects: Map<String, Value> = codex::decided(place)
+        .into_iter()
+        .map(|directory| {
+            let directory = directory.to_string_lossy().into_owned();
+            (directory, json!({ "trust_level": level }))
+        })
+        .collect();
     CodexTrust {
-        projects: json!({ (place.directory.to_string_lossy()): { "trust_level": level } }),
+        projects: Value::Object(projects),
         modes: codex::modes(recipe, place, trusted, Path::new(codex::SYSTEM)),
     }
 }
@@ -225,6 +251,10 @@ fn holds_secret(text: &str) -> bool {
 }
 
 fn read(path: &Path) -> Option<String> {
+    read_up_to(path, MAX_FILE_BYTES)
+}
+
+fn read_up_to(path: &Path, limit: u64) -> Option<String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     // A FIFO in place of the file must not hold the launch.
@@ -234,11 +264,11 @@ fn read(path: &Path) -> Option<String> {
         .open(path)
         .ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+    if !metadata.is_file() || metadata.len() > limit {
         return None;
     }
     let mut text = String::new();
-    file.take(MAX_FILE_BYTES).read_to_string(&mut text).ok()?;
+    file.take(limit).read_to_string(&mut text).ok()?;
     Some(text)
 }
 
@@ -316,9 +346,13 @@ mod claude {
         Servers(Value),
     }
 
+    /// The largest `.claude.json` read. It grows with every project used.
+    const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
+
     pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
-        let Some(projects) = records(recipe) else {
-            return false;
+        let Ok(projects) = records(recipe) else {
+            // It may hold an answer, or turn one of the servers off.
+            return true;
         };
         place
             .directory
@@ -333,12 +367,29 @@ mod claude {
             })
     }
 
-    fn records(recipe: &LaunchRecipe) -> Option<Map<String, Value>> {
-        let home = directory_from(recipe, "CLAUDE_CONFIG_DIR")
-            .or_else(|| directory_from(recipe, "HOME"))?;
-        match read_json(&home.join(".claude.json"))?.get_mut("projects")? {
-            Value::Object(projects) => Some(std::mem::take(projects)),
-            _ => None,
+    /// What Claude Code recorded of each project, none where it has no
+    /// record. An error when there is one that can't be read.
+    fn records(recipe: &LaunchRecipe) -> Result<Map<String, Value>, Unreadable> {
+        let Some(home) =
+            directory_from(recipe, "CLAUDE_CONFIG_DIR").or_else(|| directory_from(recipe, "HOME"))
+        else {
+            return Ok(Map::new());
+        };
+        let mut record = own_file(&home.join(".claude.json"), MAX_RECORD_BYTES)?;
+        Ok(match record.get_mut("projects") {
+            Some(Value::Object(projects)) => std::mem::take(projects),
+            _ => Map::new(),
+        })
+    }
+
+    struct Unreadable;
+
+    /// One of the person's own files, null where there is none.
+    fn own_file(path: &Path, limit: u64) -> Result<Value, Unreadable> {
+        match read_up_to(path, limit) {
+            Some(text) => serde_json::from_str(&text).map_err(|_| Unreadable),
+            None if fs::symlink_metadata(path).is_err() => Ok(Value::Null),
+            None => Err(Unreadable),
         }
     }
 
@@ -400,13 +451,16 @@ mod claude {
                     }
                 }
             }
-            if options.takes_project_servers {
+            // Unread, the person's own settings may turn any of them off.
+            if options.takes_project_servers
+                && let Ok(turned_off) = turned_off(recipe, place)
+            {
                 let mut off: BTreeSet<String> = settings
                     .iter()
                     .flat_map(|settings| strings(&settings["disabledMcpjsonServers"]))
                     .map(str::to_owned)
                     .collect();
-                off.extend(turned_off(recipe, place));
+                off.extend(turned_off);
                 project.read_servers(place, &off, &mut room);
             }
             project
@@ -427,7 +481,10 @@ mod claude {
                     let on: Map<String, Value> = servers
                         .into_iter()
                         .filter(|(name, server)| {
-                            !off.contains(name) && asks(server) && shows_no_secret(server)
+                            !off.contains(name)
+                                && asks(server)
+                                && !holds_secret(name)
+                                && shows_no_secret(server)
                         })
                         .collect();
                     let names: Vec<_> = on.keys().cloned().collect();
@@ -520,19 +577,21 @@ mod claude {
     }
 
     /// The project's MCP servers the person turned off for themselves.
-    fn turned_off(recipe: &LaunchRecipe, place: &Place) -> Vec<String> {
+    fn turned_off(recipe: &LaunchRecipe, place: &Place) -> Result<Vec<String>, Unreadable> {
         let own = directory_from(recipe, "CLAUDE_CONFIG_DIR")
             .or_else(|| Some(directory_from(recipe, "HOME")?.join(".claude")))
-            .and_then(|home| read_json(&home.join("settings.json")));
-        let recorded = records(recipe).unwrap_or_default();
+            .map(|home| own_file(&home.join("settings.json"), MAX_FILE_BYTES))
+            .transpose()?;
+        let recorded = records(recipe)?;
         let here = [&place.directory, &place.checkout, &place.root]
             .into_iter()
             .filter_map(|directory| recorded.get(directory.to_str()?));
-        own.iter()
+        Ok(own
+            .iter()
             .chain(here)
             .flat_map(|source| strings(&source["disabledMcpjsonServers"]))
             .map(str::to_owned)
-            .collect()
+            .collect())
     }
 
     fn strings(value: &Value) -> impl Iterator<Item = &str> {
@@ -610,22 +669,29 @@ mod codex {
         trusted: bool,
         system: &Path,
     ) -> BTreeMap<&'static str, &'static str> {
-        let mut files: Vec<_> = home(recipe).into_iter().collect();
-        if trusted {
-            files.extend(place.directories().iter().map(|path| path.join(".codex")));
-        }
-        files.push(system.to_path_buf());
-        let mut files: Vec<_> = files.iter().map(|path| path.join("config.toml")).collect();
-        files.push(system.join("managed_config.toml"));
+        let own = home(recipe)
+            .map(|home| home.join("config.toml"))
+            .into_iter()
+            .chain(computer(system));
+        let projects = place
+            .directories()
+            .into_iter()
+            .filter(|_| trusted)
+            .map(|directory| directory.join(".codex/config.toml"));
         let requirements = system.join("requirements.toml");
         // A file that can't be read may choose either.
-        let Some(configurations) = files
-            .iter()
-            .map(|path| table(path))
-            .collect::<Option<Vec<_>>>()
+        let Some(mut configurations) = own.map(|path| table(&path)).collect::<Option<Vec<_>>>()
         else {
             return BTreeMap::new();
         };
+        for path in projects {
+            let Some(mut configuration) = table(&path) else {
+                return BTreeMap::new();
+            };
+            // Codex takes a profile from the person's own files only.
+            configuration.remove("profile");
+            configurations.push(configuration);
+        }
         let Some(requirements) = table(&requirements) else {
             return BTreeMap::new();
         };
@@ -660,6 +726,21 @@ mod codex {
         modes
     }
 
+    /// The files that configure Codex for everyone on the computer.
+    fn computer(system: &Path) -> [PathBuf; 2] {
+        ["config.toml", "managed_config.toml"].map(|name| system.join(name))
+    }
+
+    /// The directories Codex looks a project's trust up by: each whose
+    /// configuration it reads, and the primary checkout.
+    pub(super) fn decided(place: &Place) -> Vec<&Path> {
+        let mut directories = place.directories();
+        if place.root != place.checkout {
+            directories.push(&place.root);
+        }
+        directories
+    }
+
     /// The file's settings, none where there is no file. `None` when it can't
     /// be read.
     fn table(path: &Path) -> Option<toml::Table> {
@@ -669,35 +750,40 @@ mod codex {
         }
     }
 
-    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place) -> bool {
+    pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place, system: &Path) -> bool {
         let Some(home) = home(recipe) else {
             // Nowhere to look for an answer, so there may be one.
             return true;
         };
-        let path = home.join("config.toml");
-        let Some(text) = read(&path) else {
-            // One that is there and can't be read may hold an answer.
-            return fs::symlink_metadata(&path).is_ok();
-        };
-        let Ok(configuration) = toml::from_str::<toml::Table>(&text) else {
-            return true;
-        };
-        let Some(projects) = configuration
-            .get("projects")
-            .and_then(toml::Value::as_table)
-        else {
-            return false;
-        };
-        [&place.directory, &place.checkout, &place.root]
+        let names = place.spellings(&recipe.working_directory, &decided(place));
+        [home.join("config.toml")]
             .into_iter()
-            .filter_map(|directory| projects.get(directory.to_str()?))
-            .any(|project| project.get("trust_level").is_some())
+            .chain(computer(system))
+            .any(|path| {
+                // One that is there and can't be read may hold an answer.
+                table(&path).is_none_or(|configuration| {
+                    configuration
+                        .get("projects")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|projects| {
+                            names
+                                .iter()
+                                .filter_map(|name| projects.get(name))
+                                .any(|project| project.get("trust_level").is_some())
+                        })
+                })
+            })
     }
 
     pub(super) fn brings(place: &Place) -> Vec<String> {
         let mut names = BTreeSet::new();
         let (mut settings, mut hooks, mut rules) = (false, false, false);
         for directory in place.directories() {
+            // A linked worktree runs the hooks of the primary checkout.
+            hooks |= place.root != place.checkout
+                && directory
+                    .strip_prefix(&place.checkout)
+                    .is_ok_and(|below| place.root.join(below).join(".codex/hooks.json").is_file());
             let directory = directory.join(".codex");
             hooks |= directory.join("hooks.json").is_file();
             rules |= has_entries(&directory.join("rules"));
@@ -744,9 +830,12 @@ mod muse {
             // One that is there and can't be read may hold an answer.
             return fs::symlink_metadata(&path).is_ok();
         };
-        [&place.directory, &place.checkout]
-            .into_iter()
-            .filter_map(|directory| directory.to_str())
+        place
+            .spellings(
+                &recipe.working_directory,
+                &[&place.directory, &place.checkout],
+            )
+            .iter()
             .any(|key| record["projects"][key]["decision"].is_string())
     }
 

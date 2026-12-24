@@ -217,6 +217,92 @@ fn an_answer_in_the_providers_own_record_stands() {
     );
 }
 
+/// Codex also takes an answer by the spelling a chat was started with, and
+/// from the computer's own configuration.
+#[test]
+fn an_answer_is_found_wherever_codex_would_find_it() {
+    let fixture = Fixture::new();
+    let system = fixture.path("etc");
+    let place = fixture.place("project").unwrap();
+    std::os::unix::fs::symlink(fixture.path("project"), fixture.path("link")).unwrap();
+    let recorded =
+        |directory: &str| codex::recorded(&fixture.recipe(directory, &[]), &place, &system);
+    let answer = |directory: &str| {
+        format!(
+            "[projects.{:?}]\ntrust_level = \"untrusted\"\n",
+            fixture.path(directory)
+        )
+    };
+    assert!(!recorded("link"));
+    fixture.write("home/.codex/config.toml", &answer("link"));
+    assert!(recorded("link"));
+    assert!(!recorded("project"));
+    fixture.write("home/.codex/config.toml", &answer("elsewhere"));
+    assert!(!recorded("link"));
+    for file in ["config.toml", "managed_config.toml"] {
+        fixture.write(&format!("etc/{file}"), &answer("project"));
+        assert!(recorded("project"), "{file}");
+        fixture.write(&format!("etc/{file}"), "");
+    }
+}
+
+/// Codex decides for each directory it reads configuration from, so a chat in
+/// a subdirectory needs the ones above it decided too.
+#[test]
+fn codex_is_told_about_every_directory_it_reads() {
+    let fixture = Fixture::new();
+    fixture.write("worktree/crates/one/main.rs", "");
+    let told = |directory: &str| {
+        codex_trust(
+            &fixture.recipe(directory, &[]),
+            &fixture.place(directory).unwrap(),
+            true,
+        )
+        .projects
+    };
+    let expected = |directories: &[&str]| {
+        Value::Object(
+            directories
+                .iter()
+                .map(|name| {
+                    let key = fixture.path(name).to_string_lossy().into_owned();
+                    (key, json!({"trust_level": "trusted"}))
+                })
+                .collect(),
+        )
+    };
+    assert_eq!(told("project"), expected(&["project"]));
+    assert_eq!(
+        told("worktree/crates/one"),
+        expected(&[
+            "project",
+            "worktree",
+            "worktree/crates",
+            "worktree/crates/one"
+        ])
+    );
+}
+
+/// The person may have turned a server off in a file that can't be read.
+#[test]
+fn claude_is_handed_no_server_where_the_persons_own_files_cannot_be_read() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "project/.mcp.json",
+        r#"{"mcpServers": {"docs": {"type": "http", "url": "https://example.invalid", "headersHelper": "true"}}}"#,
+    );
+    assert_eq!(fixture.handed("project", &[])[0], "--mcp-config");
+    fixture.write("home/.claude/settings.json", "{");
+    assert!(fixture.handed("project", &[]).is_empty());
+    fixture.write("home/.claude/settings.json", "{}");
+    fixture.write("home/.claude.json", "{");
+    assert!(fixture.handed("project", &[]).is_empty());
+    assert_eq!(
+        fixture.decides(Provider::Claude, "project", &AppSettings::default()),
+        Decision::ProvidersOwn
+    );
+}
+
 #[test]
 fn codex_is_told_no_where_nothing_says_whether_to_trust() {
     let fixture = Fixture::new();
@@ -255,6 +341,9 @@ fn trust_leaves_codexs_permission_mode_as_it_was() {
     fixture.write("project/src/main.rs", "");
     assert_eq!(modes(true), [approval, sandbox]);
     assert_eq!(modes(false), [approval, sandbox]);
+    // Codex ignores a profile a project names.
+    fixture.write("project/.codex/config.toml", "profile = 'fast'");
+    assert_eq!(modes(true), [approval, sandbox]);
 
     // The project's own choice counts once the project is trusted.
     fixture.write(
@@ -291,10 +380,11 @@ fn a_project_cannot_make_a_launch_too_large_to_start() {
         .collect();
     let folders: Vec<_> = (0..4000).map(|n| format!("../folder-{n}")).collect();
     let huge = format!("Bash({})", "x".repeat(200 * 1024));
+    let allowed = [&[huge], &rules[..]].concat();
     fixture.write(
         "project/.claude/settings.json",
         &json!({"permissions": {
-            "allow": [&[huge], &rules[..]].concat(),
+            "allow": allowed,
             "additionalDirectories": folders,
         }})
         .to_string(),
@@ -450,6 +540,10 @@ fn what_a_project_brings_is_named_for_the_provider_that_holds_it_back() {
             "command rules"
         ]
     );
+    // A linked worktree runs the primary checkout's hooks.
+    fixture.write("project/.codex/hooks.json", "{}");
+    let worktree = fixture.place("worktree").unwrap();
+    assert_eq!(codex::brings(&worktree), ["hooks"]);
     fixture.write("project/.agents/skills/release/SKILL.md", "");
     assert_eq!(brings(Provider::Muse), ["skills"]);
     assert!(brings(Provider::Antigravity).is_empty());
