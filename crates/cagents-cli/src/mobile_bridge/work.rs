@@ -877,12 +877,11 @@ impl Accounts {
         let RunsAs::Switched(accounts) = runs_as else {
             return Some(offered);
         };
-        // Work stays on the person's default, whatever that lists.
-        let Some((registry, _)) = self
-            .registry
-            .as_ref()
-            .filter(|(registry, _)| registry.automatic(provider))
-        else {
+        // Work stays on the person's default, whatever that lists. Where an
+        // Antigravity model starts goes by its quota, which isn't read here.
+        let Some((registry, _)) = self.registry.as_ref().filter(|(registry, _)| {
+            provider != Provider::Antigravity && registry.automatic(provider)
+        }) else {
             return Some(offered);
         };
         let now = cagents::chat::now_ms().unwrap_or_default();
