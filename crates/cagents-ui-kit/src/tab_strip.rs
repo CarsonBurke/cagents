@@ -17,6 +17,10 @@ pub const SPACING: f32 = 4.0;
 /// reveal and reorder coordinates include the leading inset.
 pub const EDGE_INSET: f32 = 8.0;
 
+/// The end of a [`reorderable`] strip its tabs leave to the control pinned
+/// after them, inset included.
+pub(crate) const PINNED_WIDTH: f32 = design::PRIMARY_CONTROL_SIZE + EDGE_INSET;
+
 /// The narrowest tabs get before the strip scrolls rather than squeezing
 /// them further: enough for a mark, a few characters of title and, on the
 /// focused or hovered tab, its close control.
@@ -45,13 +49,18 @@ pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
     fitting.max(scrolling).max(NARROWEST_TAB_WIDTH)
 }
 
-/// Where a strip scrolled to `offset` scrolls to show the tab at `index`
-/// whole, moving as little as it can, or `None` when the tab is already in
-/// view.
+/// How wide the scrolling row of a [`reorderable`] strip is: `count` tabs
+/// `width` wide after its inset, each followed by its gap.
+fn row_width(count: usize, width: f32) -> f32 {
+    EDGE_INSET + count as f32 * (width + SPACING)
+}
+
+/// Where a [`reorderable`] strip scrolled to `offset` scrolls to show the tab
+/// at `index` whole, moving as little as it can, or `None` when the tab is
+/// already in view.
 ///
-/// The strip lays out `count` tabs `width` wide, [`SPACING`] apart, between
-/// [`EDGE_INSET`]s, with `trailing` after them, such as a new tab control,
-/// and shows `viewport` of that row. The tab is kept
+/// The strip lays out `count` tabs `width` wide, and is `strip` wide itself,
+/// the control pinned after the tabs included. The tab is kept
 /// [`OVERFLOW_FADE`](crate::interaction::OVERFLOW_FADE) clear of an edge
 /// where the strip fades, so a revealed tab never reads as cut off; at the
 /// row's own ends there is no fade, and the tab may reach the inset.
@@ -63,12 +72,12 @@ pub fn reveal_offset(
     index: usize,
     count: usize,
     width: f32,
-    trailing: f32,
-    viewport: f32,
+    strip: f32,
     offset: f32,
 ) -> Option<f32> {
     let pitch = width + SPACING;
-    let content = 2.0 * EDGE_INSET + count as f32 * pitch + trailing;
+    let content = row_width(count, width);
+    let viewport = content.min((strip - PINNED_WIDTH).max(0.0));
     let max = (content - viewport).max(0.0);
     let margin = crate::interaction::OVERFLOW_FADE;
     let leading = EDGE_INSET + index as f32 * pitch;
@@ -184,14 +193,6 @@ pub fn tab_width(
     hold.map_or(live, |hold| hold.width(live, available, shown))
 }
 
-/// How a strip whose owner holds its tabs' width hears the pointer come and
-/// go; see [`crate::interaction::hover_region`].
-pub struct Hover<'a, Message> {
-    /// Whether the owner holds the strip now.
-    pub held: bool,
-    pub on_hover: Box<dyn Fn(bool) -> Message + 'a>,
-}
-
 pub struct Reordering<'a, Message> {
     pub order: Vec<crate::model::CardId>,
     pub tab_width: f32,
@@ -200,6 +201,10 @@ pub struct Reordering<'a, Message> {
     pub dropped: Box<dyn Fn(crate::model::CardId, Option<crate::model::CardId>) -> Message + 'a>,
 }
 
+/// A strip whose tabs, all `reordering.tab_width` wide, are dragged into
+/// another order, with `pinned`, such as a new tab control, after the last
+/// one. Tabs that don't fit scroll beneath the strip's end, and `pinned`
+/// stays there in view.
 pub fn reorderable<'a, Message: 'a>(
     id: widget::Id,
     tab_row: Vec<Element<'a, Message>>,
@@ -207,20 +212,16 @@ pub fn reorderable<'a, Message: 'a>(
     header_height: f32,
     on_scroll: Option<OnScroll<'a, Message>>,
     reordering: Reordering<'a, Message>,
-    hover: Option<Hover<'a, Message>>,
+    pinned: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let strip = strip(
+    strip(
         id,
         tab_row,
         row_height,
         header_height,
         on_scroll,
-        Some(reordering),
-    );
-    match hover {
-        Some(Hover { held, on_hover }) => crate::interaction::hover_region(strip, held, on_hover),
-        None => strip,
-    }
+        Some((reordering, pinned)),
+    )
 }
 
 fn strip<'a, Message: 'a>(
@@ -229,37 +230,44 @@ fn strip<'a, Message: 'a>(
     row_height: f32,
     header_height: f32,
     on_scroll: Option<OnScroll<'a, Message>>,
-    reordering: Option<Reordering<'a, Message>>,
+    reordering: Option<(Reordering<'a, Message>, Element<'a, Message>)>,
 ) -> Element<'a, Message> {
     let row = widget::row::with_children(tab_row)
         .spacing(SPACING)
-        .padding([0.0, EDGE_INSET])
         .align_y(cosmic::iced::Alignment::Center)
         .height(row_height);
+    let mut width = Length::Fill;
+    let mut pinned = None;
     let row = match reordering {
-        Some(config) => crate::reorder::strip(
-            row,
-            config
-                .order
-                .into_iter()
-                .enumerate()
-                .map(|(index, id)| crate::reorder::Item {
-                    id,
-                    start: EDGE_INSET + index as f32 * (config.tab_width + SPACING),
-                    width: config.tab_width,
-                })
-                .collect(),
-            false,
-            config.enabled,
-            None,
-            config.select,
-            config.dropped,
-        ),
-        None => row.into(),
+        Some((config, control)) => {
+            // The strip is no wider than its tabs, so that what is pinned
+            // follows the last one.
+            width = Length::Fixed(row_width(config.order.len(), config.tab_width));
+            pinned = Some(control);
+            crate::reorder::strip(
+                row.padding(cosmic::iced::Padding::ZERO.left(EDGE_INSET).right(SPACING)),
+                config
+                    .order
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, id)| crate::reorder::Item {
+                        id,
+                        start: EDGE_INSET + index as f32 * (config.tab_width + SPACING),
+                        width: config.tab_width,
+                    })
+                    .collect(),
+                false,
+                config.enabled,
+                None,
+                config.select,
+                config.dropped,
+            )
+        }
+        None => row.padding([0.0, EDGE_INSET]).into(),
     };
-    // Every strip keeps its room while the pointer is on it, so a tab
-    // closed near the end of a scrolled strip does not slide the rest under
-    // the pointer as the strip clamps its offset.
+    // Every strip stays scrolled where it is while the pointer is on it, so
+    // a tab closed near the end of a scrolled strip does not slide the rest
+    // under the pointer as the strip clamps its offset.
     let row = crate::interaction::hover_hold::hold_extent(row);
     let mut tabs = widget::scrollable::horizontal(row)
         .id(id)
@@ -270,14 +278,17 @@ fn strip<'a, Message: 'a>(
         .direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::hidden(),
         ))
-        .width(Length::Fill)
+        .width(width)
         .height(row_height);
     if let Some(on_scroll) = on_scroll {
         tabs = tabs.on_scroll(on_scroll);
     }
-    widget::container(crate::interaction::overflow_fade_x(
-        crate::interaction::horizontal_wheel(tabs),
-    ))
+    let tabs = crate::interaction::overflow_fade_x(crate::interaction::horizontal_wheel(tabs));
+    match pinned {
+        Some(pinned) => widget::container(crate::ui_controls::trailing(tabs, pinned, 0.0))
+            .padding(cosmic::iced::Padding::ZERO.right(EDGE_INSET)),
+        None => widget::container(tabs),
+    }
     .center_y(Length::Fill)
     // Callers pass the nominal header height; the bar that receives the strip
     // spends `BORDER_WIDTH` of it on the rule beneath. Reserving it here keeps
@@ -381,9 +392,10 @@ mod tests {
     #[test]
     fn revealing_a_tab_scrolls_just_far_enough_to_show_it_clear_of_the_fades() {
         let margin = crate::interaction::OVERFLOW_FADE;
-        // Eleven 112 px tabs and a 32 px control in a 600 px strip.
-        let reveal = |index, offset| reveal_offset(index, 11, 112.0, 32.0, 600.0, offset);
-        let max = 2.0 * EDGE_INSET + 11.0 * (112.0 + SPACING) + 32.0 - 600.0;
+        // Eleven 112 px tabs in a strip that shows 600 px of them.
+        let strip = 600.0 + PINNED_WIDTH;
+        let reveal = |index, offset| reveal_offset(index, 11, 112.0, strip, offset);
+        let max = row_width(11, 112.0) - 600.0;
         // In view, clear of the fades: no scroll at all.
         assert_eq!(reveal(1, 0.0), None);
         assert_eq!(reveal(5, 400.0), None);
@@ -399,20 +411,18 @@ mod tests {
         // The row's ends have no fade to keep clear of.
         assert_eq!(reveal(0, 30.0), Some(0.0));
         assert_eq!(reveal(10, max), None);
-        // The last tab still clears the new tab control's fade.
-        let last = reveal(10, 0.0).unwrap();
-        assert!((last - (leading(10) + 112.0 + margin - 600.0)).abs() < 0.01);
-        assert!(last <= max);
+        // The last tab comes to rest beside the control pinned after it.
+        assert_eq!(reveal(10, 0.0), Some(max));
         // A row that fits never scrolls, and settles back from an offset it
         // no longer has.
-        assert_eq!(reveal_offset(2, 3, 112.0, 32.0, 600.0, 0.0), None);
-        assert_eq!(reveal_offset(0, 3, 112.0, 32.0, 600.0, 40.0), Some(0.0));
+        assert_eq!(reveal_offset(2, 3, 112.0, strip, 0.0), None);
+        assert_eq!(reveal_offset(0, 3, 112.0, strip, 40.0), Some(0.0));
         // A strip held past its end after a close stays put for a tab in
         // view, rather than settling under the pointer.
-        assert_eq!(reveal_offset(2, 3, 112.0, 32.0, 600.0, 40.0), None);
+        assert_eq!(reveal_offset(2, 3, 112.0, strip, 40.0), None);
         assert_eq!(reveal(9, max + 116.0), None);
         // A tab wider than the strip keeps its start in view.
-        let wide = reveal_offset(1, 3, 900.0, 32.0, 600.0, 0.0).unwrap();
+        let wide = reveal_offset(1, 3, 900.0, strip, 0.0).unwrap();
         assert!((wide - (EDGE_INSET + 904.0 - margin)).abs() < 0.01);
     }
 
@@ -561,5 +571,229 @@ mod tests {
         assert_eq!(viewport.x, 0.0);
         assert_eq!(viewport.width, 300.0);
         assert_eq!(content.width, 500.0 + 2.0 * EDGE_INSET);
+    }
+
+    /// A [`reorderable`] strip [`STRIP`] wide of tabs [`TAB`] wide, with a
+    /// control pinned after them, kept mounted while tabs open and close.
+    struct Strip {
+        cards: Vec<crate::model::CardId>,
+        element: Element<'static, Dropped>,
+        tree: Tree,
+        node: layout::Node,
+        renderer: cosmic::Renderer,
+    }
+
+    /// Which tab was dropped, and the one it now comes before.
+    type Dropped = (crate::model::CardId, Option<crate::model::CardId>);
+
+    /// What a mounted [`Strip`] shows.
+    #[derive(Debug, Default)]
+    struct Mounted {
+        /// Where the tabs are in view.
+        tabs: Rectangle,
+        /// How wide they are together, and how far they are scrolled.
+        content: f32,
+        offset: f32,
+        pinned: Rectangle,
+    }
+
+    const STRIP: f32 = 300.0;
+    const TAB: f32 = 60.0;
+
+    impl Operation for Mounted {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            _: Option<&widget::Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            translation: Vector,
+            _: &mut dyn operation::Scrollable,
+        ) {
+            self.tabs = bounds;
+            self.content = content.width;
+            self.offset = translation.x;
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: Rectangle) {
+            if id == Some(&widget::Id::new("pinned")) {
+                self.pinned = bounds;
+            }
+        }
+    }
+
+    impl Strip {
+        fn new(count: usize) -> Self {
+            let cards: Vec<_> = (0..count).map(|_| crate::model::CardId::new()).collect();
+            let element = Self::view(&cards);
+            let tree = Tree::new(element.as_widget());
+            let mut strip = Self {
+                cards,
+                element,
+                tree,
+                node: layout::Node::default(),
+                renderer: crate::ui_controls::accessibility_probe::headless_renderer(),
+            };
+            strip.lay_out();
+            strip
+        }
+        fn view(cards: &[crate::model::CardId]) -> Element<'static, Dropped> {
+            reorderable(
+                widget::Id::new("strip"),
+                cards
+                    .iter()
+                    .map(|&card| {
+                        crate::reorder::handle(widget::Space::new().width(TAB).height(24), card)
+                    })
+                    .collect(),
+                24.0,
+                32.0,
+                None,
+                Reordering {
+                    order: cards.to_vec(),
+                    tab_width: TAB,
+                    enabled: true,
+                    select: Box::new(|card| (card, Some(card))),
+                    dropped: Box::new(|card, before| (card, before)),
+                },
+                widget::container(
+                    widget::Space::new()
+                        .width(design::PRIMARY_CONTROL_SIZE)
+                        .height(24),
+                )
+                .id(widget::Id::new("pinned"))
+                .into(),
+            )
+        }
+        fn lay_out(&mut self) {
+            self.node = self.element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(STRIP, 32.0)),
+            );
+        }
+        fn close_last(&mut self) {
+            self.cards.pop();
+            self.element = Self::view(&self.cards);
+            self.tree.diff(self.element.as_widget_mut());
+            self.lay_out();
+        }
+        fn operate(&mut self, operation: &mut dyn Operation) {
+            self.element.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&self.node),
+                &self.renderer,
+                operation,
+            );
+        }
+        fn mounted(&mut self) -> Mounted {
+            let mut mounted = Mounted::default();
+            self.operate(&mut mounted);
+            mounted
+        }
+        fn scroll_to_end(&mut self) {
+            self.operate(&mut operation::scrollable::snap_to(
+                widget::Id::new("strip"),
+                scrollable::RelativeOffset::END.into(),
+            ));
+        }
+        /// Hands the strip an event with the pointer at `x`, and lays it out
+        /// again if it asks for that.
+        fn event(&mut self, event: cosmic::iced::mouse::Event, x: f32) -> Vec<Dropped> {
+            use cosmic::iced::advanced::{Shell, clipboard};
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            self.element.as_widget_mut().update(
+                &mut self.tree,
+                &cosmic::iced::Event::Mouse(event),
+                Layout::new(&self.node),
+                cosmic::iced::mouse::Cursor::Available(cosmic::iced::Point::new(x, 16.0)),
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(Size::new(STRIP, 32.0)),
+            );
+            if shell.is_layout_invalid() {
+                self.lay_out();
+            }
+            messages
+        }
+        fn point_at(&mut self, x: f32) -> Vec<Dropped> {
+            let position = cosmic::iced::Point::new(x, 16.0);
+            self.event(cosmic::iced::mouse::Event::CursorMoved { position }, x)
+        }
+        /// Drags whatever is at `from` to `to`.
+        fn drag(&mut self, from: f32, to: f32) -> Vec<Dropped> {
+            use cosmic::iced::mouse::{Button, Event};
+            self.point_at(from);
+            let mut messages = self.event(Event::ButtonPressed(Button::Left), from);
+            messages.extend(self.point_at(to));
+            messages.extend(self.event(Event::ButtonReleased(Button::Left), to));
+            messages
+        }
+    }
+
+    #[test]
+    fn the_pinned_control_follows_the_last_tab_and_stays_in_view() {
+        let few = Strip::new(3).mounted();
+        assert_eq!(few.pinned.x, EDGE_INSET + 3.0 * (TAB + SPACING));
+        assert_eq!(few.tabs.x + few.tabs.width, few.pinned.x);
+        let mut many = Strip::new(30);
+        for scrolled in [false, true] {
+            if scrolled {
+                many.scroll_to_end();
+            }
+            let mounted = many.mounted();
+            assert_eq!(mounted.offset > 0.0, scrolled);
+            assert_eq!(mounted.content, row_width(30, TAB));
+            assert_eq!(mounted.pinned.x + mounted.pinned.width, STRIP - EDGE_INSET);
+            assert_eq!(mounted.tabs.x + mounted.tabs.width, mounted.pinned.x);
+        }
+        // None at all: the control starts the strip.
+        assert_eq!(Strip::new(0).mounted().pinned.x, EDGE_INSET);
+    }
+
+    #[test]
+    fn closing_tabs_under_the_pointer_moves_the_control_but_not_the_tabs() {
+        let mut strip = Strip::new(5);
+        strip.scroll_to_end();
+        strip.point_at(30.0);
+        let offset = strip.mounted().offset;
+        assert_eq!(offset, row_width(5, TAB) - (STRIP - PINNED_WIDTH));
+        for count in [4, 3] {
+            strip.close_last();
+            let mounted = strip.mounted();
+            assert_eq!(mounted.offset, offset, "{count} tabs slid");
+            assert_eq!(
+                mounted.pinned.x,
+                row_width(count, TAB).min(STRIP - PINNED_WIDTH)
+            );
+        }
+        // Reaching for the control settles the tabs, and leaves it there.
+        let reached = strip.mounted().pinned;
+        strip.point_at(reached.center_x());
+        let settled = strip.mounted();
+        assert_eq!(settled.offset, 0.0);
+        assert_eq!(settled.pinned, reached);
+    }
+
+    #[test]
+    fn a_tab_dropped_on_the_pinned_control_goes_last() {
+        let mut strip = Strip::new(3);
+        let first = strip.cards[0];
+        let pinned = strip.mounted().pinned;
+        assert_eq!(strip.drag(20.0, pinned.center_x()), [(first, None)]);
+        // The blank past it is the title bar's, not the strip's.
+        assert!(strip.drag(20.0, STRIP - 5.0).is_empty());
+        // Nor does pressing the control take a tab along.
+        assert!(strip.drag(pinned.center_x(), 20.0).is_empty());
+        // The same once the tabs scroll beneath it.
+        let mut strip = Strip::new(30);
+        let first = strip.cards[0];
+        let pinned = strip.mounted().pinned;
+        let dropped = strip.drag(20.0, pinned.center_x());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].0, first);
     }
 }
