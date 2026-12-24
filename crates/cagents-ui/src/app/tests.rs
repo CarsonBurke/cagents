@@ -10654,7 +10654,10 @@ mod repository_clone_navigation {
                 };
                 while let Some(action) = stream.next().await {
                     if let iced::runtime::Action::Output(cosmic::Action::App(
-                        message @ (Message::Repository(_) | Message::FileSearch(..)),
+                        message @ (Message::Repository(_)
+                        | Message::FileSearch(..)
+                        | Message::BranchUi(_)
+                        | Message::CommitUi(_)),
                     )) = action
                     {
                         pending.push_back(app.update(message));
@@ -10925,6 +10928,351 @@ mod repository_clone_navigation {
             app.review_position(card).unwrap().1,
             crate::sidebar::ReviewScope::Changes(ChangeArea::Untracked)
         );
+    }
+
+    fn git(fixture: &Fixture, arguments: &[&str]) -> String {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .current_dir(&fixture.root)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn snapshot(fixture: &Fixture) -> crate::repository::RepositorySnapshot {
+        RepositoryService::system("git")
+            .snapshot_with_options(
+                &fixture.root,
+                crate::repository::SnapshotOptions::default(),
+                &CancellationToken::default(),
+            )
+            .unwrap()
+    }
+
+    /// What the panel and the pane each read by themselves once Git has moved.
+    async fn read_again(
+        app: &mut Cagents,
+        fixture: &Fixture,
+        key: &ActiveWorktreeKey,
+        card: CardId,
+    ) {
+        let snapshot = snapshot(fixture);
+        let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+        if let Some(previous) = &app.sidebar_model.source_control {
+            previous.carry_mutation_into(&mut source);
+        }
+        app.sidebar_model.source_control = Some(source);
+        let task = app.refresh_branch_changes(&snapshot);
+        settle(app, task).await;
+        let task = repository_runtime_mut(app, card).refresh_visible(card);
+        settle(app, repository_task(task)).await;
+    }
+
+    /// `text` of the fixture with other words on `lines`, counted from one.
+    fn changed_lines(fixture: &Fixture, lines: &[usize]) -> String {
+        (fixture.text.lines().enumerate())
+            .map(|(index, line)| {
+                if lines.contains(&(index + 1)) {
+                    format!("changed {line}\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect()
+    }
+
+    fn position(app: &Cagents, card: CardId) -> String {
+        let chords = crate::shortcut_hints::EditorChords::default();
+        app.diff_review(card, &chords).stepper.unwrap().position
+    }
+
+    /// An agent stages and commits the file being read. The pane says so, stays
+    /// on the line, and steps on through the list the file was opened from. The
+    /// button that staged the file doesn't become one that unstages it.
+    #[tokio::test]
+    async fn a_file_an_agent_commits_stays_on_screen_and_in_its_list() {
+        use crate::repository_widget::test_support::{read_line, top_line};
+
+        let fixture = Fixture::new().await;
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&fixture, &["add", "."]);
+        git(&fixture, &["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let text = changed_lines(&fixture, &[20, 50, 80]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        read_line(repository_runtime_mut(&mut app, card), card, 50);
+        assert_eq!(position(&app, card), "2 of 4 unstaged");
+
+        git(&fixture, &["add", "current.txt"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert_eq!(top_line(runtime(&app, card)), Some(50));
+        assert_eq!(position(&app, card), "Staged · 3 unstaged");
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewFinishFile { card });
+        settle(&mut app, task).await;
+        assert_eq!(
+            git(&fixture, &["diff", "--cached", "--name-only"]),
+            "current.txt"
+        );
+
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        let committed = DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD"])).unwrap(),
+            parent: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD~1"])).ok(),
+        };
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(top_line(runtime(&app, card)), Some(50));
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        assert!(app.diff_review(card, &chords).action.is_none());
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+        assert_eq!(position(&app, card), "2 of 3 unstaged");
+    }
+
+    /// A file of the branch goes on to the branch's new commits, on its line.
+    /// Another branch checked out doesn't take its place.
+    #[tokio::test]
+    async fn a_file_of_the_branch_follows_its_new_commits() {
+        use crate::repository_widget::test_support::{read_line, top_line};
+
+        let fixture = Fixture::new().await;
+        git(&fixture, &["remote", "add", "origin", "/nowhere"]);
+        git(
+            &fixture,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        );
+        git(
+            &fixture,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        );
+        for branch in ["elsewhere", "topic"] {
+            git(
+                &fixture,
+                &["checkout", "-q", "--no-track", "-b", branch, "origin/main"],
+            );
+            let text = changed_lines(&fixture, &[20, 50, 80]);
+            std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+            std::fs::write(fixture.root.join("other.txt"), branch).unwrap();
+            git(&fixture, &["commit", "-qam", branch]);
+        }
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = app.open_first_review_file(first);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let head = |app: &Cagents| match runtime(app, card).selected_diff_basis() {
+            DiffBasis::MergeBaseToHead { head, .. } => head.to_string(),
+            other => panic!("the branch is compared, not {other:?}"),
+        };
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("current.txt"))
+        );
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+        read_line(repository_runtime_mut(&mut app, card), card, 50);
+
+        let text = changed_lines(&fixture, &[20, 50, 80]);
+        std::fs::write(fixture.root.join("current.txt"), format!("top\n{text}")).unwrap();
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
+        assert_eq!(top_line(runtime(&app, card)), Some(51));
+        assert_eq!(position(&app, card), "1 of 2 on branch");
+
+        git(&fixture, &["checkout", "-q", "elsewhere"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
+        assert_eq!(position(&app, card), "Not the latest · 1 of 2 on branch");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("other.txt"))
+        );
+        assert_eq!(head(&app), git(&fixture, &["rev-parse", "elsewhere"]));
+        assert_eq!(position(&app, card), "2 of 2 on branch");
+    }
+
+    /// The files of a commit are stepped through once the panel has gone back
+    /// to the history, too.
+    #[tokio::test]
+    async fn a_commits_files_are_stepped_through_after_the_panel_leaves_it() {
+        let fixture = Fixture::new().await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        git(&fixture, &["commit", "-qam", "two"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let history = RepositoryService::system("git")
+            .history(
+                &HistoryRequest {
+                    worktree: fixture.root.clone(),
+                    revision: HistoryRevision::Head,
+                    page: 0,
+                    path: None,
+                },
+                &CancellationToken::default(),
+            )
+            .unwrap();
+        let oid = history[0].oid.clone();
+        let basis = DiffBasis::CommitToParent {
+            oid: oid.clone(),
+            parent: history[0].parents.first().cloned(),
+        };
+        let source = app.sidebar_model.source_control.as_mut().unwrap();
+        source.append_history(&history);
+
+        let task = app.open_history_commit(key.clone(), oid.clone());
+        settle(&mut app, task).await;
+        let path = RepoPath::parse("current.txt").unwrap();
+        let task = app.open_commit_file(key.clone(), oid, path);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "current.txt", &basis);
+        let task = app.update(Message::Sidebar(SidebarAction::CloseCommit {
+            key: key.clone(),
+        }));
+        settle(&mut app, task).await;
+        let source = app.sidebar_model.source_control.as_ref().unwrap();
+        assert!(source.commit_changes.is_none(), "the panel is back");
+        read_again(&mut app, &fixture, &key, card).await;
+
+        for (forward, shows, at) in [
+            (true, "other.txt", "2 of 2 in commit"),
+            (true, "other.txt", "2 of 2 in commit"),
+            (false, "current.txt", "1 of 2 in commit"),
+        ] {
+            let task = app.step_review_file(card, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &basis);
+            assert_eq!(position(&app, card), at);
+        }
+    }
+
+    /// Past the last change of a file is the first of the next, and before its
+    /// first the last of the one before. Holding the key stops at each file's
+    /// end, and nothing moves at the list's.
+    #[tokio::test]
+    async fn a_step_past_a_files_changes_goes_to_the_next_file() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        // With no file open the next one is the first there is.
+        let task =
+            app.navigate_local_diff(first, workspace_widget::GlobalShortcut::ReviewPreviousFile);
+        settle(&mut app, task).await;
+        assert!(runtime(&app, first).selected_path().is_none());
+        let task = app.navigate_local_diff(first, workspace_widget::GlobalShortcut::ReviewNextFile);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert_shows(&app, card, "current.txt", &unstaged);
+        assert_eq!(current_change(runtime(&app, card)), 0);
+
+        let press = |character: &str, repeat: bool| {
+            KeyPress::character(character)
+                .modifiers(keyboard::Modifiers::ALT)
+                .repeat(repeat)
+                .message(false)
+        };
+        for (key, repeat, shows, change) in [
+            ("k", false, "current.txt", 0),
+            ("j", true, "current.txt", 1),
+            ("j", true, "current.txt", 1),
+            ("j", false, "other.txt", 0),
+            ("j", false, "other.txt", 0),
+            ("k", true, "other.txt", 0),
+            ("k", false, "current.txt", 1),
+        ] {
+            let task = app.update(press(key, repeat));
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+            assert_eq!(
+                current_change(runtime(&app, card)),
+                change,
+                "{key} {repeat}"
+            );
+        }
+
+        // A file open to edit is in no list, though it held a comparison.
+        let task = open_file(&mut app, &key, "other.txt");
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        assert!(!runtime(&app, card).shows_diff());
+        assert!(app.review_position(card).is_none());
+    }
+
+    /// A chat's edit opens the file's diff at that edit.
+    #[tokio::test]
+    async fn an_edit_opens_its_files_diff_at_its_line() {
+        use crate::repository_widget::test_support::current_change;
+
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let text = changed_lines(&fixture, &[10, 50, 90]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        std::fs::write(fixture.root.join("other.txt"), "changed\n").unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        for (line, change) in [(None, 0), (Some(90), 2), (Some(50), 1)] {
+            let path = fixture.root.join("current.txt");
+            let task = app.try_open_worktree_diff(first, &path, line).unwrap();
+            settle(&mut app, task).await;
+            let card = app.workspace.focused().unwrap();
+            assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+            assert_eq!(current_change(runtime(&app, card)), change, "{line:?}");
+            let task = open_change(&mut app, &key, "other.txt", ChangeArea::Unstaged);
+            settle(&mut app, task).await;
+        }
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`
