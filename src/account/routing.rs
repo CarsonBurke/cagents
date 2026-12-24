@@ -1262,6 +1262,25 @@ pub fn refuses(
         })
 }
 
+/// Whether an account that still takes work has used up what its plan
+/// includes, so that more work there is paid for on top of it.
+#[cfg(feature = "host")]
+pub fn past_its_plan(account: &super::Account, snapshot: &UsageSnapshot, now: u64) -> bool {
+    matches!(snapshot.status, UsageStatus::Ok | UsageStatus::Warning)
+        // The provider itself says that this is still the plan's own usage.
+        && snapshot.ordinary_usage_allowed != Some(true)
+        // Its windows are pools of models, which `admission_block` reads.
+        && account.provider != Provider::Antigravity
+        && snapshot.windows.iter().any(|window| {
+            window.used >= 1.0
+                && whole_account(account.provider, None, window)
+                && window.reset_ms().map_or_else(
+                    || window_is_current(snapshot, window, now),
+                    |reset| reset > now,
+                )
+        })
+}
+
 /// When a spent account can take work again, where its usage says so.
 pub fn back_at(snapshot: &UsageSnapshot, now: u64) -> Option<u64> {
     let windows = snapshot
@@ -1386,14 +1405,7 @@ pub fn select_cached<'e>(
     if candidates.len() < 2 {
         return unrouted(preferred);
     }
-    if let Some(model) = model {
-        let offers: Vec<_> = candidates
-            .iter()
-            .map(|candidate| entry(candidate)?.offers(model, now))
-            .collect();
-        let mut passed_over = super::observations::passed_over(&offers).into_iter();
-        candidates.retain(|_| !passed_over.next().unwrap_or_default());
-    }
+    pass_over_for_model(&mut candidates, entries, now, model);
     if candidates == [preferred.clone()] {
         return unrouted(preferred);
     }
@@ -1428,6 +1440,85 @@ pub fn select_cached<'e>(
         reasoning_effort,
     )
     .unwrap_or_else(|| unrouted(candidates[0].clone()))
+}
+
+/// Leaves out the `candidates` whose own list lacks `model`, where another of
+/// them lists it.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn pass_over_for_model(
+    candidates: &mut Vec<super::Account>,
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    now: u64,
+    model: Option<&str>,
+) {
+    let Some(model) = model else {
+        return;
+    };
+    let offers: Vec<_> = candidates
+        .iter()
+        .map(|candidate| entries.get(&candidate.cache_key()?)?.offers(model, now))
+        .collect();
+    let mut passed_over = super::observations::passed_over(&offers).into_iter();
+    candidates.retain(|_| !passed_over.next().unwrap_or_default());
+}
+
+/// The account among those someone chose for this work, `among`, that has the
+/// most room for it, and the first of them where nothing tells them apart.
+/// Leave out the ones known to refuse the work. `None` only without any.
+#[cfg(feature = "host")]
+#[allow(clippy::too_many_arguments)]
+pub fn select_among<'e>(
+    registry: &super::registry::Registry,
+    among: &[super::Account],
+    entries: &std::collections::BTreeMap<String, super::cache::RoutingEntry>,
+    load: &dyn Fn(&AccountId) -> Vec<capacity::Session>,
+    expected_subagents: &dyn Fn(&AccountId) -> u32,
+    evidence: &dyn Fn(&str) -> Option<&'e capacity::learning::AccountEvidence>,
+    proposal: Proposal,
+    now: u64,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Option<Selected> {
+    // The room of another login that has taken an account's place is not the
+    // room of the account that was chosen.
+    let replaced = |account: &super::Account| {
+        account
+            .registry_key()
+            .and_then(|key| registry.find(key))
+            .zip(account.cache_key().and_then(|key| entries.get(&key)))
+            .and_then(|(registered, reading)| Some((registered, reading.identity()?)))
+            .is_some_and(|(registered, identity)| registered.conflicts_with(identity))
+    };
+    let mut candidates: Vec<_> = among
+        .iter()
+        .filter(|account| !replaced(account))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        candidates = among.to_vec();
+    }
+    pass_over_for_model(&mut candidates, entries, now, model);
+    let first = candidates.first()?.clone();
+    if candidates.len() > 1
+        && let Some(best) = best(
+            &candidates,
+            entries,
+            load,
+            expected_subagents,
+            evidence,
+            proposal,
+            now,
+            model,
+            reasoning_effort,
+        )
+    {
+        return Some(best);
+    }
+    Some(Selected {
+        account: first,
+        score: None,
+        decision: None,
+    })
 }
 
 /// The accounts of `provider` that positive, current provider evidence shows

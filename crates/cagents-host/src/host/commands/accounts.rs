@@ -1,10 +1,12 @@
 //! Command launch selection uses ordinary account defaults and local evidence.
+use std::collections::BTreeSet;
+
 use super::super::agent_execution::account_selection::{
     AccountSelection, ReservationGuard, Routing, RoutingRefresh, Work,
 };
 use crate::{
     account::{
-        AccountId, forecasts,
+        Account, AccountId, forecasts,
         routing::{self, AdmissionBlock},
     },
     agent::{self, Provider},
@@ -13,6 +15,7 @@ use crate::{
         AccountReset, Accounts, Definition, MAX_REFUSED_CANDIDATES, RefusalReason,
         RefusedCandidate, RoutingDecision, RoutingReason, RunError, Variant,
     },
+    host::model::Cause,
 };
 
 /// Reads again the usage that could change which account [`select`] chooses.
@@ -26,9 +29,6 @@ pub(super) fn refresh(
     target: &Target,
     ceiling: Option<&Ceiling>,
 ) -> Result<(), RunError> {
-    if definition.accounts != Accounts::Auto {
-        return Ok(());
-    }
     let mut read = Vec::new();
     for variant in &definition.variants {
         let Ok(spec) = spec_for(variant, target, ceiling) else {
@@ -38,13 +38,28 @@ pub(super) fn refresh(
             let reservations = std::sync::Arc::clone(host.account_reservations());
             let accounts = AccountSelection::current(host).map_err(RunError::Unavailable)?;
             let accounts = accounts.with_load(host, &mut Routing::lock(&reservations));
-            let Ok(account) = accounts.select(&spec) else {
+            let placed = place(&accounts, &spec, &definition.accounts);
+            let Some(first) = &placed.first else {
                 return Ok((None, false));
             };
-            Ok((
-                accounts.prepare_routing_refresh(host, &spec, &account),
-                accounts.block(&spec, &account).is_none(),
-            ))
+            let starts = placed.selected.is_some();
+            let work = named(&accounts, &spec, first);
+            let (model, effort) = (work.model.as_deref(), work.reasoning_effort.as_deref());
+            let among = |among: &[Account]| {
+                accounts.prepare_refresh_among(host, among, starts, model, effort)
+            };
+            let refresh = match &definition.accounts {
+                Accounts::Pinned(_) => among(&placed.among),
+                // The project's own account is the only one it may start on.
+                Accounts::Auto
+                    if !accounts.may_route(Some(&spec.target.repository), spec.provider) =>
+                {
+                    among(std::slice::from_ref(first))
+                }
+                Accounts::Auto if starts => accounts.prepare_refresh(host, first, model, effort),
+                Accounts::Auto => among(&accounts.of(spec.provider).collect::<Vec<_>>()),
+            };
+            Ok((refresh, starts))
         };
         let (refresh, mut admitted) = look()?;
         if let Some(refresh) = refresh.filter(|_| !read.contains(&variant.provider)) {
@@ -60,6 +75,149 @@ pub(super) fn refresh(
         }
     }
     Ok(())
+}
+
+/// Where one variant goes, as far as the accounts' usage says.
+#[derive(Default)]
+struct Placed {
+    selected: Option<routing::Selected>,
+    /// The account that comes first for it, whether or not that can take it.
+    first: Option<Account>,
+    /// The accounts chosen for the command that this variant can use.
+    among: Vec<Account>,
+    /// Those that can't take it, with why; one that isn't there has no reason.
+    refused: Vec<(Option<AccountId>, Option<AdmissionBlock>)>,
+}
+
+/// Finds an account with room for `spec` among those the command `allowed`:
+/// the ones chosen for it, or any that cagents may choose for its project.
+fn place(accounts: &AccountSelection, spec: &Spec, allowed: &Accounts) -> Placed {
+    let mut placed = Placed::default();
+    match allowed {
+        Accounts::Pinned(pinned) => {
+            for id in pinned.iter().filter(|id| of_provider(id, spec.provider)) {
+                let asked = Spec {
+                    account: Some(id.clone()),
+                    ..spec.clone()
+                };
+                match accounts.select(&asked) {
+                    Ok(account) => placed.among.push(account),
+                    Err(_) => placed.refused.push((Some(id.clone()), None)),
+                }
+            }
+            placed.first = placed.among.first().cloned();
+            let mut open = Vec::new();
+            // One chosen for its login that is on a key now takes nothing over
+            // from the others, since each use of it is billed.
+            let on_a_login = placed
+                .among
+                .iter()
+                .any(|account| !accounts.moved_to_a_key(account));
+            for account in &placed.among {
+                if on_a_login && accounts.moved_to_a_key(account) {
+                    placed.refused.push((Some(account.id()), None));
+                    continue;
+                }
+                match stop(accounts, spec, account) {
+                    Some(stop) => placed.refused.push((Some(account.id()), Some(stop))),
+                    None => open.push(account.clone()),
+                }
+            }
+            placed.selected = accounts.decide_among(
+                &open,
+                spec.model.as_deref(),
+                spec.reasoning_effort.as_deref(),
+            );
+        }
+        Accounts::Auto => {
+            let Ok(mut selected) = accounts.decide(&Work::Start(spec)) else {
+                placed.refused.push((None, None));
+                return placed;
+            };
+            placed.first = Some(selected.account.clone());
+            let may_route = accounts.may_route(Some(&spec.target.repository), spec.provider);
+            let mut left = BTreeSet::new();
+            while let Some(stop) = stop(accounts, spec, &selected.account) {
+                let work = named(accounts, spec, &selected.account);
+                let id = selected.account.id();
+                placed.refused.push((Some(id.clone()), Some(stop)));
+                left.insert(id);
+                let next = may_route
+                    .then(|| {
+                        accounts.decide(&Work::GoOn {
+                            provider: spec.provider,
+                            left: &left,
+                            model: work.model.as_deref(),
+                            reasoning_effort: work.reasoning_effort.as_deref(),
+                        })
+                    })
+                    .and_then(Result::ok);
+                match next {
+                    Some(next) => selected = next,
+                    None => {
+                        // The others say when the first of them is back.
+                        if may_route {
+                            for other in accounts.of(spec.provider) {
+                                if !left.contains(&other.id())
+                                    && let Some(stop) = self::stop(accounts, spec, &other)
+                                {
+                                    placed.refused.push((Some(other.id()), Some(stop)));
+                                }
+                            }
+                        }
+                        return placed;
+                    }
+                }
+            }
+            placed.selected = Some(selected);
+        }
+    }
+    placed
+}
+
+fn of_provider(id: &AccountId, provider: Provider) -> bool {
+    id.as_str()
+        .split_once('/')
+        .is_some_and(|(prefix, _)| prefix == provider.executable())
+}
+
+/// `spec` with the model it runs on under `account`, whose own allowance can be
+/// used up, where it names none.
+fn named(accounts: &AccountSelection, spec: &Spec, account: &Account) -> Spec {
+    Spec {
+        model: spec
+            .model
+            .clone()
+            .or_else(|| accounts.default_model(account, &spec.target.directory)),
+        ..spec.clone()
+    }
+}
+
+/// Why `account` can't take the command: its usage says so now, or said so when
+/// it was last read and nothing says that it can since, or it would be paid for
+/// on top of its plan, which nobody chose.
+fn stop(accounts: &AccountSelection, spec: &Spec, account: &Account) -> Option<AdmissionBlock> {
+    let work = named(accounts, spec, account);
+    let (model, effort) = (work.model.as_deref(), work.reasoning_effort.as_deref());
+    let out = || AdmissionBlock::Exhausted {
+        reset_ms: accounts.back(account, model, effort),
+    };
+    match accounts.block(&work, account) {
+        // Its model's own allowance can be back later than the account is.
+        Some(AdmissionBlock::Exhausted { .. }) if account.provider != Provider::Antigravity => {
+            Some(out())
+        }
+        Some(block) => Some(block),
+        None if accounts.refuses(account, model, effort) || accounts.past_its_plan(account) => {
+            Some(out())
+        }
+        None => accounts
+            .stopped_when_read(account, model, effort)
+            .map(|cause| match cause {
+                Cause::SignIn => AdmissionBlock::LoginNeeded,
+                Cause::Usage | Cause::Capacity => out(),
+            }),
+    }
 }
 
 /// Chooses the command's account and reserves it for the launch, which the
@@ -123,23 +281,12 @@ fn select_from(
     for (variant_index, variant) in definition.variants.iter().enumerate() {
         let variant_index = variant_index as u32;
         let provider = variant.provider;
-        let (first, pinned) = match (override_account, &definition.accounts) {
-            (Some(account), _) => (Some(Some(account)), [].as_slice()),
-            (None, Accounts::Auto) => (Some(None), [].as_slice()),
-            (None, Accounts::Pinned(accounts)) => (None, accounts.as_slice()),
+        let usable = match (override_account, &definition.accounts) {
+            (Some(account), _) => of_provider(account, provider),
+            (None, Accounts::Auto) => true,
+            (None, Accounts::Pinned(pinned)) => pinned.iter().any(|id| of_provider(id, provider)),
         };
-        let mut candidates = first
-            .into_iter()
-            .chain(pinned.iter().map(Some))
-            .filter(|id| {
-                id.is_none_or(|id| {
-                    id.as_str()
-                        .split_once('/')
-                        .is_some_and(|(prefix, _)| prefix == provider.executable())
-                })
-            })
-            .peekable();
-        if candidates.peek().is_none() {
+        if !usable {
             continue;
         }
 
@@ -156,93 +303,68 @@ fn select_from(
                 continue;
             }
         };
-        for id in candidates {
-            spec.account = id.cloned();
-            let Ok(routing::Selected {
-                account,
-                score,
-                decision: forecast,
-            }) = accounts.decide(&Work::Start(&spec))
-            else {
-                refusals.push(
-                    provider,
-                    spec.account.clone(),
-                    variant_index,
-                    RefusalReason::AccountUnavailable,
-                );
-                continue;
-            };
-            let id = account.id();
-            let block = match accounts.block(&spec, &account) {
-                Some(block)
-                    if override_account.is_none()
-                        || !matches!(block, AdmissionBlock::Exhausted { .. }) =>
-                {
-                    block
-                }
-                _ => {
-                    spec.account = Some(id.clone());
-                    let decision = RoutingDecision {
-                        provider,
-                        account: id,
-                        model: spec.model.clone(),
-                        effort: spec.reasoning_effort.clone(),
-                        variant_index,
-                        window: score.as_ref().map(|score| score.window),
-                        reason: match (override_account, &score) {
-                            (Some(_), _) => RoutingReason::UserOverride,
-                            (None, Some(score)) => RoutingReason::capacity(score),
-                            (None, None) => RoutingReason::SelectedAccount,
-                        },
-                        refused: refusals.candidates,
-                    };
-                    return Ok(Selection {
-                        spec,
-                        decision,
-                        forecast,
-                    });
-                }
-            };
-            let reason = match block {
-                AdmissionBlock::LoginNeeded => {
-                    refusals.first.get_or_insert_with(|| RunError::LoginNeeded {
-                        provider,
-                        account: Some(id.clone()),
-                    });
-                    RefusalReason::LoginNeeded
-                }
-                AdmissionBlock::ModelNotOffered => {
-                    if let Some(model) = &spec.model {
-                        refusals
-                            .first
-                            .get_or_insert_with(|| RunError::ModelNotOffered {
-                                provider,
-                                model: model.clone(),
-                            });
-                    }
-                    RefusalReason::ModelNotOffered
-                }
-                AdmissionBlock::Exhausted { reset_ms } => {
-                    refusals.limited = true;
-                    if let Some(reset_ms) = reset_ms
-                        && refusals
-                            .earliest
-                            .as_ref()
-                            .is_none_or(|best| reset_ms < best.reset_ms)
-                    {
-                        refusals.earliest = Some(AccountReset {
-                            provider,
-                            account: id.clone(),
-                            reset_ms,
-                        });
-                    }
-                    RefusalReason::Limited { reset_ms }
-                }
-            };
-            refusals.push(provider, Some(id), variant_index, reason);
+        let placed = match override_account {
+            Some(id) => {
+                spec.account = Some(id.clone());
+                chosen(accounts, &spec)
+            }
+            None => place(accounts, &spec, &definition.accounts),
+        };
+        for (account, block) in placed.refused {
+            refusals.stopped(&spec, account, variant_index, block);
         }
+        let Some(routing::Selected {
+            account,
+            score,
+            decision: forecast,
+        }) = placed.selected
+        else {
+            continue;
+        };
+        let id = account.id();
+        spec.account = Some(id.clone());
+        let decision = RoutingDecision {
+            provider,
+            account: id,
+            model: spec.model.clone(),
+            effort: spec.reasoning_effort.clone(),
+            variant_index,
+            window: score.as_ref().map(|score| score.window),
+            reason: match (override_account, &score) {
+                (Some(_), _) => RoutingReason::UserOverride,
+                (None, Some(score)) => RoutingReason::capacity(score),
+                (None, None) => RoutingReason::SelectedAccount,
+            },
+            refused: refusals.candidates,
+        };
+        return Ok(Selection {
+            spec,
+            decision,
+            forecast,
+        });
     }
     Err(refusals.error())
+}
+
+/// Places `spec` on the account someone named for this run, which it goes on
+/// even where that is used up.
+fn chosen(accounts: &AccountSelection, spec: &Spec) -> Placed {
+    let Ok(selected) = accounts.decide(&Work::Start(spec)) else {
+        return Placed {
+            refused: vec![(spec.account.clone(), None)],
+            ..Placed::default()
+        };
+    };
+    match accounts.block(spec, &selected.account) {
+        None | Some(AdmissionBlock::Exhausted { .. }) => Placed {
+            selected: Some(selected),
+            ..Placed::default()
+        },
+        block => Placed {
+            refused: vec![(spec.account.clone(), block)],
+            ..Placed::default()
+        },
+    }
 }
 
 #[derive(Default)]
@@ -269,6 +391,53 @@ impl Refusals {
                 reason,
             });
         }
+    }
+
+    /// Records why `account` can't take `spec`, or that it isn't there.
+    fn stopped(
+        &mut self,
+        spec: &Spec,
+        account: Option<AccountId>,
+        variant_index: u32,
+        block: Option<AdmissionBlock>,
+    ) {
+        let provider = spec.provider;
+        let reason = match block {
+            None => RefusalReason::AccountUnavailable,
+            Some(AdmissionBlock::LoginNeeded) => {
+                self.first.get_or_insert_with(|| RunError::LoginNeeded {
+                    provider,
+                    account: account.clone(),
+                });
+                RefusalReason::LoginNeeded
+            }
+            Some(AdmissionBlock::ModelNotOffered) => {
+                if let Some(model) = &spec.model {
+                    self.first.get_or_insert_with(|| RunError::ModelNotOffered {
+                        provider,
+                        model: model.clone(),
+                    });
+                }
+                RefusalReason::ModelNotOffered
+            }
+            Some(AdmissionBlock::Exhausted { reset_ms }) => {
+                self.limited = true;
+                if let (Some(reset_ms), Some(account)) = (reset_ms, &account)
+                    && self
+                        .earliest
+                        .as_ref()
+                        .is_none_or(|best| reset_ms < best.reset_ms)
+                {
+                    self.earliest = Some(AccountReset {
+                        provider,
+                        account: account.clone(),
+                        reset_ms,
+                    });
+                }
+                RefusalReason::Limited { reset_ms }
+            }
+        };
+        self.push(provider, account, variant_index, reason);
     }
 
     fn error(self) -> RunError {
@@ -318,7 +487,7 @@ fn spec_for(
 mod tests {
     use super::*;
     use crate::{
-        account::{Account, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, cache, registry},
+        account::{UsageSnapshot, UsageStatus, UsageWindow, WindowKind, cache, registry},
         commands::{Accepts, Session},
     };
     use std::path::Path;
@@ -588,6 +757,194 @@ mod tests {
             select_from(&definition, &target(), None, None, &accounts),
             Err(RunError::NoEligibleAccount { earliest: None })
         );
+    }
+
+    /// What `account` reported at `at`: its week `used`, and `spark` of what
+    /// that model has of its own, both back a day after `at`.
+    fn measured(
+        cache: &cache::Cache,
+        account: &Account,
+        status: UsageStatus,
+        used: f32,
+        spark: f32,
+        at: u64,
+    ) {
+        let weekly = |key: &str, kind, used| UsageWindow {
+            key: key.into(),
+            kind,
+            label: "Weekly".into(),
+            used,
+            resets_at: Some((at / 1_000 + 86_400) as i64),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        };
+        remember(
+            cache,
+            account,
+            UsageSnapshot {
+                windows: vec![
+                    weekly("codex:secondary", WindowKind::Weekly, used),
+                    weekly("spark:secondary", WindowKind::Scoped, spark),
+                ],
+                ..UsageSnapshot::state(status, "", at)
+            },
+        );
+    }
+
+    #[test]
+    fn a_command_on_chosen_accounts_starts_where_there_is_room() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let first = linked(&store, fixture.path(), Provider::Codex, 1);
+        let second = linked(&store, fixture.path(), Provider::Codex, 2);
+        // Has the most room of all, and wasn't chosen for the command.
+        let unchosen = linked(&store, fixture.path(), Provider::Codex, 3);
+        let now = NOW + 24 * 60 * 60 * 1_000;
+        let mut command = definition(
+            vec![variant(Provider::Codex, None)],
+            Accounts::Pinned(vec![first.id(), second.id()]),
+        );
+        command.variants[0].model = Some("gpt-5.3-codex-spark".into());
+        // Each case has a cache of its own, which otherwise keeps the newest
+        // reading of an account.
+        let run = |case: usize, one: (UsageStatus, f32, f32, u64), two| {
+            let cache = cache::Cache::at(fixture.path().join(format!("cache-{case}")));
+            for (account, (status, used, spark, at)) in [
+                (&first, one),
+                (&second, two),
+                (&unchosen, (UsageStatus::Ok, 0.0, 0.0, now)),
+            ] {
+                measured(&cache, account, status, used, spark, at);
+            }
+            let accounts = AccountSelection::load(store.clone(), None, Some(cache), now).unwrap();
+            select_from(&command, &target(), None, None, &accounts)
+        };
+        let hour = 60 * 60 * 1_000;
+        for (case, (one, why)) in [
+            ((UsageStatus::Ok, 0.1, 1.0, now), "its model is used up"),
+            (
+                (UsageStatus::Limited, 1.0, 0.0, now - hour),
+                "it was used up an hour ago and isn't back",
+            ),
+            ((UsageStatus::Ok, 0.97, 0.0, now), "it has less room"),
+            ((UsageStatus::Ok, 1.0, 0.0, now), "it would be paid for"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chosen = run(case, one, (UsageStatus::Ok, 0.3, 0.3, now)).unwrap();
+            assert_eq!(chosen.spec.account, Some(second.id()), "{why}");
+        }
+
+        // With neither open, the command says when the first is back rather
+        // than starting on an account it wasn't given.
+        let neither = run(
+            4,
+            (UsageStatus::Ok, 0.1, 1.0, now),
+            (UsageStatus::Ok, 1.0, 0.0, now - 60_000),
+        );
+        assert_eq!(
+            neither,
+            Err(RunError::NoEligibleAccount {
+                earliest: Some(AccountReset {
+                    provider: Provider::Codex,
+                    account: second.id(),
+                    reset_ms: now - 60_000 + 24 * hour,
+                }),
+            })
+        );
+    }
+
+    /// Someone chose two logins. One's home is on an API key since, which the
+    /// command doesn't turn to when the other is used up.
+    #[test]
+    fn a_command_does_not_move_to_a_login_that_became_a_key() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let login = linked(&store, fixture.path(), Provider::Codex, 1);
+        let key = linked(&store, fixture.path(), Provider::Codex, 2);
+        store
+            .update(|registry| {
+                registry.observe_identity(
+                    key.registry_key().unwrap(),
+                    &crate::account::Identity {
+                        email: Some("someone@example.com".into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .unwrap();
+        measured(&cache, &login, UsageStatus::Ok, 0.2, 1.0, NOW);
+        cache
+            .store(
+                &key.cache_key().unwrap(),
+                cache::Entry {
+                    identity: Some(crate::account::Identity::default()),
+                    snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", NOW),
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
+        let accounts = AccountSelection::load(store, None, Some(cache), NOW).unwrap();
+        let run = |pinned: Vec<AccountId>| {
+            let mut command = definition(
+                vec![variant(Provider::Codex, None)],
+                Accounts::Pinned(pinned),
+            );
+            command.variants[0].model = Some("gpt-5.3-codex-spark".into());
+            select_from(&command, &target(), None, None, &accounts)
+        };
+        assert!(matches!(
+            run(vec![login.id(), key.id()]),
+            Err(RunError::NoEligibleAccount { .. })
+        ));
+        // Chosen alone, it is what the command was given.
+        assert_eq!(run(vec![key.id()]).unwrap().spec.account, Some(key.id()));
+    }
+
+    #[test]
+    fn a_variant_whose_model_is_used_up_everywhere_gives_way_to_the_next() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let store = registry::Store::at(fixture.path().join("registry"));
+        let cache = cache::Cache::at(fixture.path().join("cache"));
+        let first = linked(&store, fixture.path(), Provider::Codex, 1);
+        let second = linked(&store, fixture.path(), Provider::Codex, 2);
+        store
+            .update(|registry| registry.set_default(&first))
+            .unwrap();
+        for account in [&first, &second] {
+            measured(&cache, account, UsageStatus::Ok, 0.2, 1.0, NOW);
+        }
+        let accounts = AccountSelection::load(store, None, Some(cache), NOW).unwrap();
+        for allowed in [
+            Accounts::Auto,
+            Accounts::Pinned(vec![first.id(), second.id()]),
+        ] {
+            let mut command = definition(
+                vec![
+                    variant(Provider::Codex, None),
+                    variant(Provider::Codex, None),
+                ],
+                allowed.clone(),
+            );
+            command.variants[0].model = Some("gpt-5.3-codex-spark".into());
+            command.variants[1].model = Some("gpt-5.5".into());
+            let Selection { spec, decision, .. } =
+                select_from(&command, &target(), None, None, &accounts).unwrap();
+            assert_eq!(spec.model.as_deref(), Some("gpt-5.5"), "{allowed:?}");
+            assert_eq!(decision.variant_index, 1, "{allowed:?}");
+            let refused: Vec<_> = decision
+                .refused
+                .iter()
+                .map(|refused| (refused.account.clone(), refused.variant_index))
+                .collect();
+            assert_eq!(
+                refused,
+                [(Some(first.id()), 0), (Some(second.id()), 0)],
+                "{allowed:?}"
+            );
+        }
     }
 
     #[test]

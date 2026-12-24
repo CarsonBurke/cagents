@@ -1040,8 +1040,51 @@ impl AccountSelection {
         )
     }
 
+    /// Which of the accounts `among`, chosen for this work, it goes on. Leave
+    /// out those known to refuse it; `None` only without any.
+    pub(in crate::host) fn decide_among(
+        &self,
+        among: &[Account],
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<routing::Selected> {
+        routing::select_among(
+            &self.registry,
+            among,
+            self.readings(),
+            &|account| self.load.sessions(account),
+            &|account| self.expected_subagents(account),
+            &|key| self.evidence(key),
+            self.proposal,
+            self.now,
+            model,
+            reasoning_effort,
+        )
+    }
+
+    /// The model `account` runs work in `directory` on that names none, where
+    /// its settings or its own list say. Antigravity's quota goes by the model
+    /// a run names, so its default isn't told.
+    pub(in crate::host) fn default_model(
+        &self,
+        account: &Account,
+        directory: &std::path::Path,
+    ) -> Option<String> {
+        let provider = account.provider;
+        if provider == Provider::Antigravity {
+            return None;
+        }
+        let mut recipe = crate::new_agents::policy_recipe(provider, directory);
+        account.bind_home(&mut recipe).ok()?;
+        chat::draft_model::configured(&recipe, provider).or_else(|| {
+            self.reading(account)?
+                .default_model(self.now)
+                .map(str::to_owned)
+        })
+    }
+
     /// `provider`'s accounts, as the reader has them.
-    fn of(&self, provider: Provider) -> impl Iterator<Item = Account> {
+    pub(in crate::host) fn of(&self, provider: Provider) -> impl Iterator<Item = Account> {
         self.registry
             .accounts(self.homes.as_ref())
             .into_iter()
@@ -1191,6 +1234,27 @@ impl AccountSelection {
         }
         self.refuses(account, model, reasoning_effort)
             .then_some(Cause::Usage)
+    }
+
+    /// Whether `account` has used up its plan, so that work there would be paid
+    /// for on top of it.
+    pub(in crate::host) fn past_its_plan(&self, account: &Account) -> bool {
+        self.reading(account)
+            .is_some_and(|reading| routing::past_its_plan(account, reading.snapshot(), self.now))
+    }
+
+    /// Whether the login `account` was added with has given way to an API key
+    /// in the same Codex home, where each use is billed.
+    pub(in crate::host) fn moved_to_a_key(&self, account: &Account) -> bool {
+        account.provider == Provider::Codex
+            && account
+                .registry_key()
+                .and_then(|key| self.registry.find(key))
+                .is_some_and(|registered| registered.email.is_some())
+            && self
+                .reading(account)
+                .and_then(RoutingEntry::identity)
+                .is_some_and(|identity| identity.email.is_none())
     }
 
     /// Whether `account` was read since `since`, in Unix milliseconds, and
@@ -1393,6 +1457,36 @@ impl AccountSelection {
                     .is_none_or(|reading| routing::fresh(reading.snapshot(), self.now))
                     || self.refused(account, model, reasoning_effort)
             })
+            .filter_map(|account| account.cache_key())
+            .collect();
+        self.refresh_of(host, provider, known)
+    }
+
+    /// Provider reads that could change which of `among`, all of one provider,
+    /// work goes on. Where it `starts` on one of them by what is known, only
+    /// those of the others that take the work but for an old reading.
+    pub(in crate::host) fn prepare_refresh_among(
+        &self,
+        host: &SharedHost,
+        among: &[Account],
+        starts: bool,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Option<RoutingRefresh> {
+        if starts && among.len() < 2 {
+            return None;
+        }
+        let read = |account: &Account| {
+            !starts
+                || self
+                    .reading(account)
+                    .is_some_and(|reading| !routing::fresh(reading.snapshot(), self.now))
+                    && !self.refused(account, model, reasoning_effort)
+        };
+        let provider = among.first()?.provider;
+        let known = self
+            .of(provider)
+            .filter(|account| !among.contains(account) || !read(account))
             .filter_map(|account| account.cache_key())
             .collect();
         self.refresh_of(host, provider, known)
