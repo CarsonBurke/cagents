@@ -2239,21 +2239,11 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
     }
 }
 
-/// A run's turn can end with a subagent still at work. That is no agent that
-/// couldn't be closed: the run is let go of once the subagent ends.
-#[test]
-fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
-    if isolated("a_fresh_run_is_let_go_of_once_its_subagents_end").is_some() {
-        return;
-    }
-    let (host, request, path) = fixture();
-    let root = path.parent().unwrap();
-    std::fs::write(root.join("courier-release"), "").unwrap();
-    let Destination::New(spec) = request.destination else {
-        unreachable!()
-    };
+/// Runs an automation whose agent leaves a subagent at work. Its turn stays
+/// open until `courier-release` is there.
+fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
     let automation = crate::host::automations::service::create(
-        &host,
+        host,
         crate::automations::Definition {
             name: "Subagent fixture".into(),
             prompt: "COURIER_BACKGROUND".into(),
@@ -2271,7 +2261,7 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
         },
     )
     .unwrap();
-    let accepted = registry(&host)
+    let accepted = registry(host)
         .unwrap()
         .lock()
         .unwrap()
@@ -2290,7 +2280,24 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
         .unwrap()
         .accepted
         .unwrap();
-    dispatch_accepted(&host, accepted.clone()).unwrap();
+    dispatch_accepted(host, accepted.clone()).unwrap();
+    accepted
+}
+
+/// A run's turn can end with a subagent still at work. That is no agent that
+/// couldn't be closed: the run is let go of once the subagent ends.
+#[test]
+fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
+    if isolated("a_fresh_run_is_let_go_of_once_its_subagents_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
     let agent = accepted.agent.id;
     let run = settled(&host, accepted.run.id);
     let agent = registry(&host)
@@ -2313,14 +2320,14 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
         reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh)
     };
     for _ in 0..3 {
-        assert_eq!(release(), Ok(Reconciliation::Busy));
+        assert_eq!(release(), Ok(Reconciliation::LeftAtWork));
     }
 
     stop_subagents(&handle, handle.background_stops().subagents).unwrap();
     let hang_guard = Instant::now() + Duration::from_secs(60);
     let released = loop {
         match release().unwrap() {
-            Reconciliation::Busy => {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
                 assert!(Instant::now() < hang_guard, "the run was never let go of");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -2328,6 +2335,65 @@ fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
         }
     };
     assert_eq!(released, Reconciliation::Idle);
+}
+
+/// Stopping a run leaves its subagent changing files for no one, so it is
+/// stopped as well before the run is let go of.
+#[test]
+fn a_stopped_run_takes_its_subagents_with_it() {
+    if isolated("a_stopped_run_takes_its_subagents_with_it").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
+    let store = registry(&host).unwrap();
+    let left = || {
+        let session = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = session.session else {
+            return Vec::new();
+        };
+        let state = host.lock().unwrap();
+        state
+            .chats
+            .get(&session.id)
+            .map_or_else(Vec::new, |chat| chat.handle().background_stops().subagents)
+    };
+    eventually(|| left() == ["courier-child"], "no subagent started");
+    assert!(finish_failure_registry(
+        &store,
+        accepted.run.id,
+        State::Cancelled,
+        "Stopped".into()
+    ));
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    loop {
+        let run = store.lock().unwrap().agent_run(accepted.run.id).unwrap();
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        match reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh).unwrap() {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => {
+                assert_eq!(released, Reconciliation::Idle);
+                break;
+            }
+        }
+    }
+    // Asked again while it was stopping, perhaps.
+    let stopped = std::fs::read_to_string(root.join("stopped-tasks")).unwrap();
+    assert!(stopped.starts_with("stopped\n"), "{stopped}");
+    assert!(
+        host.execution()
+            .none_left_at_work(accepted.run.id)
+            .is_some()
+    );
 }
 
 /// A reused agent idle past its automation's reuse time is stopped as a

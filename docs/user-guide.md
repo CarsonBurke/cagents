@@ -1579,9 +1579,10 @@ are skipped, and the finished prompt is never resent.
 
 Subagents that a fresh run leaves at work when it ends may go on for up to six
 hours, and the run's chat closes once they are done. One that only waits for
-something it started, such as a server, is stopped after an hour. Those of a run
-you stopped, or that failed, are stopped at once. If one is still there after
-that, the automation pauses and names it.
+something it started, such as a server, is stopped once it has waited for an
+hour. Those of a run you stopped, or that failed, are stopped at once, where the
+provider can. If one is still there five minutes later, the automation pauses
+and names it. Time the computer sleeps doesn't count.
 
 History shows
 “Session still closing” during cleanup. Explicitly pausing the schedule stays effective

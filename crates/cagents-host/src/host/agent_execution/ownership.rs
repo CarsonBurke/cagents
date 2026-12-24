@@ -13,9 +13,9 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
-    /// The run is over and its subagents still at work were asked to stop; the
-    /// provider can close once they have.
-    StoppingSubagents,
+    /// The run is over, and subagents of it are still at work or being stopped.
+    /// Look again in a minute; nothing else need tell that they have ended.
+    LeftAtWork,
     /// The provider finished and its console still has time to print the result.
     AwaitingConsoleOutput,
     UserOwned,
@@ -351,22 +351,24 @@ enum Lingering {
     GiveUp,
 }
 
-/// `waiting` says that each only waits on background work of its own, such as
-/// a server it started, which may never end.
-fn lingering(ended: State, waiting: bool, since_ms: u64) -> Lingering {
-    const MINUTE_MS: u64 = 60_000;
-    let (wait, give_up) = match ended {
-        State::Succeeded if waiting => (60 * MINUTE_MS, 6 * 60 * MINUTE_MS),
-        State::Succeeded => (6 * 60 * MINUTE_MS, 6 * 60 * MINUTE_MS),
+/// `held` is how long they have been there since the run ended, and `waiting`
+/// for how long each has only waited on background work of its own, such as a
+/// server it started, which may never end.
+fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingering {
+    const MINUTE: Duration = Duration::from_secs(60);
+    /// How long one asked to stop has for it.
+    const STOPS: Duration = MINUTE.saturating_mul(5);
+    const WAITS: Duration = MINUTE.saturating_mul(60);
+    const WORKS: Duration = MINUTE.saturating_mul(6 * 60);
+    match (ended, waiting) {
+        (State::Succeeded, None) if held >= WORKS => Lingering::GiveUp,
+        (State::Succeeded, None) => Lingering::Wait,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS + STOPS => Lingering::GiveUp,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS => Lingering::Stop,
+        (State::Succeeded, Some(_)) => Lingering::Wait,
         // Stopped or failed: they would go on changing files for no one.
-        _ => (0, 5 * MINUTE_MS),
-    };
-    if since_ms >= give_up {
-        Lingering::GiveUp
-    } else if since_ms >= wait {
-        Lingering::Stop
-    } else {
-        Lingering::Wait
+        _ if held >= STOPS => Lingering::GiveUp,
+        _ => Lingering::Stop,
     }
 }
 
@@ -541,19 +543,23 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if release == AutomationRelease::Fresh && snapshot.holds_work() {
                 let live = || snapshot.subagents.iter().filter(|agent| agent.is_live());
                 let waiting = live().all(|agent| agent.status == chat::ToolStatus::Waiting);
-                let since = now().saturating_sub(expected.finished_ms.unwrap_or_default());
-                match lingering(expected.state, waiting, since) {
-                    Lingering::Wait => return Ok(Reconciliation::Busy),
+                let execution = host.execution();
+                let (held, waiting) =
+                    execution.left_at_work(expected.id, waiting, std::time::Instant::now());
+                match lingering(expected.state, held, waiting) {
                     Lingering::Stop if snapshot.capabilities.stop_subagent => {
+                        execution
+                            .stopped_at_work(expected.id, snapshot.work_hold().subagents().names());
                         let subagents = live().map(|agent| agent.id.clone()).collect();
                         // One may have ended since. Any that goes on is asked
                         // again, until it is given up on.
                         if let Err(error) = stop_subagents(&handle, subagents) {
-                            tracing::debug!(run = %expected.id, %error, "a finished run's subagent was not stopped");
+                            tracing::warn!(run = %expected.id, %error, "a subagent of a run that ended was not stopped");
                         }
-                        return Ok(Reconciliation::StoppingSubagents);
+                        return Ok(Reconciliation::LeftAtWork);
                     }
-                    Lingering::Stop | Lingering::GiveUp => {}
+                    Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
+                    Lingering::GiveUp => {}
                 }
             }
             Some(snapshot.generation)
@@ -751,19 +757,23 @@ mod tests {
 
     #[test]
     fn what_a_run_left_at_work_is_waited_for_stopped_or_told_of() {
-        const HOUR_MS: u64 = 60 * 60_000;
-        for (ended, waiting, since, then) in [
-            (State::Succeeded, false, 5 * HOUR_MS, Lingering::Wait),
-            (State::Succeeded, false, 6 * HOUR_MS, Lingering::GiveUp),
+        let hours = |hours: f32| Duration::from_secs_f32(hours * 3600.0);
+        for (ended, held, waiting, then) in [
+            (State::Succeeded, 5.0, None, Lingering::Wait),
+            (State::Succeeded, 6.0, None, Lingering::GiveUp),
             // One that only waits may do so for ever, as on a server.
-            (State::Succeeded, true, HOUR_MS / 2, Lingering::Wait),
-            (State::Succeeded, true, HOUR_MS, Lingering::Stop),
-            (State::Succeeded, true, 6 * HOUR_MS, Lingering::GiveUp),
-            (State::Cancelled, false, 0, Lingering::Stop),
-            (State::Failed, true, 0, Lingering::Stop),
-            (State::Cancelled, false, HOUR_MS, Lingering::GiveUp),
+            (State::Succeeded, 2.0, Some(0.0), Lingering::Wait),
+            (State::Succeeded, 7.0, Some(1.0), Lingering::Stop),
+            (State::Succeeded, 1.5, Some(1.5), Lingering::GiveUp),
+            (State::Cancelled, 0.0, None, Lingering::Stop),
+            (State::Failed, 0.0, Some(0.0), Lingering::Stop),
+            (State::Cancelled, 0.5, None, Lingering::GiveUp),
         ] {
-            assert_eq!(lingering(ended, waiting, since), then, "{ended:?} {since}");
+            assert_eq!(
+                lingering(ended, hours(held), waiting.map(hours)),
+                then,
+                "{ended:?} {held} {waiting:?}"
+            );
         }
     }
 }
