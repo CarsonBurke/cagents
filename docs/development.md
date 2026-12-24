@@ -315,10 +315,11 @@ when `cagents-host` alone turns on a feature of `libc`, `test:host` and
 and `ui` features therefore name what the packages above them turn on in crates
 the library uses, its `test-support` feature what its own dev-dependencies do,
 and `[workspace.dependencies]` every SQLite feature. `cagents-ui-kit` does the
-same for the UI's commands, which share one compile of the kit too. For the same reason nothing
-the root package depends on for its tests may depend on it: a contract that
-needs such a package belongs to that package. The failure names the features to
-add.
+same for the UI's commands, which share one compile of the kit too. Nothing
+the root package depends on for its tests may depend on it either: a contract
+that needs such a package belongs to that package. The check compares the
+commands on Linux, where builds run, and its failure names the features to add.
+
 
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
