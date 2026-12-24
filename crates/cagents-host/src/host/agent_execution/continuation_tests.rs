@@ -1966,6 +1966,7 @@ fn a_move_never_admitted_reopens_nothing() {
         ends: false,
         wrote: false,
         stopped: false,
+        picked: false,
         done: Arc::default(),
     });
     let wait = LimitWait::new(
@@ -2143,6 +2144,7 @@ fn a_message_waits_for_the_move_it_takes_back() {
         ends: false,
         wrote: false,
         stopped: false,
+        picked: false,
         done: Arc::default(),
     });
     chat.host
@@ -2189,6 +2191,7 @@ fn a_message_sent_on_another_account_takes_the_move_back() {
         ends: false,
         wrote: false,
         stopped: false,
+        picked: false,
         done: Arc::default(),
     });
     let mut state = chat.host.lock().unwrap();
@@ -2569,6 +2572,7 @@ fn a_conversation_reopened_after_a_failed_move_has_the_mode_it_had() {
         ends: false,
         wrote: false,
         stopped: false,
+        picked: false,
         done: Arc::default(),
     }));
     assert!(super::super::begin_courier_work(&chat.host, *reopened, &handle).is_none());
@@ -2790,6 +2794,7 @@ fn moving_to(successor: TerminalId) -> Moving {
         ends: false,
         wrote: false,
         stopped: false,
+        picked: false,
         done: Arc::default(),
     }
 }

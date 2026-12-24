@@ -552,7 +552,11 @@ impl Cagents {
         {
             return;
         }
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.as_mut()),
+            _ => self.chat_ui.parked.get_mut(&card).map(Box::as_mut),
+        };
+        if let Some(runtime) = runtime {
             runtime.note_attempt(note.clone());
         }
         self.chat_ui.move_notes.insert(card, MoveNote::new(note));
