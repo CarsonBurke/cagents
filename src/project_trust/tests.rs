@@ -319,6 +319,81 @@ fn codex_is_told_no_where_nothing_says_whether_to_trust() {
     assert_eq!(undecided(), None);
 }
 
+/// Codex reads the configuration of the directories in between, but takes no
+/// answer about them for the chat's own. Finding none, it records one.
+#[test]
+fn codex_is_told_no_where_the_only_answer_is_one_it_does_not_look_for() {
+    let fixture = Fixture::new();
+    fixture.write("project/crates/one/main.rs", "");
+    fixture.write("worktree/crates/one/main.rs", "");
+    let told = |directory: &str| {
+        assert_eq!(
+            fixture.decides(Provider::Codex, directory, &AppSettings::default()),
+            Decision::ProvidersOwn,
+            "{directory}"
+        );
+        codex_unanswered(
+            &fixture.recipe(directory, &[]),
+            &fixture.place(directory).unwrap(),
+        )
+        .map(|trust| trust.projects)
+    };
+    let answer = |directory: &str| {
+        fixture.write(
+            "home/.codex/config.toml",
+            &format!(
+                "[projects.{:?}]\ntrust_level = \"trusted\"\n",
+                fixture.path(directory)
+            ),
+        );
+    };
+    for (answered, directory) in [
+        ("project/crates", "project/crates/one"),
+        ("worktree", "worktree/crates/one"),
+    ] {
+        answer(answered);
+        // The answered directory keeps its answer.
+        let key = fixture.path(directory).to_string_lossy().into_owned();
+        assert_eq!(
+            told(directory),
+            Some(json!({ key: { "trust_level": "untrusted" } }))
+        );
+    }
+    assert_eq!(
+        codex_undecided(
+            &fixture.recipe("worktree/crates/one", &[]),
+            &fixture.path("worktree/crates/one")
+        )
+        .map(|trust| trust.projects),
+        told("worktree/crates/one")
+    );
+    for (answered, directory) in [
+        ("project/crates/one", "project/crates/one"),
+        ("project", "project/crates/one"),
+        ("project", "worktree/crates/one"),
+    ] {
+        answer(answered);
+        assert_eq!(told(directory), None, "{answered} for {directory}");
+    }
+}
+
+/// Codex refuses to start in a project it trusts whose configuration is
+/// broken, the primary checkout's included.
+#[test]
+fn a_configuration_codex_cannot_read_is_found() {
+    let fixture = Fixture::new();
+    fixture.write("worktree/src/main.rs", "");
+    let place = fixture.place("worktree/src").unwrap();
+    assert_eq!(codex_unreadable(&place), None);
+    for name in ["worktree", "worktree/src", "project"] {
+        let file = format!("{name}/.codex/config.toml");
+        fixture.write(&file, "model = ");
+        assert_eq!(codex_unreadable(&place), Some(fixture.path(&file)));
+        fixture.write(&file, "model = 'any'");
+    }
+    assert_eq!(codex_unreadable(&place), None);
+}
+
 /// Codex lets a chat write to a folder it has any answer for, and asks before
 /// nearly every command in one it was told not to trust. A person who only
 /// settled what the project's configuration may do gets neither.
@@ -540,10 +615,18 @@ fn what_a_project_brings_is_named_for_the_provider_that_holds_it_back() {
             "command rules"
         ]
     );
-    // A linked worktree runs the primary checkout's hooks.
-    fixture.write("project/.codex/hooks.json", "{}");
+    // A linked worktree runs the primary checkout's hooks, not its own.
     let worktree = fixture.place("worktree").unwrap();
+    fixture.write("worktree/.codex/hooks.json", "{}");
+    fixture.write("worktree/.codex/config.toml", "[hooks]\n");
+    assert!(codex::brings(&worktree).is_empty());
+    fixture.write("project/.codex/config.toml", "[hooks]\n");
     assert_eq!(codex::brings(&worktree), ["hooks"]);
+    fixture.write("project/.codex/config.toml", "");
+    fixture.write("project/.codex/hooks.json", "{}");
+    assert_eq!(codex::brings(&worktree), ["hooks"]);
+    fixture.write("worktree/.codex/config.toml", "model = ");
+    assert_eq!(codex::brings(&worktree), ["Codex settings", "hooks"]);
     fixture.write("project/.agents/skills/release/SKILL.md", "");
     assert_eq!(brings(Provider::Muse), ["skills"]);
     assert!(brings(Provider::Antigravity).is_empty());

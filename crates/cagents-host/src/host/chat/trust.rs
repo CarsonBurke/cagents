@@ -110,9 +110,21 @@ fn apply_with(
         Ok(None) => managed,
         Err(_) => true,
     };
+    // Codex refuses to start in a project it trusts whose configuration it
+    // can't read. Nobody asked for that trust, so the chat starts without it.
+    let unreadable = (provider == Provider::Codex && decision == Decision::Trust)
+        .then(|| project_trust::codex_unreadable(&place))
+        .flatten();
     match decision {
-        Decision::ProvidersOwn => return None,
-        Decision::Trust if !started_by_agent => {
+        Decision::ProvidersOwn => {
+            if provider == Provider::Codex
+                && let Some(untrusted) = project_trust::codex_unanswered(&launch.recipe, &place)
+            {
+                adapter.trust_project(untrusted);
+            }
+            return None;
+        }
+        Decision::Trust if !started_by_agent && unreadable.is_none() => {
             match provider {
                 Provider::Claude => {
                     project_trust::trust_claude(&mut spec.arguments, &launch.recipe, &place);
@@ -142,6 +154,11 @@ fn apply_with(
         format!(
             "An agent started this chat, which doesn’t trust the project for it. To have these in such chats, trust the project in {} itself.",
             provider.label()
+        )
+    } else if let Some(path) = &unreadable {
+        format!(
+            "Codex can’t read {}. Once it is corrected, a new chat has them.",
+            path.display()
         )
     } else if unread {
         "Your settings couldn’t be read, so they are off.".into()

@@ -92,6 +92,17 @@ impl Fixture {
         managed: bool,
         settings: Option<AppSettings>,
     ) -> Started {
+        self.resume(provider, None, arguments, managed, settings)
+    }
+
+    fn resume(
+        &self,
+        provider: Provider,
+        conversation: Option<&str>,
+        arguments: &[&str],
+        managed: bool,
+        settings: Option<AppSettings>,
+    ) -> Started {
         let recipe = LaunchRecipe {
             program: "provider".into(),
             arguments: arguments.iter().map(|&argument| argument.into()).collect(),
@@ -104,7 +115,7 @@ impl Fixture {
             id: TerminalId::new(),
             launch: Launch {
                 provider,
-                session_id: None,
+                session_id: conversation.map(str::to_owned),
                 recipe,
                 draft_model: None,
             },
@@ -210,6 +221,22 @@ fn trust_is_withheld_from_an_agents_start_and_without_settings() {
         assert_eq!(config, Some(fixture.config("untrusted")));
         assert!(notice.is_some());
     }
+}
+
+/// Codex wouldn't start in a project it trusts with a file it can't read.
+#[test]
+fn a_chat_starts_untrusted_where_codex_cannot_read_the_project() {
+    let fixture = Fixture::new();
+    let file = fixture.project.join(".codex/config.toml");
+    fs::write(&file, "model = ").unwrap();
+    let (_, config, notice) = fixture.start(Provider::Codex, &[], false, on());
+    assert_eq!(config, Some(fixture.config("untrusted")));
+    let ItemContent::Delivery { body, .. } = notice.unwrap().content else {
+        panic!("the row is not a notice");
+    };
+    assert!(body.contains(file.to_str().unwrap()), "{body}");
+    // It is no matter to the others.
+    assert_eq!(fixture.start(Provider::Muse, &[], false, on()).2, None);
 }
 
 /// A choice typed wrong in the file is not the default, which trusts.

@@ -210,8 +210,33 @@ pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<CodexT
         checkout,
         directory,
     };
-    (!codex::recorded(recipe, &place, Path::new(codex::SYSTEM)))
-        .then(|| codex_trust(recipe, &place, false))
+    if codex::recorded(recipe, &place, Path::new(codex::SYSTEM)) {
+        codex_unanswered(recipe, &place)
+    } else {
+        Some(codex_trust(recipe, &place, false))
+    }
+}
+
+/// What a Codex thread is told where the person answered for a directory above
+/// the one it starts in. Codex looks for an answer in that one and the primary
+/// checkout only, and finding none records the project as trusted.
+pub fn codex_unanswered(recipe: &LaunchRecipe, place: &Place) -> Option<CodexTrust> {
+    let system = Path::new(codex::SYSTEM);
+    let consulted = [place.directory.as_path(), place.root.as_path()];
+    (!codex::answered(recipe, place, &consulted, system)).then(|| CodexTrust {
+        projects: json!({
+            (place.directory.to_string_lossy()): { "trust_level": "untrusted" }
+        }),
+        modes: codex::modes(recipe, place, false, system),
+    })
+}
+
+/// The project's Codex configuration that would keep a chat trusting it from
+/// starting, because Codex can't read it.
+pub fn codex_unreadable(place: &Place) -> Option<PathBuf> {
+    codex::configurations(place)
+        .into_iter()
+        .find(|path| codex::table(path).is_none())
 }
 
 /// What settles a project's trust for one Codex thread.
@@ -741,9 +766,33 @@ mod codex {
         directories
     }
 
+    /// The primary checkout's directory for `directory` of a linked worktree.
+    fn in_primary(place: &Place, directory: &Path) -> Option<PathBuf> {
+        if place.root == place.checkout {
+            return None;
+        }
+        let below = directory.strip_prefix(&place.checkout).ok()?;
+        Some(place.root.join(below))
+    }
+
+    /// The project's own files Codex configures itself from, the primary
+    /// checkout's among them for the hooks it takes from there.
+    pub(super) fn configurations(place: &Place) -> Vec<PathBuf> {
+        let directories = place.directories();
+        let primary = directories
+            .iter()
+            .filter_map(|directory| in_primary(place, directory));
+        directories
+            .iter()
+            .map(|directory| directory.to_path_buf())
+            .chain(primary)
+            .map(|directory| directory.join(".codex/config.toml"))
+            .collect()
+    }
+
     /// The file's settings, none where there is no file. `None` when it can't
     /// be read.
-    fn table(path: &Path) -> Option<toml::Table> {
+    pub(super) fn table(path: &Path) -> Option<toml::Table> {
         match read(path) {
             Some(text) => toml::from_str(&text).ok(),
             None => fs::symlink_metadata(path).is_err().then(toml::Table::new),
@@ -751,11 +800,22 @@ mod codex {
     }
 
     pub(super) fn recorded(recipe: &LaunchRecipe, place: &Place, system: &Path) -> bool {
+        answered(recipe, place, &decided(place), system)
+    }
+
+    /// Whether the person or the computer's administrator said to trust one of
+    /// `directories` or not.
+    pub(super) fn answered(
+        recipe: &LaunchRecipe,
+        place: &Place,
+        directories: &[&Path],
+        system: &Path,
+    ) -> bool {
         let Some(home) = home(recipe) else {
             // Nowhere to look for an answer, so there may be one.
             return true;
         };
-        let names = place.spellings(&recipe.working_directory, &decided(place));
+        let names = place.spellings(&recipe.working_directory, directories);
         [home.join("config.toml")]
             .into_iter()
             .chain(computer(system))
@@ -779,18 +839,19 @@ mod codex {
         let mut names = BTreeSet::new();
         let (mut settings, mut hooks, mut rules) = (false, false, false);
         for directory in place.directories() {
-            // A linked worktree runs the hooks of the primary checkout.
-            hooks |= place.root != place.checkout
-                && directory
-                    .strip_prefix(&place.checkout)
-                    .is_ok_and(|below| place.root.join(below).join(".codex/hooks.json").is_file());
+            // A linked worktree runs the primary checkout's hooks, not its own.
+            let hooked = in_primary(place, directory)
+                .unwrap_or_else(|| directory.to_path_buf())
+                .join(".codex");
+            hooks |= hooked.join("hooks.json").is_file()
+                || table(&hooked.join("config.toml"))
+                    .is_some_and(|configuration| configuration.contains_key("hooks"));
             let directory = directory.join(".codex");
-            hooks |= directory.join("hooks.json").is_file();
             rules |= has_entries(&directory.join("rules"));
-            let configuration = read(&directory.join("config.toml"))
-                .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
-                .unwrap_or_default();
-            for (key, value) in &configuration {
+            let configuration = table(&directory.join("config.toml"));
+            // One that can't be read holds something all the same.
+            settings |= configuration.is_none();
+            for (key, value) in &configuration.unwrap_or_default() {
                 match key.as_str() {
                     "mcp_servers" => names.extend(
                         value
@@ -799,7 +860,7 @@ mod codex {
                             .flatten()
                             .map(|(k, _)| k.clone()),
                     ),
-                    "hooks" => hooks = true,
+                    "hooks" => {}
                     _ => settings = true,
                 }
             }
