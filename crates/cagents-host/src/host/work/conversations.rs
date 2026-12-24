@@ -1036,7 +1036,7 @@ impl Place {
     /// says nothing about the branch it was done on.
     fn switched_since(&self, found: &transcript::Found) -> bool {
         /// A command may switch branches itself before the work it is known
-        /// for, and says only when it was started.
+        /// for, and when each was done is known only roughly.
         const COMMAND_RUNS_MS: u64 = 2 * 60 * 1000;
         let Self::On {
             since_unix_ms: Some(since),
@@ -1716,6 +1716,7 @@ impl Handle {
                         .chat_presentation()
                         .locate_info(*conversation)
                         .is_none()
+                        && ended_run(host, *conversation).is_some()
                     {
                         scanned.coverage = TranscriptCoverage::Unavailable {
                             reason: "This chat's transcript could not be found.".into(),

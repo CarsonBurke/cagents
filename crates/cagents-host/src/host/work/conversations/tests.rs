@@ -2287,8 +2287,8 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
     });
     project.local = Some(Arc::new(local));
     let mut watched = Watched::new();
-    watched.edited_in(PathBuf::from("/w/app/src"), false);
-    watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false);
+    watched.edited_in(PathBuf::from("/w/app/src"), false, None);
+    watched.edited_in(PathBuf::from("/w/app/.worktrees/feat"), false, None);
     let list = assemble(
         &watched,
         Some(&facts),
@@ -2374,7 +2374,7 @@ fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
     let expiry = {
         let mut state = handle.conversations();
         let mut watched = Watched::new();
-        watched.edited_in(edited.clone(), false);
+        watched.edited_in(edited.clone(), false, None);
         watched.facts = Some((0, Some(facts.clone())));
         watched.stop_watching(Instant::now());
         let expiry = watched.unwatched_until();
@@ -3633,7 +3633,7 @@ fn a_list_is_sent_before_git_measures_its_worktrees() {
     Arc::get_mut(local).unwrap().worktrees[1].dirty = Some(Default::default());
     let queue = Arc::new(DeliveryQueue::new(1, 16));
     let mut watched = Watched::new();
-    watched.edited_in(edited.clone(), false);
+    watched.edited_in(edited.clone(), false, None);
     watched.facts = Some((0, Some(Arc::new(facts))));
     watched.watchers.insert(1, Arc::downgrade(&queue));
     work.conversations().watched.insert(conversation, watched);
@@ -3705,7 +3705,7 @@ fn invalid_branch_identity_is_displayed_with_escapes_without_a_forge_query() {
     let project = facts.project.as_mut().unwrap();
     Arc::make_mut(project.local.as_mut().unwrap()).worktrees[0].branch = Some(identity.into());
     let mut watched = Watched::new();
-    watched.edited_in(PathBuf::from("/w/app/src"), false);
+    watched.edited_in(PathBuf::from("/w/app/src"), false, None);
     assert!(matches!(
         resolve(&branch(None, identity), &facts, &BTreeMap::new()),
         Resolved::Nothing

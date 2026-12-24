@@ -1800,7 +1800,12 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
                 row(3, Relation::Mentioned),
                 unread,
             ],
-            vec![worktree("/first", Some(1)), unscanned, clean],
+            vec![
+                worktree("/first", Some(1)),
+                unscanned,
+                clean,
+                worktree("/switched", Some(2)),
+            ],
         ),
     );
     let work = state.changed_run_work().unwrap().unwrap();
@@ -1826,7 +1831,12 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
             (
                 "Change 1",
                 Some(WorktreePullRequestState::Open),
-                "Opened #1 · Open · Checks: 1 failing, 1 passed · 1 uncommitted change",
+                "Opened #1 · Open · Checks: 1 failing, 1 passed · 1 uncommitted change there now",
+            ),
+            (
+                "switched",
+                None,
+                "Edited files here · 1 uncommitted change there now · /switched",
             ),
             ("#4", None, "Pushed to #4 · Not read from GitHub yet"),
             (
@@ -1853,4 +1863,33 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
         facts.contains("confirmed since") && !facts.contains("Checks"),
         "{facts}"
     );
+}
+
+/// References GitHub hasn't answered for are no proof that a run did nothing.
+#[test]
+fn a_run_did_no_work_only_once_what_it_names_is_settled() {
+    let mut state = State::default();
+    let conversation = TerminalId::new();
+    state.retarget(Some(conversation));
+    show(
+        &mut state,
+        with_worktrees(conversation, 1, Vec::new(), Vec::new()),
+    );
+    assert_eq!(state.run_work(), None);
+
+    let Watch::Listed { list, .. } = with_worktrees(conversation, 2, Vec::new(), Vec::new()) else {
+        unreachable!()
+    };
+    let settled = Watch::Listed {
+        conversation,
+        revision: 2,
+        list: Arc::new(ConversationPullRequests {
+            transcript: TranscriptCoverage::Empty { partial: false },
+            ..(*list).clone()
+        }),
+        first: false,
+    };
+    show(&mut state, settled);
+    let work = state.run_work().unwrap();
+    assert!(work.items.is_empty() && !work.unknown);
 }

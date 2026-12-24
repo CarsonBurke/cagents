@@ -595,12 +595,22 @@ impl State {
     }
 
     /// What the conversation worked on, as the page of the automation run
-    /// it was says it, or `None` while that is not read.
+    /// it was says it, or `None` while that is not read, or while what its
+    /// transcript names is not settled as pull requests or as nothing.
     ///
     /// Its rows keep the daemon's order, strongest relation first, for the
     /// reader wants what the run made before what it touched.
     pub(super) fn run_work(&self) -> Option<crate::automation_ui::RunWork> {
         let list = self.list.as_deref().filter(|list| !unread(list))?;
+        if list.pull_requests.is_empty()
+            && list.worktrees.is_empty()
+            && matches!(
+                list.transcript,
+                TranscriptCoverage::Complete | TranscriptCoverage::Partial
+            )
+        {
+            return None;
+        }
         let items = self
             .listed_work()
             .iter()
@@ -652,7 +662,7 @@ impl State {
 }
 
 /// `work` as a run's page says it. A branch that was only checked out is
-/// nothing the run did.
+/// nothing the run did, unlike the files it edited there.
 fn run_work_item(
     list: &ConversationPullRequests,
     now: u64,
@@ -667,7 +677,9 @@ fn run_work_item(
                 Relation::Edited => "Edited files for",
                 Relation::Updated => "Updated",
                 Relation::Reviewed => "Reviewed or commented on",
-                Relation::CheckedOut | Relation::Mentioned => return None,
+                Relation::CheckedOut | Relation::Mentioned => {
+                    return run_work_item(list, now, &Work::Worktree(worktree?));
+                }
             };
             let number = number_label(Some(list), row);
             let last_state = row
@@ -696,7 +708,11 @@ fn run_work_item(
                     .into_iter()
                     .map(|mark| mark.label().to_owned()),
             );
-            facts.extend(worktree.and_then(uncommitted));
+            facts.extend(
+                worktree
+                    .and_then(uncommitted)
+                    .map(|left| format!("{left} there now")),
+            );
             Some(WorkItem::PullRequest {
                 title: row
                     .pull_request
