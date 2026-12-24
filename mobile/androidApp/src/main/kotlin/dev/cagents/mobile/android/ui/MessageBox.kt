@@ -140,11 +140,12 @@ private val SHORT_WINDOW = 480.dp
 
 /**
  * The one control for the model, which says whose it is by its [provider]'s
- * mark. Without [onChoose] it only says so, as where the computer can't
- * change it from here.
+ * mark, and to a screen reader by the [agent]'s name where the model has none.
+ * Without [onChoose] it only says so, as where the computer can't change it
+ * from here.
  */
 @Composable
-internal fun ModelButton(provider: String?, label: String, enabled: Boolean = true, onChoose: (() -> Unit)?) {
+internal fun ModelButton(provider: String?, label: String, enabled: Boolean = true, agent: String? = null, onChoose: (() -> Unit)?) {
     val color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f)
     Row(
         Modifier
@@ -152,7 +153,10 @@ internal fun ModelButton(provider: String?, label: String, enabled: Boolean = tr
             .then(if (onChoose == null) Modifier else Modifier.clickable(enabled = enabled, role = Role.DropdownList, onClick = onChoose))
             .heightIn(min = 48.dp)
             .padding(horizontal = 8.dp)
-            .clearAndSetSemantics { contentDescription = if (onChoose == null) "Model: $label" else "Choose a model, now $label" },
+            .clearAndSetSemantics {
+                val now = listOfNotNull(label, agent).joinToString(", ")
+                contentDescription = if (onChoose == null) "Model: $now" else "Choose a model, now $now"
+            },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (hasProviderMark(provider)) {

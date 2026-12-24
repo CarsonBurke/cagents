@@ -127,18 +127,21 @@ fn automations_tick(reason: &'static str) -> Subscription<Message> {
     .map(Message::AutomationUi)
 }
 
-/// The directories of `project` an automation can run in.
-fn automation_directories(project: &crate::sidebar::SidebarProject) -> impl Iterator<Item = &Path> {
+/// The directories of `project` an automation can run in, each with what the
+/// sidebar calls it.
+fn automation_directories(
+    project: &crate::sidebar::SidebarProject,
+) -> impl Iterator<Item = (&Path, &str)> {
     let folder = project.kind == crate::model::ProjectKind::Folder;
     folder
-        .then_some(project.repository.as_path())
+        .then_some((project.repository.as_path(), project.name.as_str()))
         .into_iter()
         .chain(
             project
                 .worktrees
                 .iter()
                 .filter(move |row| !folder && row.deletion.is_none())
-                .map(|row| row.path.as_path()),
+                .map(|row| (row.path.as_path(), row.label())),
         )
 }
 
@@ -216,6 +219,8 @@ impl Cagents {
             .set_archived_accounts(self.automation_archived_account_choices());
         self.automation_ui
             .set_turned_off(self.account_ui.turned_off().collect());
+        self.automation_ui
+            .set_syntax_theme(self.settings.syntax_theme());
     }
 
     /// Names the accounts in an open pane as they are now, at the end of an
@@ -245,18 +250,33 @@ impl Cagents {
                 })
                 .collect();
             let may_leave = self.automation_accounts_left(&project.repository);
-            targets.extend(
-                automation_directories(project).map(|directory| TargetChoice {
-                    label: format!("{} · {}", project.name, display_path(directory)),
-                    target: crate::agent_execution::Target {
-                        repository: project.repository.clone(),
-                        directory: directory.to_path_buf(),
-                        placement: None,
-                    },
-                    defaults: defaults.clone(),
-                    may_leave: Arc::clone(&may_leave),
-                }),
-            );
+            let main = crate::workspace_model::primary_checkout(&project.repository);
+            let mut directories: Vec<_> = automation_directories(project).collect();
+            // An automation usually runs in the project itself.
+            directories.sort_by_key(|(directory, _)| *directory != main);
+            // The main checkout goes by what it is, so its name is free.
+            let names: Vec<_> = directories
+                .iter()
+                .filter(|(directory, _)| *directory != main)
+                .map(|(_, name)| *name)
+                .collect();
+            targets.extend(directories.iter().map(|(directory, name)| TargetChoice {
+                project: project.name.clone(),
+                label: if *directory == main {
+                    "Main checkout".to_owned()
+                } else if names.iter().filter(|other| *other == name).count() > 1 {
+                    format!("{name} ({})", display_path(directory))
+                } else {
+                    (*name).to_owned()
+                },
+                target: crate::agent_execution::Target {
+                    repository: project.repository.clone(),
+                    directory: directory.to_path_buf(),
+                    placement: None,
+                },
+                defaults: defaults.clone(),
+                may_leave: Arc::clone(&may_leave),
+            }));
         }
         self.automation_ui.set_choices(
             targets,
@@ -299,12 +319,38 @@ impl Cagents {
         Task::batch([open, read])
     }
 
+    /// Opens `link`, clicked in a run's result: a web page, or a file by its
+    /// URL or its full path.
+    fn open_result_link(&mut self, link: &str) -> Task<Message> {
+        if let Ok(url) = url::Url::parse(link)
+            && matches!(url.scheme(), "https" | "http" | "file")
+        {
+            return self.open_clicked_link(url);
+        }
+        let (path, _) = crate::document_link::file_position(link);
+        if path.starts_with("~/") || std::path::Path::new(path).is_absolute() {
+            return self.open_clicked_document_link_from(self.placement_anchor(), None, link);
+        }
+        let refusal = if url::Url::parse(path).is_ok() {
+            "Only web links and files can be opened from here.".to_owned()
+        } else {
+            // A run can work in a worktree of its own, so its path read
+            // against the automation's folder could open another copy.
+            format!("Can't open {path:?} from here. Open the run's chat and follow the link there.")
+        };
+        self.status = Some(TransientNotice::error(Raised::Asked, refusal));
+        Task::none()
+    }
+
     pub(super) fn update_automation_ui(&mut self, action: Action) -> Task<Message> {
         if matches!(action, Action::ShowCommands) {
             return self.show_commands();
         }
         if let Action::OpenPromptSession(session) = action {
             return self.open_session_link(session.to_string());
+        }
+        if let Action::OpenLink(link) = &action {
+            return self.open_result_link(link);
         }
         // Turning on an automation that answers permission prompts changes
         // what the sessions' prompts say, so that is read along with them.
@@ -394,6 +440,7 @@ impl Cagents {
         // What the pane reads after a reply belongs with that reply; anything
         // else it reads must not be answered from before it was asked for.
         let follows = matches!(action, Action::Received { .. });
+        let wrote_placeholder = matches!(action, Action::Placeholder(_));
         let effect = self.automation_ui.update(action);
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
@@ -424,6 +471,11 @@ impl Cagents {
             },
             None if !was_draft_dialog && self.automation_ui.draft_dialog_open() => {
                 iced::widget::operation::focus(crate::automation_ui::draft_dialog_focus_id())
+                    .map(cosmic::Action::App)
+            }
+            // What was pressed into the instructions is typed on from there.
+            None if wrote_placeholder => {
+                iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                     .map(cosmic::Action::App)
             }
             None if was_draft_dialog

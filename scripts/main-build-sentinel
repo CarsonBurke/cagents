@@ -631,7 +631,7 @@ def report(repository, directory, state):
         state.pop("build_recovery", None)
         return
     if not state.get("issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--search",
+        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
                                 f'"{TITLE}" in:title', "--json", "number,title"))
         matches = [item for item in matches if item["title"] == TITLE]
         if matches:
@@ -1215,7 +1215,7 @@ def report_tests(directory, state, verdict):
         state.pop("test_recovery", None)
         return
     if not state.get("test_issue"):
-        matches = json.loads(gh("issue", "list", "--state", "all", "--search",
+        matches = json.loads(gh("issue", "list", "--state", "all", "--author", "@me", "--search",
                                 f'"{TEST_TITLE}" in:title', "--json", "number,title"))
         matches = [item for item in matches if item["title"] == TEST_TITLE]
         if matches:
@@ -1630,7 +1630,7 @@ def report_incident(directory, github_repository, name, title, opening, recovery
                 body += f"\n\n{recovery}"
             if not incident["reported"]:
                 if not incident.get("issue"):
-                    matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--search",
+                    matches = json.loads(github(path, incident, "issue", "list", "--state", "all", "--author", "@me", "--search",
                                                 f'"{title}" in:title', "--json", "number,title"))
                     for item in matches:
                         if item["title"] == title:
