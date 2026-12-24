@@ -220,6 +220,8 @@ pub fn unclaimed_key<'a, Message: 'a>(
 
 /// As [`unclaimed_key`], but only while a control inside `content` has the
 /// keyboard: for a surface that shares the window with others being typed in.
+/// A field that only lets go of the keyboard has no use for the key, as one
+/// has none for Escape, so the first press reaches `on_key`.
 pub fn focused_unclaimed_key<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
@@ -4324,6 +4326,41 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 shell.request_redraw_at(now + FOCUS_SETTLE / 2);
             }
         }
+        // Whether a control inside has the keyboard is asked before the key
+        // reaches it: a field may let go of the keyboard on this very key.
+        let mut inside = None;
+        if matches!(self.kind, Kind::UnclaimedKey(Focus::Inside))
+            && !shell.is_event_captured()
+            && let Event::Keyboard(key) = event
+        {
+            inside = self
+                .on_focused_key
+                .as_ref()
+                .and_then(|on_key| on_key(key))
+                .filter(|_| self.child_focused(tree, layout, renderer));
+        }
+        if let Some(message) = inside {
+            let mut published = Vec::new();
+            let mut taken = Shell::new(&mut published);
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut taken,
+                viewport,
+            );
+            let silent = taken.is_empty();
+            shell.merge(taken, |message| message);
+            if !shell.is_event_captured() || (silent && !self.child_focused(tree, layout, renderer))
+            {
+                shell.publish(message);
+                shell.capture_event();
+            }
+            return;
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -4470,7 +4507,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         {
             let answers = match focus {
                 Focus::Anywhere => true,
-                Focus::Inside => self.child_focused(tree, layout, renderer),
+                // Answered above, where it had the keyboard.
+                Focus::Inside => false,
                 Focus::Control => self.focused_stop(tree, layout, renderer).is_some(),
             };
             if answers {
