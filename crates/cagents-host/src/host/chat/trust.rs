@@ -12,6 +12,7 @@ use crate::{
     project_trust::{self, Decision, Place},
     settings::{AppSettings, FileRead},
 };
+use std::path::Path;
 
 /// The row that says what is off in a chat of an untrusted project. A chat
 /// has one, whichever process shows it.
