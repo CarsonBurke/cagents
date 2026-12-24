@@ -2763,6 +2763,7 @@ fn spawn_browser(
                 |draft| BrowserAddress::user_input(draft.to_string()),
             ),
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,
