@@ -3895,7 +3895,7 @@ fn interrupted_yielded_receipt_cannot_change_the_new_conversations_success() {
     assert!(late.suppress_current_notification);
     assert_eq!(
         late.detached_turn_content.map(|content| content.preview),
-        Some("Cost cap reached.".into())
+        Some("An earlier chat in this pane failed: Cost cap reached.".into())
     );
     assert_eq!(
         late.events,
@@ -3999,7 +3999,10 @@ fn late_failed_receipt_notifies_without_finishing_the_new_conversation() {
         assert_eq!(replay.notices.len(), 1 + usize::from(finish_new_turn));
         let (evidence, content) = &replay.notices[usize::from(finish_before_receipt)];
         assert_eq!((&evidence.key, evidence.kind), (&key, Kind::Failed));
-        assert_eq!(content.preview, "Cost cap reached.");
+        assert_eq!(
+            content.preview,
+            "An earlier chat in this pane failed: Cost cap reached."
+        );
         assert!(content.conversation.is_empty());
         assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
         assert_eq!(replay.snapshot.error, None);
@@ -4009,6 +4012,42 @@ fn late_failed_receipt_notifies_without_finishing_the_new_conversation() {
             assert_eq!(evidence.kind, Kind::Succeeded);
             assert_eq!(content.preview, "New answer.");
         }
+    }
+}
+
+/// Work that finished or was stopped in a conversation the pane has left asks
+/// nothing of the reader, so it raises no notice; its late failure does.
+#[test]
+fn only_a_late_failure_of_a_left_conversation_notifies() {
+    for (status, told) in [("completed", 0), ("aborted", 0), ("error", 1)] {
+        let (mut adapter, _, prompt) = managed_test_prompt();
+        let request = text(&prompt.writes[0], "id").to_owned();
+        let mut steps: Vec<_> = [
+            json!({"type":"response","id":request,"command":"prompt","success":true}),
+            json!({"type":"agent_start"}),
+            json!({"type":"agent_end","isTerminal":false,"yielded":true}),
+            json!({"type":"agent_end","isTerminal":true}),
+        ]
+        .into_iter()
+        .map(|frame| adapter.receive(frame).unwrap())
+        .collect();
+        let state = steps
+            .last()
+            .unwrap()
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap();
+        steps.push(adapter.receive(state_reply(state, "new")).unwrap());
+        steps.push(
+            adapter
+                .receive(json!({"type":"prompt_result","id":request,"status":status,
+                    "agentInvoked":true}))
+                .unwrap(),
+        );
+        let replay = replay_managed_steps(prompt, steps);
+        assert_eq!(replay.notices.len(), told, "{status}");
+        assert_eq!(replay.snapshot.session_id.as_deref(), Some("new"));
     }
 }
 
