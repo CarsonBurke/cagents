@@ -21,8 +21,8 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 }
 use crate::automations::LifecycleCause;
 use crate::automations::{
-    Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage, MAX_HISTORY_PAGE,
-    Occurrence, SessionMode, Summary, Visibility,
+    AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
+    MAX_HISTORY_PAGE, Occurrence, RunAccount, SessionMode, Summary, Visibility,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -258,12 +258,12 @@ fn active_firing_of(
         .filter(|firing| firing.agent == Some(agent)))
 }
 
-/// The account `automation` was saved with, unless it was removed.
-pub(super) fn saved_account(
+/// What `automation` is saved as, unless it was removed.
+pub(super) fn saved_definition(
     db: &Connection,
     automation: Uuid,
-) -> Result<Option<Option<crate::account::AccountId>>, String> {
-    Ok(find_automation(db, automation)?.map(|automation| automation.definition.agent.account))
+) -> Result<Option<Definition>, String> {
+    Ok(find_automation(db, automation)?.map(|automation| automation.definition))
 }
 
 /// Whether the firing of `automation` that `agent` runs may still go on by
@@ -316,6 +316,41 @@ pub(super) fn firing_waits(
     firing.diagnostic = Some(wait.why.clone());
     write_firing(tx, &firing)?;
     Ok(true)
+}
+
+impl Registry {
+    /// Has the firing of `run` say that the run went on under another
+    /// account.
+    pub(in crate::host) fn automation_run_went_on(
+        &mut self,
+        run: crate::model::RunId,
+        on: RunAccount,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let record = tx
+            .query_row(
+                "SELECT record FROM automation_firings WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(record) = record else {
+            return Ok(());
+        };
+        let mut firing: Firing = decode(&record)?;
+        firing.account = Some(on);
+        write_firing(&tx, &firing)?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
+    }
 }
 
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
@@ -411,6 +446,59 @@ fn ensure_automation_pane(
     Ok((pane, true))
 }
 
+/// Whether `agent`'s pane is there only because its run, one its automation
+/// keeps in the background, waited for the person. It goes with that run,
+/// unless the person opened it, which makes the pane theirs.
+fn shown_while_waiting(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let crate::agent_execution::Origin::Automation { id } = &agent.origin else {
+        return Ok(false);
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automations a
+             JOIN automation_firings f ON f.id=a.active_firing
+             JOIN agent_runs r ON r.id=f.run_id
+             JOIN automation_auto_panes p ON p.agent=r.agent
+             WHERE a.id=?1 AND r.agent=?2 AND f.auto_open=0 AND p.hidden=0)",
+        params![id.to_string(), agent.id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether `agent` works in a channel kept for automations' own sessions,
+/// which the sidebar has no row for.
+fn in_internal_channel(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let Some(channel) = agent.channel() else {
+        return Ok(false);
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1 AND internal=1)",
+        [channel.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Records that the daemon, not the person, put `agent`'s pane in the
+/// workspace, so the automation keeps the conversation.
+fn record_automatic_pane(tx: &Transaction<'_>, agent: crate::model::AgentId) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,0)
+         ON CONFLICT(agent) DO UPDATE SET hidden=0",
+        [agent.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl Registry {
     /// At dispatch the exact hosted conversation (and console, if requested)
     /// is bound. An acceptance snapshot can grant its placement only to the
@@ -474,17 +562,59 @@ impl Registry {
         let published =
             super::views::publish_automation_pane(&tx, &agent, &firing.name, None, &predecessors)?;
         if published.is_some() {
-            tx.execute(
-                "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,0)
-                 ON CONFLICT(agent) DO UPDATE SET hidden=0",
-                [agent.id.to_string()],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
-                .map_err(|error| error.to_string())?;
+            record_automatic_pane(&tx, agent.id)?;
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(published)
+    }
+
+    /// Shows the conversation of a run its automation keeps in the background
+    /// once that run waits for the person, who otherwise has nothing in the
+    /// workspace to answer it from. The automation still owns the
+    /// conversation, and [`Self::finish_automation_release`] takes the pane
+    /// away again. Returns whether it added one: a pane that is already
+    /// there, or that the person closed, is left as it is.
+    pub(in crate::host) fn show_waiting_automation_run(
+        &mut self,
+        run: crate::model::RunId,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let waiting: Option<(String, String)> = tx
+            .query_row(
+                "SELECT f.record, g.record FROM automation_firings f
+                 JOIN automations a ON a.id=f.automation AND a.active_firing=f.id
+                 JOIN agent_runs r ON r.id=f.run_id
+                 JOIN agents g ON g.id=r.agent
+                 WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((firing, agent)) = waiting else {
+            return Ok(false);
+        };
+        let firing: Firing = decode(&firing)?;
+        let agent: crate::agent_execution::Agent = decode(&agent)?;
+        if firing.agent != Some(agent.id) {
+            return Err("The waiting automation agent must own this firing".into());
+        }
+        if automation_chat_detached(&tx, agent.id)? || in_internal_channel(&tx, &agent)? {
+            return Ok(false);
+        }
+        // A background run records no console, so even one whose agent works
+        // in a terminal is answered from its conversation.
+        let session = agent.session.as_ref();
+        let shown = super::views::publish_automation_pane(&tx, &agent, &firing.name, session, &[])?
+            .is_some();
+        if shown {
+            record_automatic_pane(&tx, agent.id)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(shown)
     }
 
     /// A saved reader may open only the exact, stopped automation
@@ -534,7 +664,7 @@ impl Registry {
         id: crate::model::AgentId,
         source: &crate::agent_execution::HostedSession,
     ) -> Result<crate::workspace_model::views::Pane, String> {
-        use crate::agent_execution::{HostedSession, Origin};
+        use crate::agent_execution::{HostedSession, Origin, Surface};
 
         let tx = self
             .db
@@ -554,18 +684,29 @@ impl Registry {
             return Err("The automation agent no longer owns the selected conversation".into());
         };
         let (pane, published) = ensure_automation_pane(&tx, &agent, automation, &owned)?;
-        let detached = if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
-            detach_automation_chat(&tx, &agent)?
-        } else {
+        let shows_chat = matches!(pane.kind, crate::model::CardKind::Chat(_));
+        let detached = shows_chat && detach_automation_chat(&tx, &agent)?;
+        // An agent that works in a terminal is never detached, though a run
+        // that waited shows its conversation. The pane is the person's all
+        // the same, so its release must not take it away.
+        if !shows_chat || agent.spec.surface != Surface::Chat {
             forget_automatic_pane(&tx, id)?;
-            false
-        };
+        }
         if published || detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(pane)
+    }
+
+    /// Whether `agent`'s conversation is in the workspace only because its
+    /// background run waited for the person, and is still the automation's.
+    pub(in crate::host) fn automation_shown_while_waiting(
+        &self,
+        agent: &crate::agent_execution::Agent,
+    ) -> Result<bool, String> {
+        shown_while_waiting(&self.db, agent)
     }
 
     pub(in crate::host) fn automation_chat_detached(
@@ -1128,12 +1269,13 @@ impl Registry {
 
     /// A fresh run with an exact workspace pane may leave its conversation
     /// there after proving the provider stopped. An explicit Open grants the
-    /// same presentation ownership for a run accepted in the background.
+    /// same presentation ownership for a run accepted in the background; being
+    /// shown while it waited for the person does not.
     pub(crate) fn keeps_automation_pane(
         &self,
         agent: &crate::agent_execution::Agent,
     ) -> Result<bool, String> {
-        super::views::shows_agent(&self.db, agent)
+        Ok(super::views::shows_agent(&self.db, agent)? && !shown_while_waiting(&self.db, agent)?)
     }
 
     /// Release a finished firing after an exact cleanup receipt or after its
@@ -1181,6 +1323,11 @@ impl Registry {
                 return Err(
                     "Automation session changed before its ownership could be released".into(),
                 );
+            }
+            if shown_while_waiting(&tx, &agent)? {
+                super::views::hide_automation_pane(&tx, &agent)?;
+                tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                    .map_err(|error| error.to_string())?;
             }
             let definition = read_definition(&tx, automation.id, firing.revision)?;
             let fresh = definition.session_mode == SessionMode::Fresh;
@@ -1586,6 +1733,7 @@ impl Registry {
                     .map_or("", |schedule| schedule.timezone.as_str())
             )),
             skipped_occurrences: None,
+            account: None,
         };
         insert_firing(
             &tx,
@@ -1747,7 +1895,23 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
-        records.into_iter().map(|record| decode(&record)).collect()
+        records
+            .into_iter()
+            .map(|record| self.listed(&record))
+            .collect()
+    }
+
+    /// The summary saved as `record`, with what its active run waits for.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary: Summary = decode(record)?;
+        if summary.last_state == Some(FiringState::Accepted)
+            && let Some(active) = summary.active_firing
+        {
+            summary.waiting = read_firing(&self.db, active)?
+                .waits_for()
+                .map(str::to_owned);
+        }
+        Ok(summary)
     }
 
     pub(crate) fn project_automations(
@@ -1773,7 +1937,7 @@ impl Registry {
                 |row| row.get::<_, String>(0),
             )
             .map_err(|error| error.to_string())?;
-        rows.map(|row| decode(&row.map_err(|error| error.to_string())?))
+        rows.map(|row| self.listed(&row.map_err(|error| error.to_string())?))
             .collect()
     }
 
@@ -1861,6 +2025,11 @@ impl Registry {
         Ok(automation)
     }
 
+    /// Whether what `automation` has under way only waits.
+    pub(crate) fn automation_run_waits(&self, automation: &Automation) -> Result<bool, String> {
+        active_firing_waits(&self.db, automation)
+    }
+
     /// Every material edit pauses execution until the user reviews it again.
     /// Changing only name or visibility preserves consent and the existing deadline.
     pub(crate) fn edit_automation(
@@ -1880,6 +2049,7 @@ impl Registry {
         let mut automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
+        definition.settle_account(Some(&automation.definition));
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
             &definition.agent.target,
@@ -1897,15 +2067,17 @@ impl Registry {
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
             || (definition == automation.definition && target_changed);
-        let new_agent = definition.agent != automation.definition.agent
-            || definition.session_mode != automation.definition.session_mode
-            || (material && target_changed);
+        let new_agent =
+            !definition.same_launch_as(&automation.definition) || (material && target_changed);
         let new_target = definition.agent.target != automation.definition.agent.target;
         if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
-            return Err(
-                "Resolve the active or interrupted run before changing its execution definition"
-                    .into(),
-            );
+            return Err(match active_firing_waits(&tx, &automation)? {
+                true => CANCEL_WAITING.into(),
+                false => {
+                    "Resolve the active or interrupted run before changing its execution definition"
+                        .into()
+                }
+            });
         }
         if new_agent {
             require_closed_reuse(&tx, &automation)?;
@@ -2158,11 +2330,12 @@ impl Registry {
 /// The proposal receipt and activation use the same transaction as creation.
 pub(super) fn create_automation_in(
     tx: &Transaction<'_>,
-    definition: Definition,
+    mut definition: Definition,
     now_ms: u64,
     target_identity: impl Into<TargetIdentity>,
     next: Option<Occurrence>,
 ) -> Result<Automation, String> {
+    definition.settle_account(None);
     create_requested_automation_in(tx, definition, now_ms, target_identity, next, None)
 }
 
@@ -2680,6 +2853,7 @@ impl Registry {
             skip: None,
             diagnostic: None,
             skipped_occurrences: None,
+            account: None,
         };
         let definition = automation.definition.clone();
         if !project_open {
@@ -3026,12 +3200,13 @@ pub(crate) enum SlotRetry {
 /// The account an automation's new agent starts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AccountRoute {
-    /// The one saved with the automation.
+    /// As the automation is saved: which accounts there are can't be read.
     Saved,
-    /// Another with room, since the saved one has none and nobody chose it.
-    Other(crate::account::AccountId),
-    /// None can take the work now. The firing waits.
-    Wait(AccountWait),
+    /// One that can take the work, and why this one.
+    On(RunAccount),
+    /// None can take the work now. The firing waits, or fails saying
+    /// `refusal` where its work is of no use later.
+    Wait { wait: AccountWait, refusal: String },
     /// Its directory or its account is not what it was saved with. The firing
     /// fails before anything is created for it.
     Refused(String),
@@ -3053,6 +3228,18 @@ const SLOT_WAITED: &str = "Waited for an agent slot before starting.";
 /// An active firing with no run that holds a precheck slot: in its precheck
 /// or awaiting that precheck's cleanup, not waiting for an agent slot.
 const HOLDS_PRECHECK: &str = "f.run_id IS NULL AND f.state<>'\"accepted\"'";
+
+/// Why an automation can't change while its run waits, and what lets it.
+pub(crate) const CANCEL_WAITING: &str =
+    "This automation has a run that is waiting. Cancel that run first, then make the change.";
+
+/// Whether what `automation` has under way only waits, for an account say.
+fn active_firing_waits(db: &Connection, automation: &Automation) -> Result<bool, String> {
+    let Some(firing) = automation.active_firing else {
+        return Ok(false);
+    };
+    Ok(read_firing(db, firing)?.waits_for().is_some())
+}
 
 /// Whether a firing claimed earlier may still start: its definition is the
 /// one it was claimed under, and a scheduled one's automation is enabled.
@@ -3117,8 +3304,8 @@ fn accept_firing(
         {
             spec.target.placement = Some(crate::agent_execution::Placement::Channel(channel));
         }
-        if let AccountRoute::Other(account) = route {
-            spec.account = Some(account.clone());
+        if let AccountRoute::On(on) = route {
+            spec.account = Some(on.account.clone());
         }
         Destination::New(spec)
     };
@@ -3136,7 +3323,13 @@ fn accept_firing(
         return Ok(None);
     }
     let creates_agent = matches!(&destination, Destination::New(_));
-    if creates_agent && let AccountRoute::Wait(wait) = route {
+    if creates_agent && let AccountRoute::Wait { wait, refusal } = route {
+        if definition.when.answers_prompts() {
+            // An agent is stopped until its prompt is answered, and a person
+            // may answer it instead.
+            refuse_start(tx, automation, firing, refusal.clone(), false, now_ms)?;
+            return Ok(None);
+        }
         // As when no agent slot is free: nothing was started, and the
         // scheduler asks again. A reused agent's conversation has an account
         // of its own, which may have moved since; its run waits if stopped.
@@ -3223,6 +3416,20 @@ fn accept_firing(
                 .map_err(|error| error.to_string())?;
             firing.agent = Some(accepted.agent.id);
             firing.run = Some(accepted.run.id);
+            firing.account = match route {
+                AccountRoute::On(on) if creates_agent => Some(on.clone()),
+                _ if creates_agent => None,
+                _ => accepted
+                    .agent
+                    .spec
+                    .account
+                    .clone()
+                    .map(|account| RunAccount {
+                        account,
+                        reason: AccountReason::SameAgent,
+                        instead_of: None,
+                    }),
+            };
             firing.state = FiringState::Accepted;
             firing.diagnostic = waited.then(|| SLOT_WAITED.into());
             if creates_agent || rehomed {

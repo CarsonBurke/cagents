@@ -422,6 +422,7 @@ impl Listing {
                         next: None,
                         active_firing: None,
                         last_state: None,
+                        waiting: None,
                         blocked: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
@@ -459,6 +460,7 @@ impl Listing {
                         skip: Some(automations::SkipReason::Capacity),
                         diagnostic: None,
                         skipped_occurrences: None,
+                        account: None,
                     }]
                 } else {
                     vec![]

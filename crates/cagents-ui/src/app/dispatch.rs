@@ -3009,6 +3009,15 @@ impl Cagents {
                 }
             }
             Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            } => {
+                self.automation_pane_seen(card, registry, kept);
+                Task::none()
+            }
+            Message::AutomationPaneLeft => self.reconcile_shared_views(),
             Message::AutomationPaneHoverReady(card) => {
                 if !self.card_holds_keyboard(card) {
                     return Task::none();
@@ -3023,7 +3032,7 @@ impl Cagents {
                 result,
                 receipt_source,
                 open_from,
-            } => self.apply_automation_ui(
+            } => self.automation_received(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
                 open_from,
@@ -3031,7 +3040,6 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
-            Message::AgentsUi(action) => self.update_agents_ui(action),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
@@ -3684,6 +3692,7 @@ impl Cagents {
         let sign_ins = projection_stage!("sign_ins", self.sync_sign_ins());
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
+        projection_stage!("automation_accounts", self.sync_automation_accounts());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.

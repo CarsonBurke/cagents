@@ -3804,10 +3804,10 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     };
     let now = 1_800_000_000_000;
     let provider = crate::agent::Provider::Claude;
-    let fact = crate::agents_ui::limit_fact(&limit, provider, now).unwrap();
+    let fact = crate::usage_limit::limit_fact(&limit, provider, now).unwrap();
     assert_eq!(
         Some(&fact.words),
-        crate::agents_ui::out_of_usage(&limit, provider, now).as_ref()
+        crate::usage_limit::out_of_usage(&limit, provider, now).as_ref()
     );
     let left = Unfinished::of([&fact]).unwrap();
     let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)

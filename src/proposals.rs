@@ -175,6 +175,7 @@ mod tests {
             visibility: Some(crate::automations::Visibility::Headfull),
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             builtin: None,
         };

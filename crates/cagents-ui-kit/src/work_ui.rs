@@ -140,15 +140,12 @@ pub enum Layout {
     /// The board's work to read, change or land, which
     /// [`crate::candidates_ui`] draws as one list across projects.
     Candidates,
-    /// Every agent and whether it needs the person, which
-    /// [`crate::agents_ui`] draws from the daemon's session directory.
-    Agents,
 }
 
 impl Layout {
     /// Whether this is one of the daemon board's own layouts.
     pub fn is_board(self) -> bool {
-        !matches!(self, Self::Worktrees | Self::Candidates | Self::Agents)
+        !matches!(self, Self::Worktrees | Self::Candidates)
     }
 
     /// Whether this layout shows what is on the board, whoever draws it, so
@@ -513,11 +510,6 @@ impl State {
     /// Whether the pane shows the candidates rather than the board.
     pub fn shows_candidates(&self) -> bool {
         self.layout == Layout::Candidates
-    }
-
-    /// Whether the pane shows the agents.
-    pub fn shows_agents(&self) -> bool {
-        self.layout == Layout::Agents
     }
 
     /// Shows the checkouts, or the board in the layout it last had.
@@ -1212,9 +1204,7 @@ impl State {
             Some(_) => match self.layout {
                 Layout::Board => self.board_view(width),
                 // The application draws the checkouts in this pane's place.
-                Layout::List | Layout::Worktrees | Layout::Candidates | Layout::Agents => {
-                    self.list_view()
-                }
+                Layout::List | Layout::Worktrees | Layout::Candidates => self.list_view(),
             },
         };
         widget::column::with_children(vec![header, design::horizontal_rule(), body])
@@ -2325,12 +2315,6 @@ pub fn layout_switch<'a>(current: Layout, candidates: bool) -> Element<'a, Actio
                 .into(),
         );
     }
-    views.push(
-        icon_button(Icon::Agent, "Agents")
-            .selected(current == Layout::Agents)
-            .on_press(Action::Layout(Layout::Agents))
-            .into(),
-    );
     crate::ui_controls::segmented_controls(views)
 }
 

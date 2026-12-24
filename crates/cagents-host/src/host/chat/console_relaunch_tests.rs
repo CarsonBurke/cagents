@@ -1,5 +1,6 @@
 //! A fake old console exits on daemon EOF while a real retained actor keeps
 //! its slow fixture provider running. The replacement never resends its turn.
+pub(in crate::host) use super::console_relaunch::fail_after_for_test;
 use super::*;
 use crate::digest::sha256_hex;
 use crate::{
@@ -651,7 +652,7 @@ fn assert_only_the_agent_is_held(
     assert!(refused.message.contains("console could not reconnect"));
 }
 
-fn wait(mut ready: impl FnMut() -> bool, message: &str) {
+pub(in crate::host) fn wait(mut ready: impl FnMut() -> bool, message: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !ready() {
         assert!(Instant::now() < deadline, "{message}");
@@ -659,14 +660,14 @@ fn wait(mut ready: impl FnMut() -> bool, message: &str) {
     }
 }
 
-fn executable(path: &Path, source: &str) {
+pub(in crate::host) fn executable(path: &Path, source: &str) {
     fs::write(path, source).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 /// Starts what a retained run's outcome is announced through, without which it
 /// is never settled.
-fn notified(host: &SharedHost) -> super::super::notifications::Broker {
+pub(in crate::host) fn notified(host: &SharedHost) -> super::super::notifications::Broker {
     let notifications = super::super::notifications::Broker::start(
         host,
         crate::notifications::Application::Cagents,
@@ -677,7 +678,7 @@ fn notified(host: &SharedHost) -> super::super::notifications::Broker {
     notifications
 }
 
-fn run_ended(
+pub(in crate::host) fn run_ended(
     registry: &super::super::agent_execution::SharedRegistry,
     root: &Path,
     run: crate::model::RunId,
@@ -706,7 +707,7 @@ fn run_ended(
 
 /// Sends `agent` a prompt after its run `last`, as a person who saw how that
 /// ended. One that can't start is still accepted, and its run says why.
-fn submit_after(
+pub(in crate::host) fn submit_after(
     host: &SharedHost,
     agent: crate::model::AgentId,
     text: &str,
@@ -830,7 +831,7 @@ fn assert_the_killed_run_goes_on(
     process(host, Authority::default(), Operation::Close(agent)).unwrap();
 }
 
-const CONSOLE_PROGRAM: &str = r#"#!/usr/bin/python3
+pub(in crate::host) const CONSOLE_PROGRAM: &str = r#"#!/usr/bin/python3
 import fcntl, json, os, pathlib, select, socket, sys
 assert sys.argv[1:3]==['agent','console']
 root=pathlib.Path(os.environ['HOME']).parent
@@ -862,7 +863,7 @@ while True:
 
 /// The private installation of this test's own process, or `None` in the test
 /// itself, which starts that process and checks that it passed.
-fn fixture_root(matched_cli_path: &str) -> Option<std::path::PathBuf> {
+pub(in crate::host) fn fixture_root(matched_cli_path: &str) -> Option<std::path::PathBuf> {
     const ROOT: &str = "CAGENTS_CONSOLE_RECOVERY_FIXTURE_ROOT";
     if std::env::var_os(ROOT).is_none() {
         let root = tempfile::Builder::new()
@@ -1087,12 +1088,7 @@ fn run_case(crash: Option<&'static str>, rollback: bool, way_out: WayOut) {
     registry
         .lock()
         .unwrap()
-        .bind_agent_console(
-            accepted.agent.id,
-            &agent_source,
-            descriptor.session.clone(),
-            false,
-        )
+        .bind_agent_console(accepted.agent.id, &agent_source, descriptor.session.clone())
         .unwrap();
     let scope = Scope::Channel(accepted.agent.channel().unwrap());
     let pane = Pane {

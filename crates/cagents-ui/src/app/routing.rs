@@ -252,12 +252,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                     crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
-        Message::AgentsUi(action) => !matches!(
-            action,
-            crate::agents_ui::Action::Loaded { .. }
-                | crate::agents_ui::Action::Refresh
-                | crate::agents_ui::Action::Due
-        ),
         Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
@@ -504,7 +498,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
-            | Message::AgentsUi(crate::agents_ui::Action::Open)
             | Message::DecisionInbox(_)
     )
 }

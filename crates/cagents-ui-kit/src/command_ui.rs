@@ -13,7 +13,7 @@ use crate::{
     automation_ui::{AccountChoice, PendingRequests, Section},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, ProposalSummary, Request,
-        Response, RoutingDecision, RoutingReason, RunSummary, Session, Summary, Variant,
+        Response, RoutingDecision, RunSummary, Session, Summary, Variant,
     },
     design::space,
     launch_form::{ModelChoice, ModelSelection, Models, PROVIDERS},
@@ -937,59 +937,6 @@ pub const fn accepts_label(accepts: Accepts) -> &'static str {
     }
 }
 
-/// How the run's account was chosen, in a reader's words.
-pub fn routing_reason(reason: &RoutingReason) -> String {
-    match reason {
-        RoutingReason::SelectedAccount => "the default account for this project".into(),
-        RoutingReason::PaceSurplus {
-            remaining_basis_points,
-            window_remaining_basis_points,
-            ..
-        } => format!(
-            "most usage to spare: {}% left with {}% of its window to go",
-            remaining_basis_points / 100,
-            window_remaining_basis_points / 100
-        ),
-        RoutingReason::MissingUsage { .. } => "no usage reported yet to compare".into(),
-        RoutingReason::UserOverride => "chosen for this run".into(),
-        RoutingReason::Capacity {
-            remaining_basis_points,
-            committed_basis_points,
-            risk_basis_points,
-            risk_window,
-            safe,
-            ..
-        } => {
-            let percent = |basis_points: &u16| (basis_points + 50) / 100;
-            let mut reason = if *safe {
-                format!(
-                    "most allowance likely to go unused: {}% left",
-                    percent(remaining_basis_points)
-                )
-            } else {
-                format!(
-                    "every account may run out; this one stalls the least work: {}% left",
-                    percent(remaining_basis_points)
-                )
-            };
-            if *committed_basis_points >= 50 {
-                reason.push_str(&format!(
-                    ", about {}% expected for work in progress",
-                    percent(committed_basis_points)
-                ));
-            }
-            if !*safe {
-                reason.push_str(&format!(
-                    ", {}% likely to run out before {} resets",
-                    percent(risk_basis_points),
-                    risk_window.allowance()
-                ));
-            }
-            reason
-        }
-    }
-}
-
 /// Where a run went and why, as `Claude · Work — most usage to spare …`.
 pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     let mut line = format!("{} · {account}", decision.provider.label());
@@ -997,13 +944,16 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
         line.push_str(" · ");
         line.push_str(model);
     }
-    format!("{line} — {}", routing_reason(&decision.reason))
+    format!("{line} — {}", decision.reason.describe())
 }
 
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
-pub fn account_label(accounts: &[AccountChoice], id: &AccountId) -> String {
-    if let Some(account) = accounts.iter().find(|account| account.id == *id) {
+pub fn account_label<'a>(
+    accounts: impl IntoIterator<Item = &'a AccountChoice>,
+    id: &AccountId,
+) -> String {
+    if let Some(account) = accounts.into_iter().find(|account| account.id == *id) {
         return account.label.clone();
     }
     let (provider, key) = id.as_str().split_once('/').unwrap_or_default();

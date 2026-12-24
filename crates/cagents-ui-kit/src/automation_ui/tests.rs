@@ -350,6 +350,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             label: "Original target".into(),
             target: existing.definition.agent.target.clone(),
             defaults: BTreeMap::new(),
+            may_leave: Arc::default(),
         };
         let mut state = State {
             selected: Some(existing.clone()),
@@ -417,6 +418,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         skip: None,
         diagnostic: None,
         skipped_occurrences: None,
+        account: None,
     }
 }
 
@@ -452,28 +454,17 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     };
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone()))),
+        result: std::sync::Arc::new(Ok(Response::Firing(waiting.clone().into()))),
     });
     assert_eq!(
         state.notice.as_deref(),
         Some(format!("Run requested. {diagnostic}").as_str())
     );
     // The list row beside it says the same, not "Queued".
-    state.rows[0].active_firing = Some(waiting.id);
     assert_eq!(
-        state.last_label(&state.rows[0]),
+        rows::last_label(&state.rows[0]),
         "Waiting for an agent slot"
     );
-    // Once the list says the run moved on, a later accepted run reads as
-    // queued until it is read again.
-    let mut finished = state.rows[0].clone();
-    finished.last_state = Some(FiringState::Succeeded);
-    finished.active_firing = None;
-    state.forget_wait(&finished);
-    state.rows[0] = finished;
-    state.rows[0].last_state = Some(FiringState::Accepted);
-    state.rows[0].active_firing = Some(Uuid::new_v4());
-    assert_eq!(state.last_label(&state.rows[0]), "Queued");
 }
 
 /// A run its account stopped says so beside its automation too, though it
@@ -495,12 +486,17 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
         ..Default::default()
     };
     state.refresh_last_outcome(&waiting, true);
-    state.rows[0].active_firing = Some(waiting.id);
-    assert_eq!(state.last_label(&state.rows[0]), "Waiting for usage");
+    assert_eq!(rows::last_label(&state.rows[0]), "Waiting for usage");
+
+    // Only a run started by hand can wait while the automation is paused.
+    state.rows[0].enabled = false;
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text("Last: Waiting for usage");
+    outline.text("Next: its waiting run, started by hand");
 
     waiting.diagnostic = None;
     state.refresh_last_outcome(&waiting, true);
-    assert_eq!(state.last_label(&state.rows[0]), "Queued");
+    assert_eq!(rows::last_label(&state.rows[0]), "Queued");
 }
 
 #[test]
@@ -1897,6 +1893,93 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
     }
 }
 
+/// A run that waits to start neither says that it started nor that it is about
+/// to, and can be cancelled.
+#[test]
+fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
+    let diagnostic = "Waiting for usage: Work is out until Friday.";
+    let mut detail = run_of(&automation());
+    detail.firing.state = crate::automations::FiringState::Accepted;
+    detail.firing.finished_ms = None;
+    detail.firing.diagnostic = Some(diagnostic.into());
+    let state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    for text in [diagnostic, "Cancel run"] {
+        outline.text(text);
+    }
+    let says = |start: &str| {
+        outline
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with(start))
+    };
+    assert!(says("Waiting since: ") && !says("Started: "));
+    assert!(!says("The agent") && !says("The automation is paused"));
+}
+
+/// A run started by hand on a paused automation goes on after its wait.
+#[test]
+fn a_waiting_run_started_by_hand_says_that_it_goes_on_while_paused() {
+    use crate::automations::{FiringState, Occurrence, Trigger};
+    let mut automation = automation();
+    automation.enabled = false;
+    let mut detail = run_of(&automation);
+    detail.firing.state = FiringState::Accepted;
+    detail.firing.finished_ms = None;
+    detail.firing.diagnostic = Some("Waiting for usage: Work is out until Friday.".into());
+    detail.firing.trigger = Trigger::Manual {
+        request: Uuid::new_v4(),
+    };
+    let mut state = State {
+        run: Some(detail),
+        selected: Some(automation),
+        ..Default::default()
+    };
+    let says = |state: &State| {
+        Outline::of(state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("The automation is paused, but"))
+    };
+    assert!(says(&state));
+    state.selected.as_mut().unwrap().enabled = true;
+    assert!(!says(&state));
+    state.selected.as_mut().unwrap().enabled = false;
+    state.run.as_mut().unwrap().firing.trigger = Trigger::Scheduled {
+        occurrence: Occurrence {
+            due_ms: 1,
+            local: "2026-03-02T09:00".into(),
+        },
+    };
+    assert!(!says(&state));
+}
+
+/// An account added elsewhere is read again once, and named after.
+#[test]
+fn a_run_on_an_account_not_listed_asks_for_the_accounts_once() {
+    use crate::automations::{AccountReason, RunAccount};
+    let work = account("Work", Provider::Codex);
+    let mut detail = run_of(&automation());
+    detail.firing.account = Some(RunAccount {
+        account: work.id.clone(),
+        reason: AccountReason::Default,
+        instead_of: None,
+    });
+    let mut state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    assert!(state.take_unlisted_account());
+    assert!(!state.take_unlisted_account());
+    state.set_labels(vec![work], true);
+    Outline::of(&state, 900.0, 700.0).text("Ran on Work, the default account for its project.");
+    state.unlisted_accounts.clear();
+    assert!(!state.take_unlisted_account());
+}
+
 #[test]
 fn run_details_without_result_text_render_no_blank_body() {
     let diagnostic = "Cannot start claude: No such file or directory (os error 2)";
@@ -2777,6 +2860,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
             label: "Fixture".into(),
             target: agent.target.clone(),
             defaults: BTreeMap::new(),
+            may_leave: Arc::default(),
         }],
         vec![AccountChoice {
             label: "Codex".into(),
@@ -2951,6 +3035,7 @@ fn a_new_automation_shows_what_when_and_where_first() {
             label: "Fixture".into(),
             target: automation().definition.agent.target,
             defaults: BTreeMap::new(),
+            may_leave: Arc::default(),
         }],
         vec![AccountChoice {
             label: "Claude".into(),
@@ -3011,15 +3096,48 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
             .any(|(text, _)| text == "Name")
     );
 
-    // No account for the first provider: it has to be chosen.
+    // Its account is there to see where someone chose it, or may have. An older
+    // automation was saved with the default one whether or not anyone did.
+    let [default, other, gone] =
+        ["Default", "Other", "Gone"].map(|label| account(label, Provider::Claude));
+    let opens = |saved: Option<&AccountChoice>, account_chosen| {
+        let mut selected = automation();
+        let definition = &mut selected.definition;
+        definition.visibility = None;
+        definition.agent.account = saved.map(|account| account.id.clone());
+        definition.account_chosen = account_chosen;
+        let target = definition.agent.target.clone();
+        let mut state = State {
+            selected: Some(selected),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![TargetChoice {
+                label: "Fixture".into(),
+                target,
+                defaults: BTreeMap::from([(Provider::Claude, default.id.clone())]),
+                may_leave: Arc::from([default.id.clone()]),
+            }],
+            vec![default.clone(), other.clone()],
+            Models::default(),
+        );
+        state.update(Action::Edit);
+        open(&state)
+    };
+    assert!(!opens(None, false));
+    assert!(!opens(Some(&default), false));
+    assert!(opens(Some(&default), true));
+    assert!(opens(Some(&other), false));
+    // Another has to be chosen for one that is no longer listed.
+    assert!(opens(Some(&gone), false));
+
+    // A new one has nothing that must be chosen: its account is left to cagents.
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
-    assert!(open(&state));
+    assert!(!open(&state));
 
     // What is refused is under it.
-    state.update(Action::Provider(1));
-    state.update(Action::ToggleAdvanced);
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Insert('x'),
     )));
@@ -3235,50 +3353,53 @@ fn account(label: &str, provider: Provider) -> AccountChoice {
     }
 }
 
-fn selected_account(state: &State) -> Option<&str> {
+fn selected_account(state: &State) -> &str {
     let draft = state.draft.as_ref().unwrap();
-    draft
-        .account
-        .map(|index| draft.accounts[index].label.as_str())
+    match draft.account {
+        DraftAccount::Auto => AUTO,
+        DraftAccount::Listed(index) => &draft.accounts[index].label,
+        DraftAccount::Gone => "Gone",
+    }
 }
 
+/// Auto is saved as no account at all. It is first among the choices, and what
+/// a draft goes back to with a provider the chosen account isn't of.
 #[test]
-fn a_new_automation_starts_on_the_targets_default_account() {
+fn a_new_automation_leaves_its_account_to_each_run() {
     let work = account("Work", Provider::Claude);
     let personal = account("Personal", Provider::Claude);
     let codex = account("Codex", Provider::Codex);
-    let target = |label: &str, claude: &AccountChoice| TargetChoice {
-        label: label.into(),
+    let target = TargetChoice {
+        label: "Work project".into(),
         target: automation().definition.agent.target,
-        defaults: BTreeMap::from([(Provider::Claude, claude.id.clone())]),
+        defaults: BTreeMap::new(),
+        may_leave: Arc::default(),
     };
     let mut state = State::default();
     state.set_choices(
-        vec![
-            target("Work project", &work),
-            target("Side project", &personal),
-        ],
-        vec![work.clone(), personal.clone(), codex],
+        vec![target],
+        vec![codex, work, personal.clone()],
         Models::new(),
     );
     state.update(Action::New);
-    assert_eq!(selected_account(&state), Some("Work"));
-    // The preselection follows the target until the reader picks one.
-    state.update(Action::Target(1));
-    assert_eq!(selected_account(&state), Some("Personal"));
-    state.update(Action::Account(0));
-    state.update(Action::Target(0));
-    state.update(Action::Target(1));
-    assert_eq!(selected_account(&state), Some("Work"));
-    // With no default of its own, a provider's only account is chosen.
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Paste(std::sync::Arc::new("Review it".into())),
+    )));
+    let saved = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).unwrap().agent.account
+    };
+    assert_eq!(selected_account(&state), AUTO);
+    assert_eq!(saved(&state), None);
+    state.update(Action::Account(2));
+    assert_eq!(selected_account(&state), "Personal");
+    assert_eq!(saved(&state), Some(personal.id));
     state.update(Action::Provider(provider_index(Provider::Codex).unwrap()));
-    assert_eq!(selected_account(&state), Some("Codex"));
-    // A provider with no account leaves the choice to the reader.
-    state.update(Action::Provider(provider_index(Provider::Omp).unwrap()));
-    assert_eq!(selected_account(&state), None);
-    // Changing provider replaced the picked account with a default.
-    state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
-    assert_eq!(selected_account(&state), Some("Personal"));
+    assert_eq!(selected_account(&state), AUTO);
+    state.update(Action::Account(1));
+    assert_eq!(selected_account(&state), "Codex");
+    state.update(Action::Account(0));
+    assert_eq!(selected_account(&state), AUTO);
 }
 
 #[test]
@@ -3374,7 +3495,7 @@ fn the_editor_offers_providers_in_use_and_the_one_an_automation_is_saved_on() {
 }
 
 #[test]
-fn absent_saved_account_cannot_silently_switch_to_a_default() {
+fn absent_saved_account_cannot_silently_switch_to_auto() {
     let selected = automation();
     let claude = account("Only Claude account", Provider::Claude);
     let draft = Draft::new(&[], &[claude], Some(&selected));
@@ -3382,7 +3503,7 @@ fn absent_saved_account_cannot_silently_switch_to_a_default() {
         draft
             .definition(&Models::new())
             .unwrap_err()
-            .contains("Choose an account")
+            .contains("Choose Auto or another account")
     );
 }
 
@@ -3398,7 +3519,7 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     };
     state.set_archived_accounts(vec![archived.clone()]);
     state.update(Action::Edit);
-    assert_eq!(selected_account(&state), Some("Archived login"));
+    assert_eq!(selected_account(&state), "Archived login");
     assert_eq!(
         state
             .draft
@@ -3413,6 +3534,63 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
     state.update(Action::New);
     assert!(state.draft.as_ref().unwrap().accounts.is_empty());
 }
+
+/// An automation saved before accounts were picked for it says where its runs
+/// may leave the one it names, and keeps it so until someone picks one.
+#[test]
+fn an_older_automation_may_leave_its_account_until_one_is_picked() {
+    let (_, existing) = editing(None, None);
+    let saved = existing.definition.agent.account.clone().unwrap();
+    let open = |may_leave: &[AccountId]| {
+        let mut state = State {
+            selected: Some(existing.clone()),
+            ..State::default()
+        };
+        state.set_choices(
+            vec![TargetChoice {
+                label: "Fixture".into(),
+                target: Target {
+                    directory: "/elsewhere".into(),
+                    ..existing.definition.agent.target.clone()
+                },
+                defaults: BTreeMap::new(),
+                may_leave: may_leave.into(),
+            }],
+            vec![AccountChoice {
+                label: "Codex".into(),
+                provider: Provider::Codex,
+                id: saved.clone(),
+            }],
+            models(),
+        );
+        state.update(Action::Edit);
+        state
+    };
+    let says = |state: &State, start: &str| {
+        Outline::of(state, 900.0, 2000.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with(start))
+    };
+    let chosen = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        draft.definition(&state.models).unwrap().account_chosen
+    };
+    const MOVES: &str = "Runs may move to another account";
+    const STAYS: &str = "Every run stays on this account";
+    assert!(says(&open(&[]), STAYS));
+
+    let mut state = open(std::slice::from_ref(&saved));
+    assert!(says(&state, MOVES));
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    assert!(!chosen(&state));
+    // The one it already names.
+    state.update(Action::Account(1));
+    assert!(chosen(&state) && says(&state, STAYS));
+    state.update(Action::Account(0));
+    assert!(!chosen(&state));
+}
+
 /// Opening a paused automation acknowledges the notice that said why
 /// the system paused it, so its header says why instead (#7955): read
 /// by itself once nothing else is in flight, without holding up the
@@ -5883,7 +6061,7 @@ fn uncertain_manual_retry_does_not_duplicate_polled_history() {
     assert_eq!(retried, request);
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(firing.clone()))),
+        result: std::sync::Arc::new(Ok(Response::Firing(firing.clone().into()))),
     });
     assert_eq!(
         state
@@ -5956,7 +6134,7 @@ fn manual_firing_receipts_update_in_place_and_prepend_only_new_runs() {
         expected[receipt_index] = receipt.clone();
         state.update(Action::Received {
             sequence,
-            result: std::sync::Arc::new(Ok(Response::Firing(receipt))),
+            result: std::sync::Arc::new(Ok(Response::Firing(receipt.into()))),
         });
         assert_eq!(*state.history, expected);
         assert_eq!(state.history_next, Some(next.clone()));
@@ -6013,7 +6191,7 @@ fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
     firing.run = Some(crate::model::RunId::new());
     state.update(Action::Received {
         sequence,
-        result: std::sync::Arc::new(Ok(Response::Firing(firing))),
+        result: std::sync::Arc::new(Ok(Response::Firing(firing.into()))),
     });
     let message = "Run requested: Queued";
     assert_eq!(state.notice.as_deref(), Some(message));

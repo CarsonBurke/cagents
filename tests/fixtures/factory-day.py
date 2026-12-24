@@ -453,8 +453,6 @@ def work(history, turn, step):
 # The day ----------------------------------------------------------------------
 
 class Day:
-    # What its messages, directory and development instance go by.
-    name = "factory-day"
     things = THINGS
     homes = {".claude": "first", ".claude-second": "second"}
 
@@ -467,7 +465,7 @@ class Day:
             self.root = Path(options.root).resolve()
             self.root.mkdir(mode=0o700)
         else:
-            self.root = Path(tempfile.mkdtemp(prefix=f"{self.name}.", dir="/var/tmp"))
+            self.root = Path(tempfile.mkdtemp(prefix="factory-day.", dir="/var/tmp"))
         (self.root / FIXTURE_ROOT_MARKER).touch(exist_ok=False)
         self.home = self.root / "home"
         self.project = self.home / "atlas"
@@ -487,7 +485,7 @@ class Day:
         return {**{name: str(path) for name, path in paths.items()},
                 "PATH": f"{self.root}/bin:/usr/local/bin:/usr/bin:/bin", "SHELL": "/bin/bash",
                 "LANG": "C.UTF-8", "TZ": "UTC", "GIT_ALLOW_PROTOCOL": "file",
-                "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": self.name}
+                "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": "factory-day"}
 
     def cagents(self, *arguments, check=True):
         # After the reboot, every command sees the new boot, as its daemon does. Not before
@@ -522,7 +520,7 @@ class Day:
             if ready():
                 return True
             time.sleep(0.5)
-        print(f"{self.name}: still waiting after {seconds}s: {what}", file=sys.stderr)
+        print(f"factory-day: still waiting after {seconds}s: {what}", file=sys.stderr)
         return False
 
     def happened(self, event, thing):
@@ -649,7 +647,7 @@ class Day:
         if not self.wait("the daemon stops", lambda: not self.running(), 30) and self.running():
             os.kill(self.daemon, signal.SIGTERM)
         for process in self.everything():
-            print(f"{self.name}: ending {process}, left behind", file=sys.stderr)
+            print(f"factory-day: ending {process}, left behind", file=sys.stderr)
             os.kill(process, signal.SIGTERM)
 
     def started(self):

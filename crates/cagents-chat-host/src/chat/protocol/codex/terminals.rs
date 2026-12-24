@@ -38,11 +38,6 @@ impl Terminals {
     pub(super) fn holds(&self, item: &str) -> bool {
         self.left.contains(item)
     }
-
-    /// Whether Codex last listed the command that started as its `item`.
-    pub(super) fn lists(&self, item: &str) -> bool {
-        self.running.iter().any(|(id, _)| id == item)
-    }
 }
 
 /// The item ID Codex gave what `item_key` named.
@@ -188,7 +183,6 @@ impl Codex {
             }
         }
         self.terminals.running.clear();
-        self.turn_ends_lost();
         self.publish_terminals(step);
     }
 

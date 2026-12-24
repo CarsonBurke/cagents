@@ -169,6 +169,25 @@ fn default_pane_preferences_update_independently_and_reject_invalid_choices() {
 }
 
 #[test]
+fn the_terminal_keys_choice_applies_to_settings_and_draft() {
+    let mut settings = AppSettings::default();
+    let mut draft = SettingsDraft::from_settings(&settings);
+    assert!(draft.terminal_keeps_shell_keys);
+    for keeps in [false, true] {
+        let field = SettingsField::TerminalKeepsShellKeys;
+        draft.set(field, keeps.to_string());
+        let SettingsDecision::Persist(updated) =
+            settings_update(&settings, field, &keeps.to_string())
+        else {
+            panic!("changing which program gets the keys must request persistence");
+        };
+        settings = updated;
+        assert_eq!(draft.terminal_keeps_shell_keys, keeps);
+        assert_eq!(settings.terminal_keeps_shell_keys, keeps);
+    }
+}
+
+#[test]
 fn panes_side_by_side_takes_the_whole_count_the_stepper_writes() {
     let settings = AppSettings::default();
     assert_eq!(

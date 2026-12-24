@@ -22,6 +22,7 @@ use cosmic::{
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 use uuid::Uuid;
 
@@ -113,8 +114,12 @@ pub struct TargetChoice {
     pub label: String,
     pub target: Target,
     /// The account each provider's new work in this directory uses: the
-    /// project's own choice, or else the application default.
+    /// project's own choice, or else the application default. It is what an
+    /// automation was saved with before anyone had to choose one for it.
     pub defaults: BTreeMap<Provider, AccountId>,
+    /// The accounts that a run here may leave although its automation names
+    /// them, where nobody chose them for it.
+    pub may_leave: Arc<[AccountId]>,
 }
 
 impl AsRef<str> for TargetChoice {
@@ -122,6 +127,9 @@ impl AsRef<str> for TargetChoice {
         &self.label
     }
 }
+/// The account option that leaves each run's account to cagents.
+pub const AUTO: &str = "Auto";
+
 #[derive(Debug, Clone)]
 pub struct AccountChoice {
     pub label: String,
@@ -258,7 +266,9 @@ pub fn openable_run_agent(detail: &RunDetail) -> Option<&Agent> {
     run_agent_for_open(detail).ok()
 }
 
-fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
+/// The run's agent, or why it can't be opened, where nothing else on its page
+/// says so.
+fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, Option<&'static str>> {
     use crate::agent_execution::HostedSession;
 
     let active = detail.firing.state.is_active();
@@ -267,24 +277,29 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .run
             .as_ref()
             .is_some_and(|run| run.state.is_terminal());
-    let agent = detail.agent.as_ref().ok_or(if active {
-        "The agent is still starting."
-    } else {
-        "This run has no chat."
-    })?;
+    let agent = detail
+        .agent
+        .as_ref()
+        .ok_or(if detail.firing.awaits_start() {
+            None
+        } else if active {
+            Some("The agent is still starting.")
+        } else {
+            Some("This run has no chat.")
+        })?;
     if agent.closed {
-        return Err("The agent was closed.");
+        return Err(Some("The agent was closed."));
     }
     if agent.origin
         != (Origin::Automation {
             id: detail.firing.automation,
         })
     {
-        return Err("The agent is unavailable.");
+        return Err(Some("The agent is unavailable."));
     }
     if agent.spec.surface == Surface::Terminal {
         if detail.definition.session_mode == SessionMode::Fresh && finished {
-            return Err("This run's terminal has ended.");
+            return Err(Some("This run's terminal has ended."));
         }
         if agent
             .console
@@ -293,9 +308,9 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .is_none_or(|proof| !proof.is_complete())
         {
             return Err(if active {
-                "The terminal is still starting."
+                Some("The terminal is still starting.")
             } else {
-                "The terminal is unavailable."
+                Some("The terminal is unavailable.")
             });
         }
     } else {
@@ -305,9 +320,9 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             .filter(|source| source.has_complete_proof())
         else {
             return Err(if active {
-                "The chat is still starting."
+                Some("The chat is still starting.")
             } else {
-                "This run has no saved chat."
+                Some("This run has no saved chat.")
             });
         };
         if let HostedSession::Chat(session) = source
@@ -315,7 +330,7 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
             && session.launch.session_id.is_none()
             && finished
         {
-            return Err("This run has no saved chat.");
+            return Err(Some("This run has no saved chat."));
         }
     }
     Ok(agent)
@@ -513,6 +528,17 @@ struct Confirmation {
     question: Question,
 }
 
+/// The account a draft's runs use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftAccount {
+    /// Each run is routed as it starts, as new chats are.
+    Auto,
+    /// One of the draft's accounts, by its index there.
+    Listed(usize),
+    /// The saved one, which is no longer listed. Nothing replaces it unasked.
+    Gone,
+}
+
 #[derive(PartialEq, Eq)]
 struct DraftValues {
     name: String,
@@ -525,7 +551,8 @@ struct DraftValues {
     cron: String,
     timeout: String,
     provider: usize,
-    account: Option<usize>,
+    account: DraftAccount,
+    account_chosen: bool,
     target: Option<usize>,
     trigger: usize,
     scope: PromptScope,
@@ -559,9 +586,9 @@ pub struct Draft {
     cron: String,
     timeout: String,
     provider: usize,
-    account: Option<usize>,
-    /// Whether the account was picked, or saved, rather than preselected as
-    /// the target's default; a preselection follows the provider and target.
+    account: DraftAccount,
+    /// Whether that was picked for it here or before, rather than only saved
+    /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
     target: Option<usize>,
     /// What starts its runs: an index into [`TRIGGERS`].
@@ -611,7 +638,7 @@ impl Draft {
             cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
             provider: 0,
-            account: None,
+            account: DraftAccount::Auto,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
             trigger: 0,
@@ -634,7 +661,6 @@ impl Draft {
             value.base = Some((automation.id, automation.revision));
             value.fill(&automation.definition);
         }
-        value.preselect_account();
         value.reveal_hidden_settings();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
@@ -651,13 +677,15 @@ impl Draft {
         );
         self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
         self.provider = provider_index(definition.agent.provider).unwrap_or_default();
-        self.account = self
-            .accounts
-            .iter()
-            .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
-        // A saved account is never replaced by a default, even when absent;
-        // a built-in's default names none, so the target's is chosen.
-        self.account_chosen = definition.agent.account.is_some();
+        self.account = match &definition.agent.account {
+            None => DraftAccount::Auto,
+            Some(saved) => self
+                .accounts
+                .iter()
+                .position(|entry| entry.id == *saved)
+                .map_or(DraftAccount::Gone, DraftAccount::Listed),
+        };
+        self.account_chosen = definition.account_chosen;
         self.target = self
             .targets
             .iter()
@@ -666,13 +694,21 @@ impl Draft {
         // next save/enable is revalidated by the daemon and can fail.
         if self.target.is_none() {
             self.target = Some(self.targets.len());
+            // A project's directories all start work on its own accounts.
+            let (defaults, may_leave) = self
+                .targets
+                .iter()
+                .find(|entry| entry.target.repository == definition.agent.target.repository)
+                .map(|entry| (entry.defaults.clone(), Arc::clone(&entry.may_leave)))
+                .unwrap_or_default();
             self.targets.push(TargetChoice {
                 label: format!(
                     "{} (saved target)",
                     crate::ui_controls::display_path(&definition.agent.target.directory)
                 ),
                 target: definition.agent.target.clone(),
-                defaults: BTreeMap::new(),
+                defaults,
+                may_leave,
             });
         }
         self.visibility = definition.visibility.unwrap_or_default();
@@ -734,7 +770,6 @@ impl Draft {
     /// as though it had opened there: nothing is yet changed.
     fn start_on(&mut self, index: usize, models: &Models) {
         self.provider = index;
-        self.preselect_account();
         self.choose_model(ModelChoice::Default, models);
         self.reveal_hidden_settings();
         self.baseline = Some(self.values());
@@ -777,6 +812,7 @@ impl Draft {
             timeout: self.timeout.clone(),
             provider: self.provider,
             account: self.account,
+            account_chosen: self.account_chosen,
             target: self.target,
             trigger: self.trigger,
             scope: self.scope,
@@ -827,7 +863,6 @@ impl Draft {
         let mut draft = Self::new(targets, accounts, None);
         let target = targets.first()?.target.clone();
         draft.fill(&builtin::default(key, target)?);
-        draft.preselect_account();
         draft.reveal_hidden_settings();
         draft.baseline = Some(draft.values());
         Some(draft)
@@ -863,7 +898,6 @@ impl Draft {
         {
             self.reuse_minutes = minutes;
         }
-        self.preselect_account();
         self.reveal_hidden_settings();
         true
     }
@@ -901,38 +935,55 @@ impl Draft {
             .then(|| timezone_matches(query, 6));
     }
 
-    /// The account a new conversation in the target would use: its default
-    /// for the provider, or else the provider's only one.
-    fn default_account(&self) -> Option<usize> {
-        let provider = provider(self.provider);
+    /// Someone picks `account` here, even the one it already has.
+    fn choose_account(&mut self, account: DraftAccount) {
+        self.account = account;
+        self.account_chosen = account != DraftAccount::Auto;
+    }
+
+    /// Whether its runs may leave the account it names, which nobody is known
+    /// to have chosen for it.
+    fn may_leave_account(&self) -> bool {
+        let DraftAccount::Listed(account) = self.account else {
+            return false;
+        };
+        !self.account_chosen
+            && self
+                .target
+                .and_then(|index| self.targets.get(index))
+                .zip(self.accounts.get(account))
+                .is_some_and(|(target, account)| target.may_leave.contains(&account.id))
+    }
+
+    /// Whether it names an account that somebody chose for it, as far as can
+    /// be told: an older automation on its target's default was only saved with
+    /// it.
+    fn names_chosen_account(&self) -> bool {
+        let DraftAccount::Listed(account) = self.account else {
+            return false;
+        };
         let default = self
             .target
             .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider));
-        let mut candidates = self
+            .and_then(|target| target.defaults.get(&provider(self.provider)));
+        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+    }
+
+    /// The accounts offered for the chosen provider, after Auto.
+    fn account_choices(&self) -> Vec<DraftAccount> {
+        let listed = self
             .accounts
             .iter()
             .enumerate()
-            .filter(|(_, account)| account.provider == provider);
-        let only = candidates.clone().nth(1).is_none();
-        candidates
-            .clone()
-            .find(|(_, account)| Some(&account.id) == default)
-            .or_else(|| candidates.next().filter(|_| only))
-            .map(|(index, _)| index)
-    }
-
-    /// Unless the reader picked one, the account is the default one.
-    fn preselect_account(&mut self) {
-        if !self.account_chosen {
-            self.account = self.default_account();
-        }
+            .filter(|(_, account)| account.provider == provider(self.provider))
+            .map(|(index, _)| DraftAccount::Listed(index));
+        std::iter::once(DraftAccount::Auto).chain(listed).collect()
     }
 
     /// Whether it can't be saved until something under "Show more settings"
     /// is chosen.
     fn needs_hidden_choice(&self) -> bool {
-        self.account.is_none()
+        self.account == DraftAccount::Gone
             || (self.answers_prompts()
                 && crate::automations::prompts::read_only_mode(provider(self.provider)).is_none())
     }
@@ -942,7 +993,7 @@ impl Draft {
     fn reveal_hidden_settings(&mut self) {
         self.advanced = self.needs_hidden_choice()
             || self.provider != 0
-            || self.account != self.default_account()
+            || self.names_chosen_account()
             || !self.launch.model.is_empty()
             || self.launch.effort.is_some()
             || (!self.permission.is_empty() && !self.answers_prompts())
@@ -1033,11 +1084,16 @@ impl Draft {
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
             _ => When::Schedule(self.schedule()?),
         };
-        let account = self
-            .account
-            .and_then(|index| self.accounts.get(index))
-            .filter(|account| account.provider == provider(self.provider))
-            .ok_or_else(|| format!("Choose an account for {}", provider(self.provider).label()))?;
+        let account = match self.account {
+            DraftAccount::Auto => None,
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Gone => {
+                return Err(
+                    "The account it was saved with is no longer listed. Choose Auto or another account"
+                        .into(),
+                );
+            }
+        };
         let target = self
             .target
             .and_then(|index| self.targets.get(index))
@@ -1050,7 +1106,7 @@ impl Draft {
             prompt: self.prompt.text(),
             agent: Spec {
                 provider: provider(self.provider),
-                account: Some(account.id.clone()),
+                account: account.cloned(),
                 target: target.target.clone(),
                 surface: self.surface,
                 model: self.launch.model(),
@@ -1072,6 +1128,7 @@ impl Draft {
                 SessionMode::Fresh
             },
             reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            account_chosen: self.account_chosen,
             precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
@@ -1255,10 +1312,6 @@ pub struct State {
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
-    // What each automation's newest firing read, still accepted, waits for:
-    // an agent slot, or its account. The list's summaries carry only the
-    // state, so a row reads the wait from here until its state moves on.
-    waits: Tracked<BTreeMap<Uuid, &'static str>>,
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
@@ -1321,6 +1374,9 @@ pub struct State {
     accounts: Vec<AccountChoice>,
     models: Models,
     archived_accounts: Vec<AccountChoice>,
+    /// The accounts runs named that were not among them, which were asked
+    /// for once; see [`State::take_unlisted_account`].
+    unlisted_accounts: BTreeSet<AccountId>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
     /// Pending proposals waiting for approval, counted on the pane's tabs.
@@ -1819,43 +1875,52 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
-            match firing.waits_for() {
-                Some(label) => {
-                    self.waits.insert(firing.automation, label);
-                }
-                None => self.end_wait(firing.automation),
-            }
+            row.waiting = firing.waits_for().map(str::to_owned);
         }
     }
 
-    fn end_wait(&mut self, automation: Uuid) {
-        if self.waits.contains_key(&automation) {
-            self.waits.remove(&automation);
-        }
+    /// Whether the automation is known to be paused.
+    fn is_paused(&self, automation: Uuid) -> bool {
+        self.selected
+            .as_ref()
+            .filter(|selected| selected.id == automation)
+            .map(|selected| selected.enabled)
+            .or_else(|| {
+                self.rows
+                    .iter()
+                    .find(|row| row.id == automation)
+                    .map(|row| row.enabled)
+            })
+            == Some(false)
     }
 
-    /// Forgets a wait read earlier once the list says the automation's
-    /// newest run is no longer accepted and active: the wait ended, and a later
-    /// run must be read again before it reads as one.
-    fn forget_wait(&mut self, row: &Summary) {
-        if row.last_state != Some(crate::automations::FiringState::Accepted)
-            || row.active_firing.is_none()
-        {
-            self.end_wait(row.id);
-        }
+    /// What the runs shown call the account `id`.
+    pub fn account_name(&self, id: &AccountId) -> String {
+        crate::command_ui::account_label(self.accounts.iter().chain(&self.archived_accounts), id)
     }
 
-    /// How a list row's newest run reads: a wait this pane has read says what
-    /// for; otherwise the summary's state.
-    fn last_label(&self, row: &Summary) -> &'static str {
-        let waits = row
-            .active_firing
-            .filter(|_| row.last_state == Some(crate::automations::FiringState::Accepted))
-            .and_then(|_| self.waits.get(&row.id));
-        match row.last_state {
-            Some(state) => waits.copied().unwrap_or_else(|| state.label()),
-            None => "No runs",
-        }
+    /// Whether the run shown names an account this window doesn't list, such
+    /// as one added from the command line, so that the accounts are worth
+    /// reading again. Asked once for each account.
+    pub fn take_unlisted_account(&mut self) -> bool {
+        let Some(on) = self
+            .run
+            .as_ref()
+            .and_then(|run| run.firing.account.as_ref())
+        else {
+            return false;
+        };
+        let unlisted = std::iter::once(&on.account)
+            .chain(on.instead_of.as_ref().map(|left| &left.account))
+            .find(|id| {
+                !self
+                    .accounts
+                    .iter()
+                    .chain(&self.archived_accounts)
+                    .any(|account| account.id == **id)
+            })
+            .cloned();
+        unlisted.is_some_and(|id| self.unlisted_accounts.insert(id))
     }
 
     fn refresh_loaded_list(&mut self, refresh: LoadedListRefresh, rows: Vec<Summary>) {
@@ -1887,7 +1952,6 @@ impl State {
         self.rows
             .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            self.forget_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
@@ -2833,7 +2897,6 @@ impl State {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
                         self.last_firings.remove(&row.id);
-                        self.forget_wait(&row);
                         if let Some(current) =
                             self.rows.iter_mut().find(|current| current.id == row.id)
                         {
@@ -2872,7 +2935,10 @@ impl State {
                         self.forget_lifecycle();
                     }
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-                        *row = automation.summary(row.last_state);
+                        *row = Summary {
+                            waiting: row.waiting.take(),
+                            ..automation.summary(row.last_state)
+                        };
                     } else {
                         self.rows.push(automation.summary(None));
                         self.rows.sort_by_key(|row| row.id);
@@ -3023,9 +3089,9 @@ impl State {
                         .iter_mut()
                         .find(|current| current.id == firing.id)
                     {
-                        *current = firing;
+                        *current = *firing;
                     } else {
-                        self.history.insert(0, firing);
+                        self.history.insert(0, *firing);
                     }
                 }
                 Ok(Response::Removed) => {
@@ -3308,8 +3374,7 @@ impl State {
                         })
                     {
                         draft.provider = index;
-                        draft.account_chosen = false;
-                        draft.preselect_account();
+                        draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
                         // Its agent was changed for it, which is to be seen.
                         draft.advanced = true;
@@ -3411,10 +3476,8 @@ impl State {
                     && draft.provider != index
                 {
                     draft.provider = index;
-                    // An account belongs to one provider; the new one's default
-                    // replaces it, even one picked for the previous provider.
-                    draft.account_chosen = false;
-                    draft.preselect_account();
+                    // An account belongs to one provider.
+                    draft.choose_account(DraftAccount::Auto);
                     // Model IDs and effort names belong to one provider.
                     draft.choose_model(ModelChoice::Default, &self.models);
                 }
@@ -3430,15 +3493,10 @@ impl State {
                 }
             }
             Action::Account(index) => {
-                if let Some(draft) = &mut self.draft {
-                    draft.account = draft
-                        .accounts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, account)| account.provider == provider(draft.provider))
-                        .nth(index)
-                        .map(|(index, _)| index);
-                    draft.account_chosen = true;
+                if let Some(draft) = &mut self.draft
+                    && let Some(choice) = draft.account_choices().get(index)
+                {
+                    draft.choose_account(*choice);
                 }
             }
             Action::Target(index) => {
@@ -3446,8 +3504,6 @@ impl State {
                     && index < draft.targets.len()
                 {
                     draft.target = Some(index);
-                    draft.preselect_account();
-                    draft.advanced |= draft.needs_hidden_choice();
                 }
             }
             Action::Schedule(index) if index < SCHEDULES.len() => {
@@ -4566,7 +4622,12 @@ impl State {
                             )
                         } else {
                             format!(
-                                "Started: {}\nTarget: {}",
+                                "{}: {}\nTarget: {}",
+                                if run.firing.awaits_start() {
+                                    "Waiting since"
+                                } else {
+                                    "Started"
+                                },
                                 moment(calendar, run.firing.created_ms),
                                 crate::ui_controls::display_path(
                                     &run.definition.agent.target.directory
@@ -4585,8 +4646,19 @@ impl State {
                         "Session release pending. New runs cannot start until cleanup finishes.",
                     ));
                 }
+                if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
+                    content = content.push(crate::design::body(on));
+                }
                 if let Some(diagnostic) = &run.firing.diagnostic {
                     content = content.push(crate::design::body(diagnostic));
+                }
+                if run.firing.waits_for().is_some()
+                    && !run.firing.trigger.follows_enabled()
+                    && self.is_paused(run.firing.automation)
+                {
+                    content = content.push(crate::design::body(
+                        "The automation is paused, but this run was started by hand, so it still goes on.",
+                    ));
                 }
                 if let Some(result) = run.run.as_ref().map(|run| &run.result) {
                     // A run that never started has no result text; an empty
@@ -4632,7 +4704,7 @@ impl State {
                         "This chat is now managed from the workspace.",
                     ));
                 }
-                if let Err(reason) = open_agent {
+                if let Err(Some(reason)) = open_agent {
                     content = content.push(crate::design::caption(reason));
                 }
             }
@@ -4850,6 +4922,7 @@ pub mod test_support {
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
+                account_chosen: false,
                 precheck: None,
             },
             target_identity: crate::automations::DirectoryIdentity {

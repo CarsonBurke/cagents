@@ -3415,11 +3415,17 @@ impl HostState {
         self.chat_spawning.contains_key(id) || self.is_live_without_chat_reservation(id)
     }
 
-    pub(super) fn is_live_without_chat_reservation(&self, id: &TerminalId) -> bool {
+    /// Whether the terminal `id` itself runs here. An agent's console has the
+    /// ID of its conversation, which can run, or be closed, without it.
+    pub(super) fn terminal_is_live(&self, id: &TerminalId) -> bool {
         self.terminals
             .get(id)
             .is_some_and(|record| record.running || !record.handle.is_completed())
             || self.spawning.contains(id)
+    }
+
+    pub(super) fn is_live_without_chat_reservation(&self, id: &TerminalId) -> bool {
+        self.terminal_is_live(id)
             || self
                 .chats
                 .get(id)

@@ -384,8 +384,6 @@ fn a_failed_chat_stays_marked_until_it_is_dealt_with() {
                     .update(Message::Sidebar(SidebarAction::MarkDone(channel))),
             );
             assert_eq!(window.settled(), BTreeSet::from([session.id]));
-            // The Agents view hears it at once, whatever the listing says.
-            assert!(window.app.agents_window().settled.contains(&session.id));
         }
         assert_eq!(marks(&window), None);
         assert!(

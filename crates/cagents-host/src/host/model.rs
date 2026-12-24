@@ -52,7 +52,9 @@ mod command_rollback;
 pub(super) mod command_runs;
 mod command_schema;
 mod commands;
-pub(super) use automations::{AccountRoute, AccountWait, Claimed, SlotRetry, UnsentRun};
+pub(super) use automations::{
+    AccountRoute, AccountWait, CANCEL_WAITING, Claimed, SlotRetry, UnsentRun,
+};
 pub(super) mod console_relaunch;
 mod execution;
 mod execution_deltas;
@@ -68,7 +70,7 @@ mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, Cause, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension, ended_by_update,
+    UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};

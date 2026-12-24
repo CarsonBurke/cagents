@@ -1241,13 +1241,16 @@ impl State {
         }
 
         // A local error that no note places happened where the transcript
-        // ended when it was first reported.
+        // ended when it was first reported. Reported over an earlier page,
+        // it is placed once the latest work is back.
         let local_after =
             runtime
                 .error
                 .as_deref()
                 .map(|error| match &runtime.failure_ui.local_after {
-                    Some((pinned, after)) if **pinned == *error => (pinned.clone(), after.clone()),
+                    Some((pinned, after @ Some(_))) if **pinned == *error => {
+                        (pinned.clone(), after.clone())
+                    }
                     _ => (
                         Arc::<str>::from(error),
                         closing_item(&runtime.snapshot, &runtime.turns).map(str::to_owned),
@@ -2436,7 +2439,6 @@ impl Runtime {
             if let Some(reason) = &incident.reason {
                 details.push(design::caption(reason.clone()).width(Length::Fill).into());
             }
-            details.push(self.details_copy(incident));
             if let Some(preview) = self.diagnostic_preview(incident, design::sunken) {
                 details.push(
                     widget::container(
@@ -2454,6 +2456,7 @@ impl Runtime {
                     .into(),
                 );
             }
+            details.push(self.details_copy(incident));
             // Beneath the notice's words, past its mark.
             let indent = step::GAP_S + f32::from(design::LEADING_ICON_SIZE) + step::GAP_S;
             rows.push(

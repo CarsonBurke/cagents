@@ -480,6 +480,76 @@ fn a_run_answering_prompts_starts_though_others_hold_every_slot() {
     );
 }
 
+/// An agent is stopped until its prompt is answered, so a run that would wait
+/// for its account fails instead, and the next prompt is tried afresh.
+#[test]
+fn a_run_answering_prompts_does_not_wait_for_an_account() {
+    use crate::automations::{PromptScope, Trigger, When};
+    let (mut registry, _directory, mut definition) = fixture();
+    let scheduled = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    definition.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    definition.agent.provider = Provider::Codex;
+    definition.agent.permission_mode =
+        crate::automations::prompts::read_only_mode(Provider::Codex).map(str::to_owned);
+    let answering = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let answering = registry
+        .set_event_automation_enabled(answering.id, answering.revision, true, true, 150)
+        .unwrap();
+    let out = AccountRoute::Wait {
+        wait: AccountWait {
+            why: "Waiting for a sign-in: Work is signed out.".into(),
+            sign_in: Some(crate::account::Account::system(Provider::Codex).id()),
+        },
+        refusal: "Could not start: Work is signed out.".into(),
+    };
+    let mut claim = |owner: &Automation, trigger, route: &AccountRoute, now_ms| {
+        registry
+            .claim_automation_routed(
+                owner.id,
+                owner.execution_revision,
+                None,
+                trigger,
+                None,
+                true,
+                None,
+                route,
+                now_ms,
+            )
+            .unwrap()
+    };
+    let prompt = || Trigger::PermissionPrompts {
+        request: Uuid::new_v4(),
+        prompts: 1,
+    };
+    let refused = claim(&answering, prompt(), &out, 200);
+    assert!(refused.accepted.is_none());
+    assert_eq!(refused.firing.state, FiringState::Failed);
+    assert_eq!(
+        refused.firing.diagnostic.as_deref(),
+        Some("Could not start: Work is signed out.")
+    );
+    assert!(
+        claim(&answering, prompt(), &AccountRoute::Saved, 210)
+            .accepted
+            .is_some()
+    );
+    // Any other automation waits.
+    let manual = Trigger::Manual {
+        request: Uuid::new_v4(),
+    };
+    assert_eq!(
+        claim(&scheduled, manual, &out, 220).firing.waits_for(),
+        Some(crate::automations::AWAITING_SIGN_IN)
+    );
+    assert!(registry.automation(answering.id).unwrap().enabled);
+}
+
 #[test]
 fn a_waiting_firing_says_which_limit_it_waits_on() {
     use crate::agent_execution::concurrency::{LimitReached, Scope};

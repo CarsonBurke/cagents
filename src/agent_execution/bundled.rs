@@ -82,6 +82,8 @@ const BUNDLED: &[&str] = &[
     // The description itself says to show pictures: agents that finish
     // ordinary work never open the skill.
     "3720056af233ab26970761c80fc7059b6c9f67223aad032047d7d4838e166ea4",
+    // Agents end their work and wait for others as their user has them.
+    "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

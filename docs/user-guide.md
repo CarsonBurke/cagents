@@ -161,16 +161,16 @@ last column.
 | New channel | `Ctrl+Shift+G` | `Cmd+Shift+G` |
 | New editor | Unbound | Unbound |
 | Clone focused pane | `Ctrl+Shift+D` | `Cmd+Shift+D` |
-| Close focused pane | `Ctrl+W` | `Cmd+W` |
+| Close focused pane | `Ctrl+W` or `Ctrl+Shift+W` | `Cmd+W` |
 | Reopen closed pane | `Ctrl+Shift+Z` | `Cmd+Shift+Z` |
 | End chat | Unbound | Unbound |
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
-| Find in the focused pane | `Ctrl+F` | `Cmd+F` |
+| Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
-| Search projects | `Ctrl+Shift+F` | `Cmd+Shift+F` |
+| Search projects | `Ctrl+Shift+F` (outside a terminal) | `Cmd+Shift+F` |
 | Choose the chat's account | `Ctrl+E` | `Cmd+E` |
 | Choose the chat's model | `Ctrl+M` | `Cmd+Shift+M` |
 | Choose the chat's permissions | `Ctrl+O` | `Cmd+Shift+O` |
@@ -222,17 +222,21 @@ first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permissions are available.
 
-- Workspace shortcuts work while a terminal has focus: **Ctrl+W** closes
-  its tab, **Alt+Q** and **Alt+R** move to the previous and next pane,
-  **Alt+W** cycles its width, **Alt+I** toggles its inspector, and **Ctrl+T**
-  creates a native thread tab. These chords are withheld from the terminal
-  program. Other shell keys reach the program unless you bind them to
-  workspace actions.
-  **Ctrl+F** finds in the focused terminal,
-  chat transcript, editor or web page, in settings, and on a board. The
+- While a terminal has focus, the keys that shells and terminal programs use
+  too go to the program in it: **Ctrl+W**, **Ctrl+F**, **Ctrl+T**, **F2**,
+  **Alt+R** and **Alt+1** through **Alt+9** (on a Mac, only **F2**). Use
+  **Ctrl+Shift+W** to close the terminal, **Ctrl+Shift+F** to find in it,
+  **Ctrl+Shift+N** for a new chat and **Ctrl+PageUp** / **Ctrl+PageDown** to
+  change panes. To search projects from there, use the command palette.
+- To have those keys act in cagents instead, turn off **Settings → Keyboard →
+  Terminals keep the keys shells use**. A shortcut you changed always acts in
+  cagents.
+- All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
+  pane, **Alt+W** for its width and **Alt+I** for its inspector.
+- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+  settings, and on a board. In any other pane, and in a text field in the
+  sidebar or an inspector, it searches projects. The
   review chords act in pull request and local diff panes.
-  `Ctrl+PageUp`/`Ctrl+PageDown` and configured `Ctrl+Shift` letters
-  also belong to the workspace.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -988,24 +992,6 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
-### A chat goes on when its agents finish
-
-A chat that started agents with cagents can end its turn and carries on by itself
-when they finish, fail or ask it something. You don't have to tell it. Ends that
-come close together come as one message from cagents, which also says how many
-agents haven't finished. This works after an update or a restart too, and uses
-your allowance as any turn does.
-
-A Codex chat goes on the same way when its own subagents or a command it left
-running end. Claude already does that by itself.
-
-A chat you stopped stays stopped until you write to it, press **Send now** or have
-it go on after a usage limit, and is then told what ended in the last seven days.
-One you closed stays closed, and opening it again just to read it sets nothing off:
-it too waits until you write. A chat whose last turn failed isn't told either, until
-you take it up again. While a chat asks you something, or a message of yours waits
-in it, the news waits as well. At a usage limit it comes once the chat can go on.
-
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -1196,39 +1182,6 @@ entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file work with the `cagents` CLI, and it is there
 when you turn the setting back on.
 
-### Agents
-
-The Work pane's last view lists every chat and agent the daemon runs, one line
-each, so you can see what each is doing and which one needs you without opening
-any. The robot button in the view switch and the command palette's **Open
-Agents** open it.
-
-- **Needs you**: an agent asks a question or wants an approval or a plan
-  reviewed. The line is what it asks.
-- **Not finished**: it failed, ran out of usage or was cut off, and the line
-  says why.
-- **Working**: the line is what the agent last said, or what it waits for when
-  only a command it left in the background is still going.
-- **Done**: how its answer opens, what it left running or when it runs again,
-  and the pull request the work is in. A chat that went wrong is here once you
-  **Mark as done** in the sidebar. Answers
-  you haven't read are bold and always listed; past ten, the rest wait behind
-  one line at the end.
-
-An agent's helpers fold into its row, which counts them. One that needs you is
-listed by itself instead, naming the agent it helps. Marks are the
-[sidebar's](#see-which-agents-are-working-or-waiting), and a row's tooltip has what a narrow pane leaves
-out.
-
-`↑` and `↓` move through the list, `→` and `←` show and hide an agent's
-helpers, and `Enter` opens the agent. Typing searches names, projects and what
-the lines say; `Esc` clears it.
-
-The daemon keeps the last line each agent was asked and said, beside its other
-chat records on this computer, so the view reads the same after a restart. They
-go when you end the chat, or after 180 days for one that ended with its
-project, channel or worktree. An agent in a terminal shows its state and name only.
-
 ## Preparing a worktree (`.cagents/worktree.toml`)
 
 If a repository's primary checkout defines `.cagents/worktree.toml` (for copying
@@ -1345,10 +1298,18 @@ entered runs next, in its timezone and, if that differs, in yours.
 
 **Show more settings** has the agent, its account, model, effort and
 permissions, the name, how runs are started and shown, and a command to run
-first. A saved automation's name is at the top of its form instead. The account starts as the one a new chat there would use, and follows the
-agent and project until you pick another. Left empty, the name is made from how
-the instructions begin. It opens by itself when something in it was chosen or
-still has to be.
+first. A saved automation's name is at the top of its form instead. Left empty,
+the name is made from how the instructions begin. These settings open by
+themselves when one of them was chosen or still has to be.
+
+The account starts as **Auto**: cagents picks each run's account by the usage
+each has left. Your default account, if you set one, comes first until it is out
+of usage or signed out, and an account set for the project is always used.
+Choose an account to keep every run on it. An automation saved before Auto was
+offered works as it did: on your default account, a run may move to another
+while that one can't take it, and on any other account it waits. A line under
+the account says so where runs may move; choose Auto, or choose the account
+again to keep every run on it.
 
 New automations are paused. **Enable…** and **Run now…** show the exact saved
 launch settings before confirmation; changing those settings or the schedule
@@ -1373,6 +1334,16 @@ removed, its runs stay in the channel they already have, or in a new one named
 after the automation. Only where runs are shown is replaced: if the
 directory the automation works in is removed or replaced, it pauses for your
 review.
+
+A run kept in the background is shown in that channel once it waits for you, so
+its row has the usual mark and **Next decision** reaches it. Reading the chat and
+answering what it asks leave the conversation with the automation: the row goes
+when the run ends, or once you leave the chat if it is still in view then,
+and the next run continues the same conversation if the automation reuses one.
+Writing a message of your own in it, or opening the run from **Run history**,
+makes the conversation yours: it stays, and the next run starts a new one.
+Closing the tab while the run waits only puts the tab away, and the row stays.
+**End chat** ends the conversation.
 
 ### When runs start, wait or are skipped
 
@@ -1423,14 +1394,19 @@ The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it.
 
-A run moves to another account only where the automation is saved with your
-default one. An account chosen for the automation or its project is kept, and so
-is every account when you have no default. The next run starts on the saved
-account again. A run that was stopped continues in the same chat with a short
-prompt saying what happened; its own prompt is never sent twice. A stopped
-run holds no agent slot while it waits, so it may wait for one before it
-continues. All of this holds when the background service restarts in
+A run moves to another account only where the automation's account is **Auto**,
+or one saved before Auto was offered is on your default account, and its project
+has no account of its own. Any other automation that names an account waits for
+that one. If another account has room, a run yet to start says how to use it: press
+**Cancel run**, choose Auto, then press **Run now…**. A run's page says which account it went to and why. A run that was stopped continues in the
+same chat with a short prompt saying what happened; its own prompt is never sent
+twice. A stopped run holds no agent slot while it waits, so it may wait for one
+before it continues. All of this holds when the background service restarts in
 between.
+
+Pausing or resuming an automation ends a run of it that is waiting. A run you
+start with **Run now…** while the automation is paused still goes on after its
+wait, and the list and the run's page say so.
 
 ### Keep one conversation across runs
 
@@ -1560,9 +1536,12 @@ default, or name a level the model offers, such as `"low"`. In the editor, the
 **Reasoning effort** picker lists the levels the chosen model advertises, as the
 chat composer does.
 
-An omitted account selection resolves once when the definition is saved and is
-then pinned in the saved definition. Review that account before enabling. Agent
-child capabilities cannot create or modify unattended schedules. A hosted
+An omitted or `null` `account` is **Auto**: each run's account is chosen as it
+starts. `cagents automation run` says which account a run went to and why. Name
+an account to keep every run on it. `cagents automation show` then lists
+`"account_chosen": true`. An automation saved before Auto was offered lacks it.
+Editing one leaves it so while the definition names the same account; add
+`"account_chosen": true` to keep every run there. Agent child capabilities cannot create or modify unattended schedules. A hosted
 conversation can inspect automations in its project and prepare an approval
 request:
 
@@ -1581,7 +1560,7 @@ shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
 receives that decision without asking you to copy a terminal command.
 Defaults are resolved when preparing the request, and approval verifies the
-saved account, directory identity, and channel membership again. Reusing the
+account, where one is named, directory identity, and channel membership again. Reusing the
 same request ID returns the same definition and receipt; use a new ID for
 changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
@@ -2072,6 +2051,11 @@ on either. The same policy applies to system, linked and managed
 homes, including conversations started outside Cagents. A provider's own
 settings and actions still govern its files. A saved descriptor can identify a
 conversation after its provider history has gone, but cannot recreate it.
+
+For each chat, the daemon also keeps the last line the agent was asked and the
+last it said, beside its other chat records on this computer. They go when you
+end the chat, or after 180 days for one that ended with its project, channel or
+worktree. Nothing is kept this way for an agent in a terminal.
 
 Use **Resume chat** to inspect the saved conversations Cagents can
 identify. For a session available to `cagents transcript`, `--json --full
@@ -2650,7 +2634,7 @@ it, and provider session storage remains the source for resumed history.
 
 ### Find, copy and paste in a terminal
 
-- **Ctrl+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
+- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
@@ -2673,8 +2657,8 @@ it, and provider session storage remains the source for resumed history.
 
 ### Search a finished terminal
 
-Press Ctrl+F in a terminal to search its output, including scrollback. Completed
-terminals keep read-only search, scrolling, selection and copying without keeping
+Press Ctrl+F in a finished terminal to search its output, including scrollback.
+Finished terminals keep read-only search, scrolling, selection and copying without keeping
 their process alive. Completed history is bounded to 8 MiB per terminal, including
 text, cell coordinates, colors and links. If older rows exceed this limit, a
 notice identifies how many rows were omitted. Closing the terminal releases its
@@ -2701,7 +2685,7 @@ preserving the original line wrapping and column coordinates.
 - Closing an idle shell needs no confirmation. A foreground
   child, background job, or uncertain process state asks first, as **End chat**
   does for a running agent, with Close focused; Cancel or Escape keeps the pane. The close button and
-  `Ctrl+W` follow the same rule. The decision uses the process tree, not prompt
+  `Ctrl+Shift+W` follow the same rule. The decision uses the process tree, not prompt
   instrumentation, so a shell builtin with no child process closes without
   asking. **Don't ask again** turns confirmation off; Settings → Closing & restarting →
   **Closing a terminal that is running something** turns it back on.

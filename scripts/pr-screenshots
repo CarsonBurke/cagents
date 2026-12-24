@@ -30,8 +30,8 @@ top of BRANCH-screenshots (BRANCH is the current branch by default), without
 touching the checkout, its index or its branch. It pushes that commit to the
 remote (origin by default) and prints the immutable links and a Before/After
 table for each before-NAME.webp and after-NAME.webp pair, to paste into the
-PR and into your last answer. It refuses a native-evidence task's raw/
-copies: publish the shots in shots/.
+PR. It refuses a native-evidence task's raw/ copies: publish the shots in
+shots/.
 
 CHECK OPTIONS:
   --identity TEXT  refuse TEXT as well; repeatable
@@ -405,12 +405,6 @@ def publish(images: dict[Path, bytes], options) -> int:
     for state in pairs:
         print(f"\n| Before | After |\n| --- | --- |\n"
               f"| ![Before]({links[f'before-{state}.webp']}) | ![After]({links[f'after-{state}.webp']}) |\n\n{state}")
-    # Agents put pictures in the PR and left them out of what the person reads.
-    print("\nShow these in your last answer too, as they are here: a chat in this repository shows them, "
-          "and whoever asked for the work reads that rather than the PR."
-          if pairs else
-          "\nShow these in your last answer too, each as ![what it shows](LINK) on a line of its own: "
-          "whoever asked for the work reads that rather than the PR.")
     return 0
 
 

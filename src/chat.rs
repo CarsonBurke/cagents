@@ -477,7 +477,14 @@ pub const UPDATE_RESTART_STOPPED: &str =
 /// The daemon's full refusal for [`UPDATE_RESTART_STOPPED`], naming the
 /// provider's own reason.
 pub fn update_restart_stopped(reason: &str) -> String {
-    let reason = reason.trim_end_matches('.');
+    // What went wrong reads better before how the agent ended than after it.
+    let ended = reason
+        .strip_prefix(failure::PROVIDER_EXITED)
+        .and_then(|report| report.split_once('\n'));
+    let reason = match ended {
+        Some((status, detail)) => format!("{} ({status})", detail.trim_end_matches('.')),
+        None => reason.trim_end_matches('.').to_owned(),
+    };
     format!("{UPDATE_RESTART_STOPPED}. {reason}. It isn't running, and nothing was resent.")
 }
 
@@ -1339,12 +1346,6 @@ pub struct Snapshot {
     /// client wire for the same reason as the count.
     #[serde(skip)]
     pub background_commands: Vec<String>,
-    /// What the agent left running that ended without the agent hearing of
-    /// it, for a provider that does not wake its agent then: Codex alone. An
-    /// end stays until a turn has told the agent of it. Off the client wire
-    /// for the same reason as the count.
-    #[serde(skip)]
-    pub background_ends: Vec<crate::agent::background::End>,
     /// Whether the conversation was at work, or waiting on the user, when
     /// its provider ended: `None` while it runs. Recorded before the actor
     /// takes anything down, since closing a run clears what it was doing.
@@ -2188,6 +2189,53 @@ impl Command {
                 Some(request_id)
             }
             _ => None,
+        }
+    }
+
+    /// Whether a person who sends this directs the agent from then on, rather
+    /// than only reading its conversation.
+    pub fn directs_agent(&self) -> bool {
+        match self {
+            Self::ResumeAfterLogin { .. }
+            | Self::Prompt { .. }
+            | Self::Interrupt
+            | Self::StopSubagent { .. }
+            | Self::Answer { .. }
+            | Self::RevisePlan { .. }
+            | Self::SetModel { .. }
+            | Self::SetFastMode { .. }
+            | Self::SetPermissionMode { .. }
+            | Self::UpdatePermissionSettings { .. }
+            | Self::DismissPermissionDenial { .. }
+            | Self::Compact
+            | Self::Slash { .. }
+            | Self::RemoveQueued { .. }
+            | Self::StartQueued { .. }
+            | Self::SetInterruptMode { .. }
+            | Self::Branch { .. }
+            | Self::SendQueuedNow => true,
+            // Showing another part of the conversation, or reading what is
+            // known about it.
+            Self::Refresh
+            | Self::LoadEarlier
+            | Self::LoadLater
+            | Self::Seek { .. }
+            | Self::LoadFileChanges { .. }
+            | Self::LoadFileChangePatches { .. }
+            | Self::ReadTextCopy { .. }
+            | Self::ListBranches
+            | Self::RefreshPermissions => false,
+            // A side question reads the conversation without joining it, so
+            // asking one takes no agent over from its owner.
+            Self::SideQuestion(_) => false,
+            // Stopping a scheduled run, or running one the agent missed now,
+            // leaves who directs the agent as it is. Only the daemon shows or
+            // runs a schedule, so a person's request for either is refused
+            // without taking anything over.
+            Self::StopScheduled(_)
+            | Self::RunMissed(_)
+            | Self::ShowSchedule(_)
+            | Self::RunScheduled { .. } => false,
         }
     }
 
@@ -4388,9 +4436,6 @@ pub enum Event {
     /// The commands the provider now reports running in the background; see
     /// [`Snapshot::background_commands`].
     BackgroundCommands(Vec<String>),
-    /// What ended in the background that the agent has not heard of,
-    /// replacing the last; see [`Snapshot::background_ends`].
-    BackgroundEnds(Vec<crate::agent::background::End>),
     /// The plan the provider is now working to, replacing any earlier one.
     ///
     /// A plan is republished whole on every revision, so the newest event is

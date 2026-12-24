@@ -1237,7 +1237,6 @@ impl Handle {
     pub(in crate::host) fn activity_changed(&self, conversation: TerminalId) {
         self.0.holders.wake(conversation);
         self.0.send_back.signal.notify();
-        self.agents_changed();
         let unlocated = self
             .0
             .conversations

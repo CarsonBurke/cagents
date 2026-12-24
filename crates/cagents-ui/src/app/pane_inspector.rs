@@ -1688,13 +1688,14 @@ impl Cagents {
                 .into();
         // Only the card stops the pointer; below it, an overlay's scrim
         // takes the press.
-        widget::container(crate::interaction::opaque(surface))
-            .id(card_control_id(card, "inspector.panel"))
-            .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
-            .align_y(Alignment::Start)
-            .width(width)
-            .height(Length::Fill)
-            .into()
+        crate::input_trace::inspector(
+            widget::container(crate::interaction::opaque(surface))
+                .id(card_control_id(card, "inspector.panel"))
+                .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
+                .align_y(Alignment::Start)
+                .width(width)
+                .height(Length::Fill),
+        )
     }
 }
 

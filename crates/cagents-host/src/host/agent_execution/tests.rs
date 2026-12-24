@@ -18,6 +18,7 @@ mod retained_automation;
 pub(in crate::host) use retained_automation::{HandedOver, isolated_retained};
 mod sandbox_approval;
 mod transcript;
+mod waiting_automation;
 mod working_directory;
 
 use super::*;
@@ -1607,6 +1608,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         },
     )
@@ -1810,6 +1812,7 @@ fn exercise_automation_takeover(deferred: bool) {
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         },
     )
@@ -2129,6 +2132,7 @@ fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         },
     )
@@ -2201,6 +2205,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
             visibility: Some(crate::automations::Visibility::Headless),
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: Some(1),
+            account_chosen: false,
             precheck: None,
         },
     )
@@ -2555,12 +2560,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
             },
         };
         let agent = store
-            .bind_agent_console(
-                agent.id,
-                agent.session.as_ref().unwrap(),
-                terminal.clone(),
-                false,
-            )
+            .bind_agent_console(agent.id, agent.session.as_ref().unwrap(), terminal.clone())
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
@@ -2989,7 +2989,7 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
             },
         };
         let agent = store
-            .bind_agent_console(accepted.agent.id, &current, terminal.clone(), false)
+            .bind_agent_console(accepted.agent.id, &current, terminal.clone())
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
@@ -7549,6 +7549,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
         },
     )

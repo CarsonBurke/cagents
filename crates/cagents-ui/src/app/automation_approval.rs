@@ -424,7 +424,7 @@ fn approval_summary(
     let definition = &proposal.definition;
     let account = account.unwrap_or_else(|| match &definition.agent.account {
         Some(id) => format!("Saved account unavailable ({id})"),
-        None => "Saved account unavailable".into(),
+        None => crate::automation_ui::AUTO.into(),
     });
     format!(
         "{}\nProvider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nView: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nRuns in: {}\nEach run: {}\nSchedule: {}",
@@ -1708,6 +1708,7 @@ mod tests {
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
+            account_chosen: false,
             precheck: None,
             builtin: None,
         };
