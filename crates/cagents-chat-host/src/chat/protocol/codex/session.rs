@@ -1049,6 +1049,13 @@ impl Codex {
                 *event = session_notice(std::mem::take(message));
             }
         }
+        // A block is the conversation's to show, whoever it stopped.
+        step.events.extend(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::PermissionDenied(_)))
+                .cloned(),
+        );
         step.events.extend(chat::child_events(id, events));
     }
     pub(super) fn remove_unloaded_notice(&mut self, id: &str, step: &mut Step) {

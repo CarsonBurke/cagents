@@ -3973,6 +3973,90 @@ fn a_child_s_failed_turn_repeats_its_coded_error_once() {
     assert!(failures(&step).is_empty());
 }
 
+/// Codex's own frame for a finished review by its automatic reviewer.
+fn auto_reviewed(thread: &str, review: &str, status: &str, action: Value) -> Value {
+    json!({"method":"item/autoApprovalReview/completed","params":{
+        "threadId":thread,
+        "turnId":"turn",
+        "startedAtMs":1,
+        "completedAtMs":2,
+        "reviewId":review,
+        "targetItemId":null,
+        "decisionSource":"agent",
+        "review":{
+            "status":status,
+            "riskLevel":"high",
+            "userAuthorization":"low",
+            "rationale":(status == "denied").then_some("It would publish the branch."),
+        },
+        "action":action,
+    }})
+}
+
+#[test]
+fn what_the_automatic_reviewer_refuses_is_told_as_a_block() {
+    let denial = |status: &str, action: Value| {
+        let step = adapter()
+            .receive(auto_reviewed("thread-exact", "review", status, action))
+            .unwrap();
+        match step.events.as_slice() {
+            [] => None,
+            [Event::PermissionDenied(denial)] => Some(denial.clone()),
+            events => panic!("{events:?}"),
+        }
+    };
+    let command = json!({"type":"command","source":"shell","command":"git push","cwd":"/work"});
+    let denied = denial("denied", command.clone()).unwrap();
+    assert_eq!(denied.tool_use_id, "review");
+    assert_eq!(denied.tool_name, "Command");
+    assert_eq!(denied.reason, "It would publish the branch.");
+    assert_eq!(denied.agent_id, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(denied.tool_input.as_deref().unwrap()).unwrap(),
+        json!({"command":"git push","cwd":"/work"})
+    );
+    assert_eq!(
+        denial("timedOut", command.clone()).unwrap().reason,
+        "Codex's automatic reviewer didn't decide in time."
+    );
+    for status in ["approved", "aborted", "inProgress", "somethingNew"] {
+        assert_eq!(denial(status, command.clone()), None, "{status}");
+    }
+    for (action, name) in [
+        (
+            json!({"type":"mcpToolCall","server":"codex_apps","toolName":"get_issue","connectorId":"id","connectorName":"Linear","toolTitle":null}),
+            "Linear / get_issue",
+        ),
+        (
+            json!({"type":"networkAccess","target":"https://example.test:443","host":"example.test","protocol":"https","port":443}),
+            "Network access",
+        ),
+        (
+            json!({"type":"applyPatch","cwd":"/work","files":["/work/a"]}),
+            "File change",
+        ),
+        (json!({"type":"somethingNew"}), "Action"),
+    ] {
+        assert_eq!(denial("denied", action).unwrap().tool_name, name);
+    }
+
+    // A subagent's block reaches the conversation, which says whose it is.
+    let mut parent = adapter();
+    let mut child = adapter();
+    child.thread = Some("child-thread".into());
+    child.is_child = true;
+    parent
+        .children
+        .insert("child-thread".into(), Box::new(child));
+    let step = parent
+        .receive(auto_reviewed("child-thread", "theirs", "denied", command))
+        .unwrap();
+    assert!(
+        matches!(step.events.as_slice(), [Event::PermissionDenied(denial)]
+        if denial.tool_use_id == "theirs" && denial.agent_id.as_deref() == Some("child-thread"))
+    );
+}
+
 #[test]
 fn a_rerouted_request_says_which_model_answers_and_why() {
     let mut adapter = adapter();

@@ -2093,6 +2093,7 @@ impl Codex {
                     });
                 }
             }
+            "item/autoApprovalReview/completed" => step.events.extend(self.auto_reviewed(params)),
             "model/rerouted" => self.rerouted(params, &mut step),
             "hook/started" => self.hook_started(params),
             "hook/completed" => self.hook_completed(params, &mut step)?,
