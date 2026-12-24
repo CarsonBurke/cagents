@@ -263,21 +263,25 @@ impl History {
         }
     }
 
-    /// Whether a record is about a tool call made before the indexed end, or
-    /// of a message that can have begun there.
-    fn reaches_before_ending(&self, frame: &Value) -> bool {
+    /// Whether the record at `offset` is about a tool call made before the
+    /// indexed end, or of a message that can have begun there.
+    fn reaches_before_ending(&self, offset: u64, frame: &Value) -> bool {
         let Some(ending) = &self.ending else {
             return false;
         };
         let missing = |id: &str| !id.is_empty() && !ending.calls.contains(id);
         let first = ending.first_message.as_deref();
+        let blocks = || frame["message"]["content"].as_array().into_iter().flatten();
         first.is_some_and(|first| frame["message"]["id"] == first)
             || missing(string(frame, "sourceToolUseID"))
-            || frame["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            || blocks()
                 .any(|block| missing(string(block, "tool_use_id")))
+            // A result whose call isn't on its own branch: another branch in
+            // the indexed end can have a call of the same ID.
+            || blocks()
+                .filter(|block| string(block, "type") == "tool_result")
+                .count()
+                > self.result_calls.get(&offset).map_or(0, Vec::len)
             || recorded_notification(frame).is_some_and(|content| {
                 notification_heads(&content).iter().any(|head| {
                     notification_field(head, "tool-use-id").is_some_and(|id| missing(&id))
@@ -1798,7 +1802,7 @@ impl History {
                 Link::Record(offset, len, base) => {
                     positions.insert(offset, result.len());
                     let mut frame = self.read_record_for_start(offset, len, base)?;
-                    if self.reaches_before_ending(&frame) {
+                    if self.reaches_before_ending(offset, &frame) {
                         return Err(BEFORE_ENDING.into());
                     }
                     // An attached queued command carrying a task notification,
