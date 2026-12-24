@@ -2499,9 +2499,12 @@ pub(super) fn editable_document_view<'a>(
                 let action = match &press.key {
                     // Control on a Mac too, as in Xcode: Spotlight takes
                     // Command+Space. Option+Escape below is for whoever
-                    // switches input sources with Control+Space.
+                    // switches input sources with Control+Space. With Command
+                    // it opens the Mac's emoji picker.
                     Key::Character(character)
-                        if character.as_str() == " " && press.modifiers.control() =>
+                        if character.as_str() == " "
+                            && press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }

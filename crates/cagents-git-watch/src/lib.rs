@@ -15,7 +15,7 @@ use std::{
 };
 
 use notify::{
-    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    Event, EventKind, PathOp, RecommendedWatcher, RecursiveMode, WatchPathConfig, Watcher,
     event::{ModifyKind, RemoveKind},
 };
 
@@ -1725,8 +1725,8 @@ impl Monitor {
 /// Evicting again at once would only churn every content watch and rescan
 /// its projects, so later passes retry the watch alone until
 /// [`EVICTION_RETRY`] has passed, a full rearm, or success.
-fn reconcile(
-    watcher: &mut impl Watcher,
+fn reconcile<W: Watcher>(
+    watcher: &mut W,
     registered: &mut BTreeMap<PathBuf, RegisteredPath>,
     unadmitted: &mut BTreeMap<PathBuf, Instant>,
     desired: &BTreeMap<PathBuf, RecursiveMode>,
@@ -1740,99 +1740,173 @@ fn reconcile(
     } else {
         unadmitted.retain(|path, at| metadata.contains(path) && at.elapsed() < EVICTION_RETRY);
     }
-    registered.retain(|path, watch| {
-        if !rearm.all
-            && !rearm.paths.contains(path)
-            && desired.get(path) == Some(&watch.mode)
-            && std::fs::symlink_metadata(path)
-                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == watch.identity)
-        {
+    let mut backend = Ok(());
+    let released = registered
+        .extract_if(.., |path, watch| {
             watch.acquired = false;
-            true
-        } else {
-            let _ = watcher.unwatch(path);
-            false
-        }
-    });
+            rearm.all
+                || rearm.paths.contains(path)
+                || desired.get(path) != Some(&watch.mode)
+                || !std::fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == watch.identity)
+        })
+        .map(|(path, _)| path);
+    unwatch_directories(watcher, released, &mut backend);
     // Once this pass has evicted all content, metadata that still meets the
     // quota cannot be helped by evicting what the content pass re-adds.
     let mut evicted = false;
     // Planning priority must survive the path-sorted map: content from an
     // earlier project must not consume native capacity before later metadata.
-    for (path, &mode) in desired
-        .iter()
-        .filter(|(path, _)| metadata.contains(*path))
-        .chain(desired.iter().filter(|(path, _)| !metadata.contains(*path)))
-    {
-        if registered.contains_key(path) {
-            continue;
-        }
-        let quota = |result: &notify::Result<(u64, u64)>| {
-            result
-                .as_ref()
-                .is_err_and(|error| matches!(error.kind, notify::ErrorKind::MaxFilesWatch))
-        };
-        let mut result = watch_directory(watcher, path, mode);
-        if metadata.contains(path) && !unadmitted.contains_key(path) && quota(&result) {
+    for priority in [true, false] {
+        let wanted = desired
+            .iter()
+            .filter(|(path, _)| {
+                metadata.contains(*path) == priority && !registered.contains_key(*path)
+            })
+            .map(|(path, &mode)| (path.clone(), mode))
+            .collect();
+        let results = watch_directories(watcher, wanted, &mut backend, |watcher, path| {
+            if !priority || unadmitted.contains_key(path) {
+                return false;
+            }
             // Existing content may occupy all native capacity when a new
             // project's metadata arrives. Only quota refusal can preempt it;
-            // every evicted path is admitted again in the content pass below.
+            // every evicted path is admitted again in the content pass.
             let content = registered
-                .keys()
-                .filter(|path| !metadata.contains(*path))
-                .cloned()
+                .extract_if(.., |path, _| !metadata.contains(path))
+                .map(|(path, _)| path)
                 .collect::<Vec<_>>();
             if !content.is_empty() {
-                for path in content {
-                    let _ = watcher.unwatch(&path);
-                    registered.remove(&path);
-                }
+                // The retried watch reports whether the backend still runs.
+                unwatch_directories(watcher, content, &mut Ok(()));
                 evicted = true;
-                result = watch_directory(watcher, path, mode);
+                return true;
             }
-            if evicted && quota(&result) {
-                unadmitted.insert(path.clone(), Instant::now());
+            if evicted {
+                unadmitted.insert(path.to_owned(), Instant::now());
+            }
+            false
+        });
+        for (path, (mode, result)) in results {
+            match result {
+                Ok(identity) => {
+                    unadmitted.remove(&path);
+                    registered.insert(
+                        path,
+                        RegisteredPath {
+                            mode,
+                            identity,
+                            acquired: true,
+                        },
+                    );
+                }
+                Err(error) => {
+                    for &id in owners.get(&path).into_iter().flatten() {
+                        failures.insert(id, error.to_string());
+                    }
+                }
             }
         }
-        match result {
-            Ok(identity) => {
-                registered.insert(
-                    path.clone(),
-                    RegisteredPath {
-                        mode,
-                        identity,
-                        acquired: true,
-                    },
-                );
-                unadmitted.remove(path);
+    }
+    if let Err(error) = backend {
+        // Nothing is delivered for any path, not only for those of the batch
+        // that stopped the backend. Register them all again on the retry.
+        registered.clear();
+        for &id in desired.keys().filter_map(|path| owners.get(path)).flatten() {
+            failures.insert(id, error.to_string());
+        }
+    }
+}
+
+/// Applies `operations` in order as one batch. FSEvents replaces its whole
+/// stream for every change, so registering a repository's directories one at a
+/// time costs a stream of every earlier directory for each one. An operation
+/// that fails goes to `refused`, which may return it to be tried again.
+/// `backend` holds why the watcher runs no more, if it doesn't.
+fn update_watches<W: Watcher>(
+    watcher: &mut W,
+    mut operations: Vec<PathOp>,
+    backend: &mut notify::Result<()>,
+    mut refused: impl FnMut(&mut W, PathOp, notify::Error) -> Option<PathOp>,
+) {
+    while !operations.is_empty() {
+        match watcher.update_paths(operations) {
+            Ok(()) => {
+                *backend = Ok(());
+                return;
             }
             Err(error) => {
-                // Recursive watch can fail after installing a partial subtree.
-                // Remove that subtree before a later retry, not unrelated roots.
-                // Also retire a watch whose post-watch identity is unavailable.
-                let _ = watcher.unwatch(path);
-                for &id in owners.get(path).into_iter().flatten() {
-                    failures.insert(id, error.to_string());
+                let Some(operation) = error.origin else {
+                    *backend = Err(error.source);
+                    return;
+                };
+                operations = error.remaining;
+                if let Some(again) = refused(watcher, operation, error.source) {
+                    operations.insert(0, again);
                 }
             }
         }
     }
 }
 
-fn watch_directory(
-    watcher: &mut impl Watcher,
-    path: &Path,
-    mode: RecursiveMode,
-) -> notify::Result<(u64, u64)> {
+fn unwatch_directories<W: Watcher>(
+    watcher: &mut W,
+    paths: impl IntoIterator<Item = PathBuf>,
+    backend: &mut notify::Result<()>,
+) {
+    let operations = paths.into_iter().map(PathOp::Unwatch).collect();
+    // A directory that is gone may have taken its watch with it.
+    update_watches(watcher, operations, backend, |_, _, _| None);
+}
+
+/// Watches `wanted` in order, and says for each which directory is watched or
+/// why none is. A path refused for want of capacity is tried again if
+/// `make_room` finds some.
+fn watch_directories<W: Watcher>(
+    watcher: &mut W,
+    wanted: Vec<(PathBuf, RecursiveMode)>,
+    backend: &mut notify::Result<()>,
+    mut make_room: impl FnMut(&mut W, &Path) -> bool,
+) -> BTreeMap<PathBuf, (RecursiveMode, notify::Result<(u64, u64)>)> {
     let changed = || notify::Error::generic("watched directory changed during registration");
-    let identity = directory_identity(path)
-        .map_err(notify::Error::io)?
-        .ok_or_else(changed)?;
-    watcher.watch(path, mode)?;
-    if directory_identity(path).map_err(notify::Error::io)? != Some(identity) {
-        return Err(changed());
+    let mut operations = Vec::with_capacity(wanted.len());
+    let mut results = BTreeMap::new();
+    for (path, mode) in wanted {
+        let identity = directory_identity(&path)
+            .map_err(notify::Error::io)
+            .and_then(|identity| identity.ok_or_else(changed));
+        if identity.is_ok() {
+            operations.push(PathOp::Watch(path.clone(), WatchPathConfig::new(mode)));
+        }
+        results.insert(path, (mode, identity));
     }
-    Ok(identity)
+    update_watches(watcher, operations, backend, |watcher, operation, error| {
+        let path = operation.as_path();
+        if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) && make_room(watcher, path) {
+            return Some(operation);
+        }
+        // Recursive watch can fail after installing a partial subtree.
+        // Remove that subtree before a later retry, not unrelated roots.
+        let _ = watcher.unwatch(path);
+        if let Some((_, result)) = results.get_mut(path) {
+            *result = Err(error);
+        }
+        None
+    });
+    // Also retire a watch whose post-watch identity is unavailable.
+    let mut replaced = Vec::new();
+    for (path, (_, result)) in &mut results {
+        if let Ok(identity) = result {
+            match directory_identity(path) {
+                Ok(Some(now)) if now == *identity => continue,
+                Ok(_) => *result = Err(changed()),
+                Err(error) => *result = Err(notify::Error::io(error)),
+            }
+            replaced.push(path.clone());
+        }
+    }
+    unwatch_directories(watcher, replaced, backend);
+    results
 }
 
 /// The worktrees `project`'s owner must read once a registration has put
