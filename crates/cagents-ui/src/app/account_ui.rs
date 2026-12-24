@@ -327,8 +327,6 @@ impl State {
         }
     }
 
-    /// Records that `provider`'s own account answered a check just now, as
-    /// signed in to `email` where it names one.
     /// `provider`'s own account as it is while its home doesn't exist.
     #[cfg(test)]
     pub(super) fn never_set_up_for_test(&mut self, provider: Provider) {
@@ -342,6 +340,8 @@ impl State {
         usage.identity = None;
     }
 
+    /// Records that `provider`'s own account answered a check just now, as
+    /// signed in to `email` where it names one.
     #[cfg(test)]
     pub(in crate::app) fn set_answer_for_test(
         &mut self,
