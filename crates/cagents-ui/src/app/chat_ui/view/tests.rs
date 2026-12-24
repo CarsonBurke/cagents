@@ -1654,11 +1654,12 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     assert!(inspect(runtime).contains("Distinct parent reasoning"));
 }
 
-/// A reply or prompt shorter than its Copy and time keeps that footer on
-/// one line beneath it, as wide as the footer drawn alone, rather than
-/// wrapping it into the message's own width over the message (#7686).
+/// A reply or prompt shorter than its Copy and time keeps those on one line,
+/// as wide as they are drawn alone, rather than wrapping them into the
+/// message's own width over the message (#7686): a prompt's beneath it, at
+/// the end of the row, and a reply's beside it.
 #[test]
-fn a_message_shorter_than_its_actions_keeps_them_on_one_line_beneath_it() {
+fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;
     let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
     let text = |id: &str, role, text: &str| chat::Item {
@@ -1776,8 +1777,12 @@ fn a_message_shorter_than_its_actions_keeps_them_on_one_line_beneath_it() {
             .next()
             .expect("the message's text is drawn");
             assert!(
-                copy.y0 as f32 >= body.y + body.height,
-                "{}: the footer stays beneath the message at {width}",
+                if item.role == chat::Role::User {
+                    copy.y0 as f32 >= body.y + body.height && placed.x > width / 2.0
+                } else {
+                    copy.x0 as f32 >= body.x + body.width && (copy.y0 as f32) < body.y + body.height
+                },
+                "{}: the actions stay off the message and what follows it at {width}",
                 item.id
             );
         }

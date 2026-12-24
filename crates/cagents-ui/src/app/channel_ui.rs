@@ -1327,6 +1327,20 @@ impl Cagents {
             .find(|id| self.is_open_chat(*id))
     }
 
+    /// Whether an agent in a terminal left of `chat` names `channel` before it.
+    pub(super) fn agent_leads(&self, channel: &ProjectChannel, chat: CardId) -> bool {
+        channel
+            .cards
+            .iter()
+            .take_while(|id| **id != chat)
+            .any(|id| {
+                self.sidebar_state.card_activity(*id).is_some()
+                    && self.card_state(*id).is_some_and(|card| {
+                        card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_))
+                    })
+            })
+    }
+
     pub(super) fn is_open_chat(&self, card: CardId) -> bool {
         self.card_state(card)
             .is_some_and(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
@@ -4079,8 +4093,15 @@ impl Cagents {
             return false;
         }
         let expected_revision = view.revision;
-        Arc::make_mut(&mut self.durable).channels[index].title = title.clone();
-        Arc::make_mut(&mut self.durable).channels[index].title_source = source;
+        // The name shown may be that of an agent stopped in a terminal left of
+        // the chat, which only the daemon can tell. Its answer renames the row.
+        let shows = self.durable.channels[index].title.is_empty()
+            || view.leading_terminals().next().is_none();
+        if shows {
+            let channel = &mut Arc::make_mut(&mut self.durable).channels[index];
+            channel.title.clone_from(&title);
+            channel.title_source = source;
+        }
         self.publish_model_edit(ModelEdit::SuggestConversationTitle {
             id,
             card,
@@ -4088,8 +4109,10 @@ impl Cagents {
             title,
             source,
         });
-        self.refresh_sidebar_channels();
-        self.persist();
+        if shows {
+            self.refresh_sidebar_channels();
+            self.persist();
+        }
         true
     }
 

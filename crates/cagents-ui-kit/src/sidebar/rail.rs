@@ -380,16 +380,19 @@ pub(super) fn group<'a>(
 }
 
 /// A rail row's button: a rounded tile over the whole cell, so the pointer
-/// target is the full cell, with a ring outside it for keyboard focus.
+/// target is the full cell, with a ring for keyboard focus: outside it, or
+/// inside one that `pins` to the top of the rail, whose edge would cut it.
 pub(super) fn control<'a>(
     content: Element<'a, SidebarAction>,
     selected: bool,
+    pins: bool,
 ) -> button::Button<'a, SidebarAction> {
     button::custom(content)
-        .class(if selected {
-            tile_style::<true>()
-        } else {
-            tile_style::<false>()
+        .class(match (selected, pins) {
+            (true, true) => tile_style::<true, true>(),
+            (true, false) => tile_style::<true, false>(),
+            (false, true) => tile_style::<false, true>(),
+            (false, false) => tile_style::<false, false>(),
         })
         .selected(selected)
         .padding(0)
@@ -397,41 +400,57 @@ pub(super) fn control<'a>(
         .height(Length::Fixed(CELL_HEIGHT))
 }
 
-fn tile_style<const SELECTED: bool>() -> theme::Button {
+fn tile_style<const SELECTED: bool, const PINS: bool>() -> theme::Button {
     fn appearance(
         theme: &cosmic::Theme,
         focused: bool,
         selected: bool,
+        pins: bool,
         lift: f32,
         disabled: bool,
     ) -> button::Style {
         let ink: Color = theme.current_container().on.into();
         let wash = if selected { 0.12 } else { 0.0 } + lift;
-        button::Style {
+        let style = button::Style {
             background: (wash > 0.0).then(|| Background::Color(ink.scale_alpha(wash))),
             border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            outline_width: if focused { design::BORDER_WIDTH } else { 0.0 },
-            outline_color: if focused {
-                design::accent_color(theme)
-            } else {
-                Color::TRANSPARENT
-            },
             icon_color: Some(if disabled { ink.scale_alpha(0.5) } else { ink }),
             text_color: Some(if disabled { ink.scale_alpha(0.5) } else { ink }),
             ..design::button_style()
+        };
+        if pins {
+            crate::ui_controls::focus_ring_within(style, focused, theme)
+        } else {
+            crate::ui_controls::focus_ring(style, focused, theme)
         }
     }
     theme::Button::Custom {
-        active: Box::new(|focused, theme| appearance(theme, focused, SELECTED, 0.0, false)),
-        disabled: Box::new(|theme| appearance(theme, false, SELECTED, 0.0, true)),
-        hovered: Box::new(|focused, theme| appearance(theme, focused, SELECTED, 0.07, false)),
-        pressed: Box::new(|focused, theme| appearance(theme, focused, SELECTED, 0.1, false)),
+        active: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.0, false)),
+        disabled: Box::new(|theme| appearance(theme, false, SELECTED, PINS, 0.0, true)),
+        hovered: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.07, false)),
+        pressed: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.1, false)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether `style` rings its tile outside or inside, while enabled.
+    fn ring(style: &theme::Button) -> (bool, bool) {
+        let theme::Button::Custom { active, .. } = style else {
+            unreachable!();
+        };
+        let focused = active(true, &cosmic::Theme::dark());
+        (focused.outline_width > 0.0, focused.border_width > 0.0)
+    }
+
+    #[test]
+    fn a_tile_that_pins_is_ringed_inside_itself() {
+        assert_eq!(ring(&tile_style::<false, false>()), (true, false));
+        assert_eq!(ring(&tile_style::<false, true>()), (false, true));
+        assert_eq!(ring(&tile_style::<true, true>()), (false, true));
+    }
 
     #[test]
     fn counts_fit_a_three_character_pill() {

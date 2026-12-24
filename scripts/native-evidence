@@ -1151,7 +1151,11 @@ try:
             record = {"source_path": str(source), "source_identity": identity(before),
                       "sha256": sha256, "snapshot_path": str(destination),
                       "snapshot_identity": identity(destination.stat())}
-        receipt.write_text(json.dumps(record, indent=2) + "\n")
+        # A reader waits for the receipt to appear, so it appears whole.
+        temporary = receipt.with_name(f".{receipt.name}.{os.getpid()}")
+        temporary.write_text(json.dumps(record, indent=2) + "\n")
+        os.replace(temporary, receipt)
+        temporary = None
 except (OSError, ValueError, KeyError) as error:
     print(f"native-evidence: {error}", file=sys.stderr)
     sys.exit(2)
