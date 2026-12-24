@@ -27327,8 +27327,8 @@ fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
         assert_eq!(runtime.chosen_model().id, None, "{configured}");
         assert_eq!(
             runtime.model_preference(),
-            Some((listed.to_owned(), Some("high".to_owned()))),
-            "what Make default keeps"
+            None,
+            "Make default has no model to keep the effort with"
         );
         assert_eq!(runtime.chosen_model().reasoning, Some("high"));
         assert_eq!(
@@ -27388,7 +27388,7 @@ fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
     assert_eq!(runtime.shown_model().id, Some("haiku"));
     assert_eq!(runtime.shown_model().reasoning, Some("high"));
     let kept = Some(("haiku".to_owned(), Some("high".to_owned())));
-    assert_eq!(runtime.model_preference(), kept);
+    assert_eq!(runtime.model_preference(), Some(kept));
 
     let runtime = chat_runtime_mut(&mut app, card);
     Arc::make_mut(&mut runtime.snapshot).reasoning = None;
@@ -27400,7 +27400,7 @@ fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
             .answer(&launch, Some(configured.into()));
         assert_eq!(
             runtime.model_preference(),
-            kept.map(|model| (model.to_owned(), None))
+            Some(kept.map(|model| (model.to_owned(), None)))
         );
     }
 }
@@ -28157,6 +28157,11 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
                 "default"
             );
             let target = runtime.target;
+            let launch = runtime.session.launch.clone();
+            // Claude's settings name no model.
+            drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+                target, launch, None,
+            ))));
             drop(app.update(Message::ChatUi(Action::Reasoning(
                 target,
                 "other-model".into(),
