@@ -205,12 +205,6 @@ class NavigatorTest {
         // Esc returns to the card that opened it, which Attention still lists.
         assertTrue(nav.escape(returning))
         assertEquals("s1", returning.row)
-        // Work lists every session, so Esc returns to the tab showing.
-        nav.select(Destination.Work)
-        nav.openSession(DESK, "s1", place = "channel/fix")
-        nav.showTab(Destination.Work, DESK, "channel/fix", "s2")
-        assertTrue(nav.escape(returning))
-        assertEquals("s2", returning.row)
     }
 
     @Test

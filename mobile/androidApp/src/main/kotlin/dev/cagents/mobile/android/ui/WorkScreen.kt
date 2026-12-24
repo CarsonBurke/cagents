@@ -85,23 +85,33 @@ fun WorkScreen(
     /** The item open beside the list. */
     selected: WorkItemRoute?,
     onOpenWork: (computer: String, item: String) -> Unit,
+    /** Opens a session on its tab. */
+    onOpenSession: (MainViewModel, session: String) -> Unit,
     /** Shows what to know or change of a computer. */
     onComputer: (String) -> Unit,
 ) {
     val all = everyComputer(app)
     var project by rememberSaveable { mutableStateOf<String?>(null) }
-    val lists = all.filter { it.link.work }
-    val listed = lists.map { on ->
+    val listed = all.map { on ->
         key(on.id) {
-            FollowWork(on.vm)
+            if (on.link.work) FollowWork(on.vm)
             val work by on.vm.work.collectAsStateWithLifecycle()
             val agents by on.vm.agents.collectAsStateWithLifecycle()
             val states = remember(agents) { agents?.let { states(it) }.orEmpty() }
-            remember(on.name, work, on.link.live, states) { ListedWork(on.id, on.name, work.work, work.failure, on.link.live, states) }
+            val outdated = on.link.loaded && !on.link.work
+            remember(on.name, work, on.link.live, states, outdated) {
+                // What an older computer's agents work on, short of what it can't list.
+                val listed = if (outdated) agents?.tree?.let(::branchesOf) else work.work
+                ListedWork(on.id, on.name, listed, outdated, work.failure.takeIf { !outdated }, on.link.live, states)
+            }
         }
     }
     val merged = remember(listed) { MergedWork.of(listed) }
-    val branches by app.showsBranches.collectAsStateWithLifecycle()
+    val outdated = all.filter { it.link.loaded && !it.link.work }.map { it.name }
+    // Only older computers: they have no pull requests to list.
+    val onlyBranches = outdated.isNotEmpty() && all.none { it.link.work }
+    val chosen by app.showsBranches.collectAsStateWithLifecycle()
+    val branches = chosen || onlyBranches
     val (withPullRequest, without) = remember(merged) { merged.items.partition { it.item.pullRequest != null } }
     val ofKind = if (branches) without else withPullRequest
     // Only projects with something in progress are worth telling apart.
@@ -111,17 +121,27 @@ fun WorkScreen(
         "Work", all, snackbar, onComputer,
         actions = { if (busy.size > 1) ProjectFilter(busy, only) { project = it } },
     ) { padding ->
-        val outdated = all.filter { it.link.loaded && !it.link.work }.map { it.name }
         when {
-            lists.isEmpty() && outdated.isNotEmpty() ->
+            onlyBranches && merged.items.isEmpty() ->
                 EmptyState(DesktopMark.PullRequest, "No work to show yet", workHint(outdated.joinToString(" and ")), Modifier.padding(padding).clearOfSides())
-            listed.isNotEmpty() && listed.all { it.work == null && it.failure == null } && listed.any { it.live } ->
+            merged.items.isEmpty() && !merged.complete && notConnected(all) ->
+                NotConnected("Your work is listed once connected again.", Modifier.padding(padding))
+            all.size == 1 && listed.all { it.work == null && it.failure == null } ->
                 Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) { CircularProgressIndicator() }
             else -> WorkList(
-                merged, withPullRequest.size to without.size,
+                merged,
+                counts = remember(merged, only) {
+                    fun List<PlacedWork>.counted() = count { only == null || projectKey(it.project) == projectKey(only) }
+                    withPullRequest.counted() to without.counted()
+                },
                 shown = remember(ofKind, only) { if (only == null) ofKind else ofKind.filter { projectKey(it.project) == projectKey(only) } },
                 named = only == null && busy.size > 1, only, { project = null },
-                branches, app::showBranches, selected, onOpenWork, padding,
+                branches, app::showBranches.takeIf { !onlyBranches }, selected,
+                onOpen = { placed ->
+                    val vm = all.firstOrNull { it.id == placed.computer }?.vm
+                    if (placed.session != null && vm != null) onOpenSession(vm, placed.session) else onOpenWork(placed.computer, placed.item.id)
+                },
+                all, padding,
             ) {
                 if (outdated.isNotEmpty()) item(key = "outdated", contentType = "note") { FindNote(workHint(outdated.joinToString(" and "))) }
                 unreached(all, onComputer)
@@ -177,9 +197,11 @@ private fun WorkList(
     only: String?,
     onEveryProject: () -> Unit,
     branches: Boolean,
-    onShowBranches: (Boolean) -> Unit,
+    /** Null where there are only branches. */
+    onShowBranches: ((Boolean) -> Unit)?,
     selected: WorkItemRoute?,
-    onOpen: (computer: String, item: String) -> Unit,
+    onOpen: (PlacedWork) -> Unit,
+    all: List<OnComputer>,
     padding: PaddingValues,
     /** What follows the work. */
     after: LazyListScope.() -> Unit,
@@ -189,21 +211,24 @@ private fun WorkList(
     val (stale, fresh) = remember(shown) { shown.partition { it.item.stale } }
     val steps = remember(fresh) { byNextStep(fresh) { it.item } }
     fun LazyListScope.rows(items: List<PlacedWork>) = items(items, key = { it.key }, contentType = { "work" }) { placed ->
-        val computer = LocalComputers.current[placed.computer]?.tellingApart(placed.project).takeIf { placed.item.pullRequest == null }
-        WorkRow(
-            placed.item,
-            // Said only where the list mixes projects, and whose only where a branch leaves it open.
-            projectName = listOfNotNull(placed.project.takeIf { named }, computer).joinToString(" on ").ifEmpty { null },
-            state = placed.state,
-            selected = selected?.computer == placed.computer && selected.item == placed.item.id,
-            now = now,
-            onOpen = { onOpen(placed.computer, placed.item.id) },
-            modifier = Modifier.animateItem().then(returnFocusTo(placed.item.id, placed.computer)),
-        )
+        val on = all.firstOrNull { it.id == placed.computer } ?: return@items
+        val computer = on.vm.tellingApart(placed.project).takeIf { placed.item.pullRequest == null }
+        Of(on) {
+            WorkRow(
+                placed.item,
+                // Said only where the list mixes projects, and whose only where a branch leaves it open.
+                projectName = listOfNotNull(placed.project.takeIf { named }, computer).joinToString(" on ").ifEmpty { null },
+                state = placed.state,
+                selected = selected?.computer == placed.computer && selected.item == placed.item.id,
+                now = now,
+                onOpen = { onOpen(placed) },
+                modifier = Modifier.animateItem().then(returnFocusTo(placed.item.id, placed.computer)),
+            )
+        }
     }
-    val nothing = work.items.isEmpty() && work.reading.isEmpty() && work.problems.isEmpty()
+    val nothing = work.items.isEmpty() && work.reading.isEmpty() && work.problems.isEmpty() && work.complete
     Column(Modifier.padding(top = padding.calculateTopPadding())) {
-        if (!nothing) {
+        if (onShowBranches != null && work.items.isNotEmpty()) {
             SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 4.dp)) {
                 listOf("Pull requests" to counts.first, "Branches" to counts.second).forEachIndexed { index, (kind, count) ->
                     SegmentedButton(
@@ -252,7 +277,7 @@ private fun WorkList(
                         Modifier.fillParentMaxHeight(0.8f).clearOfSides(),
                     )
                 }
-            } else if (shown.isEmpty() && work.reading.isEmpty()) {
+            } else if (shown.isEmpty() && work.reading.isEmpty() && work.complete) {
                 item(key = "none", contentType = "none") {
                     Text(
                         if (branches) "No branches without a pull request" else "No open pull requests",
@@ -353,7 +378,7 @@ private fun WorkRow(
             workKind(item.pullRequest),
             state?.let { "agent: ${rowStateLabel(it)}" },
             item.stepText(),
-            item.summary,
+            item.summary?.takeIf { it != item.title },
             facts.joinToString(", ") { it.spoken },
             spokenAge(item.touchedAt, now)?.let { "last changed $it" },
         ).joinToString(". ")
@@ -390,7 +415,8 @@ private fun WorkRow(
                     Text(relativeAge(item.touchedAt, now).orEmpty(), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                 }
             }
-            item.summary?.let {
+            // Work of one commit is often named by it.
+            item.summary?.takeIf { it != item.title }?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
             item.stepText()?.let {

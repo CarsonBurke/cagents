@@ -215,6 +215,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                     // An agent opened from an item's page leaves the item marked.
                     selected = navigator.stacks.getValue(Destination.Work).firstNotNullOfOrNull { it as? WorkItemRoute },
                     onOpenWork = navigator::openWork,
+                    onOpenSession = ::openSession,
                     onComputer = ::openComputer,
                 )
             }
@@ -378,70 +379,70 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     // while the lock hides it.
     val returnFocus = remember { ReturnFocus() }
     ForgetUnclaimedReturnFocus(returnFocus)
-    LockGate(lock) {
-        DisposableEffect(escape, navigator) {
-            escape.handler = { navigator.escape(returnFocus, setUp = app.current.value != null) }
-            onDispose { escape.handler = null }
-        }
-        // One at a time, whichever computer needs it.
-        if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
-        if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
-        shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
-            key(given) { ShareSheet(app, given, onNewChat = { newChat = it }) }
-        }
-        newChat?.let { target ->
-            NewChatSheet(
-                app, target,
-                onChange = { newChat = it },
-                onStarted = { computer, place ->
-                    navigator.show(Destination.Projects)
-                    openStarted(computer, place)
-                },
-                onDismiss = { newChat = null },
-            )
-        }
-        NavigationSuiteScaffold(
-            layoutType = layout,
-            navigationSuiteItems = {
-                Destination.entries.forEach { destination ->
-                    val selected = navigator.destination == destination
-                    item(
-                        selected = selected,
-                        onClick = { navigator.select(destination) },
-                        icon = {
-                            if (destination == Destination.Attention && attention.unseen) {
-                                BadgedBox(badge = {
-                                    if (attention.count > 0) Badge { Text(if (attention.count > 99) "99+" else attention.count.toString()) } else Badge()
-                                }) {
+    CompositionLocalProvider(
+        LocalRepeatedProjects provides repeated,
+    ) {
+        LockGate(lock) {
+            DisposableEffect(escape, navigator) {
+                escape.handler = { navigator.escape(returnFocus, setUp = app.current.value != null) }
+                onDispose { escape.handler = null }
+            }
+            // One at a time, whichever computer needs it.
+            if (navigator.showsHostKeyDialogs) HostKeyDialogs(computers, onPairAgain = pair)
+            if (setUp && top !is PairingRoute) UnsentMessageDialog(computers, onOpen = ::openSession)
+            shared?.takeIf { setUp && top !is PairingRoute }?.let { given ->
+                key(given) { ShareSheet(app, given, onNewChat = { newChat = it }) }
+            }
+            newChat?.let { target ->
+                NewChatSheet(
+                    app, target,
+                    onChange = { newChat = it },
+                    onStarted = { computer, place ->
+                        navigator.show(Destination.Projects)
+                        openStarted(computer, place)
+                    },
+                    onDismiss = { newChat = null },
+                )
+            }
+            NavigationSuiteScaffold(
+                layoutType = layout,
+                navigationSuiteItems = {
+                    Destination.entries.forEach { destination ->
+                        val selected = navigator.destination == destination
+                        item(
+                            selected = selected,
+                            onClick = { navigator.select(destination) },
+                            icon = {
+                                if (destination == Destination.Attention && attention.unseen) {
+                                    BadgedBox(badge = {
+                                        if (attention.count > 0) Badge { Text(if (attention.count > 99) "99+" else attention.count.toString()) } else Badge()
+                                    }) {
+                                        Icon(destinationIcon(destination, selected), contentDescription = null)
+                                    }
+                                } else {
                                     Icon(destinationIcon(destination, selected), contentDescription = null)
                                 }
+                            },
+                            label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            modifier = if (destination == Destination.Attention) {
+                                Modifier.semantics { contentDescription = attentionDescription(attention.count, attention.unseen) }
                             } else {
-                                Icon(destinationIcon(destination, selected), contentDescription = null)
-                            }
-                        },
-                        label = { Text(destination.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        modifier = if (destination == Destination.Attention) {
-                            Modifier.semantics { contentDescription = attentionDescription(attention.count, attention.unseen) }
-                        } else {
-                            Modifier
-                        },
+                                Modifier
+                            },
+                        )
+                    }
+                },
+            ) {
+                // Until a computer is set up there is nowhere else to go, so back
+                // from setup leaves the app.
+                val shown = if (setUp) navigator.shown else listOf(Destination.Settings)
+                CompositionLocalProvider(LocalReturnFocus provides returnFocus) {
+                    NavDisplay(
+                        entries = shown.flatMap { entries.getValue(it) },
+                        sceneStrategies = listOf(listDetail),
+                        onBack = navigator::back,
                     )
                 }
-            },
-        ) {
-            // Until a computer is set up there is nowhere else to go, so back
-            // from setup leaves the app.
-            val shown = if (setUp) navigator.shown else listOf(Destination.Settings)
-            CompositionLocalProvider(
-                LocalReturnFocus provides returnFocus,
-                LocalComputers provides remember(computers) { computers.associateBy { it.id } },
-                LocalRepeatedProjects provides repeated,
-            ) {
-                NavDisplay(
-                    entries = shown.flatMap { entries.getValue(it) },
-                    sceneStrategies = listOf(listDetail),
-                    onBack = navigator::back,
-                )
             }
         }
     }

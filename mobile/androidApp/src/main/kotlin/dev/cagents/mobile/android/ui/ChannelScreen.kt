@@ -409,7 +409,7 @@ private fun Tabs(
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
-                place = listOfNotNull(frame.among?.let { "on $it" }, place.channel?.let { placeTitle(place) }).joinToString(" · ").ifEmpty { null },
+                place = listOfNotNull(whereItRuns(vm, showingView)?.let { "on $it" }, place.channel?.let { placeTitle(place) }).joinToString(" · ").ifEmpty { null },
             )
         },
     ) { chrome ->

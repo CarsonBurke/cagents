@@ -75,6 +75,7 @@ import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ChannelPlace
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.FoundAgents
 import dev.cagents.mobile.client.FoundChannel
 import dev.cagents.mobile.client.FoundProject
@@ -184,6 +185,10 @@ fun ProjectsScreen(
             )
             return@DestinationScaffold
         }
+        if (listed.isEmpty() && notConnected(all)) {
+            NotConnected("Your projects are listed once connected again.", Modifier.padding(padding))
+            return@DestinationScaffold
+        }
         val projects = remember(all, listed.map { it.found }, listed.map { it.agents }, listed.map { it.collapsed }) {
             besideNamesakes(listed.flatMap { one -> one.found.projects.map { ListedProject(one, it) } }) { it.found.project.name }
         }
@@ -225,7 +230,7 @@ fun ProjectsScreen(
         }
         // The keyboard closes first, and so does what is open beside the list.
         BackHandler(enabled = finding.open && selected == null && !WindowInsets.isImeVisible) { finding.close(list) }
-        if (seeking) AskForMore(list, chats) { computer -> saved.firstOrNull { it.on.id == computer }?.search?.more() }
+        if (seeking) AskForMore(list, chats, saved)
 
         val foundNone = listed.all { it.found.isEmpty }
         val nothingSaved = saved.all { it.on.link.live && it.results.failure == null && !it.results.pending(HistoryQuery(words)) && it.results.conversations.isEmpty() }
@@ -249,6 +254,8 @@ fun ProjectsScreen(
                     val headerKey = "project/${on.id}/${project.id}"
                     // Only the projects the computer named can take a new channel.
                     val starts = on.link.startWork && on.link.projects.orEmpty().any { it.id == project.id }
+                    // The phone being offline is said once, above the list.
+                    val away = all.size > 1 && on.standing.away && on.link.connection != ConnectionState.Offline
                     stickyHeader(key = headerKey, contentType = PROJECT) {
                         Of(on) {
                             ProjectHeader(
@@ -257,7 +264,8 @@ fun ProjectsScreen(
                                 project.mark(rows.dismissed),
                                 list,
                                 headerKey,
-                                computer = on.vm.tellingApart(project.name.ifBlank { "Untitled project" }),
+                                computer = if (away) on.name else on.vm.tellingApart(project.name.ifBlank { "Untitled project" }),
+                                away = away,
                                 onToggle = if (finding.active) null else ({ on.vm.toggleCollapsed(projectKey) }),
                                 onNew = if (starts) ({ newWork = NewWorkTarget.of(project.id, computer = on.id) }) else null,
                                 modifier = Modifier.animateItem(),
@@ -289,7 +297,7 @@ fun ProjectsScreen(
                     stickyHeader(key = key, contentType = PROJECT) {
                         ProjectHeader(
                             "Outside projects", open = null, RowMark.None, list, key,
-                            computer = one.on.name.takeIf { outside.size > 1 },
+                            computer = one.on.name.takeIf { all.size > 1 },
                             onToggle = null,
                             modifier = Modifier.animateItem(),
                         )
@@ -321,6 +329,7 @@ fun ProjectsScreen(
                         },
                     )
                 }
+                if (seeking) withoutHistory(all)?.let { item(key = "outdated", contentType = "note") { FindNote(it) } }
                 unreached(all, onComputer)
             }
         }
@@ -474,8 +483,10 @@ private fun ProjectHeader(
     mark: RowMark,
     list: LazyListState,
     key: String,
-    /** Whose the project is, where another computer has one of its name. */
+    /** Whose the project is, where that isn't plain or the computer is [away]. */
     computer: String? = null,
+    /** Whether its computer can't be reached, so what shows of it is as it last was. */
+    away: Boolean = false,
     onToggle: (() -> Unit)?,
     /** Opens the New chat sheet for the project, when work can start from the phone. */
     onNew: (() -> Unit)? = null,
@@ -507,6 +518,7 @@ private fun ProjectHeader(
                         contentDescription = listOfNotNull(
                             title,
                             computer?.let { "on $it" },
+                            if (away) "can’t be reached" else null,
                             live?.let { if (it == 1) "1 chat or terminal running" else "$it chats and terminals running" },
                             shown?.let(::rowStateLabel),
                         ).joinToString(", ")
@@ -530,7 +542,7 @@ private fun ProjectHeader(
                     )
                     computer?.let {
                         Text(
-                            it,
+                            if (away) "$it can’t be reached" else it,
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

@@ -49,9 +49,6 @@ internal fun everyComputer(app: AppViewModel): List<OnComputer> {
 /** The projects that several computers have, by [projectKey]: only of these must it be said which computer's one is. */
 val LocalRepeatedProjects = compositionLocalOf { emptySet<String>() }
 
-/** Each computer on the phone, by its ID, for a row that has only that. */
-val LocalComputers = compositionLocalOf { emptyMap<String, MainViewModel>() }
-
 /** What makes a project the same on two computers, as far as the person can tell: its name. */
 internal fun projectKey(name: String): String = name.trim().lowercase()
 
@@ -90,6 +87,14 @@ internal fun LazyListScope.unreached(all: List<OnComputer>, onComputer: (String)
         }
     }
 }
+
+/** Whether no computer is connected, and nothing else on the screen says so of each: there is only one, or the phone is offline. */
+internal fun notConnected(all: List<OnComputer>): Boolean =
+    all.isNotEmpty() && all.all { it.standing.away } && (all.size == 1 || all.all { it.link.connection == ConnectionState.Offline })
+
+/** In place of a list there is nothing to show of: [then] says when there will be. */
+@Composable
+internal fun NotConnected(then: String, modifier: Modifier = Modifier) = EmptyState(Icons.Outlined.CloudOff, "Not connected", then, modifier.clearOfSides())
 
 /** [name] is being reached for the first time since the app opened. */
 @Composable

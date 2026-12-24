@@ -125,9 +125,8 @@ fun ConversationScreen(
         combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
     }.collectAsStateWithLifecycle(remember(vm, session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
-    // Where it runs is known once the computer has listed it.
-    val among = if (view.listedName != null) vm.tellingApart(view.project) else null
     val conversation = view.conversation
+    val among = whereItRuns(vm, view)
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
     val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
@@ -362,6 +361,22 @@ internal data class Capabilities(
             computer = computer,
             withheld = Feature.entries.filterTo(mutableSetOf(), remote::withholds),
         )
+    }
+}
+
+/**
+ * The computer's name, for the title of a chat: where its project leaves
+ * open whose it is, and while it asks for something, since where that would
+ * be done is part of what is asked.
+ */
+@Composable
+internal fun whereItRuns(vm: MainViewModel, view: ConversationView): String? {
+    val among by vm.among.collectAsStateWithLifecycle()
+    return when {
+        view.conversation?.state?.requests?.isNotEmpty() == true -> among
+        // Its project is known once the computer has listed it.
+        view.listedName != null -> vm.tellingApart(view.project)
+        else -> null
     }
 }
 
