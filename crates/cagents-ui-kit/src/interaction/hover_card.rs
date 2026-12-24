@@ -17,15 +17,23 @@
 //! part and when it returns, asks for frames until [`HoverCard::wakes_at`],
 //! and drops the card once [`HoverCard::closes`] says so. The card's overlay
 //! tells it when the pointer is on it.
+//!
+//! A key can open the card too ([`HoverCard::opened_by_key`]). It then opens at
+//! once and takes the keyboard: Tab goes around its controls, Space presses
+//! one as Enter does, and Escape hands the keyboard back to the part
+//! ([`HoverCard::returns_focus`]). It stays wherever the pointer is, and
+//! closes once the keyboard goes elsewhere. A card the pointer opened offers
+//! its controls to the pointer alone: it goes when the pointer does, and would
+//! take the keyboard with it.
 
 use std::time::Duration;
 
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, layout, overlay, renderer,
-    widget::{Operation, Tree},
+    widget::{Id, Operation, Tree, operation},
 };
 use cosmic::iced::keyboard::{self, key::Named};
-use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, time::Instant};
+use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, time::Instant, window};
 use cosmic::{Element, Renderer, Theme};
 
 use crate::design::space;
@@ -51,8 +59,18 @@ pub struct HoverCard<Message> {
     on_card: bool,
     /// When the pointer left the part and the card, while it is away.
     left_at: Option<Instant>,
-    /// Escape closed it.
+    /// Escape closed it, or the keyboard left it.
     dismissed: bool,
+    /// A key opened it, so it holds the keyboard.
+    keyed: bool,
+    /// Its first control has yet to take the keyboard.
+    settling: bool,
+    /// One of its controls has had the keyboard.
+    seated: bool,
+    /// Escape closed it, so its part takes the keyboard back.
+    returns_focus: bool,
+    /// Where a card a key opened was last laid out, in the window.
+    placed: Option<layout::Node>,
 }
 
 impl<Message: 'static> HoverCard<Message> {
@@ -64,7 +82,31 @@ impl<Message: 'static> HoverCard<Message> {
             on_card: false,
             left_at: None,
             dismissed: false,
+            keyed: false,
+            settling: false,
+            seated: false,
+            returns_focus: false,
+            placed: None,
         }
+    }
+
+    /// A card a key opened at `now`, whose first control takes the keyboard.
+    pub fn opened_by_key(now: Instant) -> Self {
+        Self {
+            keyed: true,
+            settling: true,
+            ..Self::new(now)
+        }
+    }
+
+    /// Whether a key opened it.
+    pub fn is_keyed(&self) -> bool {
+        self.keyed
+    }
+
+    /// Whether the part takes the keyboard back from the closed card.
+    pub fn returns_focus(&self) -> bool {
+        self.returns_focus
     }
 
     /// When the card opens.
@@ -73,12 +115,15 @@ impl<Message: 'static> HoverCard<Message> {
     }
 
     pub fn is_open(&self, now: Instant) -> bool {
-        now >= self.opens_at()
+        self.keyed || now >= self.opens_at()
     }
 
     /// Shows `content`, in place of what it showed, keeping the state of the
     /// controls the two share.
     pub fn show(&mut self, mut content: Element<'static, Message>) {
+        if self.keyed {
+            content = super::space_presses(super::form_focus_scope(content));
+        }
         match &mut self.content {
             Some((shown, tree)) => {
                 tree.diff(content.as_widget_mut());
@@ -95,7 +140,7 @@ impl<Message: 'static> HoverCard<Message> {
         self.content.is_some()
     }
 
-    /// Whether Escape closed it.
+    /// Whether Escape closed it, or the keyboard leaving it did.
     pub fn is_dismissed(&self) -> bool {
         self.dismissed
     }
@@ -119,8 +164,11 @@ impl<Message: 'static> HoverCard<Message> {
     }
 
     /// When the card closes unless the pointer comes back: at once for one
-    /// that had not opened yet.
+    /// that had not opened yet. The pointer closes no card a key opened.
     fn closes_at(&self) -> Option<Instant> {
+        if self.keyed {
+            return None;
+        }
         let left = self.left_at.filter(|_| !self.on_card)?;
         Some(if left < self.opens_at() {
             left
@@ -160,7 +208,45 @@ impl<Message: 'static> HoverCard<Message> {
             on_card: &mut self.on_card,
             left_at: &mut self.left_at,
             dismissed: &mut self.dismissed,
+            keyed: self.keyed,
+            settling: &mut self.settling,
+            seated: &mut self.seated,
+            returns_focus: &mut self.returns_focus,
+            placed: &mut self.placed,
         })))
+    }
+
+    /// The accessible nodes of a card a key opened. An overlay is left out of
+    /// the window's accessible tree, so the part offers them beside its own:
+    /// `offset` is how far the window's frame is from the part's.
+    pub fn a11y_nodes(
+        &self,
+        offset: Vector,
+        cursor: mouse::Cursor,
+    ) -> Option<iced_accessibility::A11yTree> {
+        if !self.keyed || self.dismissed {
+            return None;
+        }
+        let (content, tree) = self.content.as_ref()?;
+        let placed = self.placed.as_ref()?;
+        let mut nodes = content
+            .as_widget()
+            .a11y_nodes(Layout::new(placed), tree, cursor);
+        let (dx, dy) = (f64::from(offset.x), f64::from(offset.y));
+        let reframe = |node: &mut iced_accessibility::A11yNode| {
+            let node = node.node_mut();
+            if let Some(bounds) = node.bounds() {
+                node.set_bounds(iced_accessibility::accesskit::Rect::new(
+                    bounds.x0 - dx,
+                    bounds.y0 - dy,
+                    bounds.x1 - dx,
+                    bounds.y1 - dy,
+                ));
+            }
+        };
+        nodes.root_mut().iter_mut().for_each(reframe);
+        nodes.children_mut().iter_mut().for_each(reframe);
+        Some(nodes)
     }
 }
 
@@ -210,6 +296,37 @@ pub fn place_for_anchor(anchor: Rectangle, size: Size, bounds: Size) -> Point {
     Point::new(clamp_x(anchor.x), clamp_y(y))
 }
 
+/// Runs an operation over a card the pointer opened without offering it the
+/// card's controls, so neither Tab nor a request for focus lands on one.
+struct Withheld<'a>(&'a mut dyn Operation);
+
+impl Operation for Withheld<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        self.0
+            .traverse(&mut |operation| operate(&mut Withheld(operation)));
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.0.container(id, bounds);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.text(id, bounds, text);
+    }
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.0.custom(id, bounds, state);
+    }
+}
+
 struct CardOverlay<'a, Message> {
     content: &'a mut Element<'static, Message>,
     tree: &'a mut Tree,
@@ -217,6 +334,11 @@ struct CardOverlay<'a, Message> {
     on_card: &'a mut bool,
     left_at: &'a mut Option<Instant>,
     dismissed: &'a mut bool,
+    keyed: bool,
+    settling: &'a mut bool,
+    seated: &'a mut bool,
+    returns_focus: &'a mut bool,
+    placed: &'a mut Option<layout::Node>,
 }
 
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Message> {
@@ -231,13 +353,33 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
             &layout::Limits::new(Size::ZERO, room),
         );
         let at = place_for_anchor(self.anchor, node.size(), bounds);
-        node.move_to(at)
+        let node = node.move_to(at);
+        if self.keyed {
+            if std::mem::take(self.settling) {
+                let mut first = super::FocusNth {
+                    target: 0,
+                    index: 0,
+                };
+                self.content.as_widget_mut().operate(
+                    self.tree,
+                    Layout::new(&node),
+                    renderer,
+                    &mut first,
+                );
+                *self.seated = first.index > 0;
+            }
+            *self.placed = Some(node.clone());
+        }
+        node
     }
 
     fn operate(&mut self, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
-        self.content
-            .as_widget_mut()
-            .operate(self.tree, layout, renderer, operation);
+        let content = self.content.as_widget_mut();
+        if self.keyed {
+            content.operate(self.tree, layout, renderer, operation);
+        } else {
+            content.operate(self.tree, layout, renderer, &mut Withheld(operation));
+        }
     }
 
     fn update(
@@ -260,11 +402,29 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
                 }
                 *self.on_card = over;
             }
+            // A press takes the keyboard off the control it lands on, and the
+            // card must still be there for the release that activates it.
+            Event::Mouse(mouse::Event::ButtonPressed(_)) if self.keyed => {
+                *self.on_card = cursor.is_over(layout.bounds());
+            }
+            Event::Window(window::Event::RedrawRequested(_))
+                if self.keyed && *self.seated && !*self.on_card =>
+            {
+                let focus = super::HeldFocus::of(self.content, self.tree, layout, renderer);
+                if !focus.any {
+                    // The keyboard is somewhere else now, such as in the
+                    // message being written, and stays there.
+                    *self.dismissed = true;
+                    shell.request_redraw();
+                    return;
+                }
+            }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(Named::Escape),
                 ..
             }) => {
                 *self.dismissed = true;
+                *self.returns_focus = self.keyed;
                 shell.capture_event();
                 shell.request_redraw();
                 return;
@@ -291,6 +451,26 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
                     | mouse::Event::WheelScrolled { .. }
             )
         ) && cursor.is_over(layout.bounds())
+        {
+            shell.capture_event();
+        }
+        // Nor does what is beneath scroll while the keyboard is on the card.
+        if self.keyed
+            && !shell.is_event_captured()
+            && matches!(
+                event,
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(
+                        Named::PageUp
+                            | Named::PageDown
+                            | Named::Home
+                            | Named::End
+                            | Named::ArrowUp
+                            | Named::ArrowDown
+                    ),
+                    ..
+                })
+            )
         {
             shell.capture_event();
         }
@@ -444,5 +624,203 @@ mod tests {
         card.pointer_left(start + OPEN_DELAY);
         assert!(card.holds_pointer());
         assert!(!card.closes(start + OPEN_DELAY + LEAVE_GRACE * 4));
+    }
+
+    const WINDOW: Size = Size::new(1000.0, 600.0);
+    const OPEN: u8 = 1;
+    const COPY: u8 = 2;
+
+    fn controls() -> Element<'static, u8> {
+        let control = |name: &'static str, message| -> Element<'static, u8> {
+            cosmic::widget::button::custom(cosmic::widget::text(name))
+                .id(Id::new(name))
+                .on_press(message)
+                .into()
+        };
+        cosmic::widget::column::with_children(vec![control("open", OPEN), control("copy", COPY)])
+            .into()
+    }
+
+    /// The card's controls: bounds and whether each has the keyboard.
+    #[derive(Default)]
+    struct Controls(Vec<(Rectangle, bool)>);
+
+    impl Operation for Controls {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            self.0.push((bounds, state.is_focused()));
+        }
+    }
+
+    struct Shown {
+        card: HoverCard<u8>,
+        renderer: Renderer,
+    }
+
+    impl Shown {
+        fn new(card: HoverCard<u8>) -> Self {
+            let mut shown = Self {
+                card,
+                renderer: crate::ui_controls::accessibility_probe::headless_renderer(),
+            };
+            shown.card.show(controls());
+            shown
+        }
+
+        fn by_key() -> Self {
+            Self::new(HoverCard::opened_by_key(Instant::now()))
+        }
+
+        fn operates(&mut self, operation: &mut dyn Operation) {
+            let now = Instant::now() + OPEN_DELAY;
+            let card = self.card.overlay(at(100.0, 300.0), now);
+            let mut card = overlay::Nested::new(card.expect("an open card"));
+            let node = card.layout(&self.renderer, WINDOW);
+            card.operate(Layout::new(&node), &self.renderer, operation);
+        }
+
+        fn controls(&mut self) -> Vec<(Rectangle, bool)> {
+            let mut controls = Controls::default();
+            self.operates(&mut controls);
+            controls.0
+        }
+
+        fn focused(&mut self) -> Option<usize> {
+            self.controls().iter().position(|(_, focused)| *focused)
+        }
+
+        /// What `event` publishes, and whether the card took it.
+        fn sends(&mut self, event: Event, cursor: mouse::Cursor) -> (Vec<u8>, bool) {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let card = self.card.overlay(at(100.0, 300.0), Instant::now());
+            let mut card = overlay::Nested::new(card.expect("an open card"));
+            let node = card.layout(&self.renderer, WINDOW);
+            card.update(
+                &event,
+                Layout::new(&node),
+                cursor,
+                &self.renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+            );
+            let captured = shell.is_event_captured();
+            (messages, captured)
+        }
+
+        fn presses(&mut self, key: keyboard::Key, repeat: bool) -> (Vec<u8>, bool) {
+            let code = match &key {
+                keyboard::Key::Named(Named::Tab) => keyboard::key::Code::Tab,
+                keyboard::Key::Named(Named::Escape) => keyboard::key::Code::Escape,
+                keyboard::Key::Named(Named::PageDown) => keyboard::key::Code::PageDown,
+                keyboard::Key::Character(text) if text.as_str() == " " => {
+                    keyboard::key::Code::Space
+                }
+                _ => keyboard::key::Code::KeyA,
+            };
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: keyboard::key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat,
+            });
+            self.sends(event, mouse::Cursor::Unavailable)
+        }
+
+        fn draws_a_frame(&mut self) {
+            let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            self.sends(event, mouse::Cursor::Unavailable);
+        }
+    }
+
+    fn space() -> keyboard::Key {
+        keyboard::Key::Character(" ".into())
+    }
+
+    #[test]
+    fn a_card_the_pointer_opened_offers_the_keyboard_no_control() {
+        let mut shown = Shown::new(HoverCard::new(Instant::now()));
+        assert!(shown.controls().is_empty());
+
+        /// How many widgets an operation read the state of.
+        struct Read(usize);
+        impl Operation for Read {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn custom(
+                &mut self,
+                _id: Option<&Id>,
+                _bounds: Rectangle,
+                _state: &mut dyn std::any::Any,
+            ) {
+                self.0 += 1;
+            }
+        }
+        let mut read = Read(0);
+        Withheld(&mut read).traverse(&mut |operation| {
+            operation.custom(None, at(0.0, 0.0), &mut ());
+        });
+        assert_eq!(read.0, 1, "the rest is still there to read");
+    }
+
+    #[test]
+    fn a_card_a_key_opened_keeps_the_keyboard_until_escape() {
+        let mut shown = Shown::by_key();
+        assert!(shown.card.is_open(Instant::now()));
+        assert_eq!(shown.focused(), Some(0));
+        assert_eq!(shown.presses(space(), false), (vec![OPEN], true));
+        assert_eq!(shown.presses(space(), true), (Vec::new(), true));
+
+        let tab = || keyboard::Key::Named(Named::Tab);
+        shown.presses(tab(), false);
+        assert_eq!(shown.focused(), Some(1));
+        shown.card.show(controls());
+        assert_eq!(shown.focused(), Some(1), "its content was read again");
+        shown.draws_a_frame();
+        assert!(!shown.card.is_dismissed());
+        shown.presses(tab(), false);
+        assert_eq!(shown.focused(), Some(0), "Tab goes around");
+
+        let page_down = keyboard::Key::Named(Named::PageDown);
+        assert!(shown.presses(page_down, false).1, "nothing scrolls beneath");
+        let letter = keyboard::Key::Character("a".into());
+        assert!(!shown.presses(letter, false).1, "a letter is for the draft");
+
+        let escape = keyboard::Key::Named(Named::Escape);
+        assert!(shown.presses(escape, false).1);
+        assert!(shown.card.is_dismissed() && shown.card.returns_focus());
+    }
+
+    #[test]
+    fn a_card_the_keyboard_left_closes_without_calling_it_back() {
+        let mut shown = Shown::by_key();
+        assert_eq!(shown.focused(), Some(0));
+        shown.operates(&mut operation::focusable::unfocus::<()>());
+        shown.draws_a_frame();
+        assert!(shown.card.is_dismissed() && !shown.card.returns_focus());
+    }
+
+    #[test]
+    fn a_click_on_a_card_a_key_opened_reaches_its_control() {
+        let mut shown = Shown::by_key();
+        let copy = shown.controls()[1].0.center();
+        let cursor = mouse::Cursor::Available(copy);
+        let button = mouse::Button::Left;
+        shown.sends(Event::Mouse(mouse::Event::ButtonPressed(button)), cursor);
+        shown.draws_a_frame();
+        assert!(!shown.card.is_dismissed());
+        let (messages, _) = shown.sends(Event::Mouse(mouse::Event::ButtonReleased(button)), cursor);
+        assert_eq!(messages, [COPY]);
     }
 }
