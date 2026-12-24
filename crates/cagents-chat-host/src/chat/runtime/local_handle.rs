@@ -1576,7 +1576,12 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
+    pub(crate) fn waiting_content(&self) -> Option<crate::notifications::Content> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        super::super::notification::waiting_content(state.title.as_deref(), &state.requests)
+    }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
+    #[cfg(test)]
     pub(crate) fn notification_content(
         &self,
         kind: crate::notifications::Kind,

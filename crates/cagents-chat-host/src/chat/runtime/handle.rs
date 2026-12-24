@@ -1402,13 +1402,13 @@ impl Handle {
         }
     }
     /// What a notice says of the leading pending request, without anything
-    /// secret it asks for.
-    pub fn waiting_content(&self) -> crate::notifications::Content {
-        let kind = crate::notifications::Kind::Waiting;
+    /// secret it asks for; `None` once none is pending.
+    pub fn waiting_content(&self) -> Option<crate::notifications::Content> {
         match &self.0 {
-            Owner::Local(local) => local.notification_content(kind),
+            Owner::Local(local) => local.waiting_content(),
             Owner::Remote(remote) => {
-                super::super::notification::notification_content(&remote.state(), kind)
+                let state = remote.state();
+                super::super::notification::waiting_content(state.title.as_deref(), &state.requests)
             }
         }
     }

@@ -748,14 +748,13 @@ fn settle_approvals(
     if settled == Settled::Waiting {
         return;
     }
-    if !stream.handle.requests().is_empty() {
+    if let Some(content) = stream.handle.waiting_content() {
         if settled == Settled::Quiet {
             return;
         }
         notifications.clear_session_waiting(session.id);
         // The journal drops a key it has seen, so this needs its own.
         let key = format!("request:{}", uuid::Uuid::new_v4());
-        let content = stream.handle.waiting_content();
         notifications.record(waiting_event(session, key, Some(content)));
         // One answered meanwhile may have cleared its notice before this.
         if !stream.handle.requests().is_empty() {

@@ -216,6 +216,29 @@ fn request_type(kind: RequestKind) -> RequestType {
     }
 }
 
+/// What a notice says of the request among `requests` that it describes.
+fn waiting_preview(requests: &[Request]) -> Option<(RequestType, String)> {
+    let request = crate::chat::leading_request(requests)?;
+    // Public question prompts are useful; field initial/answer
+    // values and all secret fields stay out of the excerpt.
+    let mut preview = public_question_preview(request)
+        .unwrap_or_else(|| presentation::preview(&request.description));
+    if preview.is_empty() {
+        preview = presentation::preview(&request.title);
+    }
+    Some((request_type(request.kind), preview))
+}
+
+/// The content of a notice that `requests` wait in the conversation `title`.
+pub(crate) fn waiting_content(title: Option<&str>, requests: &[Request]) -> Option<Content> {
+    let (request, preview) = waiting_preview(requests)?;
+    Some(Content {
+        conversation: presentation::title(title.unwrap_or_default()),
+        preview: presentation::plain_preview(&preview),
+        request: Some(request),
+    })
+}
+
 /// Compose notification content from resident metadata, without paging the transcript.
 pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
     let mut content = Content {
@@ -226,16 +249,10 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
         request: None,
     };
     if kind == Kind::Waiting
-        && let Some(request) = crate::chat::leading_request(&state.requests)
+        && let Some((request, preview)) = waiting_preview(&state.requests)
     {
-        content.request = Some(request_type(request.kind));
-        // Public question prompts are useful; field initial/answer
-        // values and all secret fields stay out of the excerpt.
-        content.preview = public_question_preview(request)
-            .unwrap_or_else(|| presentation::preview(&request.description));
-        if content.preview.is_empty() {
-            content.preview = presentation::preview(&request.title);
-        }
+        content.request = Some(request);
+        content.preview = preview;
     }
     if content.preview.is_empty() {
         content.preview = state
