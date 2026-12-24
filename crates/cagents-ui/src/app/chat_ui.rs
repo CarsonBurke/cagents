@@ -4471,6 +4471,11 @@ pub(super) struct Runtime {
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,
+    /// The first row of the window last presented, and how many items stood
+    /// after that window ([`view::later_history`]). More of them mean new
+    /// activity only while the window starts at the same row: one that moved
+    /// back has more after it in a chat where nothing happened.
+    last_presented_start: Option<(String, u64)>,
     /// Only the latest explicitly requested preview is retained outside recency.
     preview_request: Option<RowTarget>,
     /// The rest of the requested preview's gallery, read with it so a tile

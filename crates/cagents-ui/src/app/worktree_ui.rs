@@ -2151,22 +2151,37 @@ impl Cagents {
         self.unchanneled_card_worktree(card)
     }
 
-    /// Where a session pane shown in `channel` works, when that is another
-    /// project than the channel's, as "Works in api · main": a pane moved to
-    /// another project's channel keeps its checkout (#6630). A checkout no
-    /// listed project holds, such as one whose project has since closed, is
-    /// named by its path once the channel's project has listed its own rows,
-    /// so a list still loading never marks a pane that works at home. `None`
-    /// for a pane working in the channel's own project.
+    /// Where a session pane works, when that is another project than the one
+    /// it is shown in, as "Works in api · main": a pane moved to another
+    /// project's channel keeps its checkout (#6630), and one opened in
+    /// another directory joins the view it was opened from (#6997). `channel`
+    /// is the channel holding it, if any does. A checkout no listed project
+    /// holds, such as one whose project has since closed, is named by its
+    /// path once the project showing the pane has listed its own rows, so a
+    /// list still loading never marks a pane that works at home. `None` for a
+    /// pane working in the project it is shown in, and for a sign-in or an
+    /// install, which work on an account or a provider wherever they run.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
-        channel: &crate::model::ProjectChannel,
+        channel: Option<&crate::model::ProjectChannel>,
     ) -> Option<String> {
         let directory = match &card.kind {
-            CardKind::Terminal(session) => &session.launch.working_directory,
+            CardKind::Terminal(session)
+                if !crate::account::login::is_sign_in(&session.launch)
+                    && crate::account::install::installs(&session.launch).is_none() =>
+            {
+                &session.launch.working_directory
+            }
             CardKind::Chat(session) => &session.launch.recipe.working_directory,
             _ => return None,
+        };
+        let shown_in = match channel {
+            Some(channel) => channel.project_id,
+            // Without a filing of its own it is shown where it works.
+            None => self
+                .worktree_paths
+                .project_of(self.durable.card_scopes.get(&card.id)?)?,
         };
         let found = directory.ancestors().find_map(|at| {
             self.worktree_paths
@@ -2174,7 +2189,7 @@ impl Cagents {
                 .map(|(project, row)| (at, project, row))
         });
         let Some((at, project, row)) = found else {
-            let home = self.sidebar_model.project(channel.project_id)?;
+            let home = self.sidebar_model.project(shown_in)?;
             let outside = home.unreachable.is_none()
                 && !home.worktrees.is_empty()
                 && !home
@@ -2185,12 +2200,12 @@ impl Cagents {
                 .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
         };
         // A checkout two projects list is at home in either.
-        if project == channel.project_id
+        if project == shown_in
             || self
                 .worktree_paths
                 .rows(at)
                 .iter()
-                .any(|(listed, _)| *listed == channel.project_id)
+                .any(|(listed, _)| *listed == shown_in)
         {
             return None;
         }

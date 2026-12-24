@@ -272,10 +272,23 @@ impl Runtime {
         // items after it rather than at its end.
         let held_activity = self.window_held
             && snapshot.has_later
-            && view::later_history(&snapshot) > view::later_history(&self.snapshot);
+            && self
+                .last_presented_start
+                .as_ref()
+                .zip(snapshot.items.first())
+                .is_some_and(|((start, later), first)| {
+                    *start == first.id && view::later_history(&snapshot) > *later
+                });
+        // A window coming back to the end presents its newest item for the
+        // first time, however long ago that arrived.
+        let reached_end = self
+            .last_presented_start
+            .as_ref()
+            .is_some_and(|(_, later)| *later > 0);
         if !self.parent_scroll().at_bottom()
             && (held_activity
                 || !snapshot.has_later
+                    && !reached_end
                     && self.page_request.is_none()
                     && !snapshot.history_loading
                     && snapshot.items.last().is_some_and(|item| {
@@ -728,6 +741,10 @@ impl Runtime {
             .items
             .last()
             .map(|item| (item.id.clone(), ChangeToken::of(&item.content)));
+        self.last_presented_start = snapshot
+            .items
+            .first()
+            .map(|item| (item.id.clone(), view::later_history(&snapshot)));
         self.snapshot = snapshot;
         self.mark_snapshot_synced();
         self.unfold_emptied_queue();
