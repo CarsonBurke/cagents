@@ -11,8 +11,8 @@
 - [File safety](#file-safety)
 - [Default shell](#default-shell)
 
-Most preferences are edited from **Settings** (the gear in the lower-left
-corner). Valid changes save automatically; an invalid draft shows an error
+Most preferences are edited from **Settings** (the gear at the top of the
+sidebar). Valid changes save automatically; an invalid draft shows an error
 without replacing the last valid value.
 
 ## Files and directories
@@ -168,8 +168,8 @@ previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
 cycle_pane_width = ["Alt+W"]
 fit_panes = ["Alt+Shift+W"]
-previous_workspace = ["Alt+Shift+Tab"]
-next_workspace = ["Alt+Tab"]
+previous_workspace = ["Alt+Shift+Tab", "Ctrl+Alt+PageUp"]
+next_workspace = ["Alt+Tab", "Ctrl+Alt+PageDown"]
 review_toggle_viewed = ["Alt+V"]
 review_next_file = ["Alt+Down"]
 review_previous_file = ["Alt+Up"]
