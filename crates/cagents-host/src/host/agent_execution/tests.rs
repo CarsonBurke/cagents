@@ -195,6 +195,12 @@ if [ -e "$HOME/../refuse-start-once" ]; then
   rm "$HOME/../refuse-start-once"
   exit 4
 fi
+# Never gets ready, and ends with whatever ran it, but only the first time.
+if [ -e "$HOME/../hold-start-once" ]; then
+  mv "$HOME/../hold-start-once" "$HOME/../start-held"
+  cat > /dev/null
+  exit 4
+fi
 n=0
 held=0
 lifecycles=0
