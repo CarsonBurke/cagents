@@ -2621,6 +2621,27 @@ impl CachedItem {
                 .sum::<usize>()
     }
 
+    /// The texts an opened step shows.
+    fn tool_texts_mut(&mut self) -> impl Iterator<Item = &mut tool_text::ToolText> {
+        self.tool_input
+            .iter_mut()
+            .chain(&mut self.tool_output)
+            .chain(&mut self.patches)
+    }
+
+    /// Ends an opened step's wait for its colours, and says whether it was
+    /// waiting, so is to be drawn again.
+    fn take_colours(&mut self, coloured: &[tool_text::Coloured]) -> bool {
+        let mut waited = false;
+        for text in self.tool_texts_mut() {
+            waited |= text.take_colours(coloured);
+        }
+        if waited {
+            self.revision = Self::next_revision();
+        }
+        waited
+    }
+
     fn estimated_heap_bytes(&self) -> usize {
         let [text, nodes, _] = self
             .document

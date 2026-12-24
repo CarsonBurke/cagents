@@ -147,7 +147,39 @@ pub(super) struct ToolText {
     /// Whether every line can wrap within the pane: a line past
     /// [`prose::CodeBlock::PARAGRAPH`] is shaped whole and only scrolls.
     wraps: bool,
-    syntax: std::cell::RefCell<Option<(crate::settings::SyntaxTheme, prose::CodeBlock)>>,
+    syntax: std::cell::RefCell<Option<(crate::settings::SyntaxTheme, Arc<prose::CodeBlock>)>>,
+    /// Drawn plain while a worker reads its colours, rather than loading the
+    /// grammars to draw it. See [`ToolText::await_colours`].
+    awaits_colours: bool,
+}
+
+/// A text a worker colours, because the grammars are not loaded.
+pub(super) struct Uncoloured {
+    text: Arc<str>,
+    language: &'static str,
+    theme: crate::settings::SyntaxTheme,
+}
+
+impl Uncoloured {
+    pub(super) fn colour(self) -> Coloured {
+        Coloured {
+            block: Arc::new(prose::CodeBlock::new(
+                Some(self.language),
+                &self.text,
+                self.theme,
+            )),
+            text: self.text,
+            theme: self.theme,
+        }
+    }
+}
+
+/// A text's colours as a worker read them.
+#[derive(Clone)]
+pub struct Coloured {
+    text: Arc<str>,
+    theme: crate::settings::SyntaxTheme,
+    block: Arc<prose::CodeBlock>,
 }
 
 /// Whether every line of `text` is short enough to wrap.
@@ -185,6 +217,7 @@ impl ToolText {
             text: prepared.text.clone(),
             wraps: wraps(&prepared.text),
             syntax: std::cell::RefCell::new(None),
+            awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
         }
     }
     pub(super) fn retained_bytes(&self) -> usize {
@@ -236,6 +269,7 @@ impl ToolText {
             text: Arc::from(text),
             wraps: wraps(text),
             syntax: std::cell::RefCell::new(None),
+            awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
         }
     }
 
@@ -327,6 +361,56 @@ impl ToolText {
         )
     }
 
+    /// Draws this plain until [`Self::take_colours`], and returns what a
+    /// worker is to colour. `None` for a text with nothing to colour, or one
+    /// that already has its colours.
+    pub(super) fn await_colours(
+        &mut self,
+        theme: crate::settings::SyntaxTheme,
+    ) -> Option<Uncoloured> {
+        let language = self.language.token()?;
+        if self.text.len() > CachedItem::HIGHLIGHT_LIMIT
+            || self
+                .syntax
+                .get_mut()
+                .as_ref()
+                .is_some_and(|(coloured, _)| *coloured == theme)
+        {
+            return None;
+        }
+        self.awaits_colours = true;
+        Some(Uncoloured {
+            text: self.text.clone(),
+            language,
+            theme,
+        })
+    }
+
+    /// Ends the wait, with this text's colours if `coloured` has them. A text
+    /// that changed meanwhile is coloured as it is next drawn, by grammars
+    /// the worker has just loaded. Returns whether it was waiting.
+    pub(super) fn take_colours(&mut self, coloured: &[Coloured]) -> bool {
+        if !std::mem::take(&mut self.awaits_colours) {
+            return false;
+        }
+        if let Some(coloured) = coloured
+            .iter()
+            .find(|coloured| Arc::ptr_eq(&coloured.text, &self.text))
+        {
+            *self.syntax.get_mut() = Some((coloured.theme, coloured.block.clone()));
+        }
+        true
+    }
+
+    /// The colours this draws in, if it has them.
+    #[cfg(test)]
+    pub(super) fn colours(&self) -> Option<Arc<prose::CodeBlock>> {
+        self.syntax
+            .borrow()
+            .as_ref()
+            .map(|(_, block)| block.clone())
+    }
+
     pub(super) fn find_identity(&self) -> u64 {
         self.reader_identity
     }
@@ -345,7 +429,7 @@ impl ToolText {
         let reader =
             Some(reader.unwrap_or_else(|| (scroll::Memory::default(), None, self.reader_identity)));
         let mut syntax = self.syntax.borrow_mut();
-        if self.text.len() > CachedItem::HIGHLIGHT_LIMIT {
+        if self.awaits_colours || self.text.len() > CachedItem::HIGHLIGHT_LIMIT {
             *syntax = None;
         } else if syntax
             .as_ref()
@@ -353,7 +437,11 @@ impl ToolText {
         {
             *syntax = Some((
                 theme,
-                prose::CodeBlock::new(self.language.token(), &self.text, theme),
+                Arc::new(prose::CodeBlock::new(
+                    self.language.token(),
+                    &self.text,
+                    theme,
+                )),
             ));
         }
         let highlight = syntax
@@ -1225,6 +1313,28 @@ mod tests {
             None,
         );
         assert_eq!(cached.tool_input.as_ref().unwrap().text.as_ref(), source);
+    }
+
+    #[test]
+    fn a_text_that_changed_while_its_colours_were_read_still_gets_colours() {
+        let (runtime, _handle) = view::prepared_runtime_for_test(&[]);
+        let target = runtime.target;
+        let theme = crate::settings::SyntaxTheme::Auto;
+        let mut text = ToolText::update(None, "echo one", Language::Shell);
+        let read = text.await_colours(theme).unwrap().colour();
+        let mut text = ToolText::update(Some(text), "echo one && echo two", Language::Shell);
+        drop(text.view(theme, None, target, None));
+        assert!(text.syntax.get_mut().is_none(), "it still waits");
+        assert!(text.take_colours(&[read]));
+        assert!(
+            text.syntax.get_mut().is_none(),
+            "another text's colours are not its own"
+        );
+        drop(text.view(theme, None, target, None));
+        assert!(text.syntax.get_mut().is_some());
+        assert!(!text.take_colours(&[]), "it no longer waits");
+        let mut plain = ToolText::update(None, "nothing to colour", Language::Plain);
+        assert!(plain.await_colours(theme).is_none());
     }
 
     #[test]

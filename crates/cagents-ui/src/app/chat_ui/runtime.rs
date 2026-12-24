@@ -4708,6 +4708,40 @@ impl Runtime {
         }))
     }
 
+    /// Draws an opened step in the colours a worker read, wherever the step is
+    /// now: the reader may have gone to a subagent's conversation or left it.
+    pub(super) fn detail_coloured(&mut self, key: &str, coloured: &[tool_text::Coloured]) {
+        let mut waited = false;
+        for cache in std::iter::once(&mut self.child_cache)
+            .chain(self.kept_children.iter_mut().map(|child| &mut child.cache))
+        {
+            waited |= cache
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured));
+        }
+        if self.cache.contains_key(key) {
+            self.ensure_cache_synced();
+            if self
+                .cache
+                .edit()
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured))
+            {
+                waited = true;
+                let mut dirty = self.dirty_transcript_items.borrow_mut();
+                for (index, item) in self.snapshot.items.iter().enumerate() {
+                    if row_cache_key(&self.parent_cache_keys, item) == key {
+                        dirty.mark_item(index);
+                    }
+                }
+            }
+            self.mark_cache_synced();
+        }
+        if waited {
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
+    }
+
     pub(in crate::app) fn markdown_prepared(
         &mut self,
         target: Target,

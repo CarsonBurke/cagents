@@ -43556,3 +43556,73 @@ fn chat_discard_clears_all_per_card_side_tables_without_touching_siblings() {
     assert!(app.chat_ui.drafts.contains_key(&keep));
     assert!(app.chat_ui.started_elsewhere.contains(&keep));
 }
+
+/// A step opened while the grammars are not loaded is drawn plain, and drawn
+/// again in its colours once a worker has read them.
+#[test]
+fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
+    let theme = crate::settings::SyntaxTheme::Auto;
+    let (mut app, card, target) = live_app(Some("step-colours"));
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.items = vec![
+        item("prompt", chat::Role::User, text("question")),
+        item(
+            "step",
+            chat::Role::Assistant,
+            ItemContent::Command {
+                label: String::new(),
+                command: "echo one && echo two".into(),
+                working_directory: String::new(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "one\ntwo".into(),
+            },
+        ),
+    ];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    drop(app.handle_chat_ui(Action::Toggle(target, "step".into())));
+
+    // Whether this process has the grammars loaded depends on the tests
+    // beside this one, so start the wait here.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let texts: Vec<_> = runtime
+        .cache
+        .edit()
+        .get_mut("step")
+        .unwrap()
+        .tool_texts_mut()
+        .filter_map(|text| text.await_colours(theme))
+        .collect();
+    assert_eq!(texts.len(), 1, "plain output has nothing to colour");
+    let colours = |app: &Cagents| {
+        let input = chat_runtime(app, card).cache["step"]
+            .tool_input
+            .as_ref()
+            .unwrap();
+        drop(input.view(theme, None, target, None));
+        input.colours()
+    };
+    assert!(colours(&app).is_none(), "it waits rather than load them");
+
+    let runtime = chat_runtime(&app, card);
+    let before = (
+        runtime.cache["step"].revision,
+        runtime.presentation_revision,
+    );
+    let coloured = texts
+        .into_iter()
+        .map(tool_text::Uncoloured::colour)
+        .collect();
+    drop(app.handle_chat_ui(Action::DetailColoured(target, "step".into(), coloured)));
+    let runtime = chat_runtime(&app, card);
+    assert_ne!(runtime.cache["step"].revision, before.0);
+    assert_ne!(runtime.presentation_revision, before.1);
+    let expected = prose::CodeBlock::new(Some("sh"), "echo one && echo two", theme);
+    assert_eq!(
+        colours(&app).unwrap().highlight(true).fingerprint(),
+        expected.highlight(true).fingerprint()
+    );
+}
