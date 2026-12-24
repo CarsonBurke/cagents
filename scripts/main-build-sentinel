@@ -1747,8 +1747,8 @@ def beside_github(repository, directory, work, *arguments):
             ended = not wait([lane], timeout=MAIN_FETCH_INTERVAL).not_done
             try:
                 during_lanes(repository, directory)
-            except GitHubNotificationError as error:
-                print(f"main-build-sentinel: {error}", file=sys.stderr, flush=True)
+            except Exception as error:
+                print(f"main-build-sentinel: {error!r}", file=sys.stderr, flush=True)
         return lane.result()
 
 

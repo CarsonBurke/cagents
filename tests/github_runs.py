@@ -352,7 +352,7 @@ Post job cleanup."""))
             self.answers = [["runs/102/jobs", 200, {}, json.dumps({"jobs": jobs})]]
             _, asked = self.read()
             kept = github_runs.load(self.state / "github-runs.json")
-            return kept["rust"][self.commits[2]].get("built"), kept["compiled"], len(asked)
+            return kept["rust"][self.commits[2]].get("built"), kept["compiled"]["sha"], len(asked)
 
         self.run_at(1, "success")
         self.run_at(2, None, status="in_progress")
@@ -364,7 +364,7 @@ Post job cleanup."""))
         self.run_at(2, "failure")
         self.job(2)
         self.read()
-        self.assertEqual(github_runs.load(self.state / "github-runs.json")["compiled"], self.commits[2])
+        self.assertEqual(github_runs.load(self.state / "github-runs.json")["compiled"]["sha"], self.commits[2])
 
     def test_one_lane_that_does_not_compile_is_enough(self):
         self.run_at(1, None, status="in_progress")
@@ -374,7 +374,7 @@ Post job cleanup."""))
              "steps": [{"name": github_runs.BUILD_STEP, "conclusion": "failure"}]}]})]]
         self.read()
         kept = github_runs.load(self.state / "github-runs.json")
-        self.assertEqual((kept["rust"][self.commits[1]]["built"], kept["compiled"]), ("failure", None))
+        self.assertEqual((kept["rust"][self.commits[1]]["built"], kept["compiled"]), ("failure", {"number": 0}))
 
     def test_a_run_that_leaves_the_list_before_it_ends_is_still_judged(self):
         self.run_at(1, None, status="in_progress")

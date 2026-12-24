@@ -368,10 +368,11 @@ def note_built(repository, noted):
             run["built"] = said
 
 
-def newest_compiled(noted):
-    """The newest commit of NOTED that every lane is known to compile at."""
-    return max(((run["number"], sha) for sha, run in noted.items()
-                if run["result"] == "success" or run.get("built") == "success"), default=(0, None))[1]
+def newest_compiled(noted, before):
+    """The newest commit that every lane is known to compile at, and its run:
+    BEFORE, or a later one of NOTED."""
+    return max([before, *({"number": run["number"], "sha": sha} for sha, run in noted.items()
+                          if run["result"] == "success" or run.get("built") == "success")], key=lambda run: run["number"])
 
 
 def rust(directory):
@@ -527,7 +528,7 @@ def read(checkout, directory, repository, not_before=0):
         elif status != 304:
             raise Refused(f"the list of runs: HTTP {status}")
         note_built(repository, state.get("rust", {}))
-        state["compiled"] = newest_compiled(state.get("rust", {})) or state.get("compiled")
+        state["compiled"] = newest_compiled(state.get("rust", {}), state.get("compiled", {"number": 0}))
         state["answered"] = now
         state.pop("error", None)
         keep()
