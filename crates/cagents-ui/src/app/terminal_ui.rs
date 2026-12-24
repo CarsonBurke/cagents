@@ -932,6 +932,9 @@ impl Find {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) working_directories: HashMap<CardId, PathBuf>,
+    /// Terminals whose program ended while something it started still runs,
+    /// by the worker that said so: a relaunch is another worker.
+    pub(super) left_running: HashMap<CardId, Option<uuid::Uuid>>,
     pub(super) find: HashMap<CardId, Find>,
     pub(super) review_card: Option<CardId>,
     pub(super) review_revision: u64,
@@ -966,6 +969,7 @@ impl State {
 
     pub(super) fn retain_cards(&mut self, keep: impl Fn(&CardId) -> bool) {
         self.working_directories.retain(|card, _| keep(card));
+        self.left_running.retain(|card, _| keep(card));
         self.find.retain(|card, _| keep(card));
     }
 
@@ -984,6 +988,7 @@ impl State {
 
     pub(super) fn retire_card(&mut self, card: CardId) {
         self.working_directories.remove(&card);
+        self.left_running.remove(&card);
         self.find.remove(&card);
         if self.context.as_ref().is_some_and(|ctx| ctx.card == card) {
             self.context = None;
@@ -1491,6 +1496,7 @@ impl Cagents {
         if !self.settings.terminal_clipboard_write
             || !self.refresh_ui.focused
             || self.workspace.focused() != Some(card)
+            || self.exposure(card) != Exposure::Visible
             || text.is_empty()
         {
             return Task::none();

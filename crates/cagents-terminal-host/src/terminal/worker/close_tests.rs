@@ -1455,6 +1455,36 @@ fn retained_natural_cleanup_with_redirected_job_asks_then_stops_it() {
 }
 
 #[test]
+fn a_terminal_completes_once_what_its_program_left_running_ends() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    shell.terminal.set_shutdown_budget_for_test(ShutdownBudget {
+        deadline: Duration::from_millis(150),
+        ..ShutdownBudget::PATIENT
+    });
+    let job = shutdown_job(
+        &shell,
+        b"trap '' HUP; sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
+        "sleep",
+    );
+    shell.terminal.input(b"exit 3\n").unwrap();
+    shell.wait_for("natural cleanup retention after PTY EOF", || {
+        shell.terminal.awaiting_natural_cleanup()
+    });
+    assert!(!shell.terminal.is_completed());
+    job.0.signal(libc::SIGKILL).unwrap();
+    shell.wait_for("the terminal to complete by itself", || {
+        shell.terminal.is_completed()
+    });
+    assert!(
+        shell
+            .terminal
+            .events()
+            .try_iter()
+            .any(|event| matches!(event, TerminalEvent::Completed { exit_code: 3, .. }))
+    );
+}
+
+#[test]
 fn abandoning_retained_natural_cleanup_retires_terminal_and_leaves_job_running() {
     let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
     shell.terminal.set_shutdown_budget_for_test(ShutdownBudget {
