@@ -162,7 +162,7 @@ fn exact_closed_claude_queue_is_readable_from_its_retirement() {
     fs::write(
         &provider,
         r#"#!/usr/bin/python3
-import json, pathlib, sys
+import json, pathlib, sys, uuid
 session=next(arg.split('=',1)[1] for arg in sys.argv[1:] if arg.startswith('--session-id='))
 def send(frame): print(json.dumps(frame), flush=True)
 for line in sys.stdin:
@@ -175,6 +175,7 @@ for line in sys.stdin:
         if frame.get('priority') == 'later':
             if pathlib.Path('acknowledge').exists():
                 send({'type':'command_lifecycle','command_uuid':frame['uuid'],'state':'queued','session_id':session})
+                send({'type':'assistant','uuid':str(uuid.uuid4()),'session_id':session,'message':{'id':'acknowledged','role':'assistant','content':[{'type':'text','text':'The queue was acknowledged'}]}})
             pathlib.Path('queue-received').touch()
         else:
             send({'type':'user','uuid':frame['uuid'],'session_id':session,'message':frame['message']})
@@ -250,7 +251,11 @@ for line in sys.stdin:
         fs::remove_file(&received).unwrap();
         wait(|| {
             handle.snapshot(None).is_some_and(|snapshot| {
-                (!acknowledge || snapshot.detail == "Claude command queued")
+                (!acknowledge
+                    || snapshot.items.iter().any(|item| {
+                        matches!(&item.content, chat::ItemContent::Text { text, .. }
+                            if text.contains("The queue was acknowledged"))
+                    }))
                     && snapshot
                         .queued_messages
                         .iter()

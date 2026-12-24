@@ -121,6 +121,8 @@ struct HostTask {
     check: bool,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
     reopen_blitter: bool,
+    /// Goes on with a pane's drop of files: see [`host::go_on_dropping`].
+    dropping: Option<PaneId>,
     /// Closes a browser from the loop rather than within its own callbacks.
     close: Option<Browser>,
 }
@@ -144,6 +146,8 @@ wrap_task! {
                 host::check_overdue();
             } else if self.task.reopen_blitter {
                 host::try_reopen_blitter();
+            } else if let Some(pane) = self.task.dropping {
+                host::go_on_dropping(pane);
             } else if let Some(browser) = &self.task.close {
                 if let Some(browser) = browser.host() {
                     browser.close_browser(1);
@@ -165,6 +169,7 @@ pub fn task(request: Option<Request>) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -179,6 +184,7 @@ pub fn close_task(browser: Browser) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: Some(browser),
     })
 }
@@ -193,6 +199,22 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
+        close: None,
+    })
+}
+
+/// Goes on with pane `pane`'s drop of files: see [`host::go_on_dropping`].
+pub fn drop_task(pane: PaneId) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
+        dropping: Some(pane),
         close: None,
     })
 }
@@ -208,6 +230,7 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -222,6 +245,7 @@ pub fn frames_task(pane: PaneId, check: u64) -> Task {
         frames: Some((pane, check)),
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -237,6 +261,7 @@ pub fn check_task() -> Task {
         frames: None,
         check: true,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -252,6 +277,7 @@ pub fn reopen_blitter_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: true,
+        dropping: None,
         close: None,
     })
 }
@@ -266,6 +292,7 @@ pub fn quit_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -698,6 +725,24 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // What would open in a tab of its own, before any page is asked
+        // whether it may be left.
+        fn on_open_urlfrom_tab(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let page = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let url = target_url.map(CefString::to_string).unwrap_or_default();
+            i32::from(!self.pane.1 && host::opened_by_drop(self.pane.0, &url, &page))
+        }
+
         // Every navigation of every frame passes here before it starts: the
         // address bar's, a link's, a script's, and each redirect. An
         // agent's page goes nowhere but web pages and local files. The
@@ -788,6 +833,7 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             host::dialog_gone(self.pane.0);
+            host::drop_gone(self.pane.0);
             let detail = text(error_string).unwrap_or_default();
             let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
             host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());
@@ -1269,7 +1315,7 @@ wrap_client! {
                 }
                 render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     let frame_id = CefString::from(&frame.identifier()).to_string();
-                    host::paste_requested(pane, frame_id, arguments.int(0));
+                    host::paste_requested(pane, frame_id, arguments.int(0), arguments.bool(1) == 1);
                 }
                 render::READ_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     host::read_requested(pane, frame, arguments.int(0));

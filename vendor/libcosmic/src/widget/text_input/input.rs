@@ -1664,6 +1664,41 @@ pub fn update<'a, Message: Clone + 'static>(
             }
         }
 
+        // A middle click puts the caret there, then the primary selection in.
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+            if (on_input.is_some() || manage_value)
+                && !state.is_read_only
+                && state.dragging_state.is_none() =>
+        {
+            if let Some(position) = cursor.position_over(layout.bounds()) {
+                let text_bounds = text_layout.bounds();
+                let alignment_offset = alignment_offset(
+                    text_bounds.width,
+                    state.value.raw().min_width(),
+                    effective_alignment(state.value.raw()),
+                );
+                let target = position.x - text_bounds.x - alignment_offset;
+
+                if !state.is_focused() {
+                    if let Some(on_focus) = on_focus {
+                        shell.publish(on_focus.clone());
+                    }
+                    state.focus();
+                }
+                update_cache(state, value);
+                state.setting_selection(value, text_bounds, target);
+                state.dragging_state = None;
+
+                state.is_pasting = None;
+                state.paste_held = false;
+                state.pending_paste.request(clipboard, Kind::Primary);
+
+                shell.request_redraw();
+                shell.capture_event();
+                return;
+            }
+        }
+
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
         | Event::Touch(touch::Event::FingerPressed { .. }) => {
             cold();
@@ -1918,6 +1953,13 @@ pub fn update<'a, Message: Clone + 'static>(
                     };
                     state.setting_selection(value, text_layout.bounds(), target);
                 }
+            }
+            // A finished selection becomes the primary selection.
+            if matches!(state.dragging_state, Some(DraggingState::Selection))
+                && !is_secure
+                && let Some((start, end)) = state.cursor.selection(value)
+            {
+                clipboard.write(Kind::Primary, value.select(start, end).to_string());
             }
             state.dragging_state = None;
             if cursor.is_over(layout.bounds()) {

@@ -244,6 +244,15 @@ pub enum BrowserInput {
         id: i32,
         point: DevicePoint,
     },
+    /// The person is dragging files over the page, or no longer is.
+    DragFiles {
+        at: Option<DevicePoint>,
+    },
+    /// The person dropped these files on the page.
+    DropFiles {
+        point: DevicePoint,
+        paths: Vec<PathBuf>,
+    },
     Key {
         state: ButtonState,
         key: String,
@@ -296,8 +305,10 @@ impl DelegateRequestId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegateRequest {
+    /// The page is pasting: the system clipboard, or the primary selection.
     ClipboardRead {
         id: DelegateRequestId,
+        primary: bool,
     },
     /// The page's focused frame, just clicked or typed in, asks to read
     /// the clipboard with `navigator.clipboard`. The window asks the person
@@ -310,8 +321,10 @@ pub enum DelegateRequest {
         origin: String,
         embedder: Option<String>,
     },
+    /// Text for the system clipboard, or the primary selection.
     ClipboardWrite {
         text: String,
+        primary: bool,
     },
     ClipboardClear,
     /// The page opened a window. `window` is the one the browser has open

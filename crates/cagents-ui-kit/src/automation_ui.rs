@@ -926,9 +926,13 @@ impl Draft {
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
         let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let provider = self.provider;
         self.fill(&default);
-        self.account = account;
-        self.account_chosen = chosen;
+        // An account belongs to one provider.
+        if self.provider == provider {
+            self.account = account;
+            self.account_chosen = chosen;
+        }
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
@@ -999,11 +1003,27 @@ impl Draft {
         let DraftAccount::Listed(account) = self.account else {
             return false;
         };
-        let default = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider(self.provider)));
-        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+        self.account_chosen
+            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
+    }
+
+    /// The account its target starts the chosen provider's work on.
+    fn default_account(&self) -> Option<&AccountId> {
+        self.targets
+            .get(self.target?)?
+            .defaults
+            .get(&provider(self.provider))
+    }
+
+    /// The models its runs can choose from: those of the account it names, or
+    /// of its target's own under Auto.
+    fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
+        let account = match self.account {
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Auto => self.default_account(),
+            DraftAccount::Gone => None,
+        };
+        models.of(provider(self.provider), account)
     }
 
     /// The accounts offered for the chosen provider, after Auto.
@@ -1043,7 +1063,7 @@ impl Draft {
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        self.launch.check(provider(self.provider), models).is_err()
+        self.launch.check(self.models(models)).is_err()
             || (!self.prompt.text().trim().is_empty()
                 && self.target.is_some()
                 && (self.trigger != 0 || self.schedule().is_ok()))
@@ -1051,16 +1071,17 @@ impl Draft {
 
     #[cfg(test)]
     fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(provider(self.provider), models)
+        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
-        self.launch.efforts(provider(self.provider), models)
+        self.launch.efforts(self.models(models))
     }
 
     fn choose_model(&mut self, choice: ModelChoice, models: &Models) {
-        self.launch.choose(choice, provider(self.provider), models);
+        let models = self.models(models);
+        self.launch.choose(choice, models);
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
@@ -1115,7 +1136,7 @@ impl Draft {
     }
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
-        self.launch.check(provider(self.provider), models)?;
+        self.launch.check(self.models(models))?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
@@ -1431,6 +1452,12 @@ pub struct State {
     /// The automation the user last opened from the list, until the
     /// application takes it; see [`State::take_opened`].
     opened: Option<Uuid>,
+    /// The runs listed since the application last took them; see
+    /// [`State::take_listed_runs`].
+    listed_runs: Vec<crate::model::RunId>,
+    /// Whether the user came back to the runs shown since they were last
+    /// read, so that what the next read adds is seen too.
+    returned: bool,
     /// The selected automation's decisions about permission prompts, when
     /// one starts it.
     decisions: Option<Decisions>,
@@ -1570,6 +1597,7 @@ impl State {
             self.list_unconfirmed = true;
         }
         self.changed = true;
+        self.returned = true;
     }
 
     /// Whether the open automation is only shown until it is read again.
@@ -1617,13 +1645,14 @@ impl State {
     /// Whether what is shown is to be read again with [`Action::Tick`] now:
     /// it may be out of date, and no read is in flight, nor an editor or a
     /// question open, which a read would wait for anyway. An automation whose
-    /// controls wait to be read is owed that once no run covers it, however
-    /// the run was left.
+    /// controls wait to be read, or a run history the user came back to, is
+    /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
         !self.shows_commands()
             && (self.changed
                 || self.list_pages_owed
-                || (self.run.is_none() && self.selected_unconfirmed()))
+                || (self.run.is_none()
+                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2504,6 +2533,13 @@ impl State {
         self.opened.take()
     }
 
+    /// The runs that failed or were cut off among those a page the user
+    /// opened, or came back to, has just listed. Those that only join it while
+    /// it is open are left out: nobody need be looking then.
+    pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
+        std::mem::take(&mut self.listed_runs)
+    }
+
     /// The reads expected to follow the one in flight, which the application
     /// makes at the same time, to have their replies on the way by when they
     /// are asked for. On a link with a long round trip an automation and its
@@ -2804,6 +2840,8 @@ impl State {
                     Ok(Response::History(page)) if self.valid_history_page(scope, None, page) => {}
                     Err(_) => {}
                     _ => {
+                        // Its error is left to be read, not read over.
+                        self.returned = false;
                         let error = "The newest run history reply was inconsistent".to_owned();
                         self.history_status = HistoryStatus::Failed(error.clone());
                         self.set_error(error, false);
@@ -3031,7 +3069,17 @@ impl State {
                         self.refresh_last_outcome(firing, newest_page);
                     }
                     self.history_status = HistoryStatus::Loaded;
-                    if matches!(pending, Pending::RefreshHistory { .. }) {
+                    let refreshes = matches!(pending, Pending::RefreshHistory { .. });
+                    if std::mem::take(&mut self.returned) || !refreshes {
+                        use crate::automations::FiringState::{Failed, Interrupted};
+                        self.listed_runs.extend(
+                            page.firings
+                                .iter()
+                                .filter(|firing| matches!(firing.state, Failed | Interrupted))
+                                .filter_map(|firing| firing.run),
+                        );
+                    }
+                    if refreshes {
                         // New runs join the loaded pages at the top; older
                         // pages are read again below for runs still settling.
                         let newest = page.firings.iter().map(history_key).min();
@@ -3523,6 +3571,10 @@ impl State {
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
                     } = value;
+                    if matches!(field, Field::Model) {
+                        // It stays typed while it is cleared for another.
+                        draft.launch.custom = true;
+                    }
                     if matches!(field, Field::Timezone) {
                         draft.refresh_timezone_matches();
                     }
@@ -4183,7 +4235,7 @@ impl State {
                         )
                     } else if stewards {
                         format!(
-                            "{}, it takes them in order, up to {} at once, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
+                            "{}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default(),
                             when.at_once(),
                             crate::candidates::steward::Mode::Merge.label(),

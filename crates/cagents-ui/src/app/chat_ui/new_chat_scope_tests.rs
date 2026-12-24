@@ -41,6 +41,8 @@ struct Fixture {
 /// A new chat in the first of two projects.
 fn new_chat() -> Fixture {
     let mut app = crate::app::tests::context_inspector_test_app(false);
+    // Not the devices saved on the machine running the test.
+    app.device_ui.devices = vec!["local".into()];
     let api = add_project(&mut app, "acme-api", API);
     let shop = add_project(&mut app, "web-shop", SHOP);
     let card = draft_chat_in(&mut app, Provider::Claude, Path::new(API));

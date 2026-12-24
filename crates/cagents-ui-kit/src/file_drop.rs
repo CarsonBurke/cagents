@@ -103,7 +103,7 @@ pub fn target_with_hover<'a, Message: 'static>(
 /// Ids are shared by every drop target in the window. Iced numbers the ones
 /// it allocates itself up from zero, so a key's id is kept to the upper half
 /// of the range, clear of them.
-fn drag_id(key: impl Hash) -> u64 {
+pub fn drag_id(key: impl Hash) -> u64 {
     // `DefaultHasher::new` is unkeyed, so a key hashes the same way on every
     // rebuild.
     let mut hasher = DefaultHasher::new();
@@ -301,6 +301,20 @@ impl std::fmt::Debug for Payload {
 }
 
 impl Payload {
+    /// The files of this machine it names.
+    pub fn files(&self) -> Vec<PathBuf> {
+        match self.decode() {
+            Dropped::Items(items) => items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Item::File(path) => Some(path),
+                    Item::Uri(_) | Item::Unreadable => None,
+                })
+                .collect(),
+            Dropped::Text(_) => Vec::new(),
+        }
+    }
+
     pub fn new(mime: String, data: Vec<u8>) -> Self {
         Self { mime, data }
     }

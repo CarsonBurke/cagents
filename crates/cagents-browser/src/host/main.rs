@@ -359,6 +359,15 @@ fn with_attachment(received: Received<Request>) -> Option<Request> {
                 })
                 .ok();
         }
+        Request::DropFiles { paths, .. } if paths.is_empty() => {
+            match transport::attached_text(fd, wire::MAX_CLIPBOARD_TEXT) {
+                Ok(attached) => *paths = attached,
+                Err(error) => {
+                    eprintln!("cagents-browser: could not read the dropped files: {error}");
+                    return None;
+                }
+            }
+        }
         _ => {}
     }
     Some(message)

@@ -924,7 +924,7 @@ impl Codex {
                         step.events.push(Event::Waiting(false));
                         step.events.push(Event::Status {
                             busy: true,
-                            detail: "Codex turn started".into(),
+                            detail: String::new(),
                         });
                     }
                     let execution_completion = if let Some(execution) = self.execution.as_mut()
