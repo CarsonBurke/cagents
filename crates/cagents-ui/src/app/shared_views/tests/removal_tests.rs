@@ -1487,9 +1487,23 @@ fn a_closed_chat_is_named_as_its_tab_was() {
         ),
     ] {
         let (mut app, channel, _, mut pane) = retained_chat_move_fixture();
+        // Every name is saved with the workspace, whose answer to the close
+        // brings it back to this window.
+        pane.title = "Fix the login form".into();
+        pane.user_title = person.map(str::to_owned);
         if worktree {
             move_to_worktree_view(&mut app, channel, &mut pane);
+        } else {
+            let scope = Scope::Channel(channel);
+            let views = &mut app.workspace_model.views;
+            let view = views.iter_mut().find(|view| view.scope == scope).unwrap();
+            view.panes[0] = pane.clone();
+            app.shared_views.initialize(scope, vec![pane.clone()]);
         }
+        let channels = &mut app.workspace_model.channels;
+        let shared = channels.iter_mut().find(|held| held.id == channel).unwrap();
+        shared.title = "Release week".into();
+        shared.title_source = ChannelTitleSource::Manual;
         let durable = Arc::make_mut(&mut app.durable);
         let renamed = durable
             .channels

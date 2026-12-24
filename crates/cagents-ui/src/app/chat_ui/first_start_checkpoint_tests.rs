@@ -3659,15 +3659,23 @@ fn an_identity_refused_draft_moves_whole_to_one_new_chat_and_is_not_sent() {
         app.pane_notice_title(moved).as_deref(),
         Some("Ship checklist")
     );
-    // Nothing was sent, and the pane that could never send it is gone.
+    // Nothing was sent.
     no_starter(&app, moved);
     assert!(app.chat_ui.draft_checkpoints.is_empty());
-    assert!(!app.card_state(card).unwrap().existence.is_open());
 
     // The press that was still on its way finds nothing to move.
     let after = app.durable.cards.len();
     move_draft(&mut app, target);
     assert_eq!(app.durable.cards.len(), after);
+
+    // The pane that could never send it goes, once the keyboard has left it.
+    assert_eq!(
+        app.workspace.pending_close().map(|close| close.unmounting),
+        Some(card)
+    );
+    drop(app.update(Message::CommitClose(card)));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(app.workspace.focused(), Some(moved));
     assert_eq!(
         runtime(&app, moved).composer.text(),
         "First prompt remains local"
