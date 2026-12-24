@@ -71,12 +71,12 @@ pub enum HostedTerminalStartError {
     HostReadyTimeout { path: PathBuf, timeout: Duration },
     #[error("Cagents couldn't start its background service. Try again. ({0})")]
     HostStartup(String),
-    #[error("cagents is updating; try again shortly")]
+    #[error("Cagents is updating. Try again in a moment.")]
     UpdateInProgress(#[source] crate::instance::UpdateInProgress),
-    #[error("could not verify the running cagents daemon: {0}")]
+    #[error("Cagents couldn't connect to its background service. Try again in a moment. ({0})")]
     HostProtocol(#[source] crate::control::ControlError),
     #[error(
-        "the running daemon uses protocol {actual}; this executable expects {PROTOCOL_VERSION}. Rebuild the matched executables; for a development session, run scripts/run-development --fresh-daemon (this stops its jobs and background subagents)"
+        "Cagents and its background service are different versions. Close every Cagents window and open it again. If that doesn't help, restart the background service, which closes its chats and terminals. (the running daemon uses protocol {actual}; this program expects {PROTOCOL_VERSION})"
     )]
     HostIncompatible { actual: u16 },
     #[error(

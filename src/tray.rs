@@ -260,7 +260,7 @@ mod service {
         if error.is_daemon_busy() {
             STOP_REFUSED_BUSY.to_owned()
         } else {
-            stop_failed(error)
+            stop_failed(error.reason())
         }
     }
 

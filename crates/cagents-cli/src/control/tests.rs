@@ -128,7 +128,7 @@ fn a_daemon_refusal_reaches_a_person_as_its_own_sentence() {
 /// window shows it with the transport's code, whatever advice follows it.
 #[test]
 fn a_stopping_daemons_refusal_shows_only_its_sentence() {
-    use cagents::terminal_ipc::{DAEMON_DRAINING, ProtocolErrorCode};
+    use cagents::terminal_ipc::{DAEMON_STOPPING, ProtocolErrorCode};
     let refused = |code, message: String| {
         ControlError::Remote {
             code,
@@ -137,8 +137,8 @@ fn a_stopping_daemons_refusal_shows_only_its_sentence() {
         }
         .to_string()
     };
-    let advised = format!("{DAEMON_DRAINING} Run `cagents daemon status` to check progress.");
-    for message in [DAEMON_DRAINING.to_owned(), advised] {
+    let advised = format!("{DAEMON_STOPPING} Run `cagents daemon status` to check progress.");
+    for message in [DAEMON_STOPPING.to_owned(), advised] {
         assert_eq!(
             refused(ProtocolErrorCode::TerminalUnavailable, message.clone()),
             message
