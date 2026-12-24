@@ -116,7 +116,7 @@ class PullRequestMergeTest {
     fun `a lost answer that stays unknown is never called a merge that failed`() = runTest {
         confirmed().putAway()
         answer.completeExceptionally(ConnectionLost("Lost.", unsent = false))
-        runCurrent()
+        advanceTimeBy(2.seconds)
         assertEquals(listOf("#12 may have merged: the answer was lost."), told)
     }
 }
