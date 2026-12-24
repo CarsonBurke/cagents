@@ -12729,7 +12729,10 @@ fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
             program: "codex".into(),
             arguments: Vec::new(),
             working_directory: directory.path().into(),
-            environment: BTreeMap::from([("CODEX_HOME".into(), home.to_str().unwrap().into())]),
+            environment: BTreeMap::from([
+                ("HOME".into(), directory.path().to_str().unwrap().into()),
+                ("CODEX_HOME".into(), home.to_str().unwrap().into()),
+            ]),
         },
         draft_model: None,
     };
@@ -12739,6 +12742,16 @@ fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
         &refused
     ));
     assert!(!refused.contains(home.to_str().unwrap()), "{refused}");
+
+    // A linked account's folder may be on a disk that isn't mounted.
+    let linked = directory.path().join("disk/codex");
+    let mut elsewhere = launch.clone();
+    elsewhere
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), linked.to_str().unwrap().into());
+    let missing = create(&elsewhere).err().unwrap();
+    assert!(missing.contains(linked.to_str().unwrap()), "{missing}");
 
     // A saved chat's folder went missing, which signing in may not bring back.
     launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());

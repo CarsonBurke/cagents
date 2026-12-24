@@ -1957,7 +1957,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space**, on a Mac too, requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
+  unless macOS uses it to switch input sources; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a

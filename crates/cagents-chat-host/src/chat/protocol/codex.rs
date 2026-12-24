@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
-    path::PathBuf,
+    ffi::OsString,
+    path::{Path, PathBuf},
 };
 
 mod adapter;
@@ -321,6 +322,15 @@ fn account_home(spec: &ProcessSpec) -> Result<PathBuf, &'static str> {
     })
 }
 
+/// Whether `home` is the one Codex uses when nobody chose another.
+fn is_default_home(spec: &ProcessSpec, home: &Path) -> bool {
+    spec.environment
+        .get("HOME")
+        .map(OsString::from)
+        .or_else(|| std::env::var_os("HOME"))
+        .is_some_and(|user| home == Path::new(&user).join(".codex"))
+}
+
 /// The account's shared daemon endpoint, when `launch` would join it.
 ///
 /// A bare `unix://` remote, without a socket named after it, selects the
@@ -585,11 +595,14 @@ fn create_inner(
         identity.canonical_home.clone()
     } else {
         std::fs::canonicalize(&home).map_err(|e| {
-            // Codex makes its folder when somebody first signs in, so a new
-            // chat without one needs that. A saved chat had one, which is
-            // missing rather than never made.
+            // Without the default folder Codex has never run here, so a new
+            // chat needs a sign-in first. A saved chat had a folder, and a
+            // linked account names one: those are missing, not unmade.
             super::SetupError::Unavailable(
-                if e.kind() == std::io::ErrorKind::NotFound && launch.session_id.is_none() {
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && launch.session_id.is_none()
+                    && is_default_home(&spec, &home)
+                {
                     NEVER_SIGNED_IN.into()
                 } else {
                     format!(
