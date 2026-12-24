@@ -284,6 +284,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let judged = std::cell::Cell::new(0);
     // The daemon stops at this judgement, if it comes to that.
     let stops_at = std::cell::Cell::new(None);
+    // How long nobody has been there.
+    let passed = std::cell::Cell::new(std::time::Duration::ZERO);
     let remove = |allowed: usize| {
         judged.set(0);
         let cancellation = CancellationToken::new();
@@ -298,19 +300,14 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
             }
             Ok(())
         };
-        handle.remove_finished(&fixture.host, &card, &landed, still, &cancellation)
-    };
-    // As if nobody had been there for two days.
-    let age = || {
-        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
-        let times = std::fs::FileTimes::new().set_modified(then);
-        let entries = std::fs::read_dir(&landed).unwrap();
-        for path in entries
-            .map(|entry| entry.unwrap().path())
-            .chain([landed.clone()])
-        {
-            std::fs::File::open(path).unwrap().set_times(times).unwrap();
-        }
+        handle.remove_finished(
+            &fixture.host,
+            &card,
+            &landed,
+            std::time::SystemTime::now() + passed.get(),
+            still,
+            &cancellation,
+        )
     };
     let stays = |allowed, why: &str| {
         let error = remove(allowed).unwrap_err();
@@ -319,12 +316,13 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         error
     };
 
-    stays(2, "changed within the last day");
-    age();
+    let error = stays(2, "changed within the last day");
+    assert!(matches!(error, Stays::Until(_)));
+    passed.set(std::time::Duration::from_secs(48 * 60 * 60));
     stays(0, "no longer allowed");
     // Turned off while the worktree was being read.
     let error = stays(1, "no longer allowed");
-    assert!(matches!(error, Stays::Passing(_)));
+    assert!(matches!(error, Stays::Lasting(_)));
     assert_eq!(judged.get(), 2);
     // The daemon stops before the worktree is read, and after.
     for judgement in [1, 2] {
@@ -348,11 +346,9 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
 
     let note = landed.join("note");
     std::fs::write(&note, "a person's\n").unwrap();
-    age();
     let error = stays(2, "would lose");
     assert!(matches!(error, Stays::Lasting(_)));
     std::fs::remove_file(&note).unwrap();
-    age();
 
     let removed = remove(2).unwrap();
     assert_eq!(removed.path, landed);
@@ -363,6 +359,48 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         &fixture.repository,
         &["rev-parse", "--verify", "refs/heads/landed"],
     );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn a_write_in_an_ignored_folder_after_the_check_stops_it() {
+    let Some(root) = isolated("a_write_in_an_ignored_folder_after_the_check_stops_it") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let output = landed.join("build/output");
+    std::fs::create_dir(landed.join("build")).unwrap();
+    std::fs::write(&output, "one\n").unwrap();
+    let handle = fixture.service.handle();
+    let subject = handle
+        .subject(&fixture.host, &Scope::All, "landed")
+        .unwrap();
+    let removal = Removal {
+        scope: Scope::All,
+        item: "landed".into(),
+        token: fixture.plan("landed").inspection.token.unwrap(),
+        keep: Keep::Nothing,
+        delete_branch: false,
+    };
+    let cancellation = CancellationToken::new();
+    let remove = |meanwhile: &dyn Fn()| {
+        let allows = || -> Result<_, String> {
+            let found = crate::worktree_cleanup::survey(&landed)?;
+            meanwhile();
+            Ok(found)
+        };
+        let care = Care::Unattended {
+            allows: &allows,
+            cancellation: &cancellation,
+        };
+        handle.remove_judged(&fixture.host, &subject, &removal, care)
+    };
+    let refusal = remove(&|| std::fs::write(&output, "two\n").unwrap()).unwrap_err();
+    assert_eq!(refusal, WRITTEN_MEANWHILE);
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "two\n");
+    remove(&|| ()).unwrap();
+    assert!(!landed.exists());
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.

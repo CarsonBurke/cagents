@@ -131,28 +131,147 @@ fn a_worktree_somewhere_else_is_never_finished() {
     assert_eq!(finished_at(link), None);
 }
 
+/// A worktree with a file deep in it and Git's directory for it, both made
+/// two days before `now`.
+struct Idle {
+    _root: tempfile::TempDir,
+    worktree: PathBuf,
+    admin: PathBuf,
+    now: SystemTime,
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+impl Idle {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let (worktree, admin) = (root.path().join("worktree"), root.path().join("admin"));
+        fs::create_dir_all(worktree.join("build/deep")).unwrap();
+        fs::write(worktree.join("build/deep/output"), "x").unwrap();
+        fs::create_dir_all(admin.join("logs")).unwrap();
+        for name in ["HEAD", "index", "COMMIT_EDITMSG"] {
+            fs::write(admin.join(name), "x").unwrap();
+        }
+        // Nobody can set a change time, so the clock goes ahead instead. A log
+        // holds whole seconds.
+        let made = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(made) + 2 * UNTOUCHED;
+        let idle = Self {
+            _root: root,
+            worktree,
+            admin,
+            now,
+        };
+        idle.log(2 * UNTOUCHED);
+        idle
+    }
+
+    fn quiet(&self) -> Result<Survey, Stays> {
+        quiet(
+            &self.worktree,
+            &self.admin,
+            self.now,
+            &CancellationToken::new(),
+        )
+    }
+
+    fn change(&self, path: &Path, age: Duration) {
+        let file = fs::File::open(path).unwrap();
+        file.set_modified(self.now - age).unwrap();
+    }
+
+    /// Writes a log whose last entry has this age.
+    fn log(&self, age: Duration) {
+        let time = (self.now - age)
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let oid = "1".repeat(40);
+        fs::write(
+            self.admin.join("logs/HEAD"),
+            format!(
+                "{oid} {oid} A B <a@example.invalid> 1 +0000\tcommit: first\n\
+                 {oid} {oid} A B <a@example.invalid> {time} -0700\tcommit: a > 5 b\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
 #[test]
-fn a_file_changed_lately_shows_on_disk() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path();
-    let file = path.join("ignored.log");
-    std::fs::write(&file, "x").unwrap();
-    let now = SystemTime::now();
-    let touch = |path: &Path, age| {
-        let times = std::fs::FileTimes::new().set_modified(now - age);
-        std::fs::File::open(path).unwrap().set_times(times).unwrap();
-    };
-    assert!(untouched_on_disk(path, now).is_err());
-    touch(path, UNTOUCHED);
-    assert!(untouched_on_disk(path, now).is_err());
-    touch(&file, UNTOUCHED);
-    assert_eq!(untouched_on_disk(path, now), Ok(()));
-    touch(path, UNTOUCHED - Duration::from_secs(1));
-    assert!(untouched_on_disk(path, now).is_err());
-    touch(path, UNTOUCHED);
+fn a_file_changed_deep_down_keeps_it() {
+    let idle = Idle::new();
+    idle.quiet().unwrap();
+    for path in ["build/deep/output", "build/deep", ""] {
+        let path = idle.worktree.join(path);
+        idle.change(&path, HOUR);
+        assert_eq!(
+            idle.quiet().unwrap_err(),
+            Stays::Until(UNTOUCHED - HOUR),
+            "{}",
+            path.display()
+        );
+        idle.change(&path, UNTOUCHED);
+        idle.quiet().unwrap();
+    }
     // A clock set back is no proof of age.
-    assert!(untouched_on_disk(path, now - 2 * UNTOUCHED).is_err());
-    assert!(untouched_on_disk(&path.join("gone"), now).is_err());
+    let file = idle.worktree.join("build/deep/output");
+    fs::File::open(file)
+        .unwrap()
+        .set_modified(idle.now + HOUR)
+        .unwrap();
+    assert_eq!(idle.quiet().unwrap_err(), Stays::Until(UNTOUCHED));
+    fs::remove_dir_all(&idle.worktree).unwrap();
+    assert!(matches!(idle.quiet(), Err(Stays::Lasting(_))));
+}
+
+#[test]
+fn a_commit_or_staging_lately_keeps_it() {
+    let idle = Idle::new();
+    for name in ["HEAD", "index", "COMMIT_EDITMSG"] {
+        let path = idle.admin.join(name);
+        idle.change(&path, HOUR);
+        assert_eq!(
+            idle.quiet().unwrap_err(),
+            Stays::Until(UNTOUCHED - HOUR),
+            "{name}"
+        );
+        idle.change(&path, UNTOUCHED);
+        idle.quiet().unwrap();
+    }
+    idle.log(HOUR);
+    assert_eq!(idle.quiet().unwrap_err(), Stays::Until(UNTOUCHED - HOUR));
+    let log = idle.admin.join("logs/HEAD");
+    fs::write(&log, "no entry").unwrap();
+    assert!(matches!(idle.quiet(), Err(Stays::Lasting(_))));
+    // Git empties a log whose entries have all expired.
+    fs::write(&log, "").unwrap();
+    idle.quiet().unwrap();
+    // It keeps none where `core.logAllRefUpdates` is off.
+    fs::remove_file(&log).unwrap();
+    idle.quiet().unwrap();
+    fs::remove_file(idle.admin.join("HEAD")).unwrap();
+    assert!(matches!(idle.quiet(), Err(Stays::Lasting(_))));
+}
+
+#[test]
+fn gc_rewriting_the_log_is_no_activity() {
+    let idle = Idle::new();
+    // It writes the same entries anew.
+    idle.change(&idle.admin.join("logs/HEAD"), Duration::ZERO);
+    idle.quiet().unwrap();
+}
+
+#[test]
+fn a_worktree_changed_lately_is_not_read_again_until_its_day_is_up() {
+    let now = Instant::now();
+    let rest = |left| Rest::after(&Stays::Until(left), (None, None), None, now).length;
+    assert_eq!(rest(UNTOUCHED - HOUR), UNTOUCHED - HOUR);
+    assert_eq!(rest(Duration::ZERO), USED);
+    assert_eq!(rest(2 * UNTOUCHED), UNTOUCHED);
 }
 
 #[test]

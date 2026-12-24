@@ -17,6 +17,7 @@ use super::{Handle, SharedHost, agent_execution};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
+    worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
     worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
 };
 
@@ -40,9 +41,9 @@ pub(super) enum Care<'a> {
     Accepted,
     /// Nobody: this must still allow it once nothing new can start in the
     /// worktree, and Git's own check for changed and untracked files has to
-    /// agree.
+    /// agree. It goes only while all in it is as this found it.
     Unattended {
-        allows: &'a dyn Fn() -> Result<(), String>,
+        allows: &'a dyn Fn() -> Result<Survey, String>,
         /// Stops it until its files start to go.
         cancellation: &'a CancellationToken,
     },
@@ -79,7 +80,7 @@ impl Handle {
         removal: &Removal,
         care: Care<'_>,
     ) -> Result<Removed, String> {
-        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey};
+        use crate::worktree_cleanup::{FencedTarget, WindowPolicy, remove_fenced, survey_unless};
         let request = &subject.request;
         let cancellation = match care {
             Care::Accepted => &self.0.cancellation,
@@ -93,9 +94,10 @@ impl Handle {
         }
         reservation.ensure_unoccupied(host)?;
         reservation.ensure_no_processes()?;
-        if let Care::Unattended { allows, .. } = care {
-            allows()?;
-        }
+        let allowed = match care {
+            Care::Accepted => None,
+            Care::Unattended { allows, .. } => Some(allows()?),
+        };
         let inspection =
             analysis::inspect(request, cancellation).map_err(|error| error.to_string())?;
         if inspection.token.as_deref() != Some(removal.token.as_str()) {
@@ -125,7 +127,12 @@ impl Handle {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
-                    checked = Ok(survey(&request.path)?);
+                    let found = survey_unless(&request.path, cancellation)?;
+                    // The token doesn't bind what is in ignored folders.
+                    if allowed.is_some_and(|allowed| allowed != found) {
+                        return Err(WRITTEN_MEANWHILE.into());
+                    }
+                    checked = Ok(found);
                     let save = keep == Keep::Snapshot;
                     confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
                         .map_err(|error| match error {

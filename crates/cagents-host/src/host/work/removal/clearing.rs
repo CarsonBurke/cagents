@@ -1,6 +1,8 @@
 //! Whether a landed worktree may be cleared together with others. The person
 //! sees a list and not each worktree's plan, so whatever one might miss is
 //! left for a decision about that worktree alone.
+use std::time::Duration;
+
 use super::{Handle, SharedHost, Subject, analysis};
 use crate::{
     repository::{CancellationToken, RepositoryService, ignored_beyond},
@@ -70,14 +72,19 @@ impl Handle {
 pub(in crate::host::work) enum Stays {
     /// Something uses it, or may.
     Passing(String),
-    /// Its removal would lose what it holds, or it couldn't be read.
+    /// Something in it changed within the last day, which is over after this.
+    Until(Duration),
+    /// Its removal would lose what it holds, or it couldn't be read or
+    /// removed.
     Lasting(String),
 }
 
 impl std::fmt::Display for Stays {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Passing(reason) | Self::Lasting(reason)) = self;
-        formatter.write_str(reason)
+        formatter.write_str(match self {
+            Self::Passing(reason) | Self::Lasting(reason) => reason,
+            Self::Until(_) => "something in it changed within the last day",
+        })
     }
 }
 
