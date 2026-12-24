@@ -43625,4 +43625,21 @@ fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
         colours(&app).unwrap().highlight(true).fingerprint(),
         expected.highlight(true).fingerprint()
     );
+
+    // An answer addressed to the pane's old target never arrives, so moving
+    // to another ends the wait.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    for text in runtime
+        .cache
+        .edit()
+        .get_mut("step")
+        .unwrap()
+        .tool_texts_mut()
+    {
+        text.await_colours(crate::settings::SyntaxTheme::Mocha);
+    }
+    assert!(colours(&app).is_none());
+    let moved = app.chat_ui.next_target(card);
+    app.chat_runtime_mut(target).unwrap().retarget(moved);
+    assert!(colours(&app).is_some());
 }

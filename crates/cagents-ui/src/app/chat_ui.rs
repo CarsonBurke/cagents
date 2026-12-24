@@ -2629,6 +2629,14 @@ impl CachedItem {
             .chain(&mut self.patches)
     }
 
+    fn awaits_colours(&self) -> bool {
+        self.tool_input
+            .iter()
+            .chain(&self.tool_output)
+            .chain(&self.patches)
+            .any(tool_text::ToolText::awaits_colours)
+    }
+
     /// Ends an opened step's wait for its colours, and says whether it was
     /// waiting, so is to be drawn again.
     fn take_colours(&mut self, coloured: &[tool_text::Coloured]) -> bool {

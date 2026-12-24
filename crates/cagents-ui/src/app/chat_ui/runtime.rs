@@ -1901,6 +1901,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
@@ -4739,6 +4740,21 @@ impl Runtime {
         }
         if waited {
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
+    }
+
+    /// Steps still waiting for their colours read them as they are next
+    /// drawn, because the worker's answer will not find this runtime.
+    fn end_colour_waits(&mut self) {
+        let waiting: HashSet<String> = std::iter::once(&*self.cache)
+            .chain(std::iter::once(&self.child_cache))
+            .chain(self.kept_children.iter().map(|child| &child.cache))
+            .flatten()
+            .filter(|(_, cached)| cached.awaits_colours())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in waiting {
+            self.detail_coloured(&key, &[]);
         }
     }
 

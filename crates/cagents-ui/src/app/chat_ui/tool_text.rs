@@ -386,6 +386,10 @@ impl ToolText {
         })
     }
 
+    pub(super) fn awaits_colours(&self) -> bool {
+        self.awaits_colours
+    }
+
     /// Ends the wait, with this text's colours if `coloured` has them. A text
     /// that changed meanwhile is coloured as it is next drawn, by grammars
     /// the worker has just loaded. Returns whether it was waiting.
