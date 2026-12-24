@@ -40,6 +40,8 @@ pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;
 use ssh_carrier::SshCarrier;
 mod ssh_diagnostics;
+#[cfg(feature = "ui")]
+pub use reachability::may_be_asleep;
 pub use reachability::{
     ConnectionDiagnostics, ConnectionPath, Reachability, Recovery, StartupFailure, Unreachable,
     UnreachableReason, Unresponsive, reachability_kind, startup_failure, unreachable, unresponsive,
@@ -1777,6 +1779,32 @@ fn session_ssh(route: &shared_ssh::Route) -> Command {
         Route::Alone => &mut command,
     };
     command
+}
+/// Whether saved device `name` answers on the network again, found by running
+/// nothing there. A login it refuses is an answer too, which connecting then
+/// explains. Dropping this ends its SSH.
+#[cfg(feature = "ui")]
+pub async fn answers(name: &str) -> bool {
+    /// Longer than `ConnectTimeout`, for a login that hangs.
+    const LOOK: Duration = Duration::from_secs(25);
+    let Ok(Some(device)) = saved(name) else {
+        // No longer saved, which connecting says.
+        return true;
+    };
+    let mut command = tokio::process::Command::from(plain_ssh());
+    command
+        .args(["--", &device.host, "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(LOOK, command.output()).await {
+        Ok(Ok(output)) => {
+            output.status.code().is_some_and(|code| code != 255)
+                || !ssh_diagnostics::never_answered(&String::from_utf8_lossy(&output.stderr))
+        }
+        _ => false,
+    }
 }
 fn plain_ssh() -> Command {
     let mut command = Command::new("ssh");
