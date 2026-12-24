@@ -659,23 +659,21 @@ impl Cagents {
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let source = self
             .sidebar_model
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        checkout_change(change, source.key.worktree_id)
+        checkout_change(change, source.key.worktree_id).filter(|_| self.source_control_on_screen())
     }
 
-    /// Marks any open secondary inspector's worktree in `project` whose
-    /// watched state changed so the next reload tick refreshes it once.
+    /// Marks any other worktree in `project` that an inspector or a diff
+    /// shows whose watched state changed so the next reload tick refreshes it once.
     pub(super) fn mark_secondary_inspector_watch_changes(
         &mut self,
         project: ProjectId,
         change: &crate::git_watch::Change,
     ) -> Option<bool> {
-        self.workspace_view_shown()?;
         let mut untracked_only: Option<bool> = None;
         for (key, entry) in &mut self.inspector_sources.entries {
             if key.project_id != project {
@@ -744,12 +742,7 @@ impl Cagents {
         }
         let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
-        let shown = self.workspace_view_shown();
-        let secondary = if shown.is_some() {
-            self.reload_dirty_secondary_sources()
-        } else {
-            Task::none()
-        };
+        let secondary = self.reload_dirty_secondary_sources();
         if self.refresh_ui.source_cancel.is_some() {
             return Task::batch([panes, secondary]);
         }
@@ -760,7 +753,7 @@ impl Cagents {
             // A mutation reads the worktree again when it finishes.
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
-            .filter(|_| shown.is_some());
+            .filter(|_| self.source_control_on_screen());
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a

@@ -400,7 +400,8 @@ is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file*
 
 `Alt+J` and `Alt+K` go to the next and previous change, and past a file's last or
 first change to the file after or before it. With no file open, `Alt+Down` opens
-the first one there is to review.
+the first one there is to review. These work in any diff in view, even while
+**Source control** shows another worktree.
 
 An open file or diff follows its checkout as agents change it. On a device, it
 follows while **Source control** or **Files** is open.

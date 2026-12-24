@@ -232,21 +232,29 @@ impl Cagents {
         };
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
-        // A worktree's first read decides which Git view it opens on.
+        ControlFlow::Continue(Task::batch([
+            panes,
+            self.settle_bound_source(&key, &snapshot),
+        ]))
+    }
+
+    /// Settles what the panel takes from the rows it now shows for `key`,
+    /// just read or kept from a pane that was showing them.
+    pub(super) fn settle_bound_source(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        snapshot: &RepositorySnapshot,
+    ) -> Task<Message> {
+        // A worktree's first rows decide which Git view it opens on.
         if let Some(source) = self.sidebar_model.source_control.as_ref() {
             self.sidebar_state.settle_changes_tab(source);
             self.sidebar_state.settle_pull_choice(source);
             self.sidebar_state.adopt_operation_message(source);
         }
-        let branch = self.refresh_branch_changes(&snapshot);
+        let branch = self.refresh_branch_changes(snapshot);
         self.leave_empty_branch();
-        let amended = self.load_amended_message(&key);
-        ControlFlow::Continue(Task::batch([
-            panes,
-            branch,
-            amended,
-            self.load_deferred_files(),
-        ]))
+        let amended = self.load_amended_message(key);
+        Task::batch([branch, amended, self.load_deferred_files()])
     }
 
     /// Nothing watches a device's files, so its panes learn from the
@@ -647,6 +655,14 @@ impl Cagents {
             .map(|entry| &entry.model)
     }
 
+    /// The model of the checkout at `worktree`, from wherever it is loaded.
+    pub(super) fn source_control_at(&self, worktree: &Path) -> Option<&SourceControlModel> {
+        let secondary = self.inspector_sources.entries.values();
+        (self.sidebar_model.source_control.iter())
+            .chain(secondary.map(|entry| &entry.model))
+            .find(|source| source.key.canonical_path == worktree)
+    }
+
     /// Mutable counterpart to [`Self::source_control_model`].
     pub(super) fn source_control_model_mut(
         &mut self,
@@ -666,11 +682,36 @@ impl Cagents {
             .map(|entry| &mut entry.model)
     }
 
+    /// The worktrees whose files the panes in view compare.
+    fn visible_diff_worktrees(&self) -> impl Iterator<Item = ActiveWorktreeKey> + '_ {
+        (self.workspace.mounted_visibility())
+            .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
+            .filter_map(|(card, _)| match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
+                    self.sidebar_model.worktree_at(&runtime.descriptor.worktree)
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether the bound worktree's changes are on screen: its list in an
+    /// inspector, or a diff that steps through it.
+    pub(super) fn source_control_on_screen(&self) -> bool {
+        self.workspace_shown()
+            || self
+                .sidebar_state
+                .active_worktree()
+                .is_some_and(|active| self.visible_diff_worktrees().any(|key| key == *active))
+    }
+
     /// Deduplicated set of worktree keys required by open, visible inspectors
-    /// other than the window's primary bound worktree.
+    /// and diffs other than the window's primary bound worktree.
     pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
-        let mut keys = HashSet::new();
         let primary = self.sidebar_state.active_worktree();
+        let mut keys: HashSet<_> = self
+            .visible_diff_worktrees()
+            .filter(|key| primary != Some(key))
+            .collect();
         for (card, _) in self.workspace.mounted_visibility() {
             if !self.pane_inspectors.is_visible(card)
                 || !self.workspace_open(card)
@@ -704,11 +745,14 @@ impl Cagents {
         source
     }
 
-    /// Ensures every worktree shown by an open secondary inspector has one
+    /// Ensures every worktree shown by a secondary inspector or diff has one
     /// shared `SourceControlModel`, evicting worktrees no longer shown.
     pub(super) fn sync_inspector_sources(&mut self) -> Task<Message> {
         let needed = self.needed_secondary_inspector_keys();
         self.inspector_sources.retain_only(&needed);
+        let active = self.sidebar_state.active_worktree();
+        self.branch_ui
+            .retain(|key| active == Some(key) || needed.contains(key));
         self.sidebar_state.set_secondary_worktrees(needed.clone());
         let mut tasks = Vec::new();
         for key in needed {
@@ -784,6 +828,10 @@ impl Cagents {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
                 entry.model.carry_mutation_into(&mut next);
+                // Only the bound worktree compares its branch again.
+                if next.head_oid == entry.model.head_oid {
+                    next.branch_changes = entry.model.branch_changes.clone();
+                }
                 let status = next.source_snapshot().map(|s| s.status.clone());
                 entry.model = next;
                 status

@@ -69,11 +69,15 @@ impl Cagents {
                     self.source_control_mutations.get(&key.canonical_path),
                     &mut promoted,
                 );
+                let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
-                if needs_reload {
-                    self.source_control_snapshot_task(key)
-                } else {
-                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
+                match snapshot {
+                    _ if needs_reload => self.source_control_snapshot_task(key),
+                    Some(snapshot) => {
+                        let settled = self.settle_bound_source(&key, &snapshot);
+                        Task::batch([settled, self.load_pending_history()])
+                    }
+                    None => Task::batch([self.load_pending_history(), self.load_deferred_files()]),
                 }
             } else {
                 let source = self.unread_source(&key);
