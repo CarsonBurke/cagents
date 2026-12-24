@@ -1,6 +1,16 @@
 use super::*;
 
 impl Adapter for Codex {
+    fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
+        self.projects = Some(trust.projects);
+        // What the launch chose stands. A resumed thread keeps its own.
+        for (setting, value) in trust.modes {
+            if self.start.get(setting).is_none() {
+                self.start[setting] = value.into();
+            }
+        }
+    }
+
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         let idle_policy = self
             .idle_retirement
@@ -218,13 +228,16 @@ impl Adapter for Codex {
             .ok_or("There is no known active Codex turn to steer")?
             .to_owned();
         let input = self.input(text, attachments)?;
+        let client = uuid::Uuid::new_v4().to_string();
         let mut step = Step::default();
         self.call(
             &mut step,
             "turn/steer",
-            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
+            json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
             Pending::CourierSteer { turn },
         )?;
+        self.submissions
+            .sent(client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -289,6 +302,7 @@ impl Adapter for Codex {
         {
             frame["params"]["clientUserMessageId"] = json!(message);
         }
+        self.submissions.renamed(&request, &message);
         self.execution = Some(Execution {
             run,
             request: request.clone(),
@@ -339,13 +353,15 @@ impl Adapter for Codex {
                     _ => {}
                 }
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
+                let client = uuid::Uuid::new_v4().to_string();
                 match mode {
                     PromptMode::Send => {
                         self.held_stop = HeldStop::None;
-                        let mut params = json!({"threadId":self.thread,"input":input});
+                        let mut params = json!({"threadId":self.thread,"clientUserMessageId":client,"input":input});
                         if self.selection_dirty { params["model"] = json!(self.selected); params["effort"] = json!(self.reasoning); }
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
+                        self.submissions.sent(client, sent_request(&step, "turn/start")?, Some(input));
                         self.activity.set_reserved(true);
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
@@ -355,11 +371,13 @@ impl Adapter for Codex {
                     }
                     PromptMode::Steer => {
                         let turn = self.turn().ok_or("There is no known active Codex turn to steer")?;
-                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}), Pending::Steer)?;
-                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "turn/steer")?));
+                        self.call(&mut step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
+                        let request = sent_request(&step, "turn/steer")?;
+                        self.submissions.sent(client, request.clone(), Some(input));
+                        step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                     }
                     PromptMode::Queue => {
-                        self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),"input":input}), Pending::QueueAdd)?;
+                        self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":client,"input":input}), Pending::QueueAdd)?;
                         step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "thread/queue/add")?));
                     }
                 }
@@ -430,6 +448,7 @@ impl Adapter for Codex {
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
                 step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Model/reasoning selection will apply to your next new turn, not the running turn".into() });
+                self.change_running_model(&mut step);
             }
             Command::SetFastMode { enabled } => {
                 if !self.capabilities().fast_mode {

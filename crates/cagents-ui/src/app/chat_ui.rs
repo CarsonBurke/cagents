@@ -165,6 +165,7 @@ use commands::ChosenModel;
 mod completion;
 mod composer_history;
 mod composer_note;
+mod configured_model;
 mod coordination;
 #[cfg(test)]
 mod diagnostic_chronology_tests;
@@ -173,12 +174,14 @@ mod draft_permissions;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
+use configured_model::ConfiguredModel;
 pub use draft_permissions::DraftPermissionReading;
 use draft_permissions::*;
 use pull_request_labels::LabelSources;
 #[cfg(test)]
 pub(super) use test_helpers::*;
 mod continue_on;
+mod cut_off;
 mod disclosure;
 mod edits;
 mod failed_reply;
@@ -213,6 +216,7 @@ pub(in crate::app) use pending_admission::same_conversation;
 mod permissions;
 mod plan_changes;
 mod preparation;
+mod project_trust;
 mod prompt;
 mod prose;
 #[cfg(test)]
@@ -554,6 +558,7 @@ mod dispatch;
 mod draft_start;
 mod lifecycle;
 mod runtime;
+mod unsent_answers;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -576,15 +581,28 @@ pub(super) enum LocalScope {
     Visible,
 }
 
+impl LocalScope {
+    /// The saved pane the action confines itself to, if it is one.
+    fn card(self, app: &Cagents) -> Option<&CardState> {
+        match self {
+            Self::Card(card) => app.card_state(card),
+            Self::Visible => None,
+        }
+    }
+}
+
 /// The facts a workspace projection reads that a conversation-local action
-/// can change, captured on either side of it.
+/// can change, captured on either side of it. The saved pane is one more, and
+/// is compared in place: it holds the chat's whole launch, and these actions
+/// arrive at input rate.
 #[derive(PartialEq)]
 pub(super) struct ProjectionInputs {
-    card: Option<CardState>,
     presence: Option<PanePresence>,
     channel_title: Option<String>,
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
+    /// What the pane's agent is doing, which also follows its connection.
+    standing: Option<(Provider, crate::agent::standing::Standing)>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -605,13 +623,11 @@ impl ProjectionInputs {
             LocalScope::Card(card) => Some(card),
             LocalScope::Visible => None,
         };
-        let state = card.and_then(|card| app.card_state(card));
-        let session = state.and_then(|state| match &state.kind {
+        let session = scope.card(app).and_then(|state| match &state.kind {
             CardKind::Chat(session) => Some(session.id),
             _ => None,
         });
         Self {
-            card: state.cloned(),
             presence: card.map(|card| app.presence(card).clone()),
             channel_title: card.and_then(|card| {
                 app.durable
@@ -629,6 +645,7 @@ impl ProjectionInputs {
                     .cloned()
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
+            standing: scope.card(app).and_then(|state| app.card_agent(state)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -647,40 +664,29 @@ impl ProjectionInputs {
         }
     }
 
-    /// A changed title reaches only the chrome, as a terminal's does; any
-    /// other change reaches the whole projection.
-    fn projection(&self, after: &Self) -> Projection {
-        if self == after {
-            return Projection::Unchanged;
+    /// What the action changed, given the saved pane `before` and `now`. A
+    /// changed title reaches only the chrome, as a terminal's does; any other
+    /// change reaches the whole projection.
+    fn projection(
+        &self,
+        after: &Self,
+        before: Option<&CardState>,
+        now: Option<&CardState>,
+    ) -> Projection {
+        if self != after {
+            return Projection::Full;
         }
-        let retitled = match (&self.card, &after.card) {
-            (Some(before), Some(after)) => {
-                before.title != after.title
-                    && CardState {
-                        title: after.title.clone(),
-                        ..before.clone()
-                    } == *after
+        match (before, now) {
+            (before, now) if before == now => Projection::Unchanged,
+            (Some(before), Some(now))
+                if CardState {
+                    title: now.title.clone(),
+                    ..before.clone()
+                } == *now =>
+            {
+                Projection::Chrome
             }
-            _ => false,
-        };
-        let others_unchanged = self.presence == after.presence
-            && self.channel_title == after.channel_title
-            && self.scope == after.scope
-            && self.activity == after.activity
-            && self.attention == after.attention
-            && self.decisions == after.decisions
-            && self.resting == after.resting
-            && self.attention_stale == after.attention_stale
-            && self.update == after.update
-            && self.preview == after.preview
-            && self.cards == after.cards
-            && self.channels == after.channels
-            && self.active_channel == after.active_channel
-            && self.focused == after.focused;
-        if retitled && others_unchanged {
-            Projection::Chrome
-        } else {
-            Projection::Full
+            _ => Projection::Full,
         }
     }
 }
@@ -1142,6 +1148,9 @@ pub(super) struct State {
     /// How such a move ended, for as long as the chat may still get another
     /// process because of it, whose pane then says so again.
     move_notes: HashMap<CardId, continue_on::MoveNote>,
+    /// The chats whose person had the stopped turn finished, until it goes on.
+    /// Kept by card, as the chat may get another process and pane first.
+    start_first: HashMap<CardId, limit_wait::StartFirst>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1204,6 +1213,10 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Attachments a device didn't receive, of cards whose chat runtime has
+    /// been dropped, until the next one opens. They last as long as the
+    /// window: what they were made from is on this computer.
+    unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1244,6 +1257,8 @@ pub(super) struct State {
     /// Automatically opened placeholders, discarded when their scope is left
     /// until the reader puts work into them or starts their conversation.
     default_chats: HashSet<CardId>,
+    /// Answers a window saved, for chats that haven't opened yet.
+    pub(super) unsent_answers: Vec<crate::model::UnsentAnswer>,
     parked: HashMap<CardId, Box<Runtime>>,
     /// The cards whose saved conversation cannot be resumed by trying again.
     ///
@@ -1320,6 +1335,7 @@ impl Default for State {
             continuing_on: HashMap::new(),
             kept_messages: HashMap::new(),
             move_notes: HashMap::new(),
+            start_first: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
@@ -1340,6 +1356,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            unsent_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1355,6 +1372,7 @@ impl Default for State {
             draft_deliveries: HashMap::new(),
             started_elsewhere: HashSet::new(),
             default_chats: HashSet::new(),
+            unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
@@ -1441,6 +1459,7 @@ impl State {
             waiting,
             restored_queues,
             restored_draft_queues,
+            unsent_attachments,
             confirmed_losses,
             parked,
             fresh_offers,
@@ -1451,6 +1470,7 @@ impl State {
             restorable_accounts,
             kept_messages,
             move_notes,
+            start_first,
             choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
@@ -1503,6 +1523,7 @@ impl State {
             awaiting_folder: _,
             copied_images: _,
             dictation: _,
+            unsent_answers: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -1521,6 +1542,7 @@ impl State {
         waiting.remove(&card);
         restored_queues.remove(&card);
         restored_draft_queues.remove(&card);
+        unsent_attachments.remove(&card);
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
@@ -1530,6 +1552,7 @@ impl State {
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);
+        start_first.remove(&card);
         choosing_continue.remove(&card);
     }
 
@@ -2380,12 +2403,17 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         // while the plan card shows the list, so the turns keep a record of
         // a plan put away. A call that failed or was refused changed
         // nothing, so it keeps its row to say so.
+        let writes = |name: &str| match self.provider {
+            Provider::Claude => matches!(name, "TodoWrite" | "TaskCreate" | "TaskUpdate"),
+            // Oh My Pi's is kept the same way.
+            Provider::Omp => name == "todo",
+            _ => false,
+        };
         self.plan_pinned
-            && self.provider == Provider::Claude
             && matches!(
                 &item.content,
                 ItemContent::Tool { name, status, .. }
-                    if matches!(name.as_str(), "TodoWrite" | "TaskCreate" | "TaskUpdate")
+                    if writes(name)
                         && !matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Denied)
             )
     }
@@ -3386,6 +3414,8 @@ enum HistoryNavigation {
     EarlierExplicit,
     NewerEdge,
     Latest,
+    /// The newest window, for as long as [`scroll::Memory::catch_up`] stands.
+    CatchUp,
     /// The reader moved into history outside the loaded window.
     Seek,
     /// The current request must finish before its next provider page.
@@ -4254,6 +4284,10 @@ pub(super) struct Runtime {
     draft_plan: Option<u64>,
     /// The permission mode this draft's launch recipe previews.
     draft_permission: DraftPermissionPreview,
+    /// The model the provider's settings start this draft on.
+    configured_model: ConfiguredModel,
+    /// The project this draft asks to trust before its first message is sent.
+    project_trust: Option<project_trust::Question>,
     /// A chosen or restored model/effort makes even an empty draft worth keeping.
     draft_model_chosen: bool,
     /// Whether the person picked this draft's permission mode, rather than
@@ -4308,6 +4342,9 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// How the chat was cut off, by the daemon's word when the pane was last
+    /// drawn, until it goes on or the person says it is done.
+    cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -4447,6 +4484,11 @@ pub(super) struct Runtime {
     /// Small tail identity survives body eviction so rehydrating an unchanged
     /// publication does not invent an unread message while scrolled back.
     last_presented_tail: Option<(String, ChangeToken)>,
+    /// The first row of the window last presented, and how many items stood
+    /// after that window ([`view::later_history`]). More of them mean new
+    /// activity only while the window starts at the same row: one that moved
+    /// back has more after it in a chat where nothing happened.
+    last_presented_start: Option<(String, u64)>,
     /// Only the latest explicitly requested preview is retained outside recency.
     preview_request: Option<RowTarget>,
     /// The rest of the requested preview's gallery, read with it so a tile
@@ -4619,6 +4661,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// Answers a window saved, whose question hasn't come back.
+    saved_answers: Vec<crate::model::UnsentAnswer>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.

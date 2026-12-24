@@ -1182,8 +1182,18 @@ impl Cagents {
             .map(|card| {
                 let title = self
                     .card_state(*card)
-                    .map_or("Untitled", |state| self.card_display_title(state));
-                format!("\u{201c}{}\u{201d}", pane_title(title))
+                    .map_or(Cow::Borrowed("Untitled"), |state| {
+                        self.repository_chrome(state)
+                    });
+                // Shortened, a title still ends in the number its tab shows.
+                let number = self
+                    .card_chrome
+                    .get(card)
+                    .and_then(|chrome| chrome.number_suffix.as_deref())
+                    .filter(|number| title.ends_with(*number))
+                    .unwrap_or_default();
+                let named = pane_title(&title[..title.len() - number.len()]);
+                format!("\u{201c}{named}{number}\u{201d}")
             })
             .collect::<Vec<_>>()
             .join(", ");

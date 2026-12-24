@@ -666,7 +666,7 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
     ]);
     let cached = fixture.git(&["rev-parse", "origin/main"]);
     // An unreachable remote represents both offline and expired-credential
-    // operation: creating local history must never try authentication.
+    // operation: the last fetched branch still serves, and it says so.
     fixture.git(&[
         "remote",
         "set-url",
@@ -686,7 +686,36 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
     assert_eq!(fixture.git(&["rev-parse", "offline/new"]), cached);
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.len() == 1
+                && warnings[0].message
+                    == "Couldn't fetch origin/main, so this starts from the copy fetched earlier"),
+        "{report:?}"
+    );
     assert!(fixture.git(&["status", "--porcelain", "-uall"]).is_empty());
+}
+
+#[test]
+fn a_new_branch_starts_from_what_the_remote_has_now() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    let fetched = fixture.git(&["rev-parse", "origin/main"]);
+    remote.git(&["commit", "--allow-empty", "-m", "remote advanced"]);
+    let advanced = remote.git(&["rev-parse", "main"]);
+    assert_ne!(fetched, advanced);
+    fixture.resolve(fixture.input("fresh/new"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "fresh/new"]), advanced);
+    assert_ne!(fixture.git(&["rev-parse", "main"]), advanced);
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+            if warnings.is_empty()),
+        "{report:?}"
+    );
 }
 
 #[test]
@@ -860,7 +889,7 @@ fn unavailable_remote_branch_refresh_falls_back_to_cached_ref_with_warning() {
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created {warnings, ..})
             if warnings.len() == 1
                 && warnings[0].message
-                    == "Could not refresh refs/remotes/origin/topic; created from its last fetched commit")
+                    == "Couldn't fetch origin/topic, so this starts from the copy fetched earlier")
     );
 }
 
@@ -977,7 +1006,7 @@ fn qualified_remote_bases_keep_their_namespace_and_missing_cache_policy() {
                 fixture.git(&["rev-parse", "from-qualified-remote"]),
                 original
             );
-            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(fetches.load(std::sync::atomic::Ordering::SeqCst), 1);
         } else {
             assert_eq!(
                 report.state,
@@ -1164,6 +1193,177 @@ fn intelligent_creation_uses_cached_default_branch_and_keeps_source_changes() {
     );
 }
 
+/// A branch is compared with what it was started from, as long as that shows
+/// its own changes best.
+#[test]
+fn a_new_branch_is_compared_with_what_it_was_started_from() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    remote.git(&["branch", "release/1.2"]);
+    remote.git(&["commit", "--allow-empty", "-m", "main goes on"]);
+    remote.git(&["switch", "release/1.2"]);
+    remote.git(&["commit", "--allow-empty", "-m", "release fix"]);
+    remote.git(&["switch", "main"]);
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["remote", "set-head", "origin", "main"]);
+    fixture.git(&["branch", "--track", "release/1.2", "origin/release/1.2"]);
+    let mut input = fixture.input("fix/notes");
+    input.base = "release/1.2".into();
+    fixture.resolve(input);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let worktree = fixture.request.destination.clone();
+    let base = || {
+        fixture
+            .service
+            .snapshot(&worktree, &CancellationToken::new())
+            .unwrap()
+            .comparison_base()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
+    let there = worktree.to_str().unwrap().to_owned();
+    assert_eq!(base(), "refs/heads/release/1.2");
+
+    // The remote's copy stands in for a local base that was deleted.
+    fixture.git(&["branch", "-D", "release/1.2"]);
+    assert_eq!(base(), "refs/remotes/origin/release/1.2");
+    fixture.git(&["branch", "--track", "release/1.2", "origin/release/1.2"]);
+
+    // Renaming the branch keeps the note.
+    fixture.git(&["branch", "-m", "fix/notes", "fix/release-notes"]);
+    assert_eq!(base(), "refs/heads/release/1.2");
+
+    // The release goes on, and only the worktree gets it.
+    remote.git(&["switch", "release/1.2"]);
+    remote.git(&["commit", "--allow-empty", "-m", "another release fix"]);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["-C", &there, "merge", "--ff-only", "origin/release/1.2"]);
+    assert_eq!(base(), "refs/remotes/origin/release/1.2");
+
+    // The release arrives on main and the worktree moves on to that.
+    remote.git(&["switch", "main"]);
+    remote.git(&["merge", "--no-edit", "release/1.2"]);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["-C", &there, "merge", "--ff-only", "origin/main"]);
+    assert_eq!(base(), "refs/remotes/origin/main");
+
+    // A base that is gone leaves the default branch.
+    fixture.git(&["branch", "-D", "release/1.2"]);
+    fixture.git(&["update-ref", "-d", "refs/remotes/origin/release/1.2"]);
+    assert_eq!(base(), "refs/remotes/origin/main");
+}
+
+/// Squashing leaves the stacked branch's base with commits `main` never gets.
+#[test]
+fn a_stacked_branch_moves_on_to_main_once_its_base_was_squashed_there() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["remote", "set-head", "origin", "main"]);
+    // Commits a second apart, however fast this runs.
+    let commit = |directory: &Path, time: u32, file: &str| {
+        fs::write(directory.join(file), file).unwrap();
+        for arguments in [vec!["add", file], vec!["commit", "-q", "-m", file]] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(arguments)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(
+                    "GIT_COMMITTER_DATE",
+                    format!("{} +0000", 2_000_000_000 + time),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    };
+    let repository = fixture.request.repository.clone();
+    fixture.git(&["switch", "-c", "beneath", "origin/main"]);
+    commit(&repository, 1, "beneath.txt");
+    fixture.git(&["switch", "main"]);
+    let mut input = fixture.input("stacked");
+    input.base = "beneath".into();
+    fixture.resolve(input);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let worktree = fixture.request.destination.clone();
+    let base = || {
+        fixture
+            .service
+            .snapshot(&worktree, &CancellationToken::new())
+            .unwrap()
+            .comparison_base()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
+    commit(&worktree, 2, "stacked.txt");
+    assert_eq!(base(), "refs/heads/beneath");
+
+    commit(&remote.request.repository, 3, "beneath.txt");
+    commit(&remote.request.repository, 4, "other.txt");
+    fixture.git(&["fetch", "origin"]);
+    assert_eq!(base(), "refs/heads/beneath");
+    let there = worktree.to_str().unwrap();
+    fixture.git(&["-C", there, "merge", "--no-edit", "origin/main"]);
+    assert_eq!(base(), "refs/remotes/origin/main");
+}
+
+/// The default branch needs no note, here or on the remote.
+#[test]
+fn a_branch_started_from_the_default_branch_is_compared_with_it() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    remote.git(&["branch", "topic"]);
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["remote", "set-head", "origin", "main"]);
+    // Left by a branch of the same name that lost its ref only.
+    fixture.git(&["config", "branch.one.cagents-base", "refs/heads/elsewhere"]);
+    for (branch, base) in [
+        ("one", "main"),
+        ("two", "origin/main"),
+        ("three", ""),
+        // The remote has it, so it takes no base.
+        ("topic", ""),
+    ] {
+        let mut input = fixture.input(branch);
+        input.base = base.into();
+        fixture.resolve(input);
+        let report = fixture.run(&CancellationToken::new());
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        let snapshot = fixture
+            .service
+            .snapshot(&fixture.request.destination, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(snapshot.created_base, None, "{branch}");
+        assert_eq!(
+            snapshot.comparison_base().unwrap().as_str(),
+            "refs/remotes/origin/main"
+        );
+    }
+    let config = fs::read_to_string(fixture.request.repository.join(".git/config")).unwrap();
+    assert!(!config.contains("cagents-base"), "{config}");
+}
+
 #[test]
 fn intelligent_creation_keeps_local_branch_without_refreshing_upstream() {
     let mut fixture = Fixture::new();
@@ -1316,6 +1516,17 @@ fn intelligent_creation_accepts_linear_and_safe_managed_path_overrides() {
         fixture.git(&["rev-parse", "APP-43"]),
         fixture.git(&["rev-parse", "main"])
     );
+    // Asking for it again names the worktree there is, not its folder.
+    let mut input = fixture.input("APP-43");
+    input.destination = "custom destination/ticket".into();
+    assert!(matches!(
+        fixture
+            .service
+            .resolve_worktree_request(&input, &CancellationToken::new()),
+        Err(RepositoryError::Validation(
+            ValidationError::BranchCheckedOut { branch, path, missing: false }
+        )) if branch == "APP-43" && path == fixture.request.destination
+    ));
     let mut input = fixture.input("APP-44");
     input.destination = fixture.request.destination.to_str().unwrap().into();
     assert!(matches!(

@@ -8,6 +8,12 @@
 #   tests/fixtures/mobile-computers-scene.sh on NAME ARGS...   # mobile-pair-fixture ARGS on one
 #   tests/fixtures/mobile-computers-scene.sh stop
 #
+# workstation has laptop and home-server saved as devices, which it reaches
+# over SSH, so a phone paired with it can be let in on them too: "Also let it
+# reach" in the desktop's pairing question, or `cagents mobile introduce`
+# from there. This needs a development build, which reads the network a
+# fixture gives it.
+#
 # workstation and laptop share a project, "journal", and have branches and
 # pull requests in progress, which an offline GitHub answers for.
 #
@@ -96,7 +102,7 @@ forge() {
         def check($name; $conclusion):
             {__typename: "CheckRun", name: $name, workflowName: "CI", status: "COMPLETED", conclusion: $conclusion,
              startedAt: $now, completedAt: $now, detailsUrl: "https://github.com/fixture/ci/actions/runs/1"};
-        [pr("journal"; 31; "Keep the last row of a Markdown export"; "fix/markdown-export"; {reviewDecision: "APPROVED", statusCheckRollup: [check("tests"; "SUCCESS")]}),
+        [pr("journal"; 31; "Keep the last row of a Markdown export"; "fix/markdown-export"; {fixtureReviewFiles: [{path: "fix-markdown-export.md", changeType: "ADDED", additions: 1, deletions: 0, viewerViewedState: "UNVIEWED"}], reviewDecision: "APPROVED", statusCheckRollup: [check("tests"; "SUCCESS")]}),
          pr("journal"; 28; "Search entries by tag"; "feat/tag-search"; {statusCheckRollup: [check("tests"; "FAILURE")]}),
          pr("billing-service"; 104; "Round invoices once, at the total"; "fix/invoice-rounding"; {isDraft: true}),
          pr("ferry"; 12; "Resume a ferry after a crash"; "fix/crash-on-resume"; {reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [check("tests"; "SUCCESS")]})]' \
@@ -139,6 +145,40 @@ seed_home-server() {
         agent home-server backups 'Prune snapshots' 'Prune the old snapshots'
 }
 
+# network COMPUTER: what it tells of how a phone reaches it, which is the
+# emulator's address for this machine instead of the machine's own.
+network() {
+    local base=$root/$1
+    : >"$base/.native-evidence"
+    jq -n --arg name "$1" --argjson port "$(port "$1")" \
+        --arg key "$(ssh-keygen -lf "$base/host_key.pub" | cut -d' ' -f2)" \
+        '{name: $name, port: $port, host_key: $key, lan: ["10.0.2.2"], connections: []}' \
+        >"$base/home/.cagents-fixture-mobile-host"
+}
+port() { sed -n 's/^port=//p' "$root/$1/state"; }
+
+# saves COMPUTER DEVICE...: these are its devices, reached with a key of its own.
+saves() {
+    local base=$root/$1 bin device data
+    bin=$(sed -n 's/^bin=//p' "$base/state")
+    [ -e "$base/device_key" ] || ssh-keygen -q -t ed25519 -N '' -C fixture-devices -f "$base/device_key"
+    printf '#!/bin/sh\nexec /usr/bin/ssh -F %s "$@"\n' "$base/ssh_config" >"$base/bin/ssh"
+    chmod 755 "$base/bin/ssh"
+    : >"$base/ssh_config"
+    : >"$base/known_hosts"
+    for device in "${@:2}"; do
+        printf 'Host %s\n  HostName 127.0.0.1\n  HostKeyAlias %s\n  Port %s\n  IdentityFile %s\n  IdentitiesOnly yes\n  UserKnownHostsFile %s\n' \
+            "$device" "$device" "$(port "$device")" "$base/device_key" "$base/known_hosts" >>"$base/ssh_config"
+        printf '%s %s\n' "$device" "$(cut -d' ' -f1,2 "$root/$device/host_key.pub")" >>"$base/known_hosts"
+        cat "$base/device_key.pub" >>"$root/$device/authorized_keys"
+        data=$(compgen -G "$root/$device/home/.local/share/cagents*/device-id" | head -1)
+        jq -n --arg name "$device" --arg executable "$bin/cagents" --arg id "$(cat "$data")" \
+            '{name: $name, host: $name, executable: $executable, device_id: $id}'
+    done | jq -s '{devices: .}' >"$base/devices.json"
+    data=$(compgen -G "$base/home/.config/cagents*" | head -1)
+    install -m 600 "$base/devices.json" "$data/devices.json"
+}
+
 case ${1:-} in
 start)
     [ $# -ge 2 ] || { echo "start needs CAGENTS_BIN_DIR" >&2; exit 2; }
@@ -152,6 +192,8 @@ start)
         seeding+=("$!")
     done
     for pid in "${seeding[@]}"; do wait "$pid"; done
+    for name in "${names[@]}"; do network "$name"; done
+    saves workstation laptop home-server
     ;;
 on) shift; on "$@" ;;
 stop)

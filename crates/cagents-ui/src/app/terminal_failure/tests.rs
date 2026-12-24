@@ -255,9 +255,6 @@ fn a_terminal_with_no_live_proof_promises_the_launch_it_will_get() {
     let details = app.terminal_details(card).unwrap();
     assert_eq!(details.code, "terminal_not_hosted");
     assert_eq!(details.consequence, RETRY_FRESH);
-    // That launch is a fresh relaunch under a new ID, so the saved
-    // output is pruned at the next start as for any replacement.
-    assert_eq!(details.output_warning(), Some(OUTPUT_GOES_WITH_RETRY));
 }
 #[test]
 fn each_missing_terminal_says_what_applies_to_it() {
@@ -418,8 +415,6 @@ fn a_refused_retry_keeps_what_the_pane_knew_and_says_this_press_did_nothing() {
         // Pressing again doesn't present the refusal as progress.
         assert_eq!(after.attempt_caption(), "Trying again.");
         assert_eq!(after.attempt_title(), "Checking terminal…");
-        // A later press can still replace it, so the warning stays.
-        assert_eq!(after.output_warning(), Some(OUTPUT_MAY_GO_WITH_RETRY));
     }
 }
 #[test]
@@ -492,8 +487,6 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
     // Without a live proof Retry starts a new terminal; it has nothing
     // to reconnect. This one runs a saved command.
     assert_eq!(details.consequence, RETRY_AFTER_RESTORING_FRESH);
-    // A press once restoring has finished can replace it.
-    assert_eq!(details.output_warning(), Some(OUTPUT_MAY_GO_WITH_RETRY));
     // Until then a press can't say what it will start.
     assert_eq!(details.attempt_title(), "Checking terminal…");
     assert_eq!(
@@ -628,29 +621,6 @@ fn a_refusal_recovery_wrote_for_the_reader_is_what_the_pane_shows() {
     let after = app.terminal_details(card).unwrap();
     assert_eq!(after.code, "terminal_daemon_restarted");
     assert_eq!(after.retry_refusal.as_deref(), Some(sentence));
-}
-#[test]
-fn the_output_warning_follows_what_a_press_could_do() {
-    let (_, _, session) = app_and_session();
-    for (message, warning) in [
-        (TERMINAL_NOT_HOSTED, Some(OUTPUT_GOES_WITH_RETRY)),
-        (TERMINAL_DAEMON_RESTARTED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_RETIRED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_SUPERSEDED, Some(OUTPUT_MAY_GO_WITH_RETRY)),
-        (TERMINAL_MOVED, None),
-    ] {
-        assert_eq!(
-            missing_terminal_warning(message, &session),
-            warning,
-            "{message}"
-        );
-    }
-    // Retry only switches to the chat view here, so nothing is replaced.
-    let (mut app, card, _) = app_and_session();
-    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
-    let mut details = app.terminal_details(card).unwrap();
-    details.consequence = NATIVE_OWNER.into();
-    assert_eq!(details.output_warning(), None);
 }
 #[test]
 fn a_pane_that_retry_cant_help_does_not_make_it_the_main_action() {
@@ -1365,6 +1335,7 @@ fn terminal_diagnostic_actions_reject_another_incident_or_launch() {
             session,
             saved_context: None,
             available: true,
+            unreachable: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1414,6 +1385,7 @@ fn old_reveal_reply_cannot_release_a_new_activation() {
             session,
             saved_context: None,
             available: true,
+            unreachable: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1444,6 +1416,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
             session,
             saved_context: None,
             available: false,
+            unreachable: false,
             pending: true,
             retry_at: Instant::now(),
             failures: 0,
@@ -1452,7 +1425,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation: uuid::Uuid::new_v4(),
-        available: true,
+        result: Ok(()),
     }));
     assert!(!app.terminal_failure.probes[&card].available);
     let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
@@ -1462,7 +1435,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     assert!(!app.terminal_failure.probes[&card].available);
 }
@@ -1490,6 +1463,7 @@ fn probing(app: &mut Cagents, card: CardId, session: &TerminalSession) -> uuid::
             session: session.clone(),
             saved_context: None,
             available: false,
+            unreachable: false,
             pending: true,
             retry_at: Instant::now(),
             failures,
@@ -1506,7 +1480,7 @@ fn a_background_probe_settles_during_a_queued_close() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     let probe = &app.terminal_failure.probes[&card];
     assert!(probe.available && !probe.pending);
@@ -1525,7 +1499,7 @@ fn an_unavailable_probe_arms_its_retry_and_an_available_one_does_not() {
         app.update_terminal_failure(Action::Probed {
             card,
             operation,
-            available: false,
+            result: Err(transcript_location::Unavailable::MetadataMissing),
         })
         .units(),
         1
@@ -1539,7 +1513,7 @@ fn an_unavailable_probe_arms_its_retry_and_an_available_one_does_not() {
     drop(app.update_terminal_failure(Action::Probed {
         card,
         operation,
-        available: true,
+        result: Ok(()),
     }));
     assert!(armed().is_empty());
     assert_eq!(app.terminal_failure.probes[&card].failures, 0);
@@ -1567,7 +1541,7 @@ fn a_due_retry_probes_again() {
     drop(app.update(Message::TerminalFailure(Action::Probed {
         card,
         operation,
-        available: false,
+        result: Err(transcript_location::Unavailable::MetadataMissing),
     })));
     assert!(!app.terminal_failure.probes[&card].pending);
     // The retry time is due by the next update, as when its timer fires.
@@ -1591,6 +1565,7 @@ fn retries_back_off_then_wait_for_other_updates_and_never_arm_remotely() {
         session,
         saved_context: None,
         available: false,
+        unreachable: false,
         pending: true,
         retry_at: now,
         failures: 0,
@@ -1676,6 +1651,51 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
     ));
 }
 
+/// A transcript among more than one listing holds is asked for by its own
+/// place in the folder, and an older device for the listing it knows.
+#[test]
+fn a_transcript_in_a_long_folder_is_asked_for_by_its_place() {
+    use crate::device_service::{Entry, Operation, Reply};
+    let folder = PathBuf::from("/device/data/cagents/transcripts");
+    let name = "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e90.log";
+    let Operation::ListPage {
+        path,
+        after: Some(after),
+    } = transcript_listing(folder.clone(), name, true)
+    else {
+        panic!("a page")
+    };
+    assert_eq!(path, folder);
+    let mut saved = [
+        "00000000-0000-4000-8000-000000000000.log",
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e8f.log",
+        name,
+        "7c1a3c52-6f1e-4a53-9d67-0c7a4d1b2e91.log",
+    ];
+    saved.sort_unstable();
+    assert_eq!(
+        saved.into_iter().find(|saved| *saved > after.as_str()),
+        Some(name),
+        "it leads the page"
+    );
+    assert!(lists_transcript(
+        Ok(Reply::DirectoryPage {
+            path: folder.clone(),
+            entries: vec![Entry {
+                name: name.into(),
+                directory: false,
+                symlink: false,
+            }],
+            more: true,
+        }),
+        name
+    ));
+    assert_eq!(
+        transcript_listing(folder.clone(), name, false),
+        Operation::List { path: folder }
+    );
+}
+
 /// A device's transcript folder opens in Device files, which stand in for
 /// this computer's file manager in a device window.
 #[test]
@@ -1686,9 +1706,10 @@ fn a_device_transcript_folder_opens_in_device_files() {
     drop(app.update_terminal_failure(Action::Prepared {
         card,
         operation,
-        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
-            folder.clone(),
-        )))))),
+        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device {
+            folder: folder.clone(),
+            name: "a.log".into(),
+        }))))),
     }));
     let probe = &app.terminal_failure.probes[&card];
     assert!(!probe.pending && probe.activation.is_none());
@@ -1707,9 +1728,10 @@ fn a_stale_device_transcript_folder_opens_nothing() {
     drop(app.update_terminal_failure(Action::Prepared {
         card,
         operation: earlier,
-        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device(
-            "/device/data/cagents/transcripts".into(),
-        )))))),
+        result: Ok(Permit(Arc::new(Mutex::new(Some(Located::Device {
+            folder: "/device/data/cagents/transcripts".into(),
+            name: "a.log".into(),
+        }))))),
     }));
     assert!(!app.device_ui.open);
     assert!(app.terminal_failure.probes[&card].pending);
@@ -1793,6 +1815,7 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
                 unfinished: false,
                 at_ms: None,
                 detail: Some(reason.into()),
+                restarted_at_ms: None,
                 pull_request: None,
             },
         };

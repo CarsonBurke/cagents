@@ -1035,7 +1035,7 @@ impl Runtime {
             summary,
             ..
         } = &item.content
-            && from.is_empty()
+            && (from.is_empty() || from == sender)
             && !sender.is_empty()
         {
             if delivery_names_agent(from, sender, summary) {
@@ -2640,7 +2640,8 @@ impl Runtime {
     /// A sender the provider addresses only by a task or agent ID, with no
     /// summary to describe it, is named as this conversation lists that
     /// agent, or else as another agent: the ID itself means nothing to the
-    /// person and is never shown.
+    /// person and is never shown. One whose address is a name, as Oh My Pi's
+    /// are, comes named by it and goes by that where it isn't listed.
     pub(in crate::app::chat_ui) fn delivery_heading(
         &self,
         kind: chat::DeliveryKind,
@@ -2654,9 +2655,9 @@ impl Runtime {
         } else {
             summary
         };
-        if from.is_empty() && summary.is_empty() && !sender.is_empty() {
+        if (from.is_empty() || from == sender) && summary.is_empty() && !sender.is_empty() {
             let name = self.listed_agent_name(sender);
-            return chat::delivery_heading(kind, name.as_deref().unwrap_or_default(), "", "");
+            return chat::delivery_heading(kind, name.as_deref().unwrap_or(from), "", "");
         }
         chat::delivery_heading(kind, from, sender, summary)
     }
@@ -3087,22 +3088,23 @@ impl Runtime {
         TEXT_VIEWS.with(|built| built.set(built.get() + 1));
         let target = self.target;
         let prose_actions = |body| {
-            let (body, alignment) = if self.prose_continues(index, slot) {
+            let (body, place) = if self.prose_continues(index, slot) {
                 // Keep the same text measure even when a short fragment or
                 // a copy status needs less or more room than its body.
                 (
                     widget::container(body).width(Length::Fill).into(),
-                    Alignment::End,
+                    hover::Place::Beneath(Alignment::End),
                 )
             } else {
-                (body, Alignment::Start)
+                (body, hover::Place::Beside)
             };
             // Hovering reveals the copy and timestamp overlay cleanly without
             // keeping a persistent always-on copy icon or reserving dead air.
+            // It leaves the words beneath, which are read next, uncovered.
             message_actions(
                 body,
                 self.message_copy(item),
-                alignment,
+                place,
                 self.row_copy_note_shown(item),
             )
         };

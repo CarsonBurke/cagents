@@ -167,11 +167,7 @@ fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reope
     );
     drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
     app.refresh_ui.focused = false;
-    drop(
-        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-            seen_entry,
-        ))),
-    );
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(seen_entry))));
     assert!(
         app.project_ui
             .acknowledged_merged_worktree_notices
@@ -180,21 +176,13 @@ fn merged_worktree_notice_acknowledgements_follow_exact_rows_across_window_reope
 
     app.refresh_ui.focused = true;
     drop(app.update(Message::DismissNotice(replaced)));
-    drop(
-        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-            replaced,
-        ))),
-    );
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(replaced))));
     assert!(
         app.project_ui
             .acknowledged_merged_worktree_notices
             .is_empty()
     );
-    drop(
-        app.update(Message::ChromeUi(Action::MergedWorktreeNoticeVisible(
-            seen_entry,
-        ))),
-    );
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(seen_entry))));
     drop(app.update(Message::DismissNotice(dismissed_entry)));
     let mut app = restart(app, &database, false);
     assert_eq!(
@@ -707,4 +695,32 @@ fn a_saved_presentation_value_this_build_does_not_know_keeps_the_rest_of_the_vie
         serde_json::json!(sidebar::ChangesTab::default())
     );
     assert_eq!(sidebar["files_query"], serde_json::json!("kept"));
+}
+
+#[test]
+fn a_full_disk_is_said_again_after_a_restart_unless_it_was_seen() {
+    use chrome_ui::Action;
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let full = |app: &mut Cagents, percent| {
+        let load = device_load_ui::tests::reading(10, 20, percent);
+        drop(app.update(Message::DeviceLoad(load)));
+        app.notice_stands(NoticeKey::DiskNearlyFull)
+    };
+
+    let mut app = fixture(directory.path());
+    assert!(full(&mut app, 95));
+    let mut app = restart(app, &database, false);
+    assert!(full(&mut app, 95), "nobody saw it");
+
+    let entry = app.notices.recent().next().unwrap().id;
+    drop(app.update(Message::ChromeUi(Action::ToggleNotices)));
+    app.refresh_ui.focused = true;
+    drop(app.update(Message::ChromeUi(Action::NoticeVisible(entry))));
+    let mut app = restart(app, &database, false);
+    assert!(!full(&mut app, 95), "it was seen");
+    assert!(!full(&mut app, 50));
+    let mut app = restart(app, &database, false);
+    assert!(full(&mut app, 95), "there was room since");
 }

@@ -21,7 +21,7 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Automation, Firing, FiringState, SessionMode, Trigger},
+    automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
@@ -564,7 +564,7 @@ impl Handle {
                 Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
             }),
             done.settling.then_some(Duration::from_secs(1)),
-            (!done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
+            (done.held || !done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
         ]
         .into_iter()
         .flatten()
@@ -587,10 +587,13 @@ impl Handle {
         automation
             .and_then(|(mut automation, identity)| {
                 let definition = &mut automation.definition;
-                if let Err(why) = service::validate_target(host, definition, &identity)
-                    .and_then(|_| agent_execution::selected_account(&definition.agent))
+                if let Err((why, problem)) = service::target_to_start(host, definition, &identity)
+                    .and_then(|_| {
+                        agent_execution::selected_account(&definition.agent)
+                            .map_err(|why| (why, StartProblem::Account))
+                    })
                 {
-                    return Ok(Routed::to(AccountRoute::Refused(why)));
+                    return Ok(Routed::to(AccountRoute::Refused(why, problem)));
                 }
                 if let Some(project) = project {
                     definition.agent.target.repository = project.to_owned();
@@ -671,7 +674,7 @@ impl Handle {
         if let Err(error) = crate::host::client::ensure_control_open(host) {
             let now = service::now()?;
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.fail_automation_start(claim.firing.id, error.message, now, false)?;
+            registry.fail_automation_start(claim.firing.id, error.message, now, None)?;
             if claim.definition.precheck.is_some() {
                 // This branch precedes any Worker::launch attempt or proof file.
                 registry.confirm_unlaunched_automation_precheck(
@@ -687,19 +690,22 @@ impl Handle {
         let (directory, identity) = match claim
             .definition
             .startable()
+            .map_err(|error| (error, StartProblem::Permission))
             .and_then(|()| {
-                service::validate_target(host, &claim.definition, &claim.target_identity)
+                service::target_to_start(host, &claim.definition, &claim.target_identity)
             })
             .and_then(|directory| {
-                agent_execution::selected_account(&claim.definition.agent).map(|_| directory)
+                agent_execution::selected_account(&claim.definition.agent)
+                    .map(|_| directory)
+                    .map_err(|error| (error, StartProblem::Account))
             }) {
             Ok(directory) => directory,
-            Err(error) => {
+            Err((error, problem)) => {
                 let now = service::now()?;
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One answering prompts tries again later instead: the cause
                 // may pass, and off it would leave every later prompt waiting.
-                let pause = !claim.definition.when.answers_prompts();
+                let pause = (!claim.definition.when.answers_prompts()).then_some(problem);
                 registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
@@ -758,7 +764,7 @@ impl Handle {
                             claim.firing.id,
                             format!("Cannot start the precheck: {error}"),
                             service::now()?,
-                            false,
+                            None,
                         )?;
                         if nothing_created {
                             match registry.confirm_unlaunched_automation_precheck(
@@ -1404,12 +1410,14 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(firing.automation)?;
-        if let Err(error) = service::validate_target(host, &automation.definition, &identity) {
+        if let Err((error, problem)) =
+            service::target_to_start(host, &automation.definition, &identity)
+        {
             self.0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, true)?;
+                .fail_automation_start(firing.id, error, now, Some(problem))?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;
@@ -1490,15 +1498,15 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(firing.automation)?;
-        match service::validate_target(host, &automation.definition, &identity) {
+        match service::target_to_start(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
                 dispatch_run(host, &automation.definition, accepted, directory),
                 now,
             ),
-            Err(error) => {
+            Err((error, problem)) => {
                 // As in `launch`, one answering prompts tries again later.
-                let pause = !automation.definition.when.answers_prompts();
+                let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
                 self.0
                     .registry
                     .lock()
@@ -1521,7 +1529,7 @@ impl Handle {
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing, error.clone(), now, false)
+                .fail_automation_start(firing, error.clone(), now, None)
                 .or(Err(error))
         })
     }
@@ -1566,6 +1574,16 @@ impl Handle {
             }
             _ => false,
         };
+        // Read while its chat still runs: closing it ends these with it.
+        let mut left_running = if release == AutomationRelease::Fresh && !agent.closed {
+            let handle = agent.session.as_ref().and_then(|session| {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                Some(state.chats.get(&session.id())?.handle())
+            });
+            handle.map_or_else(Vec::new, |handle| handle.background_commands())
+        } else {
+            Vec::new()
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
@@ -1586,6 +1604,19 @@ impl Handle {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let closed = matches!(
+            disposition,
+            Ok(agent_execution::Reconciliation::Closed | agent_execution::Reconciliation::Idle)
+        );
+        if closed {
+            left_running.extend(host.execution().none_left_at_work(run.id));
+        }
+        if closed
+            && !left_running.is_empty()
+            && let Err(error) = registry.automation_left_running(firing.id, &left_running, now)
+        {
+            tracing::warn!(run = %run.id, %error, "what a run left running could not be noted");
+        }
         let result = match disposition {
             // User work in the former run pane may still be running on the
             // same provider. The exact firing's result releases the schedule.
@@ -1605,7 +1636,9 @@ impl Handle {
                 registry.finish_automation_release(firing.id, &current, now)
             }
             Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
-            Ok(agent_execution::Reconciliation::Busy) => {
+            Ok(
+                agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork,
+            ) => {
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.
                 // Retry on the ordinary scheduler cadence without replaying
@@ -1688,7 +1721,7 @@ impl Handle {
                 }
             }
             Ok(Status::CleanupUnconfirmed) | Err(_) if firing.state == FiringState::Interrupted => {}
-            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "The precheck owner ended without a cleanup receipt; its effects and descendants are uncertain".into(), now)?,
+            Ok(Status::CleanupUnconfirmed) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, "cagents can't tell whether its first command has ended. Restarting the computer clears this".into(), now)?,
             Err(error) => self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).interrupt_automation_precheck(firing.id, format!("Cannot verify precheck cleanup: {error}"), now)?,
         }
         Ok(false)

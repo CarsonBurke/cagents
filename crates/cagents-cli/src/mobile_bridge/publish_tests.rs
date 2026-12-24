@@ -3,8 +3,8 @@ use std::path::Path;
 use cagents::{
     github::{GitHubRepoKey, PullRequest},
     github_identity::PullRequestKey,
-    process::CancellationToken,
-    repository::{GitHubRead, RepositoryReply, RepositoryService, git_failure},
+    process::{CancellationToken, CommandSpec, ProcessFailureKind, process_failure},
+    repository::{GitHubRead, HeadState, RepositoryReply, RepositoryService, git_failure},
     work::{Forge, Item},
 };
 
@@ -18,6 +18,8 @@ struct Desk {
     remote: tempfile::TempDir,
     github: GitHubAvailability,
     created: Vec<CreatePullRequestRequest>,
+    /// What gh says instead of creating the next pull request.
+    refusal: Option<&'static str>,
     /// Runs in the checkout before the next change, while the phone's request
     /// waits, as an agent might.
     first: Option<fn(&Path)>,
@@ -59,6 +61,7 @@ impl Desk {
             remote,
             github: GitHubAvailability::NotAssociated,
             created: Vec::new(),
+            refusal: None,
             first: None,
             meanwhile: None,
             base: "origin/main",
@@ -246,7 +249,14 @@ impl Change for Desk {
                 request,
                 amend: false,
                 amends: None,
+                shown: Some(shown),
             } => {
+                let branch = git(&request.worktree, &["symbolic-ref", "--short", "HEAD"]);
+                assert_eq!(shown.operation, None);
+                assert!(
+                    matches!(&shown.head, HeadState::Branch { name, .. } if *name == branch),
+                    "{shown:?}"
+                );
                 let commit = service
                     .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])
                     .arg(&request.message);
@@ -265,6 +275,20 @@ impl Change for Desk {
             }
             RepositoryRequest::PushCommit { request, commit } => {
                 RepositoryReply::Push(service.push_commit(&request, &commit, &never).unwrap())
+            }
+            RepositoryRequest::CreatePullRequest { .. } if self.refusal.is_some() => {
+                let said = self.refusal.take().unwrap_or_default();
+                let mut failure = process_failure(
+                    &CommandSpec::new("gh"),
+                    ProcessFailureKind::Exit,
+                    "process exited with status 1",
+                    true,
+                );
+                failure.exit_code = Some(1);
+                failure.stderr = said.into();
+                RepositoryReply::PullRequestCreated(Ok(PullRequestCreationOutcome::NotCreated {
+                    failure,
+                }))
             }
             RepositoryRequest::CreatePullRequest { request, .. } => {
                 let repository = request.repository.clone();
@@ -1110,6 +1134,23 @@ fn a_pull_request_is_opened_as_it_was_shown() {
     assert_eq!(created.body, "All of them.");
     assert!(created.draft);
     assert_eq!((&*created.base, &*created.head), ("main", "feature"));
+}
+
+#[test]
+fn a_pull_request_that_already_exists_is_linked() {
+    let mut desk = Desk::on_github();
+    let offer = desk.next().pull_request.unwrap();
+    desk.refusal = Some(
+        "a pull request for branch \"feature\" into branch \"main\" already exists:\nhttps://github.com/acme/shop/pull/8\n",
+    );
+
+    let refused = desk.open(&offer.seen).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "The pull request wasn't opened: This branch already has an open pull request: \
+         https://github.com/acme/shop/pull/8"
+    );
 }
 
 #[test]

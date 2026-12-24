@@ -1327,6 +1327,20 @@ impl Cagents {
             .find(|id| self.is_open_chat(*id))
     }
 
+    /// Whether an agent in a terminal left of `chat` names `channel` before it.
+    pub(super) fn agent_leads(&self, channel: &ProjectChannel, chat: CardId) -> bool {
+        channel
+            .cards
+            .iter()
+            .take_while(|id| **id != chat)
+            .any(|id| {
+                self.sidebar_state.card_activity(*id).is_some()
+                    && self.card_state(*id).is_some_and(|card| {
+                        card.existence.is_open() && matches!(card.kind, CardKind::Terminal(_))
+                    })
+            })
+    }
+
     pub(super) fn is_open_chat(&self, card: CardId) -> bool {
         self.card_state(card)
             .is_some_and(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
@@ -3111,6 +3125,15 @@ impl Cagents {
                     .position(|channel| channel.id == active)
             })
             .map(|index| self.channel_successor(index));
+        // The keyboard asked for this on the channel's own row, which is on
+        // its way out, so it goes on to the row beside it. Leaving the channel
+        // that is shown takes it to the one shown instead.
+        let next_row = (requested_here
+            && successor.is_none()
+            && !crate::interaction::pointer_pressed_last())
+        .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
+        .flatten()
+        .map(|next| sidebar::hand_on_from_channels(started.iter().map(|(id, ..)| *id), next));
         self.refresh_sidebar_channels();
         let leave = match successor {
             Some((project_id, successor)) => self.land_after_channel(project_id, successor),
@@ -3137,6 +3160,7 @@ impl Cagents {
         for id in closing {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
+        tasks.extend(next_row.map(|task| task.map(cosmic::Action::App)));
         Task::batch(tasks)
     }
 
@@ -4070,8 +4094,15 @@ impl Cagents {
             return false;
         }
         let expected_revision = view.revision;
-        Arc::make_mut(&mut self.durable).channels[index].title = title.clone();
-        Arc::make_mut(&mut self.durable).channels[index].title_source = source;
+        // The name shown may be that of an agent stopped in a terminal left of
+        // the chat, which only the daemon can tell. Its answer renames the row.
+        let shows = self.durable.channels[index].title.is_empty()
+            || view.leading_terminals().next().is_none();
+        if shows {
+            let channel = &mut Arc::make_mut(&mut self.durable).channels[index];
+            channel.title.clone_from(&title);
+            channel.title_source = source;
+        }
         self.publish_model_edit(ModelEdit::SuggestConversationTitle {
             id,
             card,
@@ -4079,8 +4110,10 @@ impl Cagents {
             title,
             source,
         });
-        self.refresh_sidebar_channels();
-        self.persist();
+        if shows {
+            self.refresh_sidebar_channels();
+            self.persist();
+        }
         true
     }
 
@@ -4256,44 +4289,7 @@ impl Cagents {
                     {
                         schedules.push(schedule);
                     }
-                    // A live agent shows as its provider; an open shell with no
-                    // agent as a terminal. A chat whose provider has not
-                    // started, or has ended, has no one to show.
-                    let member = match (state.card_activity(*id), &card.kind) {
-                        // A native chat reports an unknown state once its
-                        // provider has exited, and before it has started.
-                        (Some(activity), CardKind::Chat(_))
-                            if activity.state == crate::agent::ActivityState::Unknown =>
-                        {
-                            None
-                        }
-                        (Some(activity), _) => Some(sidebar::ChannelMember::Agent(
-                            activity.provider,
-                            sidebar::ChannelMemberState::of(activity.state, attention.limited != 0),
-                        )),
-                        // A shell that ended, or whose runtime failed, has
-                        // nobody in it.
-                        (None, CardKind::Terminal(session))
-                            if !super::terminal_ended(session)
-                                && !matches!(
-                                    session.continuity,
-                                    TerminalContinuity::Failed { .. }
-                                ) =>
-                        {
-                            Some(
-                                match crate::agent::Provider::recognize_launch(&session.launch) {
-                                    // An agent launched in the terminal that has
-                                    // yet to report what it is doing.
-                                    Some(provider) => sidebar::ChannelMember::Agent(
-                                        provider,
-                                        sidebar::ChannelMemberState::Running,
-                                    ),
-                                    None => sidebar::ChannelMember::Terminal,
-                                },
-                            )
-                        }
-                        (None, _) => None,
-                    };
+                    let member = self.channel_member(card);
                     // The row's mark is the leftmost agent pane, the one the
                     // user reads the channel by in its pane strip; the cards
                     // are in pane order. Who needs the user is still told

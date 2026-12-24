@@ -236,12 +236,14 @@ pub fn is_notice(message: &str) -> bool {
 }
 
 /// Whether `message` answers one send and leaves the conversation as it
-/// was: a [`DeliveryOutcome`] that does, or an [`account_switch_refused`]
-/// report. The next attempt, whether the reader's or an automatic one,
-/// replaces it.
+/// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
+/// report, or the daemon's word that it had no room to store the message
+/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
+/// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()
+        || message.trim() == crate::terminal_ipc::DISK_FULL
 }
 
 /// What a send's notice says when its automatic account switch was refused
@@ -250,6 +252,11 @@ pub fn answers_one_send(message: &str) -> bool {
 /// reason varies, so it follows in [`account_switch_refused`] and the notice
 /// keeps it under Details.
 pub const ACCOUNT_SWITCH_REFUSED: &str = "Your message wasn't sent. This conversation's account can't be used right now, and cagents couldn't move the conversation to another account.";
+/// The daemon's refusal of an account switch asked for from a state the
+/// conversation has since moved on from. Nothing closed. What followed may be
+/// only the end of a turn's own reporting, such as its final usage, so whoever
+/// asked may look again and ask from what it finds.
+pub const ACCOUNT_SWITCH_OUTDATED: &str = "The conversation changed just before it could move to another account, so it was left as it was.";
 /// The next step under [`ACCOUNT_SWITCH_REFUSED`]: the message is still in the
 /// composer, and whether sending again can help depends on the reason.
 pub const ACCOUNT_SWITCH_REFUSED_ACTION: &str = "Check the details before sending again.";
@@ -335,22 +342,34 @@ fn last_words(report: &str) -> Vec<String> {
     while !printed.is_char_boundary(start) {
         start += 1;
     }
-    let mut lines: Vec<_> = crate::process::readable_lines(&printed.as_bytes()[start..])
+    last_said(crate::process::readable_lines(&printed.as_bytes()[start..]))
+}
+
+/// The last of `lines` that can say why a provider ended.
+fn last_said(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut lines: Vec<_> = lines
         .filter_map(|line| said_line(&line).map(str::to_owned))
         .collect();
     lines.drain(..lines.len().saturating_sub(LAST_LINES));
     lines
 }
 
+/// Why a provider ended, by the `lines` it printed as errors: one bounded
+/// line, or `None` when they give no reason.
+pub fn printed_reason(lines: impl Iterator<Item = String>) -> Option<String> {
+    stated_reason(&last_said(lines))
+}
+
 /// What a printed line says, without the time and level a log leads it with.
 /// `None` for one that gives no reason: a log line below an error, a stack
-/// frame, a hint about traces, or a line without words.
+/// frame, a hint about traces, the runtime's version, or a line without words.
 fn said_line(line: &str) -> Option<&str> {
     let line = line.trim();
     if !line.contains(char::is_alphanumeric)
         || line.starts_with("at ")
         || line.starts_with("note: ")
         || line.starts_with("Node.js v")
+        || line.starts_with("Bun v")
     {
         return None;
     }
@@ -372,7 +391,7 @@ fn stated_reason(lines: &[String]) -> Option<String> {
     const LIMIT: usize = 160;
     let named = lines.iter().rposition(|line| {
         let line = line.to_ascii_lowercase();
-        ["error", "fatal", "panicked at"]
+        ["error", "fatal", "panicked at", "panic(", "panic: "]
             .iter()
             .any(|word| line.contains(word))
     });
@@ -441,7 +460,8 @@ pub struct Failure<'a> {
     pub action: &'static str,
     pub reset: Option<String>,
     /// The provider's own reason, where the summary stands in for words the
-    /// reader needs to see as well: why a login has no allowance.
+    /// reader needs to see as well: why a login has no allowance, or what a
+    /// failure known only by its code is about.
     pub reason: Option<&'a str>,
     pub details: &'a str,
 }
@@ -459,13 +479,17 @@ impl<'a> Failure<'a> {
         // An adapter's report is classified by what it repeats, as the item
         // carrying the same text is, so the two read as one failure. Its code
         // decides only what the text leaves open.
-        let (code, text) = match claude_error_parts(message) {
-            Some((code, body)) if !body.trim().is_empty() => (Some(code), body),
+        let codex = (provider == Provider::Codex)
+            .then(|| codex_error_parts(message))
+            .flatten();
+        let (reported_kind, text) = match (codex, claude_error_parts(message)) {
+            (Some((code, body)), _) => (Some(code.kind()), body),
+            (None, Some((code, body))) if !body.trim().is_empty() => (
+                (code == "rate_limit").then_some(FailureKind::AccountLimit),
+                body,
+            ),
             _ => (None, message),
         };
-        let reported_kind = code
-            .filter(|code| *code == "rate_limit")
-            .map(|_| FailureKind::AccountLimit);
         // The runtime's words carry on with what the connection failed with,
         // which is no failure of the reader's network.
         if text.starts_with(CONNECTION_LOST) {
@@ -688,9 +712,14 @@ impl<'a> Failure<'a> {
             // are one failure.
             None => Cow::Borrowed(text),
         };
-        let reason = (kind == FailureKind::NoAllowance)
-            .then(|| super::no_allowance_reason(provider, text.trim_start()))
-            .flatten();
+        let reason = if codex.is_some() {
+            // Words that didn't tell the kind say something it doesn't.
+            Some(text.trim())
+        } else {
+            (kind == FailureKind::NoAllowance)
+                .then(|| super::no_allowance_reason(provider, text.trim_start()))
+                .flatten()
+        };
         Some(Self {
             kind,
             key,
@@ -741,10 +770,64 @@ pub fn claude_error_parts(message: &str) -> Option<(&str, &str)> {
     .then_some((code, body))
 }
 
+/// What the code of a Codex error says for certain, whatever its words do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexErrorCode {
+    /// The account's allowance is spent.
+    UsageLimit,
+    Overloaded,
+    /// Codex's own sign-in was refused.
+    Unauthorized,
+}
+
+impl CodexErrorCode {
+    const ALL: [Self; 3] = [Self::UsageLimit, Self::Overloaded, Self::Unauthorized];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usage_limit",
+            Self::Overloaded => "overloaded",
+            Self::Unauthorized => "unauthorized",
+        }
+    }
+
+    fn kind(self) -> FailureKind {
+        match self {
+            Self::UsageLimit => FailureKind::AccountLimit,
+            Self::Overloaded => FailureKind::Capacity,
+            Self::Unauthorized => FailureKind::Authentication,
+        }
+    }
+}
+
+/// How the Codex adapter reports an error whose words leave its kind open: its
+/// code, then `body`. Words that say it already are the whole report, so a
+/// code never speaks over them.
+pub fn codex_error_report(code: CodexErrorCode, body: String) -> String {
+    if body.trim().is_empty() || Failure::parse(Provider::Codex, &body).is_some() {
+        body
+    } else {
+        format!("Codex: {}\n{body}", code.as_str())
+    }
+}
+
+/// The code and words of a [`codex_error_report`].
+pub fn codex_error_parts(message: &str) -> Option<(CodexErrorCode, &str)> {
+    let (name, body) = message.strip_prefix("Codex: ")?.split_once('\n')?;
+    let code = CodexErrorCode::ALL
+        .into_iter()
+        .find(|code| code.as_str() == name)?;
+    (!body.trim().is_empty()).then_some((code, body))
+}
+
 /// What a failure says in the provider's own words, without the envelope a
-/// [`claude_error_report`] adds around them. The report and the transcript
-/// item it repeats are one failure, so this is what identifies it.
+/// [`claude_error_report`] or a [`codex_error_report`] adds around them. The
+/// report and the transcript item it repeats are one failure, so this is what
+/// identifies it.
 pub fn reported_text(message: &str) -> &str {
+    if let Some((_, body)) = codex_error_parts(message) {
+        return body;
+    }
     match claude_error_parts(message) {
         Some((_, body)) if !body.trim().is_empty() => body,
         _ => message,
@@ -1415,6 +1498,17 @@ mod tests {
         // Text quoting the report is not one.
         assert_eq!(not_installed_provider(&format!("Earlier: {report}")), None);
         assert!(!is_notice(&report));
+    }
+
+    /// The message stays in the composer, and the answer above it is as
+    /// finished as it was.
+    #[test]
+    fn a_full_disk_refuses_the_send_and_not_the_conversation() {
+        use crate::terminal_ipc::DISK_FULL;
+        assert!(answers_one_send(DISK_FULL) && is_notice(DISK_FULL));
+        // A tool that found no room failed in the conversation.
+        assert!(!is_notice("No space left on device (os error 28)"));
+        assert!(!is_notice(&format!("Claude said: {DISK_FULL}")));
     }
 
     /// A refused switch's report keeps the daemon's reason after its summary,
@@ -2216,6 +2310,16 @@ mod tests {
                 "Error: spawn ENOENT\n    at Process.onexit (node:internal/child_process:1:2)\n\nNode.js v22.1.0",
                 "Error: spawn ENOENT",
             ),
+            (
+                "thread 'main' panicked at src/main.rs:1:2:\nindex out of bounds\nstack backtrace:\n   1: core::panicking::panic_fmt\n   2: core::panic::location\nnote: Some details are omitted",
+                "index out of bounds",
+            ),
+            // Claude Code's runtime closes with its own version.
+            ("it can't go on\n\nBun v1.5.0 (Linux x64)", "it can't go on"),
+            (
+                "Bun v1.5.0 (6a65ecb61) Linux x64\npanic(main thread): Segmentation fault at address 0x0\noh no: Bun has crashed",
+                "panic(main thread): Segmentation fault at address 0x0",
+            ),
         ] {
             assert_eq!(
                 summary("exit status: 3", printed),
@@ -2447,6 +2551,58 @@ mod tests {
         assert_eq!(
             Failure::parse(Provider::Claude, &truncated).map(|failure| failure.kind),
             Some(FailureKind::AccountLimit)
+        );
+    }
+
+    #[test]
+    fn a_codex_code_decides_only_what_the_words_leave_open() {
+        for (code, words, kind) in [
+            (
+                CodexErrorCode::UsageLimit,
+                "Your workspace is out of credits. Add credits to continue.",
+                FailureKind::AccountLimit,
+            ),
+            (
+                CodexErrorCode::Overloaded,
+                "Flex capacity unavailable.",
+                FailureKind::Capacity,
+            ),
+            (
+                CodexErrorCode::Unauthorized,
+                "Your session has ended.",
+                FailureKind::Authentication,
+            ),
+        ] {
+            assert!(Failure::parse(Provider::Codex, words).is_none(), "{words}");
+            let report = codex_error_report(code, words.into());
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.reason, Some(words));
+            assert_eq!(failure.key, words);
+            assert_eq!(reported_text(&report), words);
+            assert_eq!(headline(&report), headline(words));
+            assert_eq!(
+                super::super::requires_sign_in(Provider::Codex, &report),
+                code == CodexErrorCode::Unauthorized
+            );
+            // Only Codex's adapter writes these.
+            assert!(Failure::parse(Provider::Claude, &report).is_none());
+        }
+        // Clear words stand, whatever the code.
+        for words in [
+            "Selected model is at capacity. Please try a different model.",
+            "You've hit your usage limit. Try again later.",
+            "",
+        ] {
+            assert_eq!(
+                codex_error_report(CodexErrorCode::Unauthorized, words.into()),
+                words
+            );
+        }
+        // Prose that opens the same way is no report.
+        assert_eq!(
+            reported_text("Codex: something\nelse"),
+            "Codex: something\nelse"
         );
     }
 }

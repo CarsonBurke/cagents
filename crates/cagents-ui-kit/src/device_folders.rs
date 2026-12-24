@@ -3,14 +3,14 @@
 //! computer's: the Files panel of a device folder project, the device files
 //! dialog, and a device repository pane's folder tab all read them here.
 
-use crate::device_service::{Entry, Operation, ReadConnection, ReadFailure, Reply};
+use crate::device_service::{Entry, Operation, ReadConnection, ReadFailure, Reply, Unanswered};
 use crate::repository::{RepositoryReply, RepositoryRequest};
 use crate::repository_widget::RepositoryFile;
 use std::path::{Path, PathBuf};
 
-/// The most folders a device folder search lists. Each is a request to the
-/// device, so a filter over a large tree says it searched only part of it
-/// rather than walking all of it.
+/// The most folders a search lists on a device whose cagents can't search by
+/// itself. Each is a request to the device, so a filter over a large tree
+/// says it searched only part of it rather than walking all of it.
 pub const DEVICE_FOLDER_SEARCH_FOLDERS: usize = 500;
 
 /// As many entries as [`crate::repository_widget::load_directory_listing`]
@@ -87,17 +87,26 @@ pub trait DeviceSession {
         query: &str,
         cancellation: &crate::repository::CancellationToken,
     ) -> Result<crate::repository_widget::FileMatches, String> {
-        crate::repository_widget::search_listed_files(
-            query,
-            cancellation,
-            DEVICE_FOLDER_SEARCH_FOLDERS,
-            |relative| match self.listing(root, relative, false) {
-                Ok(files) => Ok(Some(files)),
-                Err(error) if self.lost() || relative.as_os_str().is_empty() => Err(error),
-                Err(_) => Ok(None),
-            },
-        )
+        search_folder_by_folder(self, root, query, cancellation)
     }
+}
+
+fn search_folder_by_folder<Session: DeviceSession + ?Sized>(
+    session: &mut Session,
+    root: &Path,
+    query: &str,
+    cancellation: &crate::repository::CancellationToken,
+) -> Result<crate::repository_widget::FileMatches, String> {
+    crate::repository_widget::search_listed_files(
+        query,
+        cancellation,
+        DEVICE_FOLDER_SEARCH_FOLDERS,
+        |relative| match session.listing(root, relative, false) {
+            Ok(files) => Ok(Some(files)),
+            Err(error) if session.lost() || relative.as_os_str().is_empty() => Err(error),
+            Err(_) => Ok(None),
+        },
+    )
 }
 
 impl DeviceSession for DeviceFolders {
@@ -126,6 +135,29 @@ impl DeviceSession for DeviceFolders {
     fn lost(&self) -> bool {
         self.lost
     }
+
+    /// The device walks the tree itself, honoring its ignore files as this
+    /// computer does. An older one is walked from here.
+    fn search(
+        &mut self,
+        root: &Path,
+        query: &str,
+        cancellation: &crate::repository::CancellationToken,
+    ) -> Result<crate::repository_widget::FileMatches, String> {
+        let found = crate::file_search::names_on_device(
+            root,
+            query,
+            crate::sidebar::MAX_VISIBLE_FILE_ROWS,
+            cancellation,
+        );
+        match found {
+            Ok(found) => Ok(found.into()),
+            Err(Unanswered::Outdated(_)) => {
+                search_folder_by_folder(self, root, query, cancellation)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
 }
 
 fn read_failure(failure: ReadFailure, doing: &str) -> String {
@@ -139,18 +171,13 @@ fn read_failure(failure: ReadFailure, doing: &str) -> String {
 }
 
 /// Why the device wouldn't list the folder at `path`, in a person's terms.
-/// The device sends the filesystem's own words, which arrive framed as a
-/// rejected request; those are in the log, and an error a folder doesn't
-/// usually give keeps them here too.
+/// The device sends the filesystem's own words; those are in the log, and an
+/// error a folder doesn't usually give keeps them here too.
 fn folder_refusal(path: &Path, message: &str) -> String {
     tracing::warn!(path = %path.display(), %message, "the device could not list a folder");
-    let reason = message
-        .strip_prefix("daemon rejected the request (")
-        .and_then(|framed| framed.split_once("): "))
-        .map_or(message, |(_, reason)| reason);
     // The number is the same on every device the daemon runs on, whatever
     // language its words are in.
-    let failed = |error: &str| reason.ends_with(error);
+    let failed = |error: &str| message.ends_with(error);
     if failed("(os error 2)") {
         "This folder can't be found. It may have been moved or deleted.".to_owned()
     } else if failed("(os error 13)") || failed("(os error 1)") {
@@ -158,7 +185,7 @@ fn folder_refusal(path: &Path, message: &str) -> String {
     } else if failed("(os error 20)") {
         "This is a file, not a folder.".to_owned()
     } else {
-        format!("This folder can't be opened: {reason}")
+        format!("This folder can't be opened: {message}")
     }
 }
 
@@ -246,19 +273,19 @@ mod tests {
     fn a_folder_the_device_cannot_list_says_why_plainly() {
         for (message, shown) in [
             (
-                "daemon rejected the request (InvalidRequest): No such file or directory (os error 2)",
+                "No such file or directory (os error 2)",
                 "This folder can't be found. It may have been moved or deleted.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Permission denied (os error 13)",
+                "Permission denied (os error 13)",
                 "You don't have permission to open this folder.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Not a directory (os error 20)",
+                "Not a directory (os error 20)",
                 "This is a file, not a folder.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Input/output error (os error 5)",
+                "Input/output error (os error 5)",
                 "This folder can't be opened: Input/output error (os error 5)",
             ),
             (

@@ -4,6 +4,7 @@ mod comments;
 
 use super::fields::{Detail, Row, seconds, word};
 use super::*;
+use cagents::agent_execution::directory::Shown;
 use cagents::control::grammar::work::*;
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
@@ -160,6 +161,7 @@ pub(super) fn execute_with_context(
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
+        WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
         WorkCommand::Comments { command } => comments::execute(command, context),
         WorkCommand::Steward { command } => steward::execute(command, context),
@@ -684,10 +686,7 @@ fn remove(
     };
     Ok(CommandOutput {
         command: "work.rm",
-        human: removed_human(
-            &removed,
-            cagents::device::selected().map(|device| device.name.as_str()),
-        ),
+        human: removed_human(&removed),
         data: json!({ "plan": plan, "removed": removed }),
     })
 }
@@ -833,26 +832,16 @@ fn plan_human(plan: &RemovalPlan) -> String {
     lines.join("\n")
 }
 
-/// What a removal on `device`, or this one when `None`, did. The snapshot is
-/// in that device's repository alone, so the receipt says where to restore it:
-/// the command would fail in another clone.
-fn removed_human(removed: &Removed, device: Option<&str>) -> String {
+/// What a removal did. The snapshot is in that device's repository alone, so
+/// the command to restore it names the device.
+fn removed_human(removed: &Removed) -> String {
     let mut lines = vec![format!("Removed {}", removed.path.display())];
     if let Some(snapshot) = &removed.snapshot {
-        // Git restores into a worktree, not into the common directory that
-        // names the project.
-        let project = match removed.project.parent() {
-            Some(checkout) if removed.project.ends_with(".git") => checkout,
-            _ => &removed.project,
-        };
-        let device = device.map_or_else(String::new, |device| {
-            format!(" on {}", super::format::plain(device))
-        });
+        let refname = &snapshot.refname;
         lines.push(format!(
-            "Unsaved work is in {refname}; restore it with `git stash apply --index {refname}` \
-             in any worktree of {project}{device}",
-            refname = snapshot.refname,
-            project = project.display(),
+            "Unsaved work is in {refname}; bring the worktree back with `{} work restore {}`",
+            super::format::program(),
+            refname.rsplit('/').next().unwrap_or(refname),
         ));
     }
     if let Some(branch) = &removed.deleted_branch {
@@ -940,15 +929,27 @@ fn list(
     let holders_shown = !board.items.is_empty()
         && (arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "holder"));
     // The board is worth listing without its holders.
+    let mut reads_on = true;
     let (holders, holders_unavailable) = if holders_shown {
         match daemon.client.work_holders(scope.clone()) {
             Ok(Some(holders)) => (holders, None),
             Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
-            Err(error) => (Holders::default(), Some(error.to_string())),
+            Err(error) => {
+                reads_on = false;
+                (Holders::default(), Some(error.to_string()))
+            }
         }
     } else {
         (Holders::default(), None)
     };
+    // A failed read may leave its reply behind for the next, so this is the
+    // last, and is left out after one.
+    let sessions_shown =
+        arguments.fields.is_empty() || arguments.fields.iter().any(|field| field == "sessions");
+    if reads_on && sessions_shown && board.items.iter().any(|item| !item.sessions.is_empty()) {
+        let standings = super::sessions::standings(&mut daemon.client);
+        cagents::work::tell_standings(&mut board, &standings);
+    }
     // The card of the worktree this shell is in is always listed.
     let current =
         local_directory().and_then(|directory| current_worktree(&board.items, &directory));
@@ -1235,7 +1236,7 @@ fn card_json(
         .map(|session| {
             Row::new(detail)
                 .put("id", session.id)
-                .put("state", session.state.observed(session.provider).map(word))
+                .put("state", state_word(session))
                 .into_value()
         })
         .collect();
@@ -1665,60 +1666,52 @@ fn row(
     ]
 }
 
+/// What a session is doing, in the words of `cagents ls --json`, save that
+/// it names what a wait is for. A terminal with no observed agent has no
+/// state.
+fn state_word(session: &cagents::work::Session) -> Option<Value> {
+    Some(match session.shown()? {
+        Shown::Reported(activity) => word(activity),
+        shown => shown.word().replace(' ', "_").into(),
+    })
+}
+
 /// A card's sessions counted by what they are doing, busiest first:
 /// "2 working, 3 idle", then terminals with no observed agent, which have
-/// no state: "1 shell". `cagents ls` lists them.
+/// no state: "1 shell". `cagents ls` lists them, in the same words.
 fn sessions(sessions: &[cagents::work::Session]) -> String {
-    use cagents::agent::ActivityState;
-    let count = |of: fn(Option<ActivityState>) -> bool| {
+    use cagents::agent::{ActivityState, standing::Failure};
+    const ORDER: [Shown; 14] = [
+        Shown::Reported(ActivityState::Working),
+        Shown::Stopping,
+        Shown::Starting,
+        // Every kind of wait counts as waiting.
+        Shown::Reported(ActivityState::Waiting),
+        Shown::Failed(Failure::Failed),
+        Shown::Failed(Failure::Crashed),
+        Shown::Failed(Failure::CutOff),
+        Shown::Limited,
+        Shown::Reported(ActivityState::Background),
+        Shown::Reported(ActivityState::LeftRunning),
+        Shown::Reported(ActivityState::Scheduled),
+        Shown::Reported(ActivityState::Idle),
+        Shown::Reported(ActivityState::Unknown),
+        Shown::Exited,
+    ];
+    let count = |name: Option<&str>| {
         sessions
             .iter()
-            .filter(|session| of(session.state.observed(session.provider)))
+            .filter(|session| session.shown().map(Shown::word) == name)
             .count()
     };
-    let counts = [
-        (
-            count(|state| state == Some(ActivityState::Working)),
-            "working",
-            "working",
-        ),
-        // Every kind of wait counts as waiting.
-        (
-            count(|state| state.is_some_and(ActivityState::waits_on_user)),
-            "waiting",
-            "waiting",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Background)),
-            "background",
-            "background",
-        ),
-        (
-            count(|state| state == Some(ActivityState::LeftRunning)),
-            "left running",
-            "left running",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Scheduled)),
-            "scheduled",
-            "scheduled",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Idle)),
-            "idle",
-            "idle",
-        ),
-        (
-            count(|state| state == Some(ActivityState::Unknown)),
-            "running",
-            "running",
-        ),
-        (count(|state| state.is_none()), "shell", "shells"),
-    ]
-    .into_iter()
-    .filter(|(count, ..)| *count > 0)
-    .map(|(count, one, many)| format!("{count} {}", if count == 1 { one } else { many }))
-    .collect::<Vec<_>>();
+    let shells = count(None);
+    let counts = ORDER
+        .into_iter()
+        .map(|shown| (count(Some(shown.word())), shown.word()))
+        .chain([(shells, if shells == 1 { "shell" } else { "shells" })])
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, name)| format!("{count} {name}"))
+        .collect::<Vec<_>>();
     if counts.is_empty() {
         "-".into()
     } else {
@@ -1727,5 +1720,6 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod restore;
 #[cfg(test)]
 mod tests;

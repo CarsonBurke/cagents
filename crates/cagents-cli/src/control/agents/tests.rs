@@ -1660,22 +1660,61 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
     };
     assert!(interrupt);
 
+    let mut standing = Run {
+        id: cagents::model::RunId::new(),
+        agent: cagents::model::AgentId::new(),
+        state: State::Accepted,
+        revision: 1,
+        accepted_ms: 0,
+        started_ms: None,
+        finished_ms: None,
+        provider_key: None,
+        result: Default::default(),
+    };
     assert_eq!(
-        start_phrase(&Start::Sent { resumed: false }, Handles::default()),
+        start_phrase(
+            &Start::Sent { resumed: false },
+            &standing,
+            Handles::default()
+        ),
         "; sending it to the agent"
     );
-    assert!(start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened"));
+    assert!(
+        start_phrase(
+            &Start::Sent { resumed: true },
+            &standing,
+            Handles::default()
+        )
+        .contains("reopened")
+    );
     let run = cagents::model::RunId::new();
     assert_eq!(
-        start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: Some(run) },
+            &standing,
+            Handles::default()
+        ),
         format!(
             "; it waits, unsent, until run {} ends, then starts",
             Handles::default().name(run)
         )
     );
     assert_eq!(
-        start_phrase(&Start::Queued { behind: None }, Handles::default()),
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
         "; it waits, unsent, until the agent's current turn ends, then starts"
+    );
+    standing.result.diagnostic = Some(cagents::agent_execution::WAITS_FOR_SLOT.into());
+    assert_eq!(
+        start_phrase(
+            &Start::Queued { behind: None },
+            &standing,
+            Handles::default()
+        ),
+        "; no agent slot is free for you, so it waits, unsent, and starts once one is"
     );
 }
 
@@ -1993,14 +2032,14 @@ fn summary(agent: &str, run: &str) -> Summary {
 
 #[test]
 fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], "cagents"), "No open agents");
+    assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2010,7 +2049,96 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], "cagents").contains("Outcome uncertain"));
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+}
+
+/// What an agent lost when the computer stopped shows beside a run that
+/// succeeded, and not while a run of its own goes on.
+#[test]
+fn an_agent_cut_off_after_its_run_says_so() {
+    let mut entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let why = "cut off; 1 command was still running: Run host tests";
+    let lost = |agent, name: Option<&str>| AgentLost {
+        agent,
+        why: why.to_owned(),
+        name: name.map(str::to_owned),
+    };
+    let stopped = [lost(entry.agent.id, None)];
+    entry.state = cagents::agent_execution::State::Succeeded;
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+    assert_eq!(
+        human,
+        "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
+             abcdef00  claude    Succeeded  12345678  cut off; 1 command was still running: Run host tests\n\
+             (project at /repo)\n\
+             hint: `cagents agent status abcdef00` shows its latest result; \
+             `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
+    );
+    let row = summary_row(&entry, &[], &stopped, false, Detail::Sparse);
+    assert_eq!(row["stopped"], why);
+    entry.state = cagents::agent_execution::State::Interrupted;
+    assert!(!list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents").contains("send"));
+    entry.state = cagents::agent_execution::State::Running;
+    assert!(!list_human(&[entry], &[], &stopped, "cagents").contains("STOPPED"));
+    assert_eq!(
+        with_second_line("Agent a: Succeeded\nDone", "Stopped"),
+        "Agent a: Succeeded\nStopped\nDone"
+    );
+
+    // An uncertain run goes on only once its owner names it.
+    let (_, Reply::Status { agent, mut run }) = running() else {
+        unreachable!()
+    };
+    run.state = cagents::agent_execution::State::Interrupted;
+    assert_eq!(
+        go_on(&agent, &run, true, false, "cagents").unwrap(),
+        format!(
+            "cagents agent send {} --acknowledge-interrupted {} PROMPT",
+            agent.id, run.id
+        )
+    );
+    // Nobody else's agent, with no conversation to reopen.
+    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
+
+    // One the caller didn't start has no row of its own to say it in.
+    let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
+    assert_eq!(
+        list_human(&[], &[], &[lost(other, Some("fixer"))], "cagents"),
+        format!(
+            "No open agents started from here\n\nOther agents that stopped:\n\
+             AGENT                                 NAME   STOPPED\n\
+             {other}  fixer  {why}\n\
+             hint: `cagents resume` lists the other conversations that can be reopened"
+        )
+    );
+}
+
+#[test]
+fn an_owner_is_told_whose_interrupted_work_a_person_may_have_gone_on_with() {
+    assert_eq!(taken_over_note(&[]), None);
+    let one = taken_over_note(&["abcdef00".into()]).unwrap();
+    assert!(one.contains("took over abcdef00 and may have had it carry on"));
+    let two = taken_over_note(&["abcdef00".into(), "12345678".into()]).unwrap();
+    assert!(two.contains("took over abcdef00, 12345678 and may have had them carry on"));
+
+    let entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let row = |taken_over| summary_row(&entry, &[], &[], taken_over, Detail::Sparse);
+    assert_eq!(row(true)["taken_over"], true);
+    assert_eq!(row(false).get("taken_over"), None);
+
+    // `--fields` offers every field a row can carry.
+    let complete = summary_row(&entry, &[], &[], true, Detail::Complete);
+    let mut carried: Vec<_> = complete.as_object().unwrap().keys().collect();
+    let mut offered = LIST_FIELDS.to_vec();
+    carried.sort();
+    offered.sort();
+    assert_eq!(carried, offered);
 }
 
 /// Agents of one project are listed relative to it, under its name;
@@ -2036,7 +2164,7 @@ fn agent_rows_are_placed_by_project() {
         kind: Default::default(),
         ordinal: 0,
     }];
-    let human = list_human(&[first.clone(), second.clone()], &projects, "cagents");
+    let human = list_human(&[first.clone(), second.clone()], &projects, &[], "cagents");
     assert_eq!(
         human,
         "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
@@ -2050,7 +2178,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
@@ -2145,6 +2273,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let members = [member];
     assert!(member_of(&members, AgentId::new()).is_none());
@@ -2159,6 +2288,55 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         let run = read_run(&human).unwrap();
         assert_eq!(run.state, Some(cagents::agent_execution::State::Failed));
         assert_eq!(run.result, "Actual result");
+    }
+    {
+        use cagents::agent::{
+            ActivityState,
+            standing::{Failure, Standing},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        let status = "agent 1234 (claude) run 5678 Succeeded\n\nActual result";
+        for (reported, standing, says) in [
+            (ActivityState::Idle, Standing::Idle, None),
+            (
+                ActivityState::Working,
+                Standing::Stopping,
+                Some("It was told to stop, and its turn hasn't ended yet."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Starting,
+                Some("The provider is starting."),
+            ),
+            (
+                ActivityState::Unknown,
+                Standing::NotConnected,
+                Some("The provider can't be reached. It may still be working."),
+            ),
+            (
+                ActivityState::Idle,
+                Standing::Failed(Failure::Failed),
+                Some("The agent failed and hasn't been tried again."),
+            ),
+        ] {
+            agent.session.state = reported;
+            agent.standing = Some(standing);
+            let human = with_standing(status.into(), Some(&agent), 0);
+            let expected = match says {
+                Some(says) => {
+                    format!("agent 1234 (claude) run 5678 Succeeded\n{says}\n\nActual result")
+                }
+                None => status.to_owned(),
+            };
+            assert_eq!(human, expected);
+            // Its run is what it was.
+            let run = read_run(&human).unwrap();
+            assert_eq!(run.state, Some(cagents::agent_execution::State::Succeeded));
+            let mut data = json!({});
+            standing_json(&mut data, Some(&agent), 0);
+            assert_eq!(data["standing"], standing.name());
+        }
     }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =

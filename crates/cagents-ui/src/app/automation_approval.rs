@@ -17,8 +17,8 @@ pub(super) struct State {
     /// conversation that asked for it. A request whose conversation no pane
     /// here holds has none.
     request_cards: HashMap<uuid::Uuid, CardId>,
-    /// The live sessions continuing each asking conversation, as last read.
-    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The asking conversations, as last read.
+    askers: HashMap<crate::agent_execution::Lineage, Asker>,
     /// The definition each request to change a saved command would replace,
     /// by request.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
@@ -113,9 +113,9 @@ impl State {
     }
 }
 
-/// How tall a terminal pane's requests may grow: one request and the edge
-/// of the next.
-const TERMINAL_REQUEST_CEILING: f32 = 180.0;
+/// How tall a terminal pane's requests may grow while there are several: one
+/// whose text wraps, and the edge of the next.
+const TERMINAL_REQUESTS_CEILING: f32 = 240.0;
 
 /// The most pending requests of one project a window reads. An agent asks
 /// for scheduled work rarely, and each is reviewed on its own.
@@ -159,6 +159,15 @@ fn sessions_fingerprint(cards: &HashMap<TerminalId, Option<CardId>>) -> u64 {
         .fold(0, |digest, (session, _)| digest ^ hasher.hash_one(session))
 }
 
+/// A conversation that asked for something only the user can approve.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Asker {
+    /// The live sessions continuing it, which a relaunch or recovery gives a
+    /// new ID.
+    sessions: Vec<TerminalId>,
+    title: Option<String>,
+}
+
 /// What one read of pending requests found.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pending {
@@ -169,9 +178,8 @@ pub struct Pending {
     /// Whether saved-command requests could not be read this time. Previously
     /// read command requests stay offered.
     commands_unread: bool,
-    /// The live sessions continuing each asking conversation, which a
-    /// relaunch or recovery gives a new ID.
-    askers: HashMap<crate::agent_execution::Lineage, Vec<crate::model::TerminalId>>,
+    /// The asking conversations with a live session.
+    askers: HashMap<crate::agent_execution::Lineage, Asker>,
     /// The definition each request to change a saved command would replace,
     /// by request, where it is still the revision the agent changed.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
@@ -364,11 +372,12 @@ fn pending_proposals(
             Ok(directory) => {
                 for entry in directory.caller.into_iter().chain(directory.sessions) {
                     if lineages.contains(&entry.lineage) {
-                        pending
-                            .askers
-                            .entry(entry.lineage)
-                            .or_default()
-                            .push(entry.id);
+                        let asker = pending.askers.entry(entry.lineage).or_default();
+                        asker.sessions.push(entry.id);
+                        asker.title = asker
+                            .title
+                            .take()
+                            .or(entry.title.filter(|title| !title.trim().is_empty()));
                     }
                 }
             }
@@ -520,6 +529,15 @@ fn placement_description(proposal: &crate::automations::Proposal) -> String {
                 .unwrap_or("Selected channel")
         ),
         None => "New channel named after this automation".into(),
+    }
+}
+
+/// What the notice of one request says of the others behind it.
+fn more_requests(more: usize) -> Option<String> {
+    match more {
+        0 => None,
+        1 => Some("1 more request is waiting.".to_owned()),
+        more => Some(format!("{more} more requests are waiting.")),
     }
 }
 
@@ -849,7 +867,12 @@ pub(super) fn automation_request_heads_view<'a>(
             .height(Length::Shrink),
             design::base,
         ))
-        .max_height(TERMINAL_REQUEST_CEILING)
+        // One alone shows whole, button included, where the pane has room.
+        .max_height(if requests.len() == 1 {
+            f32::INFINITY
+        } else {
+            TERMINAL_REQUESTS_CEILING
+        })
         .into(),
     )
 }
@@ -1017,7 +1040,7 @@ impl Cagents {
                     .askers
                     .get(&parent)
                     .into_iter()
-                    .flatten()
+                    .flat_map(|asker| &asker.sessions)
                     .chain(std::iter::once(&parent.0))
                     .find_map(|session| cards.get(session).copied().flatten())
                 {
@@ -1044,7 +1067,30 @@ impl Cagents {
         let marked = request_cards.values().copied().collect();
         self.automation_approval.request_cards = request_cards;
         self.sync_pending_proposal_views();
-        if self.sidebar_state.set_approval_requests(marked) {
+        // One no open pane shows gets a row under its project instead.
+        let mut unplaced: BTreeMap<ProjectId, Vec<sidebar::ProjectRequest>> = BTreeMap::new();
+        for proposal in &self.automation_approval.available {
+            if let Proposal::Automation(automation) = proposal
+                && let Some(repository) = proposal.repository()
+                && !self.request_has_pane(proposal)
+            {
+                for project in &self.sidebar_model.projects {
+                    if project.repository == repository {
+                        unplaced
+                            .entry(project.id)
+                            .or_default()
+                            .push(sidebar::ProjectRequest {
+                                id: proposal.id(),
+                                revision: proposal.revision(),
+                                name: automation.definition.name.clone(),
+                                origin: self.unplaced_request_origin(proposal),
+                            });
+                    }
+                }
+            }
+        }
+        let projects_changed = self.sidebar_state.set_project_requests(unplaced);
+        if self.sidebar_state.set_approval_requests(marked) || projects_changed {
             self.refresh_sidebar_channels();
         }
     }
@@ -1161,17 +1207,17 @@ impl Cagents {
     /// since it asked: a notice heading the workspace, since there is no
     /// conversation to show it in.
     pub(super) fn automation_request_notice(&self) -> Element<'_, Message> {
-        let Some(proposal) = self.unplaced_automation_request() else {
+        let mut requests = self.unplaced_automation_requests();
+        let Some(proposal) = requests.next() else {
             return iced::widget::Space::new().height(Length::Shrink).into();
         };
+        let more = requests.count();
+        let asked = self.unplaced_request_origin(proposal);
         let severity = NoticeSeverity::Warning;
         let (title, detail, review_name) = match proposal {
             Proposal::Automation(automation) => (
                 format!("Scheduled work requested: {}", automation.definition.name),
-                format!(
-                    "Asked by a chat that isn't open here. {}",
-                    request_schedule(automation)
-                ),
+                format!("{asked} {}", request_schedule(automation)),
                 format!(
                     "Review the request to schedule {}",
                     automation.definition.name
@@ -1180,7 +1226,7 @@ impl Cagents {
             Proposal::Command(command) => (
                 format!("Saved command requested: {}", command.definition.name),
                 format!(
-                    "Asked by a chat that isn't open here. {}",
+                    "{asked} {}",
                     command_change_summary(
                         command,
                         &self.commands.rows,
@@ -1196,6 +1242,7 @@ impl Cagents {
         notice_surface(
             severity,
             widget::column::with_children(vec![notice_body(title), notice_surface_details(detail)])
+                .push_maybe(more_requests(more).map(notice_surface_details))
                 .spacing(space::XXS)
                 .width(Length::Fill)
                 .into(),
@@ -1207,27 +1254,53 @@ impl Cagents {
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
             ),
-            true,
+            // Compact is one row, which would cut off all but the title.
+            false,
         )
     }
 
-    /// The oldest pending request that no open pane here shows (matching the
-    /// active project for automations, or any workspace for saved commands).
-    fn unplaced_automation_request(&self) -> Option<&Proposal> {
+    /// The title of the conversation that asked for `proposal`, where this
+    /// window has read it.
+    fn request_asker_title(&self, proposal: &Proposal) -> Option<&str> {
+        self.automation_approval
+            .askers
+            .get(&proposal.asker_lineage()?)?
+            .title
+            .as_deref()
+    }
+
+    /// Who asked for `proposal`, which no open pane shows.
+    fn unplaced_request_origin(&self, proposal: &Proposal) -> String {
+        self.request_asker_title(proposal).map_or_else(
+            || "Asked by a chat that isn't open here.".to_owned(),
+            |title| format!("Asked by “{title}”, which isn't open here."),
+        )
+    }
+
+    /// Whether an open pane here shows `proposal`.
+    fn request_has_pane(&self, proposal: &Proposal) -> bool {
+        self.automation_approval
+            .request_cards
+            .get(&proposal.id())
+            .and_then(|card| self.card_state(*card))
+            .is_some_and(|card| card.existence.is_open())
+    }
+
+    /// The pending requests that no open pane here shows, oldest first
+    /// (matching the active project for automations, or any workspace for
+    /// saved commands).
+    fn unplaced_automation_requests(&self) -> impl Iterator<Item = &Proposal> {
         let active_repository = self.approval_repository();
-        self.automation_approval.available.iter().find(|proposal| {
-            let scope_matches = match proposal.repository() {
-                Some(repository) => active_repository == Some(repository),
-                None => true,
-            };
-            scope_matches
-                && !self
-                    .automation_approval
-                    .request_cards
-                    .get(&proposal.id())
-                    .and_then(|card| self.card_state(*card))
-                    .is_some_and(|card| card.existence.is_open())
-        })
+        self.automation_approval
+            .available
+            .iter()
+            .filter(move |proposal| {
+                let scope_matches = match proposal.repository() {
+                    Some(repository) => active_repository == Some(repository),
+                    None => true,
+                };
+                scope_matches && !self.request_has_pane(proposal)
+            })
     }
 
     /// A timer runs only while a focused window owes a read it could not
@@ -1498,9 +1571,9 @@ impl Cagents {
                 for proposal in &available {
                     if let Some(parent) = proposal.asker_lineage()
                         && !askers.contains_key(&parent)
-                        && let Some(sessions) = previous.get(&parent)
+                        && let Some(asker) = previous.get(&parent)
                     {
-                        askers.insert(parent, sessions.clone());
+                        askers.insert(parent, asker.clone());
                     }
                 }
                 self.automation_approval.askers = askers;
@@ -1783,7 +1856,11 @@ impl Cagents {
                     approval_summary(automation, account, &crate::ui_controls::Calendar::now());
                 let mut content = widget::column::with_children(vec![
                     design::title("Approve scheduled work?").into(),
-                    notice_body("A hosted chat requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
+                    notice_body(format!(
+                        "{} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account.",
+                        self.request_asker_title(proposal)
+                            .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
+                    )),
                     notice_body(description),
                     notice_body(&definition.prompt),
                 ])
@@ -2510,13 +2587,35 @@ mod tests {
             Some(crate::sidebar::AttentionState::Approval)
         );
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(unplaced.id)
         );
+        // It has a row under its project, which no pane's row is for it.
+        let project = app.sidebar_model.projects.last().unwrap().id;
+        let rows = |app: &Cagents| {
+            app.sidebar_state
+                .project_requests(project)
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&app), [unplaced.id]);
         // Another project shown: its unplaced request does not head it.
         list_project(&mut app, "/second");
         app.active_workspace = Some("/second".into());
-        assert!(app.unplaced_automation_request().is_none());
+        assert!(app.unplaced_automation_requests().next().is_none());
+        // Its row still opens the review there.
+        drop(app.update(Message::Sidebar(SidebarAction::ReviewRequest {
+            id: unplaced.id,
+            revision: unplaced.revision,
+        })));
+        let reviewed = app.automation_approval.proposal.clone();
+        assert_eq!(reviewed.map(|proposal| proposal.id()), Some(unplaced.id));
+        drop(app.update_automation_approval(Action::Dismiss {
+            id: unplaced.id,
+            revision: unplaced.revision,
+            generation: app.automation_approval.generation,
+        }));
         app.active_workspace = Some("/fixture".into());
 
         // Deciding the request takes it and its mark away.
@@ -2543,8 +2642,29 @@ mod tests {
         );
         assert_eq!(
             app.automation_approval.available,
-            vec![Proposal::from(unplaced)]
+            vec![Proposal::from(unplaced.clone())]
         );
+        let request = Proposal::from(unplaced);
+        assert_eq!(
+            app.unplaced_request_origin(&request),
+            "Asked by a chat that isn't open here."
+        );
+        app.automation_approval.askers.insert(
+            request.asker_lineage().unwrap(),
+            Asker {
+                sessions: Vec::new(),
+                title: Some("Tidy the backlog".into()),
+            },
+        );
+        assert_eq!(
+            app.unplaced_request_origin(&request),
+            "Asked by “Tidy the backlog”, which isn't open here."
+        );
+        // It keeps its row until it is decided too.
+        assert_eq!(rows(&app), [request.id()]);
+        app.automation_approval.available.clear();
+        app.reproject_automation_requests();
+        assert!(rows(&app).is_empty());
     }
 
     /// A conversation relaunched or recovered since it asked continues under
@@ -2575,7 +2695,13 @@ mod tests {
                 ],
                 unread: Vec::new(),
                 commands_unread: false,
-                askers: HashMap::from([(first, vec![current])]),
+                askers: HashMap::from([(
+                    first,
+                    Asker {
+                        sessions: vec![current],
+                        title: None,
+                    },
+                )]),
                 replaced: HashMap::new(),
             })),
         }));
@@ -2586,7 +2712,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [asked.id]
         );
-        assert!(app.unplaced_automation_request().is_none());
+        assert!(app.unplaced_automation_requests().next().is_none());
         assert!(!app.automation_approval_read_owed());
 
         // The second project refuses: its request stays offered, and the
@@ -2599,7 +2725,13 @@ mod tests {
                 proposals: vec![Proposal::from(asked.clone())],
                 unread: vec!["/second".into()],
                 commands_unread: false,
-                askers: HashMap::from([(first, vec![current])]),
+                askers: HashMap::from([(
+                    first,
+                    Asker {
+                        sessions: vec![current],
+                        title: None,
+                    },
+                )]),
                 replaced: HashMap::new(),
             })),
         }));
@@ -3339,7 +3471,7 @@ mod tests {
         );
         // The unplaced command proposal remains available and surfaces as workspace notice.
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(automation.id)
         );
         // Remove the automation proposal so the unplaced command proposal heads the workspace.
@@ -3347,7 +3479,7 @@ mod tests {
             .available
             .retain(|proposal| proposal.id() != automation.id);
         assert_eq!(
-            app.unplaced_automation_request().map(Proposal::id),
+            app.unplaced_automation_requests().next().map(Proposal::id),
             Some(unplaced.id)
         );
 
@@ -3503,6 +3635,43 @@ mod tests {
                 (Context, "Tag.".to_owned()),
             ]
         );
+    }
+
+    /// In a narrow pane a request's text wraps, and its button still shows.
+    #[test]
+    fn a_terminals_only_request_shows_whole_however_narrow_its_pane() {
+        use iced::advanced::{layout, widget::Tree};
+        let height = |mut element: Element<'_, Message>, width| {
+            let mut tree = Tree::new(element.as_widget());
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &crate::app::tests::headless_renderer(),
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
+                )
+                .size()
+                .height
+        };
+        let request = |id| AutomationRequestProps {
+            id: uuid::Uuid::from_u128(id),
+            revision: 1,
+            heading: "Approve scheduled work: Read the issues opened since yesterday".into(),
+            review_name: "Review the request".into(),
+            schedule: "Schedule: Weekdays at 08:30 (America/Vancouver)".into(),
+            runs: "Runs with Claude Code in a new chat, in the project's own folder".into(),
+            can_review: true,
+        };
+        let width = 200.0;
+        let card = height(
+            automation_request_card_view(&request(1)),
+            width - 2.0 * space::S,
+        );
+        assert!(card > 180.0, "the text wraps: {card}");
+        let alone = height(automation_request_heads_view(&[request(1)]).unwrap(), width);
+        assert!(alone >= card, "{alone} cuts off a card of {card}");
+        let two = automation_request_heads_view(&[request(1), request(2)]).unwrap();
+        assert!(height(two, width) <= TERMINAL_REQUESTS_CEILING);
     }
 
     /// The review says when what is shown can't be saved, or can't be

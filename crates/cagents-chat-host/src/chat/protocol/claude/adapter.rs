@@ -18,7 +18,7 @@ impl Adapter for Claude {
             return None;
         }
         let mut line = approval_line(string(asked, "tool_name"), &asked["input"])?;
-        line.whole &= unnamed_path(asked).is_none();
+        line.whole &= unnamed_path(asked).is_none() && self.shell_place.unsaid(asked).is_none();
         Some(line)
     }
 
@@ -288,6 +288,7 @@ impl Adapter for Claude {
                 history.damaged,
                 history.oversized,
                 history.marked,
+                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(

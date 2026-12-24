@@ -70,6 +70,9 @@ questions! {
     /// Closing a chat that may still be working; its conversation stays in
     /// history.
     StopWorkingChat,
+    /// Switching a chat to its terminal while it works or waits for an
+    /// answer: the switch ends that turn, which its control doesn't say.
+    SwitchWorkingChat,
     /// Closing a chat whose first message is still on its way: the message
     /// is discarded with it.
     StopSendingFirstMessage,
@@ -90,6 +93,8 @@ questions! {
     DiscardChanges,
     /// Abandoning a merge, rebase, cherry-pick or revert.
     AbortGitOperation,
+    /// Deleting a stash and the changes in it.
+    DeleteStash,
     /// Marking conflicted files resolved while they still hold conflict
     /// markers, asked once Git has refused to stage them.
     StageConflictMarkers,
@@ -174,6 +179,7 @@ impl Question {
             Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
+            | Self::DeleteStash
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
@@ -183,7 +189,8 @@ impl Question {
             | Self::DiscardPendingReview
             | Self::SubmitReview
             | Self::UseUsageReset => Consequence::Requested,
-            Self::StopSendingFirstMessage
+            Self::SwitchWorkingChat
+            | Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
             | Self::LeaveTerminalProcessesRunning
             | Self::CloseWithUnsavedWork
@@ -209,6 +216,7 @@ impl Question {
             | Self::UseUsageReset
             | Self::UseExistingCheckout => Placement::Inline,
             Self::StopWorkingChat
+            | Self::SwitchWorkingChat
             | Self::StopSendingFirstMessage
             | Self::DiscardUnsentMessage
             | Self::CloseActiveTerminal
@@ -217,6 +225,7 @@ impl Question {
             | Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
+            | Self::DeleteStash
             | Self::StageConflictMarkers
             | Self::DeleteChannel
             | Self::RemoveProject

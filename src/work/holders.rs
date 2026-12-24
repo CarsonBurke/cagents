@@ -18,6 +18,10 @@ use crate::{
     model::TerminalId,
 };
 
+/// How long after a session's last work on one card it still counts as on it,
+/// though it has worked on another since.
+const BACK_AND_FORTH_MS: u64 = 10 * 60 * 1_000;
+
 /// The cards of a board that sessions hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holders {
@@ -47,6 +51,26 @@ impl Holders {
             .iter()
             .find(|held| held.key == *key && held.project == project)
             .map(|held| &held.holder)
+    }
+
+    /// Who holds that card and is still on it. A session that opens one pull
+    /// request after another holds each of them, but what it does now is
+    /// about the last.
+    pub fn still_on(
+        &self,
+        project: &Path,
+        key: &ItemKey,
+        now_unix_ms: u64,
+    ) -> Option<&Contributor> {
+        let holder = self.of(project, key)?;
+        // It can go back and forth between two, as with a subagent on each.
+        let lately = now_unix_ms.saturating_sub(holder.last_at_unix_ms) < BACK_AND_FORTH_MS;
+        let went_on = !lately
+            && self.cards.iter().any(|other| {
+                other.holder.lineage == holder.lineage
+                    && other.holder.last_at_unix_ms > holder.last_at_unix_ms
+            });
+        (!went_on).then_some(holder)
     }
 }
 
@@ -173,6 +197,10 @@ pub struct Contributor {
 #[serde(rename_all = "snake_case")]
 pub enum Standing {
     Working,
+    /// At work still, on a turn it was told to stop.
+    Stopping,
+    /// Its provider has not come up yet.
+    Starting,
     /// Waiting for its user's answer.
     Waiting,
     /// It waits for something it started, and goes on after that.
@@ -182,6 +210,13 @@ pub enum Standing {
     /// Finished, with a turn scheduled to start by itself.
     Scheduled,
     Idle,
+    /// Its last run went wrong, and it was not tried again since.
+    Failed,
+    /// Its own program ended by itself, and it was not tried again since.
+    Crashed,
+    /// The machine or the background service stopped while it ran, and it was
+    /// not tried again since.
+    CutOff,
     /// Stopped by a usage limit.
     Limited,
     /// The agent has exited; its session can still be opened.
@@ -198,16 +233,26 @@ impl Standing {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
+            Self::Stopping => "stopping",
+            Self::Starting => "starting",
             Self::Waiting => "waiting",
             Self::Background => "background",
             Self::LeftRunning => "left running",
             Self::Scheduled => "scheduled",
             Self::Idle => "idle",
+            Self::Failed => "failed",
+            Self::Crashed => "crashed",
+            Self::CutOff => "cut off",
             Self::Limited => "limited",
             Self::Exited => "exited",
             Self::Closed => "closed",
             Self::Unknown => "unknown",
         }
+    }
+
+    /// Whether its agent is on a turn.
+    pub const fn at_work(self) -> bool {
+        matches!(self, Self::Working | Self::Stopping)
     }
 }
 
@@ -229,7 +274,7 @@ impl Contributor {
         if self.moved_on || matches!(self.state, Standing::Exited | Standing::Closed) {
             return Warmth::Cold;
         }
-        if self.state == Standing::Working {
+        if self.state.at_work() {
             return Warmth::Warm;
         }
         match self.cold_at_unix_ms() {
@@ -242,7 +287,7 @@ impl Contributor {
     /// When the cache likely expires. None when nothing is known of it, and
     /// while a turn runs, which keeps renewing it.
     pub fn cold_at_unix_ms(&self) -> Option<u64> {
-        (self.state != Standing::Working)
+        (!self.state.at_work())
             .then(|| self.cache.as_ref().map(PromptCache::expires_at))
             .flatten()
     }
@@ -283,6 +328,9 @@ mod tests {
         };
         for (state, takes_messages, early, late, without_cache) in [
             (Standing::Working, true, Warm, Warm, Warm),
+            (Standing::Stopping, true, Warm, Warm, Warm),
+            (Standing::Starting, true, Warm, Cold, Unknown),
+            (Standing::Crashed, true, Warm, Cold, Unknown),
             (Standing::Waiting, true, Warm, Cold, Unknown),
             (Standing::Background, true, Warm, Cold, Unknown),
             (Standing::LeftRunning, true, Warm, Cold, Unknown),
@@ -312,6 +360,42 @@ mod tests {
             holder(Standing::Working, Some(cache)).cold_at_unix_ms(),
             None
         );
+    }
+
+    #[test]
+    fn a_session_is_on_the_last_card_it_worked_on() {
+        let project = Path::new("/src/atlas/.git");
+        let key = |branch: &str| ItemKey::Branch(branch.to_owned());
+        let agent = holder(Standing::Working, None);
+        let held = |branch: &str, holder: &Contributor, last_at_unix_ms| Held {
+            project: project.to_owned(),
+            key: key(branch),
+            holder: Contributor {
+                last_at_unix_ms,
+                ..holder.clone()
+            },
+        };
+        let hour = 60 * 60 * 1_000;
+        let holders = Holders {
+            cards: vec![
+                held("first", &agent, hour),
+                held("second", &agent, 2 * hour),
+                held("of another", &holder(Standing::Working, None), 1),
+            ],
+            ..Holders::default()
+        };
+        let on = |branch: &str, now| holders.still_on(project, &key(branch), now).is_some();
+        let now = 2 * hour;
+        assert!(!on("first", now), "it went on to the second");
+        assert!(on("second", now) && on("second", 9 * hour));
+        assert!(on("of another", now), "another session's work is its own");
+        assert!(!on("not held", now));
+        assert!(
+            on("first", hour + BACK_AND_FORTH_MS - 1),
+            "it can be on both"
+        );
+        assert!(!on("first", hour + BACK_AND_FORTH_MS));
+        assert!(holders.of(project, &key("first")).is_some());
     }
 
     #[test]

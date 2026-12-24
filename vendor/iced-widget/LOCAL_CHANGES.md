@@ -147,6 +147,21 @@ The result message in the Worktrees pane was silent for the same reason.
 Coverage: `tab_strip::tests::a_strip_built_for_its_width_names_its_tabs` in
 crates/cagents-ui-kit. Remove this when upstream's `Sensor` forwards them.
 
+## Accessibility through keyed columns, pins, responsive content and rich text
+
+`keyed::Column`, `Pin` and `Responsive` report their content's accessibility
+nodes (`a11y_nodes`), and `Rich` reports its spans' text as one paragraph.
+Upstream all four kept the trait's empty default. `Pin` also hands its content
+the virtual offset it is given, as every other container does.
+
+Why: the review of an automation and the notice about an unhealthy daemon are
+keyed columns, so a screen reader found neither their words nor their buttons.
+The text of the inspector's values, of highlighted setting names and of finished
+plan steps was silent. `Rich` does not report its links as controls; nothing in
+the app gives this one links.
+Coverage: `ui_controls::accessible_bounds::tests` in crates/cagents-ui-kit.
+Remove this when upstream reports them.
+
 ## A scrollable's content may draw past its edges (cagents #8824)
 
 `Scrollable::overhang` lets the content draw a little outside each side it
@@ -199,3 +214,28 @@ button is let go, and a middle click puts the caret there and pastes it, as in
 other Linux text fields. libcosmic's `text_input` does the same.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's `TextEditor` handles the primary selection.
+
+## Command and an arrow up or down on macOS
+
+`TextEditor` took Cmd+Left and Cmd+Right to the ends of the line but moved one
+line for Cmd+Up and Cmd+Down, which go to the ends of the text in every other
+Mac editor. Remove this when upstream maps them.
+
+## A container with no content layout raises no overlay
+
+`Container::overlay` returns `None` instead of panicking when its layout has no
+child. The known cause of one is fixed in `vendor/iced-runtime/README.cagents.md`,
+"An overlay is drawn with its own layout". Remove this with that change.
+
+## Accessible bounds follow the scroll (cagents #9599)
+
+Pictures, sliders, checkboxes, togglers and a scrollable itself take the virtual
+offset off the bounds they report, as buttons already did, and a stack passes
+its own on to its children. Without this a screen reader or magnifier is sent
+to where they would be if nothing were scrolled. A scrollable also reports its
+scroll bar when its content is taller or wider than it, and how far from the top
+or left it is, from 0 to 100, wherever it is anchored; upstream compares the
+content with itself and never does. `iced-core`'s text and libcosmic's flex row
+do the same. Coverage:
+`ui_controls::accessible_bounds::tests` in `crates/cagents-ui-kit`. Remove this
+when the pinned dependency does it.

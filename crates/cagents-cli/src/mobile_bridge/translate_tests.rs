@@ -94,6 +94,37 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 }
 
 #[test]
+fn a_plan_is_put_away_as_on_the_desktop() {
+    use chat::PlanState::{Active, Done};
+    let mut snapshot = snapshot(Vec::new());
+    let mut steps = |states: &[chat::PlanState], turn, busy| {
+        snapshot.plan = states
+            .iter()
+            .map(|status| chat::PlanStep {
+                text: "Fix it".into(),
+                status: *status,
+            })
+            .collect();
+        snapshot.plan_turn = Some(1);
+        snapshot.turn_generation = turn;
+        snapshot.busy = busy;
+        conversation_state(&snapshot).plan.len()
+    };
+    assert_eq!(steps(&[Done, Done], 1, false), 2, "through its own turn");
+    assert_eq!(
+        steps(&[Done, Done], 2, true),
+        0,
+        "finished before this turn"
+    );
+    assert_eq!(steps(&[Done, Active], 2, true), 2, "may be taken up again");
+    assert_eq!(steps(&[Done, Active], 2, false), 0, "wasn't taken up");
+
+    // A plan whose turn isn't known shows.
+    snapshot.plan_turn = None;
+    assert_eq!(conversation_state(&snapshot).plan.len(), 2);
+}
+
+#[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror
@@ -176,6 +207,35 @@ fn an_expired_claude_login_says_where_to_sign_in_without_terminal_commands() {
         panic!("a report")
     };
     assert_eq!(body, "Claude sign-in expired.");
+}
+
+#[test]
+fn a_codex_failure_is_told_without_the_code_above_its_words() {
+    use cagents::agent::Provider;
+    let words = "Your workspace is out of credits. Add credits to continue.";
+    let report =
+        chat::failure::codex_error_report(chat::failure::CodexErrorCode::UsageLimit, words.into());
+    assert_ne!(report, words);
+    let mut said = text("failed", &report);
+    assert!(chat::failure::mark_provider_error(
+        Provider::Codex,
+        &mut said
+    ));
+    // The same words from the person are theirs, whatever they begin with.
+    let mut failed = snapshot(vec![said, text("quoted", &report)]);
+    failed.error = Some(report.clone());
+    let update = Mirror::new(Provider::Codex, place(), true)
+        .update("s", &failed, true)
+        .unwrap();
+    assert_eq!(update.state.error.as_deref(), Some(words));
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, words);
+    let api::ItemBody::Text { text, .. } = &update.items[1].body else {
+        panic!("a message")
+    };
+    assert_eq!(text, &report);
 }
 
 #[test]
@@ -571,6 +631,7 @@ fn delegated_sessions_show_their_owners() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -671,6 +732,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut by_directory);
     assert_eq!(
@@ -1016,9 +1078,12 @@ fn the_state_says_what_the_composer_can_do() {
         text: "Also run clippy".into(),
         editable: true,
         delivery: Default::default(),
-        attachments: Vec::new(),
+        attachments: vec![chat::Attachment::file("/work/journal/notes.pdf")],
     });
     assert!(offered(&snapshot));
+    let queued = &conversation_state(&snapshot).queued[0];
+    assert_eq!(queued.text, "Also run clippy");
+    assert_eq!(queued.files, ["notes.pdf"]);
     snapshot.send_now = Some(chat::SendNow::Delivering);
     let state = conversation_state(&snapshot);
     assert_eq!(

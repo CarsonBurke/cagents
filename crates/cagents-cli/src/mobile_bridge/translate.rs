@@ -266,21 +266,16 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .map(|message| api::QueuedMessage {
                 id: message.id.clone(),
                 text: message.text.clone(),
+                files: message
+                    .attachments
+                    .iter()
+                    .filter(|attachment| attachment.reference.is_none())
+                    .map(chat::Attachment::label)
+                    .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
-        plan: snapshot
-            .plan
-            .iter()
-            .map(|step| api::PlanStep {
-                text: step.text.clone(),
-                status: match step.status {
-                    chat::PlanState::Pending => api::PlanStatus::Pending,
-                    chat::PlanState::Active => api::PlanStatus::Active,
-                    chat::PlanState::Done => api::PlanStatus::Done,
-                },
-            })
-            .collect(),
+        plan: plan(snapshot),
         subagents: snapshot
             .subagents
             .iter()
@@ -307,10 +302,33 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     }
 }
 
+/// The plan while the desktop pins it, and nothing once that puts it away.
+fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
+    // One whose turn isn't known counts as the running turn's.
+    if snapshot.pinned_plan(snapshot.turn_generation).is_none() {
+        return Vec::new();
+    }
+    snapshot
+        .plan
+        .iter()
+        .map(|step| api::PlanStep {
+            text: step.text.clone(),
+            status: match step.status {
+                chat::PlanState::Pending => api::PlanStatus::Pending,
+                chat::PlanState::Active => api::PlanStatus::Active,
+                chat::PlanState::Done => api::PlanStatus::Done,
+            },
+        })
+        .collect()
+}
+
 /// A conversation's failure as the phone says it. A phone can't sign in to an
 /// account, so a rejected Claude login names where to, in place of the
 /// provider's terminal commands.
 fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+    if provider == Provider::Codex {
+        return Cow::Borrowed(codex_words(message));
+    }
     let login = (provider == Provider::Claude)
         .then(|| ClaudeLogin::parse(message))
         .flatten();
@@ -325,6 +343,12 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// A Codex failure in its own words, without the code its adapter may put
+/// above them.
+fn codex_words(message: &str) -> &str {
+    chat::failure::codex_error_parts(message).map_or(message, |(_, words)| words)
 }
 
 /// The login `item` is Claude's own report of having refused.
@@ -1040,6 +1064,15 @@ impl Mirror {
                 (refused_login(self.provider, source), &mut current.body)
             {
                 *body = format!("{}.", login.summary());
+            }
+            if self.provider == Provider::Codex
+                && chat::failure::provider_error_text(Provider::Codex, source).is_some()
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                let words = codex_words(body);
+                if words.len() < body.len() {
+                    *body = words.to_owned();
+                }
             }
             match held {
                 Some((_, held)) if !reset => {

@@ -30,28 +30,6 @@ static NEXT_ACCOUNT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 use super::*;
 
-/// Where a provider says how to install its CLI.
-pub(super) fn install_url(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "https://code.claude.com/docs/en/setup",
-        Provider::Codex => "https://developers.openai.com/codex/cli/",
-        Provider::Omp => "https://github.com/can1357/oh-my-pi",
-        Provider::Antigravity => "https://antigravity.google/docs/cli/install",
-        Provider::Muse => "https://dev.meta.ai/docs/muse-code",
-    }
-}
-
-/// The command each provider publishes for installing its CLI on Linux and
-/// macOS, for the person to run themselves.
-pub(super) fn install_command(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Claude => "curl -fsSL https://claude.ai/install.sh | bash",
-        Provider::Codex => "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
-        Provider::Omp => "curl -fsSL https://omp.sh/install | sh",
-        Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-        Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
-    }
-}
 #[cfg(test)]
 use cagents_ui_accounts::probe::Request;
 use cagents_ui_accounts::probe::{
@@ -77,6 +55,8 @@ use crate::settings::AccountUsageDisplay;
 mod actions;
 mod address_display;
 mod forecast;
+mod installs;
+pub(super) use installs::InstallEnd;
 mod readiness;
 pub(super) mod resets;
 mod sign_in_return;
@@ -154,15 +134,6 @@ pub(super) fn account_popover_width() -> f32 {
     crate::ui_controls::scrolling_width(POPOVER_WIDTH)
 }
 
-/// Whom a read of the accounts and their CLIs answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Discovery {
-    Asked,
-    /// The start page looks for an agent being installed again and again. A
-    /// look that fails is followed by another, so it says nothing.
-    Watching,
-}
-
 pub(super) struct State {
     address_display: AddressDisplay,
     accounts: Vec<AccountState>,
@@ -172,8 +143,12 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
-    /// The read `discovery_generation` counts, until it answers.
-    discovery_running: Option<Discovery>,
+    /// Whether the read `discovery_generation` counts has yet to answer.
+    discovery_running: bool,
+    /// Whether that read's last answer was that it couldn't be done.
+    discovery_failed: bool,
+    /// The installs whose tab is open in this window.
+    installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
@@ -327,6 +302,31 @@ impl State {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::app) fn looking_for_test(&self) -> bool {
+        self.discovery_running
+    }
+
+    /// Answers the look under way: whether `provider` is installed.
+    #[cfg(test)]
+    pub(in crate::app) fn found_for_test(&mut self, provider: Provider, found: bool) {
+        self.set_cli_for_test(provider, found);
+        self.discovery_running = false;
+    }
+
+    /// Answers the look under way: it couldn't be done.
+    #[cfg(test)]
+    pub(in crate::app) fn look_failed_for_test(&mut self) {
+        self.discovery_running = false;
+        self.discovery_failed = true;
+    }
+
+    /// Leaves the open installs to be found, as after a restart.
+    #[cfg(test)]
+    pub(in crate::app) fn forget_installs_for_test(&mut self) {
+        self.installs.clear();
+    }
+
     /// `provider`'s own account as it is while its home doesn't exist.
     #[cfg(test)]
     pub(super) fn never_set_up_for_test(&mut self, provider: Provider) {
@@ -360,6 +360,16 @@ impl State {
             email: Some(email.into()),
             ..Identity::default()
         });
+    }
+
+    /// Whether a sign-in to the CLI's own account may have finished elsewhere.
+    #[cfg(test)]
+    pub(in crate::app) fn awaits_login_for_test(&self, provider: Provider) -> bool {
+        let id = Account::system(provider).id();
+        self.accounts
+            .iter()
+            .find(|state| state.probe.account_id() == &id)
+            .is_some_and(|state| state.schedule().awaiting_login(now_ms()))
     }
 
     /// Marks what discovery found as waiting for the shell's `PATH`.
@@ -481,7 +491,9 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
-            discovery_running: None,
+            discovery_running: false,
+            discovery_failed: false,
+            installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
@@ -845,6 +857,53 @@ impl State {
         None
     }
 
+    /// How `account` stands as one to start new chats on: why it can't be
+    /// chosen, else its plan and what it has left. `None` where neither its
+    /// plan nor its usage is reported.
+    fn choice_standing(&self, account: &AccountState, mode: AccountUsageDisplay) -> Option<String> {
+        if let Some(conflict) = self.login_conflict(account) {
+            let label = conflict.label();
+            // The one in use is chosen already.
+            let chosen = !self.registry.automatic(account.account.provider)
+                && self.registry.is_default(&account.account);
+            return Some(if chosen {
+                label.to_owned()
+            } else {
+                format!("{label}, can't be chosen")
+            });
+        }
+        let chip = choice_chip(account, self.now_ms, mode);
+        let usage = (chip.known || account::reports_usage_limits(account.account.provider))
+            .then_some(chip.text);
+        let words: Vec<String> = account.plan().into_iter().chain(usage).collect();
+        (!words.is_empty()).then(|| words.join(" · "))
+    }
+
+    /// Whether naming account `id` `name` would give it the name another of
+    /// its provider's accounts goes by. Keeping the name it has is always
+    /// allowed.
+    fn name_taken(&self, id: &AccountId, name: &str) -> bool {
+        let (Some(account), Some(name)) = (self.account(id), account::clean_label(name)) else {
+            return false;
+        };
+        if self.registry.label(&account.account) == Some(name.as_str()) {
+            return false;
+        }
+        let name = name.to_lowercase();
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id)
+            .any(|other| {
+                self.display_name(other).to_lowercase() == name
+                    || [
+                        self.registry.label(&other.account),
+                        other.email(&self.registry),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|taken| taken.trim().to_lowercase() == name)
+            })
+    }
+
     /// Whether `account`'s login is trusted to be the one it is listed as,
     /// which archiving a duplicate of it relies on.
     fn login_trusted(&self, account: &AccountState) -> bool {
@@ -922,6 +981,23 @@ impl State {
             .min_by_key(|other| !other.account.is_system())
     }
 
+    /// The archived accounts of the providers in use, in list order.
+    fn archived(&self) -> impl Iterator<Item = &AccountState> {
+        self.accounts
+            .iter()
+            .filter(|account| !self.listed(account) && self.uses(account.account.provider))
+    }
+
+    /// The listed account that uses the home of the archived `account`, which
+    /// restoring would list twice. Another home with the same login can be
+    /// restored: each has its own files, and either can then be archived.
+    fn restored_twin(&self, account: &AccountState) -> Option<&AccountState> {
+        let home = resolved_home(&account.account)?;
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
+            .find(|other| resolved_home(&other.account).as_ref() == Some(&home))
+    }
+
     /// The accounts of `provider`, in list order, whether or not the
     /// provider is turned off: a conversation still open on it keeps its
     /// account, its limit handling and its login checks. What is listed or
@@ -931,6 +1007,15 @@ impl State {
             .iter()
             .filter(move |account| account.account.provider == provider)
             .filter(|account| self.listed(account))
+    }
+
+    /// The accounts that can take a copy of `account`'s saved chats.
+    fn copy_targets<'a>(
+        &'a self,
+        account: &'a AccountState,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        self.of(account.account.provider)
+            .filter(|other| other.id != account.id && !other.account.is_brokered())
     }
 
     /// Whether `provider` is in use, rather than turned off in the settings.
@@ -990,6 +1075,12 @@ impl State {
         Account::REPORTED
             .into_iter()
             .filter(|provider| self.turned_off.contains(provider))
+    }
+
+    /// Starts the usage charts at the range last picked, in this window or
+    /// another. Each window then keeps its own until it closes.
+    pub(super) fn start_chart_range(&mut self, settings: &AppSettings) {
+        self.table.range = forecast::ChartRange::from_days(settings.usage_history_days);
     }
 
     /// Takes the providers `settings` turns off; whether that changed them.
@@ -2120,7 +2211,10 @@ pub enum Action {
     /// The conversation a sign-in led back to shows what sends its message
     /// again, or `None` where something else holds the keyboard.
     SendAgainShown(Option<CardId>),
+    /// Installs a provider's CLI, in a terminal that shows it.
     Install(Provider),
+    /// The CLI that `CardId`'s terminal installed was found.
+    Installed(CardId),
     Tick,
     /// Moves the clock while an agent on the start page is being checked, so
     /// a check that takes too long stops reading as one.
@@ -2274,7 +2368,26 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
+    /// How many saved chats the account being removed has.
+    RemovalPlanned {
+        id: AccountId,
+        result: Result<account::remote::RemovalPlan, RequestError>,
+    },
+    /// Chooses the account that gets a copy of the removed one's saved
+    /// chats; `None` leaves them with it.
+    RemoveCopyTo(Option<AccountId>),
+    /// A managed account was signed out and archived, or why it wasn't.
+    /// `copied_to` names the account its chats were copied to.
+    Archived {
+        id: AccountId,
+        copied_to: Option<String>,
+        result: Result<account::remote::Archived, RequestError>,
+    },
     ArchiveDuplicate(AccountId),
+    /// Shows or hides the archived accounts.
+    ShowArchived(bool),
+    /// Lists an archived account again.
+    Unarchive(AccountId),
     /// A removal finished: the registry as it now stands and what was left
     /// behind, or why it was not removed.
     Removed {
@@ -2352,7 +2465,10 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
+                | Self::RemoveCopyTo(_)
                 | Self::ArchiveDuplicate(_)
+                | Self::ShowArchived(_)
+                | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
@@ -2849,26 +2965,40 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
 /// though naming the window it leads with, since the rows of different
 /// accounts may lead with different windows.
 fn choice_chip(account: &AccountState, now: Millis, mode: AccountUsageDisplay) -> Chip {
-    let mut summary = chip_with_window(
+    let (window, mut summary) = choice_figure(account, now, mode);
+    if let Some(window) = window {
+        summary.text = format!("{window}: {}", summary.text);
+    }
+    summary
+}
+
+/// What [`choice_chip`] says, with the name of the window apart from its
+/// figure, for a row that may have to cut the name short.
+fn choice_figure(
+    account: &AccountState,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> (Option<&str>, Chip) {
+    let summary = chip_with_window(
         account,
         account.name(),
         now,
         |snapshot| snapshot.lead_window(now),
         mode,
     );
-    if summary.usage_fraction.is_some()
-        && let Some(window) = account.headline(now)
+    let window = account
+        .headline(now)
+        .filter(|_| summary.usage_fraction.is_some())
         // An account that is out waits for all of its limits.
-        && (window.kind == account::WindowKind::Scoped
-            || !account
-                .usage()
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| is_out(snapshot, Some(window), now)))
-    {
-        summary.text = format!("{}: {}", window.label, summary.text);
-    }
-    summary
+        .filter(|window| {
+            window.kind == account::WindowKind::Scoped
+                || !account
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| is_out(snapshot, Some(*window), now))
+        });
+    (window.map(|window| window.label.as_str()), summary)
 }
 
 fn refilled_chip(account: &AccountState, name: &str, mode: AccountUsageDisplay) -> Chip {
@@ -2895,23 +3025,16 @@ fn chip_with_window(
 ) -> Chip {
     let Some(snapshot) = &account.usage().snapshot else {
         return match &account.usage().failure {
-            // Whether an ACP agent is signed in is not known, which its
-            // popover offers to settle with Sign in.
-            Some(failure) if account.account.provider.speaks_acp() => Chip {
+            // Nothing is known of the account's usage, least of all that the
+            // provider has none to give. The popover offers Try again.
+            Some(failure) => Chip {
                 text: "Check failed".into(),
                 when: None,
                 usage_fraction: None,
                 tone: ChipTone::Stale,
                 known: false,
-                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}")),
-            },
-            Some(failure) => Chip {
-                text: "Unavailable".into(),
-                when: None,
-                usage_fraction: None,
-                tone: ChipTone::Stale,
-                known: false,
-                tooltip: RichTip::new(format!("{name} usage could not be read: {failure}")),
+                tooltip: RichTip::new(format!("cagents could not check {name}: {failure}"))
+                    .note("Click to try again"),
             },
             None => Chip {
                 text: "Checking…".into(),
@@ -2935,7 +3058,11 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: "Unavailable".into(),
+            text: if account.usage().identity.is_some() {
+                "No usage reported".into()
+            } else {
+                "Unavailable".into()
+            },
             when: None,
             usage_fraction: None,
             tone: ChipTone::Stale,
@@ -4019,7 +4146,9 @@ fn with_callback_unread(unread: Option<String>, outcome: Outcome) -> Outcome {
             Outcome::Answered {
                 identity, snapshot, ..
             },
-        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => Outcome::Failed(error),
+        ) if !probe::confirms_login(identity.as_ref(), snapshot.status) => {
+            Outcome::Failed(error.into())
+        }
         _ => outcome,
     }
 }

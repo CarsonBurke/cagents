@@ -57,6 +57,13 @@ pub fn sidebar_button_style(selected: bool) -> theme::Button {
     row_button_style::<true, false, SIDEBAR_FILL>(selected)
 }
 
+/// A header that pins to the top of its list: as [`sidebar_button_style`],
+/// with the keyboard's ring inside the row. Not for a row that shows its
+/// commands over its own end, which would cover the ring there.
+pub fn pinning_row_style(selected: bool) -> theme::Button {
+    row_button_style::<true, false, PINNING_FILL>(selected)
+}
+
 /// A row of a list whose selection a field's keys move, such as the
 /// workspace switcher's or the resume picker's: the selected row is the one
 /// Enter takes, tinted with the accent as [`highlighted_row_style`]'s is. It
@@ -111,10 +118,13 @@ pub(super) const MENU_FILL: u8 = 1;
 /// [`highlighted_row_style`].
 pub(super) const HIGHLIGHTED_FILL: u8 = 2;
 
+/// [`SIDEBAR_FILL`], on a row that can pin: see [`pinning_row_style`].
+pub(super) const PINNING_FILL: u8 = 3;
+
 /// Inset navigation fills use the theme radius; project labels remain plain
 /// on hover. `MENU` fills the row the keyboard is on rather than ringing it:
 /// see [`menu_row_style`]. `FILL` says how strongly a selection is filled:
-/// [`SIDEBAR_FILL`], [`MENU_FILL`] or [`HIGHLIGHTED_FILL`].
+/// [`SIDEBAR_FILL`], [`PINNING_FILL`], [`MENU_FILL`] or [`HIGHLIGHTED_FILL`].
 pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: u8>(
     selected: bool,
 ) -> theme::Button {
@@ -145,7 +155,7 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
         if selected || alpha > 0.0 {
             let surface = if disabled {
                 foreground.scale_alpha(0.04)
-            } else if selected && fill != SIDEBAR_FILL {
+            } else if selected && matches!(fill, MENU_FILL | HIGHLIGHTED_FILL) {
                 // The row Enter or a click takes, in a menu or a list a
                 // field steers: a selected control's fill under the accent,
                 // so it differs from the pointer's neutral hover in hue as
@@ -163,7 +173,11 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
         // or as a second selection. A menu's row is filled instead, and
         // ringed only where the theme asks for full-strength edges.
         let ring = focused && (!menu || theme.cosmic().is_high_contrast);
-        crate::ui_controls::focus_ring(style, ring, theme)
+        if fill == PINNING_FILL {
+            crate::ui_controls::focus_ring_within(style, ring, theme)
+        } else {
+            crate::ui_controls::focus_ring(style, ring, theme)
+        }
     }
     // Noncapturing closures keep the boxed callbacks allocation-free for the
     // hundreds of file rows rebuilt on terminal wakes.
@@ -326,7 +340,7 @@ pub(super) fn status_summary(
     match dirty {
         Some(dirty) if dirty.is_dirty() => parts.push(dirty_label(dirty, untracked_omitted)),
         Some(_) if untracked_omitted => parts.push("no tracked changes".to_owned()),
-        Some(_) => parts.push("clean".to_owned()),
+        Some(_) => parts.push("no changes".to_owned()),
         None => parts.push("status unavailable".to_owned()),
     }
     if detached {
@@ -726,6 +740,10 @@ pub(super) fn filtered_projects<'a>(
         .iter()
         .filter_map(|project| {
             let project_matches = query.is_empty() || project.matches(query.as_ref());
+            // Each request is a row of the project's own, found by its name.
+            let offers_request = nav.project_requests(project.id).iter().any(|request| {
+                project_matches || search_score(&fold(&request.name), query.as_ref()).is_some()
+            });
             // A project that stands in for its contents (see
             // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
@@ -735,8 +753,8 @@ pub(super) fn filtered_projects<'a>(
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
             if project.stand_in().is_some() {
-                return (project_matches || !project.operations.is_empty()).then_some(
-                    FilteredProject {
+                return (project_matches || offers_request || !project.operations.is_empty())
+                    .then_some(FilteredProject {
                         project,
                         worktrees: Vec::new(),
                         channels: Vec::new(),
@@ -745,8 +763,7 @@ pub(super) fn filtered_projects<'a>(
                         nav,
                         drawn_followed_card,
                         name_edge: Default::default(),
-                    },
-                );
+                    });
             }
             let mut channels =
                 channels_in_display_order(project.channels.iter().filter(|channel| {
@@ -798,11 +815,19 @@ pub(super) fn filtered_projects<'a>(
             let visible = match nav.filter {
                 SidebarFilter::All => {
                     project_matches
+                        || offers_request
                         || !worktrees.is_empty()
                         || !channels.is_empty()
                         || !cards.is_empty()
                 }
-                SidebarFilter::Attention => !channels.is_empty() || !cards.is_empty(),
+                // One that cannot be read needs attention itself, whatever
+                // its rows do.
+                SidebarFilter::Attention => {
+                    !channels.is_empty()
+                        || !cards.is_empty()
+                        || offers_request
+                        || (project_matches && project.read_failure().is_some())
+                }
             };
             (visible || !project.operations.is_empty()).then_some(FilteredProject {
                 project,
@@ -839,6 +864,11 @@ pub(super) fn filtered_projects<'a>(
                         .cards
                         .iter()
                         .filter_map(|card| card.search_rank(project.project, &query)),
+                )
+                .chain(
+                    nav.project_requests(project.project.id)
+                        .iter()
+                        .filter_map(|request| search_score(&fold(&request.name), &query)),
                 )
                 .min()
                 .unwrap_or(usize::MAX)
@@ -1442,35 +1472,6 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
         },
         ..cosmic::font::default()
     }
-}
-
-pub(crate) fn is_check_failure(value: &str) -> bool {
-    matches!(
-        value,
-        "fail"
-            | "failure"
-            | "failed"
-            | "error"
-            | "cancel"
-            | "cancelled"
-            | "canceled"
-            | "timed_out"
-            | "action_required"
-    )
-}
-
-pub(crate) fn is_check_pending(value: &str) -> bool {
-    matches!(
-        value,
-        "pending" | "queued" | "in_progress" | "waiting" | "expected"
-    )
-}
-
-pub(crate) fn is_check_success(value: &str) -> bool {
-    matches!(
-        value,
-        "pass" | "success" | "successful" | "skipping" | "skipped" | "neutral"
-    )
 }
 
 pub(super) fn toggle_membership<T: Ord>(set: &mut BTreeSet<T>, value: T) {

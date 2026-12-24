@@ -91,7 +91,7 @@ fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
         "{buttons:?}"
     );
     for missing in agents[2..].iter().copied() {
-        let install = format!("How to install {}", agent_name(missing));
+        let install = format!("Install {}", install::name(missing));
         assert!(buttons.contains(&install), "{install}: {buttons:?}");
     }
     // What nothing can be done with yet stays away.
@@ -115,35 +115,179 @@ fn an_agent_is_never_called_ready_before_it_answered() {
     assert!(!app.agent_ready());
 }
 
+/// Codex deletes a stored API key as its sign-in starts, so the page never
+/// offers that to someone whose agent may be working on one. After a check
+/// that failed, every other agent keeps its sign-in.
 #[test]
-fn installing_shows_its_command_until_the_agent_is_found() {
-    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
-    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
+fn a_codex_that_may_have_a_key_is_not_offered_a_sign_in() {
+    let app = app_with(&[(Provider::Codex, UsageStatus::Unavailable)]);
+    for provider in [Provider::Codex, Provider::Claude] {
+        for (readiness, offered) in [
+            (Readiness::SignedOut { again: false }, true),
+            (
+                Readiness::Unconfirmed { signed_in_at: None },
+                provider != Provider::Codex,
+            ),
+        ] {
+            let mut button = app
+                .agent_remedy(provider, readiness, false)
+                .expect("a way on");
+            let size = iced::Size::new(400.0, 100.0);
+            let labels: Vec<_> = accessible_nodes(&mut button, &headless_renderer(), size)
+                .iter()
+                .filter_map(|node| node.node().label().map(str::to_owned))
+                .collect();
+            assert_eq!(
+                labels.iter().any(|label| label.starts_with("Sign in to")),
+                offered,
+                "{provider:?} {readiness:?}: {labels:?}"
+            );
+        }
+    }
+    let (buttons, texts) = page(&app);
     assert!(
-        page(&app)
-            .0
-            .contains(&"Copy the command that installs Claude Code".to_owned())
+        !buttons.contains(&"Sign in to Codex".to_owned()),
+        "{buttons:?}"
     );
-    // Pressed again it goes, and another agent's takes its place.
-    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
-    assert_eq!(app.start_ui.installing, None);
-    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Claude)));
-    let _ = app.update(Message::Start(Action::HowToInstall(Provider::Muse)));
-    assert_eq!(app.start_ui.installing, Some(Provider::Muse));
-
-    app.account_ui.set_cli_for_test(Provider::Muse, true);
-    let _ = app.sync_start_page();
-    assert_eq!(app.start_ui.installing, None);
-    assert!(!page(&app).0.contains(&"How to install Muse".to_owned()));
+    assert!(
+        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        "{texts:?}"
+    );
 }
 
-/// Every agent the page can list has a command to copy and a page to read.
+/// Presses Install for `provider` and answers the pane it opened.
+fn press_install(app: &mut Cagents, provider: Provider) -> CardId {
+    let _ = app.update(Message::AccountUi(account_ui::Action::Install(provider)));
+    app.workspace.focused().expect("the install's terminal")
+}
+
+/// Lets the look that follows an install answer.
+fn look(app: &mut Cagents, provider: Provider, found: bool) {
+    let _ = app.sync_installs();
+    assert!(app.account_ui.looking_for_test());
+    app.account_ui.found_for_test(provider, found);
+}
+
+/// An installer's word that it worked isn't enough, and its failing isn't the
+/// end: the agent being there is what counts.
 #[test]
-fn every_agent_can_be_installed_from_its_own_site() {
+fn an_install_ends_as_the_agent_is_found_or_not() {
+    for (code, found) in [(0, true), (0, false), (1, true), (1, false)] {
+        let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+        // No other window shows a pane, which closing one waits to know.
+        app.shared_views.registry_unavailable = true;
+        app.active_workspace = Some("/fixture".into());
+        app.account_ui.set_cli_for_test(Provider::Claude, false);
+        app.account_ui.set_cli_for_test(Provider::Codex, false);
+        let _ = app.sync_start_page();
+        let card = press_install(&mut app, Provider::Claude);
+        assert!(app.account_ui.installing(Provider::Claude));
+        // Pressed twice, it still runs once.
+        let _ = app.update(Message::AccountUi(account_ui::Action::Install(
+            Provider::Claude,
+        )));
+        assert_eq!(app.workspace.focused(), Some(card));
+
+        // It started before it ended.
+        drop(app.finish_terminal_start(card));
+        app.retire_ended_terminal(card, code, None, false);
+        look(&mut app, Provider::Claude, found);
+        let ended = messages(app.sync_installs());
+        let _ = app.sync_start_page();
+        assert_eq!(app.start_ui.waiting_in, app.active_workspace);
+        let Some(CardKind::Terminal(session)) = app.card_state(card).map(|state| &state.kind)
+        else {
+            panic!("the install's terminal");
+        };
+        let session = session.clone();
+        let (end, relaunch) = if found {
+            (
+                account_ui::InstallEnd::Installed,
+                terminal_end_ui::TerminalRelaunch::Done,
+            )
+        } else {
+            (
+                account_ui::InstallEnd::Missing,
+                terminal_end_ui::TerminalRelaunch::InstallAgain,
+            )
+        };
+        assert_eq!(
+            app.install_end(card, &session),
+            Some((Provider::Claude, end)),
+            "exit {code}, found {found}"
+        );
+        assert_eq!(app.terminal_relaunch(card, &session), relaunch);
+        for message in ended {
+            let _ = app.update(message);
+        }
+        assert_eq!(
+            app.terminal_close_state.completed_release == Some(card),
+            found,
+            "exit {code}, found {found}"
+        );
+    }
+}
+
+/// An install that ended is judged only by an answer: not by one from before a
+/// restart, nor by a look that failed. Neither runs the installer again.
+#[test]
+fn an_install_nobody_looked_for_is_not_called_missing() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.account_ui.set_cli_for_test(Provider::Claude, false);
+    let card = press_install(&mut app, Provider::Claude);
+    // It started before it ended.
+    drop(app.finish_terminal_start(card));
+    app.retire_ended_terminal(card, 0, None, false);
+    app.account_ui.forget_installs_for_test();
+    let end = |app: &Cagents| {
+        let session = app.ended_terminal(card).expect("the ended install");
+        let (_, end) = app.install_end(card, session).expect("an install");
+        (end, app.terminal_relaunch(card, session))
+    };
+    let looking = (
+        account_ui::InstallEnd::Looking,
+        terminal_end_ui::TerminalRelaunch::LookAgain,
+    );
+
+    let _ = app.sync_installs();
+    assert!(app.account_ui.looking_for_test());
+    assert_eq!(end(&app), looking);
+
+    app.account_ui.look_failed_for_test();
+    let _ = app.sync_installs();
+    assert_eq!(
+        end(&app),
+        (
+            account_ui::InstallEnd::Unknown,
+            terminal_end_ui::TerminalRelaunch::LookAgain
+        )
+    );
+    assert!(!app.account_ui.installing(Provider::Claude));
+
+    let _ = app.update(Message::Start(Action::CheckAgain(None)));
+    assert_eq!(end(&app), looking);
+    app.account_ui.found_for_test(Provider::Claude, true);
+    let _ = app.sync_installs();
+    assert_eq!(end(&app).0, account_ui::InstallEnd::Installed);
+}
+
+/// A copy of an install's tab would run the installer again.
+#[test]
+fn an_install_is_not_duplicated() {
+    let mut app = app_with(&[]);
+    let card = press_install(&mut app, Provider::Claude);
+    let panes = app.workspace.order().count();
+    let source = app.card_state(card).cloned().expect("the install's card");
+    let _ = app.duplicate_pane(source);
+    assert_eq!(app.workspace.order().count(), panes);
+}
+
+/// Every agent the page can list has a command to run and a page to read.
+#[test]
+fn every_agent_can_be_installed_as_its_maker_says() {
     for provider in Account::REPORTED {
-        let command = account_ui::install_command(provider);
-        assert!(command.contains("https://"), "{provider:?}: {command}");
-        assert!(account_ui::install_url(provider).starts_with("https://"));
+        assert!(install::command(provider).contains("https://"));
+        assert!(install::page(provider).starts_with("https://"));
     }
 }
 
@@ -298,13 +442,44 @@ fn a_conversation_opened_before_the_agents_answered_gives_way_to_the_page() {
     assert_eq!(app.start_page(), None);
 }
 
-/// Looking for an agent being installed waits for the last look, as a slow
-/// device would otherwise never give an answer that counts.
+/// Someone who installs an agent from a terminal beside the window comes back
+/// to a page that has looked again, though it was never covered.
 #[test]
-fn a_look_for_an_installed_agent_waits_for_the_one_before() {
-    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
-    assert_eq!(app.watch_for_installed().units(), 1);
-    assert_eq!(app.watch_for_installed().units(), 0);
+fn coming_back_to_a_window_in_view_looks_for_agents_again() {
+    let come_back = |app: &mut Cagents| {
+        drop(app.main_window_focus_changed(false));
+        drop(app.main_window_focus_changed(true));
+        app.account_ui.looking_for_test()
+    };
+    let mut app = app_with(&[]);
+    app.refresh_ui.focused = true;
+    drop(app.main_window_occlusion_changed(false));
+    assert!(app.start_page_lists_agents());
+    assert!(come_back(&mut app));
+
+    // Elsewhere, going back and forth costs nothing.
+    let mut app = context_inspector_test_app(true);
+    app.refresh_ui.focused = true;
+    drop(app.main_window_occlusion_changed(false));
+    assert!(!app.start_page_lists_agents());
+    assert!(!come_back(&mut app));
+}
+
+/// Signing in from a terminal is noticed on the way back, whether the window
+/// stayed in view or is only now known to be.
+#[test]
+fn coming_back_asks_a_signed_out_agent_again() {
+    for in_view in [true, false] {
+        let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+        app.refresh_ui.focused = true;
+        if in_view {
+            drop(app.main_window_occlusion_changed(false));
+        }
+        assert!(!app.account_ui.awaits_login_for_test(Provider::Codex));
+        drop(app.main_window_focus_changed(false));
+        drop(app.main_window_focus_changed(true));
+        assert!(app.account_ui.awaits_login_for_test(Provider::Codex));
+    }
 }
 
 /// Where the person chose a terminal to open first, an agent becoming ready

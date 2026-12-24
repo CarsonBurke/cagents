@@ -218,11 +218,13 @@ impl Cagents {
             tasks.push(self.rebind_source_control());
             tasks.push(self.refresh_git_interest());
         }
-        // A pane the pointer only passed over is not read.
+        // A pane just opened has the saved focus before it comes here, so
+        // `focus_changed` misses it. One the pointer only passed over was
+        // not chosen.
+        if self.input_focus.hover_focus.is_none() {
+            self.end_walk_away_from(focused);
+        }
         if focus_changed {
-            if self.input_focus.hover_focus.is_none() {
-                self.decision_inbox.note_focus_moved(focused);
-            }
             tasks.push(self.acknowledge_active_pane());
         }
         if self.chrome_ui.tabs_focus != focused {
@@ -761,7 +763,7 @@ impl Cagents {
         if self.chat_start_pending(card) {
             return (Task::none(), Projection::Unchanged);
         }
-        let (proof, worker, collected, clear, resumed) = {
+        let (proof, worker, collected, clear, resumed, typing_lost) = {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
@@ -774,8 +776,17 @@ impl Cagents {
                 collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
+                handle.take_typing_lost(),
             )
         };
+        if typing_lost && self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)
+        {
+            // Recorded, not set as the status: the failure that lost it may
+            // be told in this same update.
+            let pane = self.terminal_notice_pane(card);
+            self.notices
+                .record(terminal_notices::typing_lost_notice(card, &pane));
+        }
         if clear.accepted {
             self.terminal_scrollback_clear_accepted(card);
         }
@@ -1175,6 +1186,15 @@ impl Cagents {
                     session.current_url = url;
                     durable_changed = true;
                 }
+                // The site is the page's saved name. An address reported
+                // again also replaces a page's title an earlier build saved.
+                if self.browser_stand_in(id).is_none()
+                    && let Some(CardKind::Browser(session)) =
+                        self.card_state(id).map(|card| &card.kind)
+                {
+                    let site = session.site().to_owned();
+                    durable_changed |= self.apply_reported_title(id, site);
+                }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
                 #[cfg(target_os = "linux")]
@@ -1202,10 +1222,16 @@ impl Cagents {
                     tasks.push(self.save_reported_scroll_soon());
                 }
             }
-            // A pane standing in shows the person's page under a saved
-            // card that may be an agent's, so its title isn't saved.
-            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
-                durable_changed |= self.apply_reported_title(id, title);
+            // Reported with each document the pane shows: `None` for one
+            // without a title.
+            BrowserEvent::TitleChanged(title) => {
+                let title = title.as_deref().and_then(browser_host::tab_title);
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id)
+                    && browser.title != title
+                {
+                    browser.title = title;
+                    tasks.push(self.sync_scoped_chrome(&[id]));
+                }
             }
             BrowserEvent::InputMethod(ime) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
@@ -1381,9 +1407,7 @@ impl Cagents {
             }
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
-            BrowserEvent::FocusChanged(_)
-            | BrowserEvent::TitleChanged(_)
-            | BrowserEvent::ScrollChanged { .. } => {}
+            BrowserEvent::FocusChanged(_) | BrowserEvent::ScrollChanged { .. } => {}
         }
         if durable_changed {
             self.persist();

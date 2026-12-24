@@ -65,6 +65,12 @@ cagents mobile allow PHONE [--follow-only]     # by key fingerprint, or name onc
 cagents mobile remove PHONE
 ```
 
+Removing a phone also removes it from the devices it was let in on
+[from here](#other-computers). One that can't be reached is named, and the
+desktop asks it again until it has, or the person has it forget the device. A
+device the phone was also paired with separately keeps it, and is named too.
+Allowing a phone less here doesn't change what it may do on those devices.
+
 A phone nobody allowed gets a `not_allowed` error (without an `id`) in answer
 to its `hello`, and the bridge exits. So does one whose line in
 `authorized_keys` names another phone. A phone that may not start work is served without it: its welcome lists
@@ -225,6 +231,42 @@ The server chooses the newest version both speak:
 When they share none, the server answers with an `unsupported_api` error
 (without an `id`) whose message says which side to update, and exits. Anything
 other than `hello` first gets a `bad_request` error and the bridge exits.
+
+### Other computers
+
+When the person pairs a phone, the desktop also offers to let it in on the
+devices they have saved there. The welcome then lists those that did, as
+`computers`, so the phone can connect to each as if it had paired there:
+
+```json
+{"type":"welcome","api":1,"server_version":"0.42.0","host":"workstation","computers":[{"name":"laptop","user":"person","port":22,"host_key":"SHA256:…","hosts":["laptop.tail1234.ts.net","100.101.102.104"]}]}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `name` | What the person calls it on the computer they paired with. |
+| `user`, `port` | The SSH login, without control characters and never empty, and the port, 1 to 65535. |
+| `host_key` | The fingerprint of its Ed25519 host key: `SHA256:` and 43 characters of base64. Pin it, as with a pairing code's `hostkey`. |
+| `hosts` | One to 16 DNS names or IP addresses, to try in order. None is a loopback or link-local address or has a zone. |
+
+There are at most 32. A phone checks all of this itself and leaves out a
+computer that doesn't hold to it. It uses the key it paired with, which must be
+`ssh-ed25519`.
+
+`computers` is left out when there are none. It isn't a list of every computer
+the phone may reach, so one missing from it is no reason to forget it: a
+computer that no longer allows the phone says so itself. Devices usually answer
+after the phone has connected. Whenever the list changes, the computer sends a
+`computers` [event](#events) with all of it, which takes the place of the
+welcome's:
+
+```json
+{"type":"event","event":"computers","data":{"computers":[…]}}
+```
+
+A phone let in this way is known only to the devices the person ticked. None
+of them offers it further or lists `computers` for it, until the person pairs
+the phone there with a code.
 
 ### Features
 
@@ -442,6 +484,7 @@ or what to do instead. A note with any other action is refused with
 | `terminal_screen` | The current viewport and observed activity of a watched terminal agent. |
 | `terminal_ended` | `session`, `message` describe why a terminal watch ended. |
 | `work` | Every branch and pull request in progress. See [Work in progress](#work-in-progress). |
+| `computers` | `computers`: every [other computer](#other-computers) that let the phone in, whenever that changes. |
 | `closing` | `message`: the bridge is about to exit, such as when the daemon stops. |
 
 ### Notifications
@@ -598,7 +641,17 @@ its `kind` (`approval`, `question` or `consent`, as for a pending request)
 and `summary`: plain text without line breaks, at most 160 characters, cut
 with an ellipsis. It is the question asked, with `(+N more)` when there are
 others, the tool and what it acts on (`Bash: cargo test`,
-`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+`Edit src/invoice.rs`), or a plan's first line. An approval's starts with
+what the call does, read from its input and never from the agent's account
+of it; a script shows its first line that does something, then an ellipsis.
+What it asks beyond that follows in brackets
+(`Run: rm -rf build (in /srv/other)`,
+`Write anywhere in / (changes 1 file now)`): `folder may differ` where only
+the folder a command runs in is unknown, `asks for more` where it takes
+more words. Where the call doesn't tell what it does, the agent's own words
+may follow, quoted (`Run a command, described as “npm test” (asks for
+more)`). Give an approval's `summary` the lines it needs, since its end says
+what else is asked. Show it where the person
 decides what to open first; the conversation's `requests` carry the whole
 request. A terminal agent has none.
 
@@ -635,10 +688,12 @@ down:
   one that also stops the agent's turn. An approval without both offers
   neither. Only an approval the daemon reads from the call itself can show
   whole: a command Codex asks to run as written in the session's own
-  directory, a command Claude Code asks to run as written in its shell,
-  whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it,
-  such as its reason, never makes a summary whole.
+  directory, a command Claude Code asks to run as written in its shell, or
+  a Claude Code tool call whose single argument is text. A subagent's
+  command, or one asked after a call that may have changed the shell's
+  directory, shows whole only when it starts by going to a directory it
+  names in full. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
@@ -799,6 +854,9 @@ provider does with what the person writes while a turn runs:
 | `remove_queued` | `conversation.remove_queued` can take back a message in `state.queued`. |
 | `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
 | `compact` | `conversation.compact` can summarise the history between turns. |
+
+A message in `state.queued` names the files that go with it in `files`, absent
+when there are none; its `text` names its images.
 
 Offer only what the conversation's controls allow. `send_queued_now` sends
 every queued message, not one, so label it that way. `state.send_now` then says
@@ -1350,7 +1408,7 @@ choose for the agent, as the desktop's new conversation offers it:
 | Field | Meaning |
 | --- | --- |
 | `models` | The models it lists, as a conversation's catalog has them: `id`, `label`, and `reasoning`, the efforts the model takes. `default_reasoning` is the effort it uses when none is chosen. Absent while the computer doesn't know the list, which it learns as the provider runs; `model` is then the only one to offer beside the provider's default. |
-| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. |
+| `default_model` | The `id` in `models` of the one the provider uses when none is chosen. Claude lists its own default as a model called `default`, and its settings can start it on another: this is then that one, or absent when `models` doesn't have it. |
 | `accounts` | The person's accounts with the provider, when it has more than one to choose from. Each has an `id`, a `label` (the name the person gave it, else the address it is signed in as), and, when known, its `plan` and an `allowance`: the `label` of the limit nearest to stopping it, `left_percent`, and `resets_at` in milliseconds. `limited` says it can't take work until a limit resets and `signed_out` that it needs signing in on the computer; the person may still choose either. |
 | `default_account` | The `id` in `accounts` of the one the agent runs and stays on when `session.start` names none: the one the person chose for the project. Absent when the computer picks one as the agent starts; it may then move a Claude or Codex agent to another between turns. |
 | `preferred_account` | When `default_account` is absent, the `id` in `accounts` of the one the computer picks while that account is signed in and has usage left: the person's default for the provider. Absent when they have none and the computer compares the accounts. |
@@ -1426,10 +1484,10 @@ its list, the `model` `work.options` offered, and `reasoning` an effort that
 model (or, without `model`, the provider's default model) is known to take
 or, with no list or model to check it against, the `reasoning`
 `work.options` offered; otherwise each is `bad_request`. These are checked
-against what the computer offers now, so a retry after a lost answer can be
-refused even though the earlier request started its agent: after such a
-refusal, look for the agent in `sessions` before starting again with a new
-key.
+against what the computer offers now. A retry after a lost answer is not
+checked again if the earlier request started its agent, but an older cagents
+can still refuse it: after such a refusal, look for the agent in `sessions`
+before starting again with a new key.
 `idempotency_key` is a random UUID the phone chooses for this start:
 repeating the request with the same key and parameters answers with the
 agent it started rather than starting another. The same key with other

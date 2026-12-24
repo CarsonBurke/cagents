@@ -691,6 +691,7 @@ where
     description: Option<String>,
     find_matches: Option<&'a MatchIndex>,
     current_match: usize,
+    matched_brackets: Option<[Position; 2]>,
     placeholder: Option<text::Fragment<'a>>,
     font: Option<Renderer::Font>,
     text_size: Option<Pixels>,
@@ -734,6 +735,7 @@ where
             description: None,
             find_matches: None,
             current_match: 0,
+            matched_brackets: None,
             placeholder: None,
             font: None,
             text_size: Some(Pixels(13.0)),
@@ -867,6 +869,13 @@ where
         self
     }
 
+    /// Where the bracket beside the caret and the one it pairs with start,
+    /// outlined while the editor has the keyboard.
+    pub fn matched_brackets(mut self, brackets: Option<[Position; 2]>) -> Self {
+        self.matched_brackets = brackets;
+        self
+    }
+
     /// Sets the text size of the [`TextEditor`].
     pub fn size(mut self, size: impl Into<Pixels>) -> Self {
         self.text_size = Some(size.into());
@@ -914,6 +923,7 @@ where
             description: self.description,
             find_matches: self.find_matches,
             current_match: self.current_match,
+            matched_brackets: self.matched_brackets,
             placeholder: self.placeholder,
             font: self.font,
             text_size: self.text_size,
@@ -1183,16 +1193,24 @@ pub enum HistoryCommand {
 /// Letters are read through the physical key as well, so the chords stay
 /// where they are on a non-Latin keyboard layout.
 pub fn history_command(press: &KeyPress) -> Option<HistoryCommand> {
-    if !matches!(press.status, Status::Focused { .. })
-        || !press.modifiers.command()
-        || press.modifiers.alt()
-    {
+    matches!(press.status, Status::Focused { .. })
+        .then(|| history_chord(&press.key, press.physical_key, press.modifiers))
+        .flatten()
+}
+
+/// The same chords, for a surface that shows a buffer without its editor.
+pub fn history_chord(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> Option<HistoryCommand> {
+    if !modifiers.command() || modifiers.alt() {
         return None;
     }
-    match crate::interaction::latin_key(&press.key, press.physical_key)? {
-        'z' if press.modifiers.shift() => Some(HistoryCommand::Redo),
+    match crate::interaction::latin_key(key, physical_key)? {
+        'z' if modifiers.shift() => Some(HistoryCommand::Redo),
         'z' => Some(HistoryCommand::Undo),
-        'y' if !press.modifiers.shift() => Some(HistoryCommand::Redo),
+        'y' if !modifiers.shift() => Some(HistoryCommand::Redo),
         _ => None,
     }
 }
@@ -3390,8 +3408,47 @@ where
                 );
             }
         }
+        if let Some(brackets) = self.matched_brackets.filter(|_| state.focus.is_some()) {
+            let mut outline = style.value;
+            outline.a *= 0.45;
+            for run in internal.editor.buffer().layout_runs() {
+                for bracket in brackets.iter().filter(|at| at.line == run.line_i) {
+                    let Some(glyph) = run
+                        .glyphs
+                        .iter()
+                        .find(|glyph| glyph.start == bracket.column)
+                    else {
+                        continue;
+                    };
+                    let bounds = Rectangle::new(
+                        Point::new(
+                            text_bounds.x + horizontal.x + glyph.x,
+                            text_bounds.y + run.line_top,
+                        ),
+                        Size::new(glyph.w, run.line_height),
+                    );
+                    if let Some(bounds) = text_bounds.intersection(&bounds) {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                border: Border {
+                                    color: outline,
+                                    width: 1.0,
+                                    radius: 2.0.into(),
+                                },
+                                ..Default::default()
+                            },
+                            cosmic::iced::Color::TRANSPARENT,
+                        );
+                    }
+                }
+            }
+        }
         let translation = text_bounds.position() - Point::ORIGIN + horizontal;
-        let selection = state.focus.as_ref().map(|_| internal.selection());
+        // A caret says where typing goes, so it needs the keyboard; selected
+        // text stays marked without it, as when a search shows a match here.
+        let selection = Some(internal.selection())
+            .filter(|selection| state.focus.is_some() || matches!(selection, Selection::Range(_)));
         if let Some(Selection::Range(ranges)) = &selection {
             let mut selection_color = style.selection;
             selection_color.a *= 0.24;

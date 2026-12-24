@@ -117,6 +117,7 @@ pub enum SettingsField {
     TerminalScrollbackMib,
     ManagedWorktreeDirectory,
     NotifyMergedWorktrees,
+    DeleteFinishedWorktrees,
     WorktreeSort,
     SidebarWorktrees,
     DefaultWorktreePane,
@@ -124,9 +125,11 @@ pub enum SettingsField {
     DefaultColumnFraction,
     LinkOpenDestination,
     EditorAutoSave,
+    EditorAutoClose,
     EditorWrapLines,
     EditorWrapProse,
     DiffHideUnchanged,
+    DiffIgnoreWhitespace,
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
@@ -149,6 +152,7 @@ pub enum SettingsField {
     ResumeSessionsAfterReboot,
     CreditCagentsInCommits,
     SendProblemsBack,
+    TrustProjectsInChats,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -225,11 +229,14 @@ pub enum SettingsField {
     ShortcutGoBack,
     ShortcutGoForward,
     ShortcutGoToLine,
+    ShortcutSearchFiles,
+    ShortcutReviewNextPullRequest,
+    ShortcutReviewPreviousPullRequest,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 66] = [
+    pub const SHORTCUTS: [Self; 69] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -296,6 +303,9 @@ impl SettingsField {
         Self::ShortcutGoBack,
         Self::ShortcutGoForward,
         Self::ShortcutGoToLine,
+        Self::ShortcutSearchFiles,
+        Self::ShortcutReviewNextPullRequest,
+        Self::ShortcutReviewPreviousPullRequest,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -321,7 +331,16 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 8] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 11] = [
+        (
+            Self::ShortcutReviewPreviousChange,
+            Self::ShortcutReviewNextPullRequest,
+        ),
+        (
+            Self::ShortcutReviewPreviousChange,
+            Self::ShortcutReviewPreviousPullRequest,
+        ),
+        (Self::ShortcutSearchProjects, Self::ShortcutSearchFiles),
         (Self::ShortcutCloseFocusedColumn, Self::ShortcutEndChat),
         (Self::ShortcutFilterAttention, Self::ShortcutNextDecision),
         (
@@ -373,9 +392,11 @@ impl SettingsField {
             Self::DefaultColumnFraction => "New panes take",
             Self::LinkOpenDestination => "Open links in",
             Self::EditorAutoSave => "Save files automatically",
+            Self::EditorAutoClose => "Close brackets and quotes",
             Self::EditorWrapLines => "Wrap long lines",
             Self::EditorWrapProse => "Wrap Markdown and text",
             Self::DiffHideUnchanged => "Hide unchanged lines in diffs",
+            Self::DiffIgnoreWhitespace => "Ignore whitespace in diffs",
             Self::EditorFontFamily => "Font",
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
@@ -418,6 +439,9 @@ impl SettingsField {
             Self::ShortcutGoBack => "Go back",
             Self::ShortcutGoForward => "Go forward",
             Self::ShortcutGoToLine => "Go to line",
+            Self::ShortcutSearchFiles => "Search the text of files",
+            Self::ShortcutReviewNextPullRequest => "Next pull request",
+            Self::ShortcutReviewPreviousPullRequest => "Previous pull request",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -449,10 +473,12 @@ impl SettingsField {
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Width",
             Self::NotifyMergedWorktrees => "Tell me when a merged worktree still has my files",
+            Self::DeleteFinishedWorktrees => "Delete finished worktrees",
             Self::RelaunchAgentsOnUpgrade => "Update even if an agent has to be reopened by hand",
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
             Self::SendProblemsBack => "Send problems back to the agent",
+            Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
@@ -487,8 +513,8 @@ impl SettingsField {
             Self::ShortcutReviewNextFile => "Next reviewed file",
             Self::ShortcutReviewPreviousFile => "Previous reviewed file",
             Self::ShortcutReviewNextUnviewed => "Next unviewed file",
-            Self::ShortcutReviewNextChange => "Next changed hunk",
-            Self::ShortcutReviewPreviousChange => "Previous changed hunk",
+            Self::ShortcutReviewNextChange => "Next change, then next file",
+            Self::ShortcutReviewPreviousChange => "Previous change, then previous file",
         }
     }
 
@@ -522,12 +548,14 @@ impl SettingsField {
             Self::WorkStaleAfterDays
             | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
+            | Self::DeleteFinishedWorktrees
             | Self::WorktreeSort
             | Self::SidebarWorktrees
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
-            | Self::SendProblemsBack => SettingsCategory::Projects,
+            | Self::SendProblemsBack
+            | Self::TrustProjectsInChats => SettingsCategory::Projects,
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
@@ -542,12 +570,14 @@ impl SettingsField {
             | Self::ShowMentionedPullRequests
             | Self::PullRequestCopyFormat => SettingsCategory::Inspector,
             Self::EditorAutoSave
+            | Self::EditorAutoClose
             | Self::EditorWrapLines
             | Self::EditorWrapProse
             | Self::EditorSyntaxTheme
             | Self::EditorFontFamily
             | Self::EditorFontSize
-            | Self::DiffHideUnchanged => SettingsCategory::Editor,
+            | Self::DiffHideUnchanged
+            | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
             Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
@@ -591,6 +621,9 @@ impl SettingsField {
             | Self::ShortcutGoBack
             | Self::ShortcutGoForward
             | Self::ShortcutGoToLine
+            | Self::ShortcutSearchFiles
+            | Self::ShortcutReviewNextPullRequest
+            | Self::ShortcutReviewPreviousPullRequest
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -678,6 +711,9 @@ pub(crate) struct ShortcutDraft {
     go_back: String,
     go_forward: String,
     go_to_line: String,
+    search_files: String,
+    review_next_pull_request: String,
+    review_previous_pull_request: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -749,6 +785,11 @@ impl ShortcutDraft {
             go_back: settings::format_chords(&shortcuts.go_back),
             go_forward: settings::format_chords(&shortcuts.go_forward),
             go_to_line: settings::format_chords(&shortcuts.go_to_line),
+            search_files: settings::format_chords(&shortcuts.search_files),
+            review_next_pull_request: settings::format_chords(&shortcuts.review_next_pull_request),
+            review_previous_pull_request: settings::format_chords(
+                &shortcuts.review_previous_pull_request,
+            ),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -808,15 +849,18 @@ pub struct SettingsDraft {
     pub(crate) terminal_scrollback_mib: String,
     pub(crate) managed_worktree_directory: String,
     pub(crate) notify_merged_worktrees: bool,
+    pub(crate) delete_finished_worktrees: bool,
     pub(crate) worktree_sort: String,
     pub(crate) sidebar_worktrees: settings::SidebarWorktrees,
     pub(crate) default_worktree_pane: settings::DefaultPane,
     pub(crate) default_channel_pane: settings::DefaultPane,
     pub(crate) default_column_fraction: String,
     pub(crate) editor_auto_save: bool,
+    pub(crate) editor_auto_close: bool,
     pub(crate) editor_wrap_lines: bool,
     pub(crate) editor_wrap_prose: bool,
     pub(crate) diff_hide_unchanged: bool,
+    pub(crate) diff_ignore_whitespace: bool,
     pub(crate) editor_syntax_theme: settings::EditorSyntaxTheme,
     /// Whether each routine question is asked, as `AppSettings::asks` reads it.
     pub(crate) confirmations: BTreeMap<settings::Confirmation, bool>,
@@ -845,6 +889,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) send_problems_back: bool,
+    pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
@@ -975,6 +1020,7 @@ impl SettingsDraft {
             terminal_scrollback_mib: settings.terminal_scrollback_mib.to_string(),
             managed_worktree_directory: settings.managed_worktree_directory.clone(),
             notify_merged_worktrees: settings.notify_merged_worktrees,
+            delete_finished_worktrees: settings.delete_finished_worktrees,
             worktree_sort: match settings.worktree_sort {
                 settings::WorktreeSort::Newest => "newest",
                 settings::WorktreeSort::Oldest => "oldest",
@@ -986,9 +1032,11 @@ impl SettingsDraft {
             default_worktree_pane: settings.default_worktree_pane,
             default_channel_pane: settings.default_channel_pane,
             editor_auto_save: settings.editor_auto_save,
+            editor_auto_close: settings.editor_auto_close,
             editor_wrap_lines: settings.editor_wrap_lines,
             editor_wrap_prose: settings.editor_wrap_prose,
             diff_hide_unchanged: settings.diff_hide_unchanged,
+            diff_ignore_whitespace: settings.diff_ignore_whitespace,
             confirmations: settings::Confirmation::ALL
                 .into_iter()
                 .map(|kind| (kind, settings.asks(kind)))
@@ -1021,6 +1069,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             send_problems_back: settings.send_problems_back,
+            trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
@@ -1061,6 +1110,9 @@ impl SettingsDraft {
             SettingsField::TerminalScrollbackMib => self.terminal_scrollback_mib = value,
             SettingsField::ManagedWorktreeDirectory => self.managed_worktree_directory = value,
             SettingsField::NotifyMergedWorktrees => self.notify_merged_worktrees = value == "true",
+            SettingsField::DeleteFinishedWorktrees => {
+                self.delete_finished_worktrees = value == "true"
+            }
             SettingsField::WorktreeSort => self.worktree_sort = value,
             SettingsField::SidebarWorktrees => {
                 if let Some(mode) = settings::SidebarWorktrees::from_key(&value) {
@@ -1079,9 +1131,11 @@ impl SettingsDraft {
             }
             SettingsField::DefaultColumnFraction => self.default_column_fraction = value,
             SettingsField::EditorAutoSave => self.editor_auto_save = value == "true",
+            SettingsField::EditorAutoClose => self.editor_auto_close = value == "true",
             SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
             SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
             SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
+            SettingsField::DiffIgnoreWhitespace => self.diff_ignore_whitespace = value == "true",
             SettingsField::Confirm(kind) => {
                 self.confirmations.insert(kind, value == "true");
             }
@@ -1142,6 +1196,7 @@ impl SettingsDraft {
                 self.resume_sessions_after_reboot = value == "true"
             }
             SettingsField::SendProblemsBack => self.send_problems_back = value == "true",
+            SettingsField::TrustProjectsInChats => self.trust_projects_in_chats = value == "true",
             SettingsField::CreditCagentsInCommits => {
                 self.credit_cagents_in_commits = value == "true"
             }
@@ -1230,6 +1285,13 @@ impl SettingsDraft {
             SettingsField::ShortcutGoBack => self.keyboard_shortcuts.go_back = value,
             SettingsField::ShortcutGoForward => self.keyboard_shortcuts.go_forward = value,
             SettingsField::ShortcutGoToLine => self.keyboard_shortcuts.go_to_line = value,
+            SettingsField::ShortcutSearchFiles => self.keyboard_shortcuts.search_files = value,
+            SettingsField::ShortcutReviewNextPullRequest => {
+                self.keyboard_shortcuts.review_next_pull_request = value
+            }
+            SettingsField::ShortcutReviewPreviousPullRequest => {
+                self.keyboard_shortcuts.review_previous_pull_request = value
+            }
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1464,6 +1526,18 @@ pub fn settings_update(
             next.keyboard_shortcuts.go_to_line = settings::parse_chords(value);
             Ok(())
         }
+        SettingsField::ShortcutSearchFiles => {
+            next.keyboard_shortcuts.search_files = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutReviewNextPullRequest => {
+            next.keyboard_shortcuts.review_next_pull_request = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutReviewPreviousPullRequest => {
+            next.keyboard_shortcuts.review_previous_pull_request = settings::parse_chords(value);
+            Ok(())
+        }
         SettingsField::ShortcutMovePaneLeft => {
             next.keyboard_shortcuts.move_pane_left = settings::parse_chords(value);
             Ok(())
@@ -1634,6 +1708,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.notify_merged_worktrees = enabled)
             .map_err(|_| "Choose whether to be notified about merged worktrees.".to_owned()),
+        SettingsField::DeleteFinishedWorktrees => value
+            .parse::<bool>()
+            .map(|enabled| next.delete_finished_worktrees = enabled)
+            .map_err(|_| "Choose whether finished worktrees are deleted.".to_owned()),
         SettingsField::RelaunchAgentsOnUpgrade => value
             .parse::<bool>()
             .map(|enabled| next.relaunch_agents_on_upgrade = enabled)
@@ -1642,6 +1720,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::TrustProjectsInChats => value
+            .parse::<bool>()
+            .map(|enabled| next.trust_projects_in_chats = enabled)
+            .map_err(|_| "Choose whether chats trust your projects.".to_owned()),
         SettingsField::SendProblemsBack => value
             .parse::<bool>()
             .map(|enabled| next.send_problems_back = enabled)
@@ -1690,6 +1772,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.editor_auto_save = enabled)
             .map_err(|_| "Choose whether editor auto-save is enabled.".to_owned()),
+        SettingsField::EditorAutoClose => value
+            .parse::<bool>()
+            .map(|enabled| next.editor_auto_close = enabled)
+            .map_err(|_| "Choose whether brackets and quotes are closed.".to_owned()),
         SettingsField::EditorSyntaxTheme => settings::EditorSyntaxTheme::from_key(value)
             .map(|theme| next.editor_syntax_theme = theme)
             .ok_or_else(|| "Choose one of the listed syntax themes.".to_owned()),
@@ -1717,6 +1803,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.diff_hide_unchanged = enabled)
             .map_err(|_| "Choose whether unchanged diff lines are folded.".to_owned()),
+        SettingsField::DiffIgnoreWhitespace => value
+            .parse::<bool>()
+            .map(|enabled| next.diff_ignore_whitespace = enabled)
+            .map_err(|_| "Choose whether diffs ignore whitespace.".to_owned()),
         SettingsField::AppTheme => AppTheme::from_key(value)
             .map(|theme| next.app_theme = theme)
             .ok_or_else(|| "Choose one of the listed app themes.".to_owned()),
@@ -1980,6 +2070,14 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         SettingsField::TerminalFontFamily => {
             format!("{label} must be the name of a font, or empty for the system monospace font.")
         }
+        SettingsField::EditorFontSize => {
+            format!("{label} must be 8–40, or empty to follow the terminal.")
+        }
+        SettingsField::EditorFontFamily => format!("{label} must be at most 128 bytes."),
+        SettingsField::BrowserSearchUrl => {
+            "Enter an address that starts with https:// or http:// and has {query} where the search words go."
+                .to_owned()
+        }
         SettingsField::ManagedWorktreeDirectory
             if attempted.managed_worktree_directory.trim().is_empty() =>
         {
@@ -2127,6 +2225,9 @@ impl SettingsField {
             Self::ShortcutGoBack => Some(Command::GoBack),
             Self::ShortcutGoForward => Some(Command::GoForward),
             Self::ShortcutGoToLine => Some(Command::GoToLine),
+            Self::ShortcutSearchFiles => Some(Command::SearchFiles),
+            Self::ShortcutReviewNextPullRequest => Some(Command::ReviewNextPullRequest),
+            Self::ShortcutReviewPreviousPullRequest => Some(Command::ReviewPreviousPullRequest),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2230,6 +2331,15 @@ impl ShortcutDraft {
             (Command::GoBack, self.go_back.as_str()),
             (Command::GoForward, self.go_forward.as_str()),
             (Command::GoToLine, self.go_to_line.as_str()),
+            (Command::SearchFiles, self.search_files.as_str()),
+            (
+                Command::ReviewNextPullRequest,
+                self.review_next_pull_request.as_str(),
+            ),
+            (
+                Command::ReviewPreviousPullRequest,
+                self.review_previous_pull_request.as_str(),
+            ),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

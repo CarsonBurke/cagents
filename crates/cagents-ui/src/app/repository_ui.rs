@@ -32,6 +32,7 @@ impl EditorProjectionInputs {
         matches!(
             action,
             RepositoryAction::EditorAction { .. }
+                | RepositoryAction::EditLines { .. }
                 | RepositoryAction::ContextMenuAt { .. }
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
@@ -70,6 +71,24 @@ impl EditorProjectionInputs {
 }
 
 impl Cagents {
+    /// Gives every open diff the saved choice of whether whitespace counts.
+    pub(super) fn update_diff_ignore_whitespace(&mut self) -> Vec<Task<Message>> {
+        let ignore = self.settings.diff_ignore_whitespace;
+        self.cards
+            .iter_mut()
+            .filter_map(|(&card, runtime)| {
+                let runtime = match runtime {
+                    CardRuntime::Repository(runtime) => runtime,
+                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    _ => return None,
+                };
+                Some(repository_task(
+                    runtime.update_diff_ignore_whitespace(card, ignore),
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
         self.retain_repository_operation(&action);
         if matches!(
@@ -110,11 +129,24 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         }
         let card = action.card();
+        // Past a file's last change is the next file.
+        if let RepositoryAction::NextChange { .. } | RepositoryAction::PreviousChange { .. } =
+            &action
+        {
+            let forward = matches!(action, RepositoryAction::NextChange { .. });
+            if let Some(step) = self.step_past_changes(card, forward) {
+                return ControlFlow::Continue(step);
+            }
+        }
         let find_preferences_changed = matches!(
             &action,
             RepositoryAction::FindOptionsChanged { .. }
                 | RepositoryAction::PreserveCaseChanged { .. }
         );
+        let ignore_whitespace = match &action {
+            RepositoryAction::SetDiffIgnoreWhitespace { ignore, .. } => Some(*ignore),
+            _ => None,
+        };
         let completion_character = match &action {
             RepositoryAction::EditorAction {
                 action:
@@ -217,6 +249,15 @@ impl Cagents {
                 }
                 tasks.push(self.save_settings_task(false));
             }
+        }
+        if let Some(ignore) = ignore_whitespace {
+            self.settings.diff_ignore_whitespace = ignore;
+            // Settings, if open, shows the choice too.
+            self.settings_ui
+                .draft
+                .set(SettingsField::DiffIgnoreWhitespace, ignore.to_string());
+            tasks.extend(self.update_diff_ignore_whitespace());
+            tasks.push(self.save_settings_task(false));
         }
         tasks.push(self.restore_repository_editor_focus());
         if let Some(character) = completion_character

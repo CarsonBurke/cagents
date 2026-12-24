@@ -1026,7 +1026,11 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption("Preparing this pane…")
+                        design::caption(if self.waits_for_disk_space(id) {
+                            "The disk is full. This opens once there is space."
+                        } else {
+                            "Preparing this pane…"
+                        })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),
                     ])

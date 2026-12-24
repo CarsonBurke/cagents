@@ -30,6 +30,12 @@ const CARD_WIDTH: f32 = 380.0;
 const PLACE_ROWS: usize = 4;
 const GLYPH: u16 = design::LEADING_ICON_SIZE;
 
+/// The name of a control on the card, by which it keeps the keyboard, and a
+/// press under way, while facts that arrive move it.
+fn control_id(name: impl std::fmt::Display) -> widget::Id {
+    widget::Id::new(format!("pull-request-card-{name}"))
+}
+
 /// `card` as its hover card reads at `now_ms`.
 pub(super) fn view(card: &Card, now_ms: u64) -> Element<'static, Message> {
     let mut sections: Vec<Element<'static, Message>> = vec![summary(card, now_ms)];
@@ -146,6 +152,7 @@ fn actions(card: &Card) -> Element<'static, Message> {
     if let Ok(url) = Url::parse(&card.address) {
         buttons.push(
             crate::ui_controls::icon_button(Icon::PopOut, "Open on GitHub")
+                .id(control_id("open"))
                 .compact()
                 .on_press(Message::PullRequestUi(
                     pull_request_ui::Action::OpenInBrowser(url),
@@ -155,6 +162,7 @@ fn actions(card: &Card) -> Element<'static, Message> {
     }
     buttons.push(
         crate::ui_controls::icon_button(Icon::Copy, "Copy link")
+            .id(control_id("copy"))
             .compact()
             .on_press(Message::PullRequestUi(pull_request_ui::Action::Copy {
                 text: card.address.clone(),
@@ -257,6 +265,7 @@ fn status(card: &Card) -> Option<Element<'static, Message>> {
                             match failing.url.as_deref().and_then(|url| Url::parse(url).ok()) {
                                 Some(url) => {
                                     widget::button::custom(name.class(theme::Text::Accent))
+                                        .id(control_id("check"))
                                         .padding(0)
                                         .class(theme::Button::Link)
                                         .name(format!("Open the failing check {}", failing.name))
@@ -405,7 +414,9 @@ fn relation_words(relation: Relation) -> Option<&'static str> {
 /// working in it with what its agents are doing.
 fn place_rows(place: &Place) -> Vec<Element<'static, Message>> {
     let mut rows = Vec::with_capacity(1 + place.channels.len() + place.panes.len());
+    let worktree = place.worktree;
     rows.push(place_row(
+        control_id(worktree),
         Icon::Worktree,
         place.name.clone(),
         None,
@@ -418,6 +429,8 @@ fn place_rows(place: &Place) -> Vec<Element<'static, Message>> {
     ));
     for channel in &place.channels {
         rows.push(place_row(
+            // A channel may work in several of the worktrees.
+            control_id(format_args!("{worktree}-{}", channel.id)),
             Icon::Channel,
             channel.title.clone(),
             channel.attention.state(),
@@ -429,6 +442,7 @@ fn place_rows(place: &Place) -> Vec<Element<'static, Message>> {
     }
     for pane in &place.panes {
         rows.push(place_row(
+            control_id(format_args!("{worktree}-{}", pane.card)),
             if pane.terminal {
                 Icon::Terminal
             } else {
@@ -445,6 +459,7 @@ fn place_rows(place: &Place) -> Vec<Element<'static, Message>> {
 
 /// A row that opens a place, with its agents' state at its end.
 fn place_row(
+    id: widget::Id,
     icon: Icon,
     title: String,
     state: Option<AttentionState>,
@@ -482,6 +497,7 @@ fn place_row(
             .spacing(space::S)
             .align_y(Alignment::Center),
     )
+    .id(id)
     .name(name)
     .class(crate::ui_controls::control_style(false, None))
     .padding([space::XS, space::XS])

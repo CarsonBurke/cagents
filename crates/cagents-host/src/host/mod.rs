@@ -17,6 +17,7 @@ mod browser_cdp;
 mod candidates;
 mod chat;
 mod chat_activity;
+mod checkout_watch;
 mod client;
 mod commands;
 mod control_gate;
@@ -66,6 +67,7 @@ mod user_fixture;
 mod wake;
 mod work;
 mod workspace;
+mod worktree_creation;
 mod worktree_removal;
 
 use std::{
@@ -1184,6 +1186,10 @@ fn open_workspace(
             false
         }
     };
+    // Best effort: a title left behind goes at the next start or page load.
+    if let Err(error) = registry.forget_page_titles() {
+        tracing::warn!(%error, "saved page titles were not cleared");
+    }
     let workspace = state::WorkspaceConnections::open(registry);
     let durable = repaired && workspace.durable();
     if (require_durable_workspace && !durable)
@@ -1958,6 +1964,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .inspect_err(|error| tracing::warn!(%error, "merged worktree alerts are unavailable"))
             .ok()
     };
+    let mut finished_worktrees = if recovery_only || workspace_reopening(&host) {
+        None
+    } else {
+        work::finished::start(&host)
+            .inspect_err(
+                |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
+            )
+            .ok()
+            .flatten()
+    };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2160,6 +2176,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "merged worktree alerts are unavailable"),
                     )
                     .ok();
+                finished_worktrees = work::finished::start(&host)
+                    .inspect_err(
+                        |error| tracing::warn!(%error, "deleting finished worktrees is unavailable"),
+                    )
+                    .ok()
+.flatten();
                 schedule_service = schedules::start(&host)
                     .inspect_err(|error| tracing::warn!(%error, "scheduled runs are unavailable"))
                     .ok();
@@ -2254,6 +2276,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(prompt_answering.take());
                     drop(merge_automations.take());
                     drop(merged_worktree_notices.take());
+                    drop(finished_worktrees.take());
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
@@ -2387,6 +2410,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         drop(prompt_answering);
         drop(merge_automations);
         drop(merged_worktree_notices);
+        drop(finished_worktrees);
         drop(automation_broker);
         drop(schedule_service);
         drop(courier);

@@ -1087,6 +1087,28 @@ pub struct Welcome {
     /// says rightly how long until one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now: Option<u64>,
+    /// The person's other computers that let this phone in when it was paired
+    /// with this one, for it to connect to as computers of its own. Not all
+    /// it knows: one missing here says nothing about it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computers: Vec<IntroducedComputer>,
+}
+
+/// Another of the person's computers, which let this phone in when it was
+/// paired with the one it is connected to. A phone takes one only when every
+/// field is as described, and at most 32 of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroducedComputer {
+    /// What the paired computer calls it.
+    pub name: String,
+    pub user: String,
+    /// Its SSH port, never 0.
+    pub port: u16,
+    /// Its Ed25519 host key's fingerprint, for the phone to pin: `SHA256:`
+    /// and 43 characters of base64.
+    pub host_key: String,
+    /// One to 16 DNS names or IP addresses, in the order to try them.
+    pub hosts: Vec<String>,
 }
 
 /// The key a phone registers with its push distributor, so that only this
@@ -1331,6 +1353,10 @@ pub enum Event {
     Work(Work),
     TerminalScreen(TerminalScreen),
     TerminalEnded(TerminalEnded),
+    /// All of [`Welcome::computers`] as they now are, once that changed.
+    Computers {
+        computers: Vec<IntroducedComputer>,
+    },
     /// The bridge is about to exit, such as when the daemon stops or is
     /// updated. Reconnecting starts a bridge of the new version.
     Closing {
@@ -1959,7 +1985,8 @@ pub struct ConversationState {
     /// Messages held until the running turn can take them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued: Vec<QueuedMessage>,
-    /// The plan the conversation is working to, newest only.
+    /// The plan the conversation is working to, newest only. Empty once a
+    /// later turn has put it away, as the desktop does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan: Vec<PlanStep>,
     /// Agents this conversation started.
@@ -2125,6 +2152,9 @@ pub struct Skill {
 pub struct QueuedMessage {
     pub id: String,
     pub text: String,
+    /// The names of files that go with it. `text` names its images itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
     /// Already sent into the running turn, for the agent to read at its next
     /// step: it can no longer be removed, and Send now does not count it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

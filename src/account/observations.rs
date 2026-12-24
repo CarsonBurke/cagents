@@ -178,6 +178,64 @@ pub(super) fn reasoning_stamp(
     }
 }
 
+/// Why a probe gave no usage, with what it learned all the same.
+///
+/// On the wire it is the message alone, which is all an older version reads;
+/// [`crate::terminal_ipc::named::AccountChecked`] carries the rest.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct Failure {
+    /// cagents' own summary of the failure, never the CLI's output.
+    pub message: String,
+    pub learned: Option<Box<Learned>>,
+}
+
+/// What a CLI said about its account besides its usage.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Learned {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogObservation>,
+}
+
+impl Failure {
+    /// The failure `message` tells of, met after the CLI had said who is
+    /// signed in or which models it offers.
+    pub fn after(
+        message: impl Into<String>,
+        identity: Option<Identity>,
+        catalog: Option<CatalogObservation>,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            learned: (identity.is_some() || catalog.is_some())
+                .then(|| Box::new(Learned { identity, catalog })),
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            learned: None,
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        failure.message
+    }
+}
+
 /// What a probe learned.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Outcome {
@@ -189,11 +247,21 @@ pub enum Outcome {
         /// answer does not repeat: the cache holds its own list.
         catalog: Option<CatalogObservation>,
     },
-    /// The CLI gave no usable answer. The message is cagents' own summary of
-    /// the failure, never the CLI's output.
-    Failed(String),
+    /// The CLI gave no usable answer about the account's usage.
+    Failed(Failure),
     /// Another window is probing this provider right now.
     Busy,
+}
+
+impl Outcome {
+    /// Who the CLI said is signed in, even where it gave no usage.
+    pub fn identity_mut(&mut self) -> Option<&mut Identity> {
+        match self {
+            Self::Answered { identity, .. } => identity.as_mut(),
+            Self::Failed(failure) => failure.learned.as_mut()?.identity.as_mut(),
+            Self::Busy => None,
+        }
+    }
 }
 
 /// The provider's CLI name for installation and usage messages.

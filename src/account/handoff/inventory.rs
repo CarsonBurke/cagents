@@ -1,6 +1,8 @@
 mod codex;
 
-use super::{Staged, Staging, open_directory, stage_transcript, verify_existing_transcript};
+use super::{
+    Sidecar, Staged, Staging, open_directory, stage_transcript, verify_existing_transcript,
+};
 use crate::{agent::Provider, fs_safety::Root};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -166,11 +168,16 @@ impl Inventory {
         &self.home
     }
 
-    pub(crate) fn stage_to(
-        &self,
-        target: &Self,
-        accept_extension: bool,
-    ) -> Result<Vec<Staged>, String> {
+    /// Prepares copies of every transcript for `target`. One that already has
+    /// all of a conversation, and maybe went on with it, keeps its own.
+    pub(crate) fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
+        fn uncopied(error: impl std::fmt::Display) -> String {
+            let error = error.to_string();
+            let error = error.trim_end_matches('.');
+            format!(
+                "{error}. No chat was copied. Choose another account, or leave the chats with this one."
+            )
+        }
         if self.provider != target.provider
             || self.home.path().starts_with(target.home.path())
             || target.home.path().starts_with(self.home.path())
@@ -178,14 +185,14 @@ impl Inventory {
             return Err("Choose a distinct account home for the same provider".into());
         }
         if self.provider == Provider::Codex {
-            self.validate_codex_transfer(target, accept_extension)?;
+            self.validate_codex_transfer(target).map_err(uncopied)?;
         }
         let mut cleaned = BTreeSet::new();
         self.transcripts
             .iter()
             .map(|(key, transcript)| {
-                let relative = transcript.path(key.1)?;
-                let target_relative = target.destination(key, relative, accept_extension)?;
+                let relative = transcript.path(key.1).map_err(uncopied)?;
+                let target_relative = target.destination(key, relative).map_err(uncopied)?;
                 let source = self.home.path().join(relative);
                 let destination = target.home.path().join(target_relative);
                 let clean = destination
@@ -194,9 +201,8 @@ impl Inventory {
                 if relative == target_relative {
                     // Codex appends only after materializing a compressed
                     // file. Extra bytes in a .zst copy aren't a continuation.
-                    let accept_extension = accept_extension
-                        && !(self.provider == Provider::Codex
-                            && target_relative.extension().is_some_and(|ext| ext == "zst"));
+                    let accept_extension = !(self.provider == Provider::Codex
+                        && target_relative.extension().is_some_and(|ext| ext == "zst"));
                     stage_transcript(
                         source,
                         destination,
@@ -205,15 +211,20 @@ impl Inventory {
                             accept_extension,
                         },
                     )
+                    .and_then(|mut staged| {
+                        if self.provider == Provider::Claude {
+                            staged.sidecar =
+                                Some(Sidecar::stage(&staged.source, &staged.destination)?);
+                        }
+                        Ok(staged)
+                    })
                 } else {
-                    verify_existing_transcript(
-                        source,
-                        destination,
-                        codex::read_compressed_transcript,
-                    )
+                    verify_existing_transcript(source, destination, codex::decoded)
                 }
                 .map_err(|error| {
-                    format!("Could not prepare a transcript on the target account: {error}")
+                    uncopied(format_args!(
+                        "Could not prepare a transcript on the target account: {error}"
+                    ))
                 })
             })
             .collect()
@@ -223,25 +234,22 @@ impl Inventory {
         &'a self,
         key: &(Option<PathBuf>, Uuid),
         relative: &'a Path,
-        accept_extension: bool,
     ) -> Result<&'a Path, String> {
         let Some(existing) = self.transcripts.get(key) else {
             return Ok(relative);
         };
         let existing = existing.path(key.1)?;
         // Resuming a compressed copy materializes a plain rollout before
-        // appending. During sign-out recovery, compare its decoded prefix.
+        // appending, so its decoded prefix is compared.
         if existing == relative
-            || (accept_extension
-                && self.provider == Provider::Codex
-                && codex::plain_sibling(relative) == existing)
+            || (self.provider == Provider::Codex && codex::plain_sibling(relative) == existing)
         {
             return Ok(existing);
         }
         Err("The target account has a transcript for this conversation at a different path".into())
     }
 
-    fn validate_codex_transfer(&self, target: &Self, accept_extension: bool) -> Result<(), String> {
+    fn validate_codex_transfer(&self, target: &Self) -> Result<(), String> {
         let source_home = self.home.path();
         let target_home = target.home.path();
         let source_index = codex::index(source_home)?;
@@ -249,7 +257,7 @@ impl Inventory {
         for (key, transcript) in &self.transcripts {
             let id = key.1;
             let relative = transcript.path(id)?;
-            let target_relative = target.destination(key, relative, accept_extension)?;
+            let target_relative = target.destination(key, relative)?;
             codex::check_metadata(&source_home.join(relative), id).map_err(|error| {
                 format!("Codex thread {id} cannot be transferred safely. {error}")
             })?;
@@ -259,11 +267,8 @@ impl Inventory {
         Ok(())
     }
 
-    pub(crate) fn verify_published(
-        &self,
-        target: &Self,
-        accept_extension: bool,
-    ) -> Result<(), String> {
+    /// Checks what was published against `target` as it was read before.
+    pub(crate) fn verify_published(&self, target: &Self) -> Result<(), String> {
         if self.provider != Provider::Codex {
             return Ok(());
         }
@@ -277,7 +282,7 @@ impl Inventory {
         }
         for (key, transcript) in &self.transcripts {
             let relative = transcript.path(key.1)?;
-            let expected = target.destination(key, relative, accept_extension)?;
+            let expected = target.destination(key, relative)?;
             let actual = published
                 .transcripts
                 .get(key)
@@ -287,7 +292,7 @@ impl Inventory {
                 return Err(CHANGED.into());
             }
         }
-        source.validate_codex_transfer(&published, accept_extension)
+        source.validate_codex_transfer(&published)
     }
 }
 
@@ -318,7 +323,7 @@ mod tests {
         let original = Inventory::read(Provider::Claude, &source).unwrap();
         let destination = Inventory::read(Provider::Claude, &target).unwrap();
         assert!(
-            matches!(original.stage_to(&destination, false), Err(error) if error.contains("different path"))
+            matches!(original.stage_to(&destination), Err(error) if error.contains("different path"))
         );
         assert!(
             !target
@@ -356,11 +361,11 @@ mod tests {
         let inventory = Inventory::read(Provider::Claude, &source).unwrap();
         assert_eq!(inventory.count(), 1);
         let destination = Inventory::read(Provider::Claude, &target).unwrap();
-        for copy in inventory.stage_to(&destination, false).unwrap() {
+        for copy in inventory.stage_to(&destination).unwrap() {
             copy.commit(destination.home()).unwrap();
         }
         let destination = Inventory::read(Provider::Claude, &target).unwrap();
-        let identical = inventory.stage_to(&destination, false).unwrap();
+        let identical = inventory.stage_to(&destination).unwrap();
         assert_eq!(identical.len(), 1);
         assert!(identical[0].temporary.is_none());
         for copy in identical {
@@ -377,6 +382,62 @@ mod tests {
                 .unwrap()
                 .contains("symbolic link")
         );
+    }
+
+    /// Copies every chat of one Claude home to another, as an archive does.
+    fn copy(source: &Path, target: &Path) -> Result<(), String> {
+        let destination = Inventory::read(Provider::Claude, target)?;
+        Inventory::read(Provider::Claude, source)?
+            .stage_to(&destination)?
+            .into_iter()
+            .try_for_each(|transcript| transcript.commit(destination.home()))
+    }
+
+    #[test]
+    fn a_chat_that_went_on_at_the_target_does_not_stop_the_others() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = (root.path().join("source"), root.path().join("target"));
+        let project = Path::new("projects/-work-project");
+        let [moved, other] = [(); 2].map(|()| project.join(format!("{}.jsonl", Uuid::new_v4())));
+        for home in [&source, &target] {
+            fs::create_dir_all(home.join(project)).unwrap();
+        }
+        fs::write(source.join(&moved), "one\n").unwrap();
+        fs::write(source.join(&other), "other\n").unwrap();
+        fs::write(target.join(&moved), "one\ntwo\n").unwrap();
+        copy(&source, &target).unwrap();
+        assert_eq!(fs::read(target.join(&moved)).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::read(target.join(&other)).unwrap(), b"other\n");
+
+        // Each account has something the other lacks.
+        fs::remove_file(target.join(&other)).unwrap();
+        fs::write(source.join(&moved), "one\nthree\n").unwrap();
+        let refused = copy(&source, &target).unwrap_err();
+        assert!(refused.contains("divergent"), "{refused}");
+        assert!(!target.join(&other).exists());
+        assert_eq!(fs::read(target.join(&moved)).unwrap(), b"one\ntwo\n");
+        assert_eq!(fs::read(source.join(&moved)).unwrap(), b"one\nthree\n");
+    }
+
+    #[test]
+    fn a_claude_chat_is_copied_with_what_is_kept_beside_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, target) = (root.path().join("source"), root.path().join("target"));
+        let chat = Path::new("projects/-work-project").join(Uuid::new_v4().to_string());
+        let subagent = chat.join("subagents/agent-one.jsonl");
+        fs::create_dir_all(source.join(&chat).join("subagents")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join(&chat).with_extension("jsonl"), "one\n").unwrap();
+        fs::write(source.join(&subagent), "help\n").unwrap();
+        for _ in 0..2 {
+            copy(&source, &target).unwrap();
+            assert_eq!(fs::read(target.join(&subagent)).unwrap(), b"help\n");
+        }
+        // The subagent worked on where the chat went on.
+        fs::write(target.join(&subagent), "help\nmore\n").unwrap();
+        copy(&source, &target).unwrap();
+        assert_eq!(fs::read(target.join(&subagent)).unwrap(), b"help\nmore\n");
+        assert_eq!(fs::read(source.join(&subagent)).unwrap(), b"help\n");
     }
 
     fn rollout(id: Uuid, message: &str) -> Vec<u8> {
@@ -461,19 +522,17 @@ mod tests {
         fs::write(&collision, b"existing").unwrap();
         let destination = Inventory::read(Provider::Codex, &target).unwrap();
         assert!(
-            matches!(inventory.stage_to(&destination, false), Err(error) if error.contains("different path"))
+            matches!(inventory.stage_to(&destination), Err(error) if error.contains("different path"))
         );
         assert!(!target.join(&archived_path).exists());
         assert_eq!(fs::read(&collision).unwrap(), b"existing");
         fs::remove_file(&collision).unwrap();
 
         let destination = Inventory::read(Provider::Codex, &target).unwrap();
-        for copy in inventory.stage_to(&destination, false).unwrap() {
+        for copy in inventory.stage_to(&destination).unwrap() {
             copy.commit(destination.home()).unwrap();
         }
-        inventory
-            .verify_published(&Inventory::read(Provider::Codex, &target).unwrap(), false)
-            .unwrap();
+        inventory.verify_published(&destination).unwrap();
         assert_eq!(
             fs::read(target.join(&active_path)).unwrap(),
             compress(&active_bytes)
@@ -487,24 +546,19 @@ mod tests {
         assert!(!target.join("state_5.sqlite").exists());
 
         let destination = Inventory::read(Provider::Codex, &target).unwrap();
-        for retry in inventory.stage_to(&destination, false).unwrap() {
+        for retry in inventory.stage_to(&destination).unwrap() {
             assert!(retry.temporary.is_none());
             retry.commit(destination.home()).unwrap();
         }
 
         fs::write(target.join(&active_plain), b"new shadow").unwrap();
-        assert!(
-            inventory
-                .verify_published(&Inventory::read(Provider::Codex, &target).unwrap(), false)
-                .is_err()
-        );
+        assert!(inventory.verify_published(&destination).is_err());
 
         let mut appended_frame = compress(&active_bytes);
         appended_frame.extend_from_slice(b"not a zstd frame");
         fs::remove_file(target.join(&active_plain)).unwrap();
         fs::write(target.join(&active_path), appended_frame).unwrap();
-        let pending =
-            || inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), true);
+        let pending = || inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap());
         assert!(
             matches!(pending(), Err(error) if error.contains("divergent conversation history"))
         );
@@ -522,7 +576,7 @@ mod tests {
             fs::write(target.join(&active_plain), &continued).unwrap();
             let original = Inventory::read(Provider::Codex, &source).unwrap();
             let destination = Inventory::read(Provider::Codex, &target).unwrap();
-            let staged = original.stage_to(&destination, true).unwrap();
+            let staged = original.stage_to(&destination).unwrap();
 
             // A delayed retry can race Codex recompressing the target.
             // Refuse instead of recreating plain history that hides its turns.
@@ -559,7 +613,7 @@ mod tests {
         let stage = || {
             let inventory = Inventory::read(Provider::Codex, &source).unwrap();
             assert_eq!(inventory.count(), 1);
-            inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
+            inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap())
         };
         assert!(matches!(stage(), Err(error) if error.contains("separate rollout revision")));
         fs::remove_file(source.join(&revision)).unwrap();
@@ -603,7 +657,7 @@ mod tests {
         assert_eq!(inventory.count(), 0);
         let target = Inventory::read(Provider::Codex, &target).unwrap();
         assert!(
-            matches!(inventory.stage_to(&target, false), Err(error) if error.contains("SQLite directory outside"))
+            matches!(inventory.stage_to(&target), Err(error) if error.contains("SQLite directory outside"))
         );
     }
 }

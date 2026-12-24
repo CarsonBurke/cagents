@@ -17,6 +17,7 @@ use std::{
 };
 
 mod adapter;
+mod deliveries;
 mod parse;
 use parse::*;
 pub(super) mod saved_outcome;
@@ -32,7 +33,7 @@ const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
 const MAX_FOLLOW_UPS: usize = 64;
-const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running.";
+const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile.";
 const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -291,6 +292,11 @@ struct Omp {
     branch_draft: Option<String>,
     branch_request: Option<String>,
     compact_request: Option<String>,
+    /// The to-do list as last published.
+    plan: Vec<chat::PlanStep>,
+    /// Compactions and rounds of retries shown so far, which name their rows.
+    compactions: u64,
+    retries: u64,
     /// Whether the outstanding request should publish an outcome.
     track_compaction: bool,
     configured_reasoning: Option<String>,
@@ -1717,6 +1723,7 @@ impl Omp {
                 // Live keys continue from the replacement snapshot, not the
                 // discarded one, so later replays reproduce them.
                 self.messages = MessageKeys::default();
+                self.plan.clear();
                 self.clear_children();
                 step.events.push(Event::Reset {
                     reason: "Reloading OMP conversation history.".into(),
@@ -1729,7 +1736,48 @@ impl Omp {
         });
         step.writes.push(self.history_page(cursor.as_deref()));
     }
+    /// The to-do list the agent now keeps, where it differs from the one shown.
+    fn publish_plan(&mut self, phases: &Value, step: &mut Step) {
+        if let Some(steps) = deliveries::plan(phases)
+            && steps != self.plan
+        {
+            self.plan = steps.clone();
+            step.events.push(Event::Plan { steps });
+        }
+    }
+
+    /// Where OMP replaced the conversation so far with a summary, which only
+    /// its reply or its closing event tells while the conversation is open.
+    fn publish_compaction(&mut self, result: &Value, step: &mut Step) {
+        let Some(summary) = result["summary"].as_str() else {
+            return;
+        };
+        self.compactions += 1;
+        step.events.push(Event::Item(deliveries::compacted(
+            format!("compaction:{}:{}", self.process_tag.0, self.compactions),
+            summary,
+        )));
+    }
+
+    /// A finished call's row, and the pictures it came back with.
+    fn tool_items(&self, id: &str, content: ItemContent, result: &Value) -> Vec<Item> {
+        let id = format!("tool:{id}");
+        let images = deliveries::images(result, &id);
+        std::iter::once(Item {
+            id,
+            role: Role::Assistant,
+            content,
+            started_at: None,
+            at: None,
+        })
+        .chain(images)
+        .collect()
+    }
+
     fn message_items(&mut self, message: &Value, key: &str) -> Vec<Item> {
+        if let Some(items) = deliveries::items(message, key) {
+            return items;
+        }
         let role_name = text(message, "role");
         let role = match role_name {
             "user" => Role::User,
@@ -1750,13 +1798,7 @@ impl Omp {
                 &message["details"],
                 status,
             );
-            return vec![Item {
-                id: format!("tool:{id}"),
-                role: Role::Assistant,
-                content,
-                started_at: None,
-                at: None,
-            }];
+            return self.tool_items(&id, content, &message["content"]);
         }
         if let Some(content) = message["content"].as_str() {
             let mut items = vec![Item {
@@ -2003,7 +2045,7 @@ impl Omp {
                         Choice {
                             id: "submit".into(),
                             label: if method == "confirm" {
-                                "Confirm"
+                                crate::chat::CONFIRM
                             } else {
                                 "Submit"
                             }
@@ -2041,23 +2083,30 @@ impl Omp {
                     at: None,
                 }));
             }
-            "setStatus" => step.events.push(Event::Status {
-                busy: self.activity.is_busy(),
-                detail: text(frame, "statusText").into(),
+            // Without a text an extension takes back the one it set.
+            "setStatus" => step.events.push(match text(frame, "statusText").trim() {
+                "" => self.activity_status(),
+                status => self.activity.status(status),
             }),
             "setWidget" => {
-                self.sequence += 1;
+                let id = format!("widget:{}", text(frame, "widgetKey"));
+                let lines = frame["widgetLines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                // Without lines an extension takes its widget away.
+                if lines.trim().is_empty() {
+                    step.events.push(Event::ItemsRemoved { ids: vec![id] });
+                    return Ok(step);
+                }
                 step.events.push(Event::Item(Item {
-                    id: format!("widget:{}", text(frame, "widgetKey")),
+                    id,
                     role: Role::System,
                     content: ItemContent::Text {
-                        text: frame["widgetLines"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
+                        text: lines,
                         thinking: false,
                         phase: Phase::Final,
                     },

@@ -11,6 +11,8 @@ pub(super) struct ExternalOpensState {
     /// Images the app stores itself being copied for another app, by
     /// digest, with the progress notice of one read from the device.
     pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,
+    /// Pages kept on this computer being checked before they open.
+    pub(super) page_opens: Vec<crate::artifact::Shown>,
 }
 
 /// Where a clicked file link opens.
@@ -76,7 +78,7 @@ impl DeviceFileSource {
         &self,
         copy: PathBuf,
         device: &str,
-        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::editor::Loaded, String>,
+        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::copy_edits::Observed, ReadOnly>,
     ) -> Fetched {
         // Only ordinary files can be registered for saves back to the device.
         let save_back = match self {
@@ -119,7 +121,7 @@ pub(crate) use crate::device_service::copy_edits::ReadOnly;
 fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     match reason {
         ReadOnly::NotText => format!(
-            "only text files up to {} KiB save back to {device}",
+            "{device} runs an older cagents that takes back only text files up to {} KiB; update it from the device banner",
             crate::device_service::MAX_TEXT_BYTES / 1024
         ),
         ReadOnly::Outdated => format!(
@@ -304,8 +306,10 @@ impl Cagents {
     /// file the agent named, which it may since have changed. The page is
     /// the agent's, so it runs only in a browser with a process of its own:
     /// a browser pane where the engine is the separate CEF host and links
-    /// open in panes, the system browser otherwise. A device's copy is
-    /// brought here first, as its other files are.
+    /// open in panes, the system browser otherwise. The card's details are
+    /// what a command printed, so a page kept here opens only when its record
+    /// has them too. A device's copy is brought here first, as its other
+    /// files are.
     pub(super) fn open_artifact(&mut self, shown: &crate::artifact::Shown) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();
@@ -321,33 +325,88 @@ impl Cagents {
             return self
                 .copy_device_item_to_system(DeviceFileSource::ShownPage(shown.path.clone()), None);
         }
-        let Some(path) = crate::artifact::store_directory()
-            .map(|directory| directory.join(crate::artifact::page_name(shown.id)))
-        else {
+        let Some(directory) = crate::artifact::store_directory() else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
                 "Pages can't be opened: this account has no data directory.",
             ));
             return Task::none();
         };
-        if !path.is_file() {
-            self.status = Some(TransientNotice::error(
-                Raised::Asked,
-                format!(
-                    "The saved copy of “{}” is no longer on this computer.",
-                    shown.title
-                ),
-            ));
+        let destination = self.settings.link_destination(self.clicked_link_gesture());
+        self.open_kept_page(directory, shown.clone(), destination)
+    }
+
+    /// Checks the copy in the store at `directory` of the page a card shows,
+    /// off the UI thread, then opens it. Pressing the card again meanwhile
+    /// starts nothing new.
+    fn open_kept_page(
+        &mut self,
+        directory: PathBuf,
+        shown: crate::artifact::Shown,
+        destination: LinkOpenDestination,
+    ) -> Task<Message> {
+        use crate::artifact::{kept, page_name};
+
+        if self.external_opens.page_opens.contains(&shown) {
             return Task::none();
         }
-        #[cfg(target_os = "linux")]
-        if self.settings.link_destination(self.clicked_link_gesture())
-            == LinkOpenDestination::IntegratedBrowser
-            && let Ok(url) = Url::from_file_path(&path)
-        {
-            return self.add_browser(url);
-        }
-        self.hand_to_system_as(&path, shown.title.clone(), false)
+        self.external_opens.page_opens.push(shown.clone());
+        cosmic::task::future(async move {
+            let card = shown.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                kept::shown_page(&directory, &card).map(|_| directory.join(page_name(card.id)))
+            })
+            .await
+            .unwrap_or_else(|error| Err(kept::NotKept::Unreadable(error.to_string())));
+            Message::PageChecked {
+                shown,
+                destination,
+                result,
+            }
+        })
+    }
+
+    /// The page a card shows was found to be the one kept, at a path to
+    /// open where the press asked for, or why it can't be opened.
+    pub(super) fn page_checked(
+        &mut self,
+        shown: &crate::artifact::Shown,
+        destination: LinkOpenDestination,
+        result: Result<PathBuf, crate::artifact::kept::NotKept>,
+    ) -> Task<Message> {
+        use crate::artifact::kept::NotKept;
+
+        let opens = &mut self.external_opens.page_opens;
+        let Some(at) = opens.iter().position(|open| open == shown) else {
+            return Task::none();
+        };
+        opens.swap_remove(at);
+        let title = &shown.title;
+        self.status = Some(match result {
+            Ok(path) => {
+                if cfg!(target_os = "linux")
+                    && destination == LinkOpenDestination::IntegratedBrowser
+                    && let Ok(url) = Url::from_file_path(&path)
+                {
+                    return self.add_browser(url);
+                }
+                return self.hand_to_system_as(&path, title.clone(), false);
+            }
+            Err(NotKept::Gone) => TransientNotice::error(
+                Raised::Asked,
+                format!("The saved copy of “{title}” is no longer on this computer."),
+            ),
+            Err(NotKept::Another) => TransientNotice::error(
+                Raised::Asked,
+                format!("The saved page this card points to isn't “{title}”, so it wasn't opened."),
+            ),
+            Err(NotKept::Unreadable(cause)) => TransientNotice::failure(
+                Raised::Asked,
+                format!("The saved copy of “{title}” couldn't be opened."),
+                cause,
+            ),
+        });
+        Task::none()
     }
 
     /// Opens `path` with the application the system opens it with. In a
@@ -364,7 +423,7 @@ impl Cagents {
     /// Opens a local file, or folder, with the application the system
     /// chooses for it, through the same opener as a web link.
     pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+        if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
         self.hand_to_system(&path, false)
@@ -416,7 +475,7 @@ impl Cagents {
     /// can save is writable, and its saves go back to the device; any other
     /// is read-only.
     pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
-        if self.workspace_inputs_blocked() {
+        if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
         self.copy_device_file_to_system(path, None)
@@ -479,12 +538,7 @@ impl Cagents {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        Ok(source.fetched(copy, &device, |root, name| {
-                            crate::device_service::request_editor_read(
-                                root.to_owned(),
-                                name.to_owned(),
-                            )
-                        }))
+                        Ok(source.fetched(copy, &device, crate::device_service::request_observed))
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -500,6 +554,7 @@ impl Cagents {
                     }
                 };
                 let (fetched, ()) = cosmic::iced::futures::future::join(work, forward).await;
+                let fetched = fetched.map(Box::new);
                 let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
             },
         ))
@@ -526,14 +581,15 @@ impl Cagents {
     pub(super) fn device_file_fetched(
         &mut self,
         id: uuid::Uuid,
-        fetched: Result<Fetched, String>,
+        fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
             return Task::none();
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(Fetched { copy, save_back }) => {
+            Ok(fetched) => {
+                let Fetched { copy, save_back } = *fetched;
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
                 let Some(writable) = save_back else {
@@ -548,11 +604,8 @@ impl Cagents {
                         dialog,
                         writable.as_ref().map(|_| ()),
                     ));
-                } else if let Err(
-                    reason @ (ReadOnly::Outdated | ReadOnly::Unreadable(_) | ReadOnly::Local(_)),
-                ) = &writable
-                {
-                    // A text file someone may expect to edit: say why its
+                } else if let Err(reason) = &writable {
+                    // A file someone may expect to edit: say why its
                     // copy is read-only.
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
@@ -754,6 +807,7 @@ impl Cagents {
         if candidate.is_none() {
             let mut runtime = RepositoryRuntime::new_directory(view.clone());
             runtime.set_auto_save(self.settings.editor_auto_save);
+            runtime.set_auto_close(self.settings.editor_auto_close);
             drop(runtime.set_wrap(self.settings.editor_wrap()));
             runtime.set_syntax_theme(self.settings.syntax_theme());
             runtime.set_external_editors((*self.sidebar_model.external_editors).clone());
@@ -928,8 +982,8 @@ mod tests {
             DeviceFileSource::File(path).fetched(fetched.copy, "device", |root, name| {
                 assert_eq!(root, Path::new("/device/artifacts"));
                 assert_eq!(name, Path::new("page.html"));
-                Ok(crate::device_service::editor::Loaded {
-                    text: "<p>Shown page</p>".into(),
+                Ok(crate::device_service::copy_edits::Observed {
+                    content: "<p>Shown page</p>".into(),
                     revision: None,
                 })
             });
@@ -1185,6 +1239,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The system gesture refuses a file in a worktree being deleted as
+    /// opening it in a pane does, and says so in the same words.
+    #[tokio::test]
+    async fn the_system_gesture_opens_nothing_in_a_worktree_being_deleted() {
+        use super::super::chat_ui::{Action, Target};
+        use cosmic::iced::keyboard::Modifiers;
+        let directory = tempfile::tempdir().unwrap();
+        let worktree = directory.path().to_path_buf();
+        std::fs::write(worktree.join("index.html"), "<p>report</p>").unwrap();
+        for modifiers in [Modifiers::CTRL, Modifiers::empty()] {
+            let mut app = app();
+            let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+            app.system_url_opener =
+                cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+            app.settings.link_open_gesture = LinkOpenGesture::ControlClick;
+            drop(app.new_native_chat(crate::agent::Provider::Codex, Some(worktree.clone())));
+            let source = app.workspace.focused().unwrap();
+            let target: Target = match app.cards.get(&source).unwrap() {
+                CardRuntime::Chat(runtime) => runtime.target,
+                _ => panic!("draft chat"),
+            };
+            app.project_ui.begin_deleting(worktree.clone());
+            app.keyboard_modifiers = modifiers;
+            let cards = app.workspace.cards().len();
+            let click =
+                Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "index.html".into());
+            let task = app.handle_chat_ui(click);
+            settle(&mut app, task).await;
+            assert!(opened.lock().unwrap().is_empty(), "{modifiers:?}");
+            assert_eq!(app.workspace.cards().len(), cards, "{modifiers:?}");
+            assert_eq!(
+                app.status.as_ref().map(|notice| notice.message.as_str()),
+                Some("That worktree is being deleted."),
+                "{modifiers:?}"
+            );
+        }
+    }
+
+    /// A card's ID, title and size are what a command printed. Only the page
+    /// they all name opens; any other says why in the card's words.
+    #[tokio::test]
+    async fn a_card_opens_only_the_page_it_names() {
+        use crate::artifact::{Kind, Record, Shown, page_name};
+        use std::os::unix::fs::PermissionsExt;
+
+        /// What pressing the card says, once its page is checked.
+        async fn press(app: &mut Cagents, store: &Path, shown: &Shown) -> Option<String> {
+            let press = |app: &mut Cagents| {
+                app.open_kept_page(
+                    store.to_path_buf(),
+                    shown.clone(),
+                    LinkOpenDestination::SystemDefault,
+                )
+            };
+            let mut checking = iced::runtime::task::into_stream(press(app)).unwrap();
+            // Pressed again before the answer, it opens once.
+            assert_eq!(press(app).units(), 0);
+            while let Some(action) = checking.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    let Message::PageChecked {
+                        shown,
+                        destination,
+                        result,
+                    } = message
+                    else {
+                        panic!("the page's check");
+                    };
+                    let again = app.page_checked(&shown, destination, result.clone());
+                    settle(app, again).await;
+                    assert_eq!(app.page_checked(&shown, destination, result).units(), 0);
+                }
+            }
+            app.status.take().map(|notice| notice.message)
+        }
+
+        let store = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let write = |name: String, bytes: &[u8]| {
+            let path = store.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let id = uuid::Uuid::from_u128(7);
+        let body = b"<p>report</p>";
+        let record = Record {
+            version: 1,
+            id,
+            kind: Kind::Html,
+            title: "Report".into(),
+            session: uuid::Uuid::from_u128(9),
+            source: "report.html".into(),
+            bytes: body.len() as u64,
+            sha256: cagents::digest::sha256_hex(body),
+            created_ms: 0,
+        };
+        write(page_name(id), body);
+        write(
+            format!("{}.json", id.as_hyphenated()),
+            &serde_json::to_vec(&record).unwrap(),
+        );
+        let shown = Shown {
+            id,
+            title: "Report".into(),
+            path: store.path().join(page_name(id)),
+            bytes: body.len() as u64,
+        };
+        let mut app = app();
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+
+        assert_eq!(press(&mut app, store.path(), &shown).await, None);
+        let page = Url::from_file_path(store.path().join(page_name(id))).unwrap();
+        assert_eq!(*opened.lock().unwrap(), [page]);
+        opened.lock().unwrap().clear();
+
+        let other = Shown {
+            title: "Budget".into(),
+            ..shown.clone()
+        };
+        assert_eq!(
+            press(&mut app, store.path(), &other).await.as_deref(),
+            Some("The saved page this card points to isn't “Budget”, so it wasn't opened.")
+        );
+        let removed = Shown {
+            id: uuid::Uuid::from_u128(8),
+            ..shown.clone()
+        };
+        assert_eq!(
+            press(&mut app, store.path(), &removed).await.as_deref(),
+            Some("The saved copy of “Report” is no longer on this computer.")
+        );
+        write(page_name(id), b"<p>changed</p>");
+        assert_eq!(
+            press(&mut app, store.path(), &shown).await.as_deref(),
+            Some("The saved copy of “Report” couldn't be opened.")
+        );
+        assert!(opened.lock().unwrap().is_empty());
+        assert!(app.external_opens.page_opens.is_empty());
     }
 
     /// In a device window `~/` names the device's home, never this computer's.

@@ -409,6 +409,7 @@ impl Cagents {
             || background_poll(message)
             || matches!(message, Message::ChatUi(action) if action.local_scope().is_some())
             || matches!(message, Message::TerminalFailure(action) if action.only_touches_probes())
+            || matches!(message, Message::FileSearch(_, action) if !action.shows_match())
             || matches!(
                 message,
                 Message::ReplicaCaptureDue(_)
@@ -460,6 +461,7 @@ impl Cagents {
                     )
                     | Message::Repository(
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::EditLines { .. }
                             | RepositoryAction::ContextMenuAt { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }

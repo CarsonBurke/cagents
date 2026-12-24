@@ -2,7 +2,7 @@
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
     model::{ChatSourceEdit, DeltaApplied, EditError, Registry, shows_resumed},
-    state::{ClientId, SharedHost},
+    state::{ClientId, SharedHost, TerminalAgent},
 };
 use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
@@ -61,8 +61,15 @@ pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
 pub(super) use rename::{remove_agent_name, rename};
 
+/// A store that has no room, or that another write holds, refused nothing
+/// about the request itself, so a window keeps its change and asks again.
 fn unavailable(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    let message = message.into();
+    if crate::terminal_ipc::says_disk_is_full(&message) || message.ends_with("database is locked") {
+        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+    } else {
+        ProtocolError::new(ProtocolErrorCode::Internal, message, false)
+    }
 }
 
 /// A title admission error stays structured until the request handler returns
@@ -488,7 +495,7 @@ fn commit_then_guarded<T, G>(
         super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
-        apply_title(host, &mut registry, &edit)?
+        apply_title(host, &mut registry, &edit, false)?
     } else if matches!(
         &edit,
         ModelEdit::ChangeView {
@@ -630,10 +637,15 @@ fn resume_update(edit: &ModelEdit) -> Option<(&crate::chat::Session, &crate::cha
     .then_some((source, successor))
 }
 
+/// Names a channel from its first chat, unless an agent in a terminal left of
+/// that chat names it. With `replaces`, the name shown is a terminal agent's
+/// that no longer leads, which the chat's takes the place of whatever its
+/// source.
 fn apply_title(
     host: &SharedHost,
     registry: &mut Registry,
     edit: &ModelEdit,
+    replaces: bool,
 ) -> Result<DeltaApplied, ProtocolError> {
     let ModelEdit::SuggestConversationTitle {
         id,
@@ -652,10 +664,29 @@ fn apply_title(
             let expected = Registry::title_conversation_at(sql, *id, *card, *expected_revision)
                 .map_err(TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let agent_leads =
+                expected
+                    .leading
+                    .iter()
+                    .any(|session| match state.terminal_agent(session) {
+                        TerminalAgent::Named(..) => true,
+                        TerminalAgent::Unknown => expected.titled,
+                        TerminalAgent::Absent | TerminalAgent::Unnamed => false,
+                    });
+            if agent_leads {
+                return Err(TitleAdmission(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "An agent in a terminal left of this chat names the channel",
+                    false,
+                )));
+            }
             let provider_title_cleared = state
-                .validate_title_conversation(expected, title, *source)
+                .validate_title_conversation(expected.chat, title, *source)
                 .map_err(TitleAdmission)?;
-            Ok::<_, TitleAdmission>((state, provider_title_cleared))
+            Ok::<_, TitleAdmission>((
+                state,
+                provider_title_cleared || (replaces && !title.is_empty()),
+            ))
         })
         .map_err(|error| error.0)
 }

@@ -7,8 +7,35 @@ impl Runtime {
         self.prepare_local_prompt();
         self.refresh_session();
         self.refresh_snapshot();
+        // They see all of it now, so what comes next comes in sight.
+        if self.is_visible()
+            && self.reader().is_some_and(|handle| !handle.is_behind())
+            && self.shows_publication()
+        {
+            self.scroll_memory.look_away(None);
+        }
         self.release_refused_send();
         self.settle_draft_echo();
+    }
+
+    /// [`Self::refresh`] unless the client's publication is the one already
+    /// installed. Opening a chat installs a message at a time, over a hundred
+    /// for a long one, and each would otherwise look through the whole window
+    /// and copy the session to find that nothing had been published.
+    pub(super) fn refresh_if_published(&mut self) {
+        if !self.shows_publication() {
+            self.refresh();
+        }
+    }
+
+    /// Whether this shows the client's publication as it stands.
+    pub(in crate::app::chat_ui) fn shows_publication(&self) -> bool {
+        !self.presentation_evicted
+            && !self.retains_source_body()
+            && self
+                .reader()
+                .and_then(|handle| handle.resident_snapshot_with_clock())
+                .is_some_and(|(snapshot, _)| self.logical_prose.has_projected(&snapshot))
     }
 
     pub(in crate::app) fn refresh_snapshot(&mut self) {
@@ -143,7 +170,7 @@ impl Runtime {
     /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
-        let pinned = view::pinned_plan(&self.snapshot, self.plan_turn).is_some();
+        let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
         if let Some(turn) = snapshot.plan_turn {
             self.plan_turn = turn;
         } else if snapshot.plan != self.snapshot.plan {
@@ -252,10 +279,23 @@ impl Runtime {
         // items after it rather than at its end.
         let held_activity = self.window_held
             && snapshot.has_later
-            && view::later_history(&snapshot) > view::later_history(&self.snapshot);
+            && self
+                .last_presented_start
+                .as_ref()
+                .zip(snapshot.items.first())
+                .is_some_and(|((start, later), first)| {
+                    *start == first.id && view::later_history(&snapshot) > *later
+                });
+        // A window coming back to the end presents its newest item for the
+        // first time, however long ago that arrived.
+        let reached_end = self
+            .last_presented_start
+            .as_ref()
+            .is_some_and(|(_, later)| *later > 0);
         if !self.parent_scroll().at_bottom()
             && (held_activity
                 || !snapshot.has_later
+                    && !reached_end
                     && self.page_request.is_none()
                     && !snapshot.history_loading
                     && snapshot.items.last().is_some_and(|item| {
@@ -273,6 +313,28 @@ impl Runtime {
                     }))
         {
             self.unseen_activity = true;
+        }
+        // One the end left at the first line of a long message reads on from
+        // there as one who scrolled away does, so what comes after it must not
+        // push it out of the window. Out of their sight the chat moves on.
+        if let Some(rest) = self.scroll_memory.resting() {
+            let went_on = view::went_on_since(&snapshot, &rest.message);
+            if let Some(seen) = &rest.away {
+                if went_on != Some(false) && view::arrived_since(&snapshot, seen) {
+                    self.scroll_memory.catch_up();
+                    // Held for them to read in, the window stayed behind.
+                    if self.window_held || snapshot.has_later {
+                        self.deferred_page = Some(HistoryNavigation::CatchUp);
+                    }
+                }
+            } else if went_on == Some(true)
+                && self.is_visible()
+                && !self.window_held
+                && !snapshot.has_later
+                && !self.disconnected
+            {
+                self.defer_history_hold();
+            }
         }
         self.history
             .refresh(self.session.launch.provider, &snapshot.items);
@@ -520,24 +582,12 @@ impl Runtime {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| {
-                        // A preset a choices-only field would refuse is not
-                        // shown as an answer the reader could not have given.
-                        let refused = field.choices_only
-                            && !field
-                                .choices
-                                .iter()
-                                .any(|choice| choice.id == field.initial);
-                        if field.initial.is_empty() || refused {
-                            Vec::new()
-                        } else {
-                            vec![field.initial.clone()]
-                        }
-                    });
+                    .or_insert_with(|| unsent_answers::initial(field));
             }
         }
         self.request_cards
             .follow(&snapshot.requests, self.syntax_theme);
+        self.leave_gone_request();
         self.aim_empty_draft();
         if snapshot.composer != self.snapshot.composer
             && self.composer.text().trim().is_empty()
@@ -575,7 +625,7 @@ impl Runtime {
                 .collect();
         }
         let turns = (grouping_dirty
-            || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
+            || plan_was_pinned != snapshot.pinned_plan(self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
@@ -707,8 +757,13 @@ impl Runtime {
             .items
             .last()
             .map(|item| (item.id.clone(), ChangeToken::of(&item.content)));
+        self.last_presented_start = snapshot
+            .items
+            .first()
+            .map(|item| (item.id.clone(), view::later_history(&snapshot)));
         self.snapshot = snapshot;
         self.mark_snapshot_synced();
+        self.put_answers_back();
         self.unfold_emptied_queue();
         drop(retired_metadata);
         self.presentation_evicted = false;

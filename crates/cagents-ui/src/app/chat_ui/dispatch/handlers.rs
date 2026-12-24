@@ -2,6 +2,12 @@ use super::*;
 
 impl Cagents {
     pub(super) fn handle_chat_switch(&mut self, card: CardId) -> Task<Message> {
+        self.switch_chat(card, false)
+    }
+
+    /// Switches `card` between its chat and its terminal. One whose turn that
+    /// would end asks first, unless `confirmed`.
+    pub(in crate::app) fn switch_chat(&mut self, card: CardId, confirmed: bool) -> Task<Message> {
         if let Some(reason) = self.chat_switch_blocker(card) {
             self.status = Some(
                 if self.chat_start_pending(card) || self.pending_terminal_spawn(card) {
@@ -26,12 +32,18 @@ impl Cagents {
             // Its labels missed whatever changed while it was parked.
             runtime.relabel_pull_requests();
             let session = runtime.session.clone();
+            let disconnected = runtime.disconnected;
             if let Some(CardRuntime::Terminal(terminal)) =
                 self.cards.insert(card, CardRuntime::Chat(runtime))
             {
                 self.retire_switched_terminal(terminal, &session);
             }
             self.commit_chat_session(card, session);
+            // It may have lost its connection behind the terminal, where
+            // nothing brings it back.
+            if disconnected {
+                return self.chat_connection_lost(card, Instant::now());
+            }
             return Task::none();
         }
         match self.card_state(card).map(|state| &state.kind) {
@@ -119,18 +131,14 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if !confirmed && let Some(asked) = self.ask_before_chat_switch(card) {
+                    return asked;
+                }
                 // Only a connected conversation with a confirmed
                 // identity can ask the daemon for its exact terminal;
                 // every other card still has a terminal to become.
-                let named = |runtime: &Runtime| {
-                    runtime
-                        .handle()
-                        .is_some_and(|handle| handle.snapshot().session_id.is_some())
-                };
                 let runtime = match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime)) if runtime.connected() && named(runtime) => {
-                        runtime
-                    }
+                    Some(CardRuntime::Chat(runtime)) if runtime.connected_and_named() => runtime,
                     Some(CardRuntime::Chat(runtime)) if runtime.transition_blocker().is_some() => {
                         self.status = runtime
                             .transition_blocker()
@@ -625,6 +633,16 @@ impl Cagents {
             runtime.note_attempt("Take the quoted lines off to use this command.");
             return Task::none();
         }
+        // What a device didn't receive belongs to the draft until it is
+        // discarded: the message goes with it, not silently without.
+        if runtime.attachment_inserts.unsent.is_some()
+            && !matches!(
+                slash_invocation(&runtime.composer.text(), &runtime.snapshot),
+                Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments)
+            )
+        {
+            return self.retry_unsent_attachments(target, Some(mode));
+        }
         if runtime.attachment_inserts.count() != 0 {
             match slash_invocation(&runtime.composer.text(), &runtime.snapshot) {
                 Some(SlashInvocation::PermissionsArguments) => {
@@ -645,6 +663,7 @@ impl Cagents {
                     // Sent again, so it waits once more.
                     if deferred {
                         runtime.end_standing(&composer_note::Standing::SendAgain);
+                        runtime.drop_attempt_note();
                     }
                 }
             }
@@ -670,9 +689,9 @@ impl Cagents {
             return refresh;
         }
         if workspace_admitted
-            && let Some((account, generation, revision)) = self.automatic_chat_account(target, mode)
+            && let Some((account, revision)) = self.automatic_chat_account(target, mode)
         {
-            return self.send_on_automatic_account(target, account, generation, revision, mode);
+            return self.send_on_automatic_account(target, account, revision, mode);
         }
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)

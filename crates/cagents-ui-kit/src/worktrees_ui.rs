@@ -9,6 +9,7 @@
 //! pane shows this view; [`State::refresh`] keeps the list of rows between
 //! projects changing, so a frame builds only the rows it shows.
 use std::{
+    borrow::Cow,
     collections::{HashMap, hash_map},
     hash::{Hash, Hasher},
 };
@@ -20,14 +21,15 @@ use cosmic::{
 };
 
 use crate::{
-    agent::Provider,
-    candidates::{Candidate, CandidateId},
+    agent::{Provider, standing::Standing},
+    candidates::{Candidate, CandidateId, steward::Mode},
     design::{self, Tone, space},
     model::{CardId, ChannelId, ProjectId, ProjectKind, WorktreeId},
     settings::PullRequestFilter,
     sidebar::{
-        AttentionState, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor, SidebarProject,
-        SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow, WorktreePullRequestState,
+        AttentionState, GitHubOffer, ProjectCommand, RowDeletion, SidebarAction, SidebarEditor,
+        SidebarProject, SidebarWorktree, WorktreeOperationPhase, WorktreeOperationRow,
+        WorktreePullRequestState,
         navigation::{Activation, Current},
     },
     ui_controls::{
@@ -96,15 +98,7 @@ impl Setup {
 /// What an agent or terminal working in a checkout is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
-    Working,
-    /// Waiting on the user, for permission, an answer, a plan's review, or
-    /// unnamed.
-    Waiting(AttentionState),
-    /// Doing nothing itself while something it left running goes on.
-    Background,
-    Idle,
-    /// An agent launched in a terminal that has yet to report.
-    Starting,
+    Agent(Standing),
     /// A shell running no agent.
     Shell,
     /// The terminal that runs the checkout's setup commands.
@@ -112,42 +106,45 @@ pub enum AgentState {
 }
 
 impl AgentState {
-    fn label(self) -> &'static str {
+    fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Working => "working",
-            Self::Waiting(AttentionState::Approval) => "waiting for your permission",
-            Self::Waiting(AttentionState::Question) => "waiting for your answer",
-            Self::Waiting(AttentionState::Plan) => "waiting for you to review a plan",
-            Self::Waiting(_) => "waiting for you",
-            Self::Background => "running something in the background",
-            Self::Idle => "idle",
-            Self::Starting => "starting",
-            Self::Shell => "terminal",
-            Self::Setup(setup) => setup.words(),
+            Self::Agent(standing) => standing.in_sentence().into(),
+            Self::Shell => "terminal".into(),
+            Self::Setup(setup) => setup.words().into(),
         }
     }
-}
 
-impl AgentState {
+    fn waits_on_user(self) -> bool {
+        matches!(self, Self::Agent(standing) if standing.waits_on_user())
+    }
+
     /// Where a session sorts: what needs the user, then what is running.
     fn rank(self) -> u8 {
         match self {
-            Self::Waiting(_)
+            Self::Agent(
+                Standing::Approval
+                | Standing::Plan
+                | Standing::Question
+                | Standing::Waiting
+                | Standing::Failed(_),
+            )
             | Self::Setup(Setup::Failed | Setup::NotStarted | Setup::Interrupted) => 0,
-            Self::Working | Self::Setup(Setup::Running) => 1,
-            Self::Starting => 2,
-            Self::Background => 3,
-            Self::Idle => 4,
-            Self::Shell | Self::Setup(Setup::Finished) => 5,
+            Self::Agent(Standing::Limited) => 1,
+            Self::Agent(Standing::Working | Standing::Stopping) | Self::Setup(Setup::Running) => 2,
+            Self::Agent(Standing::Starting) => 3,
+            Self::Agent(Standing::Background) => 4,
+            Self::Agent(Standing::NotConnected) => 5,
+            // One that says nothing of itself and one that ended are found
+            // by when the user was last in them, as an idle one is.
+            Self::Agent(Standing::Idle | Standing::Running | Standing::NotRunning) => 6,
+            Self::Shell | Self::Setup(Setup::Finished) => 7,
         }
     }
 
+    /// Whether a folded checkout still lists it: those ranked before one
+    /// with only something left in the background.
     fn active(self) -> bool {
-        match self {
-            Self::Waiting(_) | Self::Working | Self::Starting => true,
-            Self::Setup(setup) => setup != Setup::Finished,
-            Self::Background | Self::Idle | Self::Shell => false,
-        }
+        self.rank() < Self::Agent(Standing::Background).rank()
     }
 }
 
@@ -426,6 +423,8 @@ pub struct State {
     /// Whether the window does not offer candidates, so the view neither
     /// switches to them nor mentions them.
     hides_candidates: bool,
+    /// Whether the daemon keeps a steward queue to put a checkout's work on.
+    steward_queue: bool,
     entries: Vec<Entry>,
     /// The projects revision, query and pull request filter the entries
     /// were listed from.
@@ -469,6 +468,12 @@ impl State {
     /// Whether the window offers candidates, which the view switches to.
     pub fn offer_candidates(&mut self, offered: bool) {
         self.hides_candidates = !offered;
+    }
+
+    /// Whether the daemon keeps a steward queue, which a worktree's menu then
+    /// offers to put its work on.
+    pub fn offer_steward_queue(&mut self, offered: bool) {
+        self.steward_queue = offered;
     }
 
     /// Forgets the view when the pane closes, its filter with it, as the
@@ -1087,15 +1092,15 @@ impl<'a> View<'a> {
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
                 // On the name column, under the project's name.
                 widget::container(
-                    design::caption(match p.stand_in() {
-                        Some(crate::sidebar::StandIn::Unreadable(reason)) => {
+                    design::caption(match (p.read_failure(), p.stand_in()) {
+                        (Some(reason), _) => {
                             format!("This project could not be read: {reason}")
                         }
-                        Some(crate::sidebar::StandIn::Waiting(device)) => {
+                        (None, Some(crate::sidebar::StandIn::Waiting(device))) => {
                             format!("This project loads once {device} is back.")
                         }
-                        None if p.reloading => "Reading worktrees…".to_owned(),
-                        None => "No worktrees listed yet.".to_owned(),
+                        (None, _) if p.reloading => "Reading worktrees…".to_owned(),
+                        (None, _) => "No worktrees listed yet.".to_owned(),
                     })
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill),
@@ -1140,8 +1145,8 @@ impl<'a> View<'a> {
                 .flatten()
             {
                 match agent.state {
-                    AgentState::Working => working += 1,
-                    AgentState::Waiting(_) => waiting += 1,
+                    AgentState::Agent(Standing::Working | Standing::Stopping) => working += 1,
+                    state if state.waits_on_user() => waiting += 1,
                     _ => {}
                 }
             }
@@ -1361,19 +1366,15 @@ impl<'a> View<'a> {
         .into()
     }
 
-    /// Editors run on this computer, so a device's checkouts offer none.
+    /// The editors that open these checkouts; see
+    /// [`SidebarModel::external_editors`](crate::sidebar::SidebarModel::external_editors).
     fn editor_items(
         &self,
         command: impl Fn(ProjectCommand) -> Action,
     ) -> impl Iterator<Item = Element<'a, Action>> {
-        let editors = if self.device.is_some() {
-            &[][..]
-        } else {
-            self.editors
-        };
-        editors.iter().map(move |editor| {
+        self.editors.iter().map(move |editor| {
             popover_item(
-                editor_icon(editor),
+                crate::external_editor::icon(editor),
                 editor.open_label(),
                 "Outside cagents",
                 command(ProjectCommand::OpenEditor(editor.id.clone())),
@@ -1852,13 +1853,17 @@ impl<'a> View<'a> {
             ));
         } else if !hidden.is_empty() {
             let mut name = format!("Show all {} sessions in {place}", sessions.len());
-            let waiting = hidden
-                .iter()
-                .filter(|s| matches!(s.state, AgentState::Waiting(_)))
-                .count();
+            let waiting = hidden.iter().filter(|s| s.state.waits_on_user()).count();
             let running = hidden
                 .iter()
-                .filter(|s| matches!(s.state, AgentState::Working | AgentState::Starting))
+                .filter(|s| {
+                    matches!(
+                        s.state,
+                        AgentState::Agent(
+                            Standing::Working | Standing::Stopping | Standing::Starting
+                        )
+                    )
+                })
                 .count();
             if waiting > 0 {
                 name.push_str(&format!(", {waiting} more waiting for you"));
@@ -1905,20 +1910,20 @@ impl<'a> View<'a> {
     /// panes it has there; pressing it goes to the one that most needs the
     /// user.
     fn session(&self, session: &'a Session) -> Element<'a, Action> {
-        let glyph: Element<'a, Action> = match (session.state, session.provider) {
-            (AgentState::Working, _) => crate::sidebar::attention_mark(AttentionState::Working, 12),
-            (AgentState::Waiting(state), _) => {
-                crate::sidebar::attention_mark(state, design::COMPACT_ICON_SIZE)
+        let mark = match session.state {
+            AgentState::Agent(standing) => AttentionState::of_standing(standing),
+            AgentState::Shell | AgentState::Setup(_) => None,
+        };
+        let glyph: Element<'a, Action> = match (session.state, mark, session.provider) {
+            (AgentState::Setup(setup), ..) => setup.mark(),
+            (_, Some(AttentionState::Working), _) => {
+                crate::sidebar::attention_mark(AttentionState::Working, 12)
             }
-            (AgentState::Background, _) => crate::sidebar::attention_mark(
-                AttentionState::Background,
-                design::COMPACT_ICON_SIZE,
-            ),
-            (AgentState::Setup(setup), _) => setup.mark(),
-            (_, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
+            (_, Some(mark), _) => crate::sidebar::attention_mark(mark, design::COMPACT_ICON_SIZE),
+            (_, None, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
-            (_, None) => widget::icon(Icon::Terminal.handle())
+            (_, None, None) => widget::icon(Icon::Terminal.handle())
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
         };
@@ -1960,6 +1965,46 @@ impl<'a> View<'a> {
             .width(Length::Fill)
             .max_width(SESSION_WIDTH)
             .into()
+    }
+
+    /// The way to a worktree's pull request, or to creating one, which is
+    /// greyed with its reason while GitHub refuses it. A pull request already
+    /// known opens either way.
+    fn pull_request_item(
+        &self,
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Option<Element<'a, Action>> {
+        let offer = project.github_offer();
+        if offer == GitHubOffer::Absent {
+            return None;
+        }
+        let known = worktree.pull_request();
+        let refusal = offer.refusal(self.device).filter(|_| known.is_none());
+        let title = if known.is_some() {
+            "Open pull request"
+        } else {
+            "Create pull request…"
+        };
+        let name = match &refusal {
+            Some(refusal) => format!("{title}. {refusal}"),
+            None => title.to_owned(),
+        };
+        let pressable = refusal.is_none() && worktree.branch.is_some() && !worktree.detached;
+        let detail = refusal.unwrap_or_else(|| {
+            known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
+        });
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::PullRequest,
+        });
+        Some(
+            popover_item(Icon::PullRequest.handle(), title, detail, press.clone())
+                .name(name)
+                .on_press_maybe(pressable.then_some(press))
+                .into(),
+        )
     }
 
     fn worktree_menu(
@@ -2050,38 +2095,28 @@ impl<'a> View<'a> {
                     .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
                     .into(),
                 );
-                if project.github_ready {
-                    let pr = worktree.pull_request();
+                items.extend(self.pull_request_item(project, worktree));
+            }
+            items.push(self.reveal_item(command(ProjectCommand::Reveal)));
+            items.extend(self.editor_items(command));
+            // The main checkout is where work lands, not work to take further.
+            if git && !primary && self.state.steward_queue {
+                items.push(design::horizontal_rule());
+                for mode in [Mode::Soft, Mode::Merge] {
                     items.push(
                         popover_item(
-                            Icon::PullRequest.handle(),
-                            if pr.is_some() {
-                                "Open pull request"
-                            } else {
-                                "Create pull request…"
-                            },
-                            pr.map_or_else(
-                                || "On GitHub".to_owned(),
-                                |pr| format!("#{}", pr.number),
-                            ),
-                            command(ProjectCommand::PullRequest),
+                            crate::steward_ui::mode_icon(mode).handle(),
+                            mode.label(),
+                            crate::steward_ui::mode_detail(mode),
+                            command(ProjectCommand::Steward(mode)),
                         )
-                        .on_press_maybe(branch.map(|_| command(ProjectCommand::PullRequest)))
                         .into(),
                     );
                 }
             }
-            items.push(self.reveal_item(command(ProjectCommand::Reveal)));
-            items.extend(self.editor_items(command));
             if git {
                 items.push(design::horizontal_rule());
-                let refusal = if primary {
-                    Some("The main checkout is the repository itself")
-                } else if worktree.locked {
-                    Some("Unlock it with git worktree unlock first")
-                } else {
-                    None
-                };
+                let refusal = primary.then_some("The main checkout is the repository itself");
                 let merged = worktree
                     .pull_request()
                     .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
@@ -2123,14 +2158,6 @@ fn mark<'a>(icon: Icon, name: &'static str) -> Element<'a, Action> {
             }))),
         name,
     )
-}
-
-fn editor_icon(editor: &SidebarEditor) -> widget::icon::Handle {
-    if std::path::Path::new(&editor.icon).is_absolute() {
-        widget::icon::from_path(std::path::PathBuf::from(&editor.icon))
-    } else {
-        widget::icon::from_name(editor.icon.as_str()).handle()
-    }
 }
 
 /// How many checkouts the project lists, the main one included, as

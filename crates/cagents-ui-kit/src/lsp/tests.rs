@@ -5260,6 +5260,101 @@ fn progress_reaches_only_the_documents_of_the_emitting_session() {
 }
 
 #[test]
+fn a_document_is_laid_out_with_its_own_indentation() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let slot = install_fake(&mut manager, incremental_capabilities(), |incoming| {
+            if incoming.method != "textDocument/formatting" {
+                return Vec::new();
+            }
+            let options = &incoming.params["options"];
+            if options["insertSpaces"] == json!(true) {
+                return vec![json!({
+                    "jsonrpc": "2.0",
+                    "id": incoming.id,
+                    "error": { "code": -32601, "message": "no such method" },
+                })];
+            }
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": incoming.id,
+                "result": [{
+                    "range": {
+                        "start": { "line": 0, "character": 2 },
+                        // Past the last line: the end of the document.
+                        "end": { "line": 9, "character": 0 },
+                    },
+                    "newText": options["tabSize"].to_string(),
+                }],
+            })]
+        });
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "\u{1f600}a\n");
+        let _handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+        let indentation = |tabs| crate::editor_indent::Indentation { tabs, width: 8 };
+        let asked = manager.request_formatting(doc, indentation(true));
+        let edits = next_matching(&events, |event| match event {
+            LspEvent::Formatting { request, edits, .. } if *request == asked => Some(edits.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            edits,
+            [LspTextEdit {
+                range: LspRange::new(LspPosition::new(0, 1), LspPosition::new(1, 0)),
+                new_text: "8".into(),
+            }]
+        );
+        let refused = manager.request_formatting(doc, indentation(false));
+        let error = next_matching(&events, |event| match event {
+            LspEvent::RequestFailed { request, error, .. } if *request == refused => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert_eq!(error, LspError::Unsupported);
+        manager.shutdown();
+    });
+}
+
+/// #1135: an error a server asks to have shown reaches the person; its
+/// routine chatter does not.
+#[test]
+fn an_error_the_server_shows_reaches_its_documents() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let slot = install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "a\n");
+        let handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+        for (kind, message) in [
+            (3, "Indexing finished"),
+            (2, "Slow disk"),
+            (1, " Failed to load the workspace\n"),
+        ] {
+            handle.notify(
+                "window/showMessage",
+                json!({ "type": kind, "message": message }),
+            );
+        }
+        let shown = next_matching(&events, |event| match event {
+            LspEvent::ServerMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(shown, "Failed to load the workspace");
+        manager.shutdown();
+    });
+}
+
+#[test]
 fn a_second_binding_on_one_uri_resynchronises_and_survives_the_first_close() {
     block_on(async {
         let (_guard, worktree, file) = workspace();
@@ -5718,6 +5813,7 @@ fn location_request(worktree: &Path, uri: &Arc<Url>) -> PendingRequest {
         worktree: Arc::from(worktree.to_path_buf()),
         kind: RequestKind::Definition,
         position: lsp_types::Position::new(0, 0),
+        indentation: Default::default(),
         version: 1,
     }
 }
@@ -5795,6 +5891,18 @@ fn an_escaped_dollar_is_literal_text_and_not_a_tab_stop() {
     assert_eq!(snippet.stops.len(), 1, "only the real `$1` is a tab stop");
     // A choice list whose bar is escaped is not a choice list at all.
     assert_eq!(parse_snippet(r"${1:a\|b}").text, r"a\|b");
+}
+
+#[test]
+fn a_snippet_nested_without_end_keeps_the_rest_as_written() {
+    let source = "${1:".repeat(5_000) + "deep" + &"}".repeat(5_000);
+    let snippet = parse_snippet(&source);
+    assert_eq!(snippet.stops.len(), 32);
+    let left = 5_000 - 32;
+    assert_eq!(
+        snippet.text,
+        "${1:".repeat(left) + "deep" + &"}".repeat(left)
+    );
 }
 
 #[test]
@@ -5885,6 +5993,7 @@ fn a_completion_with_an_unconvertible_additional_edit_is_refused_whole() {
         worktree: Arc::from(PathBuf::from("/tmp")),
         kind: RequestKind::Completion,
         position: lsp_types::Position::new(0, 3),
+        indentation: Default::default(),
         version: 1,
     };
     let event = convert_result(

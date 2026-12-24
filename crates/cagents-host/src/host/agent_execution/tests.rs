@@ -340,6 +340,7 @@ while IFS= read -r frame; do
         *'"behavior":"allow"'*) printf 'allow\n' >> "$HOME/../decisions" ;;
         *) printf 'deny\n' >> "$HOME/../decisions" ;;
       esac
+      held=0
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
       ;;
@@ -514,10 +515,12 @@ while IFS= read -r frame; do
       esac
       case "$frame" in
         *ASK_PERMISSION*)
+          held=1
           printf '{"type":"control_request","request_id":"permission-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
           continue
           ;;
         *ASK_PLAN*)
+          held=1
           printf '{"type":"control_request","request_id":"plan-%s","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tool-%s","requires_user_interaction":true,"input":{"plan":"1. Edit"}}}\n' "$n" "$n"
           continue
           ;;
@@ -2236,6 +2239,163 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
     }
 }
 
+/// Runs an automation whose agent leaves a subagent at work. Its turn stays
+/// open until `courier-release` is there.
+fn delegating_run(host: &SharedHost, spec: Spec) -> Accepted {
+    let automation = crate::host::automations::service::create(
+        host,
+        crate::automations::Definition {
+            name: "Subagent fixture".into(),
+            prompt: "COURIER_BACKGROUND".into(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(host, accepted.clone()).unwrap();
+    accepted
+}
+
+/// A run's turn can end with a subagent still at work. That is no agent that
+/// couldn't be closed: the run is let go of once the subagent ends.
+#[test]
+fn a_fresh_run_is_let_go_of_once_its_subagents_end() {
+    if isolated("a_fresh_run_is_let_go_of_once_its_subagents_end").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
+    let agent = accepted.agent.id;
+    let run = settled(&host, accepted.run.id);
+    let agent = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(agent)
+        .unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the automation's chat");
+    };
+    let handle = host.lock().unwrap().chats[&session.id].handle();
+    eventually(
+        || !handle.background_stops().turn,
+        "the turn never came to rest",
+    );
+    let release = || {
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh)
+    };
+    for _ in 0..3 {
+        assert_eq!(release(), Ok(Reconciliation::LeftAtWork));
+    }
+
+    stop_subagents(&handle, handle.background_stops().subagents).unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    let released = loop {
+        match release().unwrap() {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => break released,
+        }
+    };
+    assert_eq!(released, Reconciliation::Idle);
+}
+
+/// Stopping a run leaves its subagent changing files for no one, so it is
+/// stopped as well before the run is let go of.
+#[test]
+fn a_stopped_run_takes_its_subagents_with_it() {
+    if isolated("a_stopped_run_takes_its_subagents_with_it").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let Destination::New(spec) = request.destination else {
+        unreachable!()
+    };
+    let accepted = delegating_run(&host, spec);
+    let store = registry(&host).unwrap();
+    let left = || {
+        let session = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = session.session else {
+            return Vec::new();
+        };
+        let state = host.lock().unwrap();
+        state
+            .chats
+            .get(&session.id)
+            .map_or_else(Vec::new, |chat| chat.handle().background_stops().subagents)
+    };
+    eventually(|| left() == ["courier-child"], "no subagent started");
+    assert!(finish_failure_registry(
+        &store,
+        accepted.run.id,
+        State::Cancelled,
+        "Stopped".into()
+    ));
+    std::fs::write(root.join("courier-release"), "").unwrap();
+    let hang_guard = Instant::now() + Duration::from_secs(60);
+    loop {
+        let run = store.lock().unwrap().agent_run(accepted.run.id).unwrap();
+        let control = host.lock().unwrap().control_gate.clone();
+        let _control = control.shared();
+        match reconcile_agent_run_under_control(&host, &run, AutomationRelease::Fresh).unwrap() {
+            Reconciliation::Busy | Reconciliation::LeftAtWork => {
+                assert!(Instant::now() < hang_guard, "the run was never let go of");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            released => {
+                assert_eq!(released, Reconciliation::Idle);
+                break;
+            }
+        }
+    }
+    // Asked again while it was stopping, perhaps.
+    let stopped = std::fs::read_to_string(root.join("stopped-tasks")).unwrap();
+    assert!(stopped.starts_with("stopped\n"), "{stopped}");
+    assert!(
+        host.execution()
+            .none_left_at_work(accepted.run.id)
+            .is_some()
+    );
+}
+
 /// A reused agent idle past its automation's reuse time is stopped as a
 /// fresh run's is, and the automation's next run starts a new agent.
 #[test]
@@ -3727,6 +3887,7 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
     spec.model = Some("fixture-model".into());
     spec.permission_mode = Some("on-request".into());
     spec.reasoning_effort = Some("low".into());
+    let project = std::fs::canonicalize(root.join("project")).unwrap();
     let server_root = root.clone();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3797,7 +3958,13 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                     assert_eq!(frame["params"]["approvalPolicy"], "on-request");
                     assert_eq!(
                         frame["params"]["config"],
-                        json!({"model_reasoning_effort": "low"})
+                        // The person started it, in a project of theirs.
+                        json!({
+                            "model_reasoning_effort": "low",
+                            "projects": {
+                                project.to_str().unwrap(): {"trust_level": "trusted"}
+                            }
+                        })
                     );
                     json!({"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
@@ -5559,16 +5726,16 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
         follow_up.idempotency_key = key.into();
         submit(&host, &owner, follow_up).unwrap()
     };
-    let next = prompt(agent, "follow-up");
-    let run = || {
+    let run = |id| {
         registry(&host)
             .unwrap()
             .lock()
             .unwrap()
-            .agent_run(next.run.id)
+            .agent_run(id)
             .unwrap()
     };
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let unwanted = prompt(agent, "unwanted").run.id;
+    assert_eq!(run(unwanted).state, State::Accepted, "{:?}", run(unwanted));
     let refused = process(
         &host,
         owner.clone(),
@@ -5581,11 +5748,15 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
     )
     .unwrap_err();
     assert!(refused.contains("the console did not start"), "{refused}");
+    // It stands all the same for the prompt that waited.
+    assert_eq!(run(unwanted).state, State::Cancelled, "{:?}", run(unwanted));
+    let next = prompt(agent, "follow-up");
     // The conversation beside it goes on as if nothing were held.
     let other = prompt(beside.agent.id, "beside-follow-up");
     let other = settled(&host, other.run.id);
     assert_eq!(other.state, State::Succeeded, "{other:?}");
-    assert_eq!(run().state, State::Accepted, "{:?}", run());
+    let waiting = run(next.run.id);
+    assert_eq!(waiting.state, State::Accepted, "{waiting:?}");
     assert_eq!(prompts(root), 3);
 
     {
@@ -6558,10 +6729,20 @@ impl chat::protocol::Adapter for Delegating {
         })
     }
     fn command(&mut self, command: Command) -> Result<chat::protocol::Step, String> {
-        if let Command::StopSubagent { id } = command {
-            self.stopped.lock().unwrap().push(id);
+        let mut events = Vec::new();
+        match command {
+            Command::StopSubagent { id } => self.stopped.lock().unwrap().push(id),
+            // Closing the conversation waits for its turn to stop.
+            Command::Interrupt => events.push(chat::Event::Status {
+                busy: false,
+                detail: "Stopped".into(),
+            }),
+            _ => {}
         }
-        Ok(Default::default())
+        Ok(chat::protocol::Step {
+            events,
+            ..Default::default()
+        })
     }
     fn receive(&mut self, _: serde_json::Value) -> Result<chat::protocol::Step, String> {
         Ok(Default::default())
@@ -6975,6 +7156,55 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         std::fs::read_to_string(root.join("decisions")).unwrap(),
         "allow\ndeny\n"
     );
+}
+
+/// The person may have had it finish the work, which its owner would otherwise
+/// start again.
+#[test]
+fn an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over() {
+    use crate::agent_execution::TAKEN_OVER_AFTER_INTERRUPTION;
+    if isolated("an_interrupted_runs_owner_is_told_that_a_person_took_the_agent_over").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let owner = Authority::default();
+    let accepted = submit(&host, &owner, request.clone()).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let agent = accepted.agent.id;
+    std::fs::write(path.parent().unwrap().join("exit-before-result"), "").unwrap();
+    let cut_short = submit(
+        &host,
+        &owner,
+        Submit {
+            destination: Destination::Existing(agent),
+            idempotency_key: "cut-short".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, cut_short.run.id);
+    assert_eq!(ended.state, State::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.unwrap_or_default();
+    let said = |operation| match process(&host, owner.clone(), operation) {
+        Ok(Reply::Status { run, .. }) => run.result.diagnostic.unwrap_or_default(),
+        reply => panic!("{reply:?}"),
+    };
+    let reads = [Operation::Status(agent), Operation::Run(ended.id)];
+    for read in reads.clone() {
+        assert_eq!(said(read), reason);
+    }
+
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    for read in reads {
+        let said = said(read);
+        assert!(said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION), "{said}");
+        assert!(said.ends_with(&reason), "{said}");
+    }
 }
 
 #[test]
@@ -9905,12 +10135,26 @@ fn prompts(root: &Path) -> usize {
 thread_local! {
     static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static BEFORE_REOPENING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(super) fn before_dispatch_input() {
     if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
         action();
     }
+}
+
+pub(super) fn before_reopening() {
+    if let Some(action) = BEFORE_REOPENING.with(|slot| slot.borrow_mut().take()) {
+        action();
+    }
+}
+
+/// Runs `action` once this thread is about to open an agent's conversation
+/// again.
+pub(super) fn when_reopening(action: impl FnOnce() + 'static) {
+    BEFORE_REOPENING.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
 }
 
 #[test]
@@ -10558,6 +10802,428 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     drop(courier);
 }
 
+/// A follow-up for an idle agent is not lost to its caller because every
+/// agent slot is taken: it starts by itself once another agent's run ends.
+#[test]
+fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
+    use crate::agent_execution::{
+        AcceptanceError, WAITS_FOR_SLOT,
+        concurrency::{Limits, Setting},
+    };
+    if isolated("a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::fixed(Limits {
+            per_caller: 1,
+            total: 1,
+        }));
+    let other = Submit {
+        idempotency_key: "takes-the-slot".into(),
+        ..request.clone()
+    };
+    let busy = busy_agent(&host, other, root);
+    let sent = prompts(root);
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(idle.agent.id),
+            prompt: "Next".into(),
+            idempotency_key: "past-the-limit".into(),
+            ..request.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    let new = Submit {
+        idempotency_key: "new-agent".into(),
+        ..request
+    };
+    assert!(matches!(
+        submit(&host, &Authority::default(), new),
+        Err(AcceptanceError::LimitReached(_))
+    ));
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), sent, "it was sent without a slot");
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert_eq!(ran.result.diagnostic, None);
+    assert_eq!(prompts(root), sent + 1);
+    drop(courier);
+}
+
+/// Lets the person have one agent run at once, which another agent has. The
+/// run is never sent, so nothing but the test ends it.
+fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
+    use crate::agent_execution::concurrency::Setting;
+    let registry = registry(host).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry.use_concurrency(Setting::fixed(slots(1)));
+    registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                idempotency_key: "takes-the-slot".into(),
+                ..request.clone()
+            },
+            now(),
+        )
+        .unwrap()
+}
+
+fn slots(total: usize) -> crate::agent_execution::concurrency::Limits {
+    crate::agent_execution::concurrency::Limits {
+        per_caller: total,
+        total,
+    }
+}
+
+fn waits_for_slot(host: &SharedHost, run: RunId) -> bool {
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    registry.agent_run_waits_for_slot(run).unwrap()
+}
+
+/// Raising the limit changes no run, so the courier has to look by itself.
+#[test]
+fn a_raised_agent_limit_starts_what_waits_for_a_slot() {
+    if isolated("a_raised_agent_limit_starts_what_waits_for_a_slot").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    take_the_only_slot(&host, &request);
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(idle.agent.id),
+            idempotency_key: "waits".into(),
+            ..request
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    let other_agents = |accepted: &Accepted| accepted.agent.id != idle.agent.id;
+    assert!(
+        super::start_queued(&host, other_agents).unwrap(),
+        "the courier must look again without an edge"
+    );
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    registry(&host).unwrap().lock().unwrap().use_concurrency(
+        crate::agent_execution::concurrency::Setting::fixed(slots(2)),
+    );
+    assert!(!super::start_queued(&host, other_agents).unwrap());
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+}
+
+/// A prompt that waits for a slot does so before its agent's conversation is
+/// opened again, and can still be taken back.
+#[test]
+fn an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process() {
+    if isolated("an_interrupt_withdraws_a_prompt_that_waits_for_a_slot_without_a_process").is_some()
+    {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    take_the_only_slot(&host, &request);
+    let prompt = |key: &str| {
+        super::prompt(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(idle.agent.id),
+                idempotency_key: key.into(),
+                ..request.clone()
+            },
+            false,
+        )
+        .unwrap()
+    };
+    let (waiting, start) = prompt("withdrawn");
+    assert_eq!(start, Start::Queued { behind: None });
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: idle.agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+
+    // Closing the agent ends one too, which then promises nothing.
+    let (waiting, _) = prompt("closes");
+    assert!(waits_for_slot(&host, waiting.run.id));
+    close(&host, &Authority::default(), idle.agent.id).unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic, None);
+}
+
+/// As while its conversation is opened again, with a slot to run in.
+#[test]
+fn an_interrupt_withdraws_a_prompt_while_no_process_runs() {
+    if isolated("an_interrupt_withdraws_a_prompt_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let waiting = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                destination: Destination::Existing(idle.agent.id),
+                idempotency_key: "waits".into(),
+                ..request
+            },
+            now(),
+        )
+        .unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: idle.agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+    assert_eq!(start(&host, &waiting).unwrap_err(), super::WITHDRAWN);
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+}
+
+/// It has no turn to stop, but what cagents wrote to it must not start one.
+#[test]
+fn an_interrupt_stands_while_no_process_runs() {
+    if isolated("an_interrupt_stands_while_no_process_runs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let _chats = records_chats(&host, root);
+    let idle = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    super::super::finish_chat_shutdown(&host).unwrap();
+    let agent = idle.agent.id;
+    let message = cagents_says(&host, agent);
+    let interrupt = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+        .unwrap_err()
+    };
+    assert_eq!(
+        interrupt(),
+        "The agent has no active run; its latest is Succeeded"
+    );
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    assert_stays_stopped(&host, agent, message);
+    assert_eq!(prompts(root), 1);
+    drop(courier);
+
+    close(&host, &Authority::default(), agent).unwrap();
+    assert_eq!(interrupt(), "The agent is closed");
+}
+
+/// The provider of a held agent still runs, so an interrupt that takes back
+/// what waits for a slot says that it stopped nothing else.
+#[test]
+fn an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing() {
+    if isolated("an_interrupt_of_a_held_agent_withdraws_what_waits_and_says_it_reached_nothing")
+        .is_some()
+    {
+        return;
+    }
+    interrupts_a_held_agent(true);
+}
+
+/// So does one that takes back what waits only for the agent.
+#[test]
+fn an_interrupt_of_a_held_agent_withdraws_its_queue() {
+    if isolated("an_interrupt_of_a_held_agent_withdraws_its_queue").is_some() {
+        return;
+    }
+    interrupts_a_held_agent(false);
+}
+
+fn interrupts_a_held_agent(waits_for_slot: bool) {
+    use crate::host::state::HeldAgent;
+    let (host, request, _path) = fixture();
+    let idle = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, idle.run.id).state, State::Succeeded);
+    let (agent, _) = status(&host, &Authority::default(), idle.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the Claude actor");
+    };
+    let attached = {
+        let mut state = host.lock().unwrap();
+        state.hold_agent(
+            session.id,
+            HeldAgent {
+                agent: Some(agent.id),
+                title: None,
+                reason: "the console did not start".into(),
+                helper: crate::daemon::holder_registry::Process::read(std::process::id() as i32)
+                    .unwrap(),
+                sources: vec![session.clone()],
+                runs: None,
+            },
+        );
+        state.chats.remove(&session.id).unwrap()
+    };
+    if waits_for_slot {
+        take_the_only_slot(&host, &request);
+    }
+    let registry = registry(&host).unwrap();
+    let waiting = registry
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                destination: Destination::Existing(agent.id),
+                idempotency_key: "waits".into(),
+                ..request
+            },
+            now(),
+        )
+        .unwrap();
+    let error = process(
+        &host,
+        Authority::default(),
+        Operation::Control {
+            agent: agent.id,
+            command: Control::Interrupt {
+                including_subagents: false,
+            },
+        },
+    )
+    .unwrap_err();
+    assert!(error.contains("the console did not start"), "{error}");
+    assert!(error.contains("withdrawn unsent"), "{error}");
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(ended.result.diagnostic.as_deref(), Some(super::WITHDRAWN));
+
+    let mut state = host.lock().unwrap();
+    state.chats.insert(session.id, attached);
+    state.settle_native_adoption(session.id);
+}
+
+/// Work is not stopped for a prompt that could not run in its place.
+#[test]
+fn an_interrupting_prompt_without_a_slot_stops_nothing() {
+    if isolated("an_interrupting_prompt_without_a_slot_stops_nothing").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    resume_provider_turn(root, &handle);
+    let holder = take_the_only_slot(&host, &request);
+    let correction = Submit {
+        destination: Destination::Existing(first.agent),
+        prompt: "Go another way".into(),
+        idempotency_key: "correction".into(),
+        ..request
+    };
+    let (waiting, start) =
+        super::prompt(&host, &Authority::default(), correction.clone(), true).unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    // Nor by the first of two at once, which finds the other ahead of it.
+    let second = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent_next(
+            &Origin::User,
+            &Submit {
+                idempotency_key: "second-correction".into(),
+                ..correction
+            },
+            now(),
+        )
+        .unwrap();
+    let (start, target) = super::start_with_interrupt(&host, &waiting, true).unwrap();
+    assert_eq!(
+        start,
+        Start::Queued {
+            behind: Some(second.run.id)
+        }
+    );
+    assert!(target.is_none());
+    assert_eq!(handle.parent_activity(), Some(State::Running));
+    assert!(!root.join("interrupts").exists());
+
+    // With the slot free, the turn ends by itself and the prompt goes.
+    for run in [second.run.id, holder.run.id] {
+        assert!(finish_failure_registry(
+            &registry(&host).unwrap(),
+            run,
+            State::Cancelled,
+            "fixture".into(),
+        ));
+    }
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(|| handle.is_idle(), "the turn never ended");
+    super::start_queued(&host, |_| false).unwrap();
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert!(!root.join("interrupts").exists());
+}
+
 /// The agent reads a prompt that interrupts it first, then what waited, in
 /// its order.
 #[test]
@@ -10600,6 +11266,49 @@ fn an_interrupting_prompt_is_what_the_agent_reads_next() {
     }
     assert_eq!(provider_order(root), [9, 2, 3, 4]);
     drop(courier);
+}
+
+/// An interrupt also stops a turn no run started, leaving the finished run as
+/// it was, and once that turn has ended there is nothing to stop again.
+#[test]
+fn an_interrupt_stops_a_turn_no_run_started() {
+    if isolated("an_interrupt_stops_a_turn_no_run_started").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request);
+    let interrupt = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent: first.agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+    };
+    let interrupts = || std::fs::read_to_string(root.join("interrupts")).unwrap();
+    resume_provider_turn(root, &handle);
+
+    interrupt().unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the interrupt",
+    );
+    assert_eq!(interrupts(), "interrupt\n");
+    assert_eq!(settled(&host, first.id), first);
+
+    eventually(
+        || handle.parent_turn_active() == Some(false),
+        "the interrupted turn never ended",
+    );
+    let error = interrupt().unwrap_err();
+    assert!(error.contains("no active run"), "{error}");
+    assert_eq!(interrupts(), "interrupt\n");
 }
 
 /// A prompt that interrupts a turn no run started stops that turn, and says
@@ -11877,6 +12586,88 @@ fn a_message_to_a_stopped_agent_that_cannot_reopen_waits_and_says_why() {
             "{attempt}: {error}"
         );
     }
+}
+
+/// The parent's provider ended and the person then closed its pane, which leaves
+/// its record open.
+#[test]
+fn a_childs_report_does_not_start_a_parent_the_person_closed() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, State as Delivery, To};
+    if isolated("a_childs_report_does_not_start_a_parent_the_person_closed").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let agent = parent.agent.id;
+    let session = chat_of(&host, agent);
+    let handle = host.lock().unwrap().chats[&session].handle();
+    let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let child = submit(
+        &host,
+        &agent_authority(&host, agent),
+        Submit {
+            idempotency_key: "child".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    // SAFETY: the PID names the parent's own provider, which is still running
+    // until this signal ends it.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    eventually(|| handle.is_completed(), "the provider never exited");
+    let registry = registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: parent.agent.placement.clone(),
+            panes: Vec::new(),
+            closed: vec![crate::model::CardId::from_uuid(agent.as_uuid())],
+        })
+        .unwrap();
+    let latest = || registry.lock().unwrap().latest_agent_run(agent).unwrap().id;
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let Reply::Handed(report) = process(
+        &host,
+        agent_authority(&host, child.agent.id),
+        Operation::Deliver(Outgoing {
+            to: To::Session(agent.to_string()),
+            body: "The work is done".into(),
+            wait_ms: None,
+        }),
+    )
+    .unwrap() else {
+        panic!("expected a handed receipt");
+    };
+    assert!(
+        matches!(&report.agent, Some(Handoff::Held { reason, .. }) if reason.contains("closed")),
+        "{report:?}"
+    );
+    courier.wake_and_wait_for_scan();
+    let message = registry
+        .lock()
+        .unwrap()
+        .message(report.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.state, Delivery::Pending);
+    assert_eq!(latest(), parent.run.id);
+
+    // The person sets it to work again by writing to it.
+    deliver(&host, agent.to_string(), "Carry on");
+    eventually(
+        || latest() != parent.run.id,
+        "the person's message never became a run",
+    );
+    drop(courier);
 }
 
 enum MailboxStart {

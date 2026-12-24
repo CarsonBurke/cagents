@@ -22,10 +22,12 @@ use crate::{
         FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfTone,
         PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
     },
+    file_watch::FileWatch,
     fs_safety::FileRevision,
     repository::{
         DiffBasis, DiffContent, FileInventoryDigest, HeadState, HistoryRequest, HistoryRevision,
-        RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead, ValidatedRefName,
+        RepoPath, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
+        ValidatedRefName,
         editor_file::{
             FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
         },
@@ -43,6 +45,11 @@ pub trait DeviceFiles: Send + Sync + fmt::Debug {
     /// Sends one save, whose outcome is unknown when the connection fails
     /// after sending it.
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure>;
+
+    /// Reports changes to its files.
+    fn watch(&self) -> Option<FileWatch> {
+        None
+    }
 }
 
 /// The device this window was opened for.
@@ -56,6 +63,10 @@ impl DeviceFiles for SelectedDevice {
 
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
         crate::device_service::request_editor_save(request)
+    }
+
+    fn watch(&self) -> Option<FileWatch> {
+        Some(FileWatch::on_device())
     }
 }
 
@@ -412,33 +423,40 @@ pub(super) fn resolve_basis(
             if matches!(snapshot.status.head, HeadState::Unborn { .. }) {
                 return Ok(ResolvedBasis::NoCommit);
             }
-            match snapshot.default_branch_base() {
+            match snapshot.comparison_base() {
                 Some(base_ref) => resolved_branch_basis(session, worktree, base_ref.clone()),
                 None => Ok(ResolvedBasis::NeedsBase {
                     candidates: base_candidates(&snapshot),
                 }),
             }
         }
-        CommittedChoice::LastCommit => {
-            let page = ask(
-                session,
-                RepositoryRequest::History(HistoryRequest {
-                    worktree: worktree.to_owned(),
-                    revision: HistoryRevision::Head,
-                    page: 0,
-                    path: None,
-                }),
-            )
-            .and_then(RepositoryReply::into_history)?;
-            Ok(match page.first() {
-                Some(head) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-                    oid: head.oid.clone(),
-                    parent: head.parents.first().cloned(),
-                }),
-                None => ResolvedBasis::NoCommit,
-            })
-        }
+        CommittedChoice::LastCommit => last_commit(session, worktree, None),
     }
+}
+
+/// [`super::last_commit`], asked of the device's Git.
+pub(super) fn last_commit(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    path: Option<RepoPath>,
+) -> Result<ResolvedBasis, String> {
+    let page = ask(
+        session,
+        RepositoryRequest::History(HistoryRequest {
+            worktree: worktree.to_owned(),
+            revision: HistoryRevision::Head,
+            page: 0,
+            path,
+        }),
+    )
+    .and_then(RepositoryReply::into_history)?;
+    Ok(match page.first() {
+        Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
+            oid: commit.oid.clone(),
+            parent: commit.parents.first().cloned(),
+        }),
+        None => ResolvedBasis::NoCommit,
+    })
 }
 
 /// [`super::resolved_branch_basis`], asked of the device's Git.

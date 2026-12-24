@@ -100,6 +100,8 @@ pub enum Action {
     /// none when they couldn't be found, which keeps those already listed.
     DraftSkills(Target, chat::Launch, Option<Vec<chat::Skill>>),
     DraftPermissionResolved(Target, u64, DraftPermissionReading),
+    /// The model a draft's provider settings name for this launch.
+    DraftModelConfigured(Target, chat::Launch, Result<Option<String>, String>),
     RefreshDraftPermissions,
     /// Opens or closes the account choice.
     AccountPicker(Target, bool),
@@ -199,6 +201,10 @@ pub enum Action {
         Box<LocalDraftStartPermission>,
         LocalDraftPermissionResolution,
     ),
+    /// What the project a draft is about to start in brings was read.
+    ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The person chose whether to trust the project a draft asks about.
+    AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -259,6 +265,12 @@ pub enum Action {
     /// How much of an attachment being sent to a device window's device has
     /// arrived there: bytes received, of how many.
     AttachmentProgress(draft_input::InputId, u64, u64),
+    /// Stops the attachments still loading and the Send waiting for them.
+    CancelAttachmentTransfers(Target),
+    /// Sends again what a device didn't receive.
+    RetryUnsentAttachments(Target),
+    /// Forgets what a device didn't receive.
+    DiscardUnsentAttachments(Target),
     Submit(Target, PromptMode),
     RoutingUsageReady(Target, Arc<()>),
     RoutingUsageTimedOut(Target, Arc<()>),
@@ -721,6 +733,9 @@ pub enum Action {
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
     RevealRequestAnswer(Target),
+    /// Escape closed the card of a link in the conversation, so a second
+    /// press of it neither refuses a request nor stops the turn.
+    LinkCardClosed(Target),
     /// A key that must not answer a request or act in its place: one held
     /// down, pressed with others, or pressed again right after it did.
     RequestKeyIgnored,
@@ -869,6 +884,7 @@ impl Action {
             | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
+            | Self::DraftModelConfigured(target, ..)
             | Self::ThumbnailLoaded(target, ..)
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
@@ -953,6 +969,7 @@ impl Action {
             Self::AccountRestored(..) => "AccountRestored",
             Self::DraftSkills(..) => "DraftSkills",
             Self::DraftPermissionResolved(..) => "DraftPermissionResolved",
+            Self::DraftModelConfigured(..) => "DraftModelConfigured",
             Self::RefreshDraftPermissions => "RefreshDraftPermissions",
             Self::AccountPicker(..) => "AccountPicker",
             Self::ScopePicker(..) => "ScopePicker",
@@ -996,6 +1013,8 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
+            Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1023,6 +1042,9 @@ impl Action {
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
             Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
+            Self::CancelAttachmentTransfers(..) => "CancelAttachmentTransfers",
+            Self::RetryUnsentAttachments(..) => "RetryUnsentAttachments",
+            Self::DiscardUnsentAttachments(..) => "DiscardUnsentAttachments",
             Self::Submit(..) => "Submit",
             Self::RoutingUsageReady(..) => "RoutingUsageReady",
             Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
@@ -1224,6 +1246,7 @@ impl Action {
             Self::RefuseRequest(..) => "RefuseRequest",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
+            Self::LinkCardClosed(..) => "LinkCardClosed",
             Self::RequestKeyIgnored => "RequestKeyIgnored",
             Self::Choice(..) => "Choice",
             Self::Answer(..) => "Answer",
@@ -1277,7 +1300,9 @@ impl Action {
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
+                | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
+                | Self::DraftModelConfigured(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
                 | Self::FindGroups(..)

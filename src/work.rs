@@ -7,7 +7,11 @@ pub mod show;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    agent::{ActivityState, Provider},
+    agent::{
+        ActivityState, Provider,
+        standing::{Evidence, Standing},
+    },
+    agent_execution::directory::Shown,
     model::TerminalId,
 };
 
@@ -17,9 +21,9 @@ pub use cagents_repository::work::{
     ConversationPullRequests, ConversationWorktree, DAY_MS, DEFAULT_STALE_AFTER_DAYS, DiffStat,
     Dirty, Forge, Head, HeadComparison, IssueState, ItemKey, Keep, LinearTicket,
     MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState, Read, Relation,
-    Removal, RemovalPlan, Removed, Request, Review, SavedSnapshot, Scope, Size, TicketSource,
-    TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity, branch_name,
-    checks_may_start, first_sentence, last_activity, ticket_from_branch,
+    Removal, RemovalPlan, Removed, Request, Restore, Restored, Review, SavedSnapshot, Scope, Size,
+    TicketSource, TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity,
+    branch_name, checks_may_start, first_sentence, last_activity, ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
@@ -63,6 +67,53 @@ pub struct Session {
         deserialize_with = "crate::agent::background::since_background_work"
     )]
     pub background: Option<crate::agent::background::Background>,
+    /// What it is doing by everything the daemon knows, where it said so. A
+    /// board is sent without it: whoever shows one asks for it beside the
+    /// board (`agent.standing.v1`).
+    #[serde(skip)]
+    pub standing: Option<Standing>,
+}
+
+impl Session {
+    /// What the daemon knows it is doing, where what it last reported says
+    /// something false.
+    pub fn corrected(&self) -> Option<Standing> {
+        self.standing
+            .filter(|known| Shown::correcting(self.state, *known).is_some())
+    }
+
+    /// What an agent is doing, as far as anyone can tell.
+    pub fn doing(&self) -> Standing {
+        self.corrected().unwrap_or_else(|| {
+            Evidence {
+                activity: Some(self.state),
+                ..Evidence::default()
+            }
+            .standing()
+        })
+    }
+
+    /// The same as the command line names it. A terminal where no agent has
+    /// been observed has nothing to name.
+    pub fn shown(&self) -> Option<Shown> {
+        let reported = self.state.observed(self.provider)?;
+        Some(
+            self.standing
+                .and_then(|known| Shown::correcting(reported, known))
+                .unwrap_or(Shown::Reported(reported)),
+        )
+    }
+}
+
+/// Tells each of `board`'s sessions what it is doing, from the daemon's
+/// answer beside it. One the answer leaves out keeps what it reported.
+pub fn tell_standings(
+    board: &mut Board,
+    standings: &std::collections::BTreeMap<TerminalId, Standing>,
+) {
+    for session in board.items.iter_mut().flat_map(|item| &mut item.sessions) {
+        session.standing = standings.get(&session.id).copied();
+    }
 }
 
 impl cagents_repository::work::WorkSession for Session {
@@ -198,6 +249,7 @@ mod tests {
             title: None,
             state,
             background: None,
+            standing: None,
         }
     }
 

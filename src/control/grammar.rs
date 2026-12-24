@@ -346,7 +346,9 @@ pub enum TopCommand {
         command: AgentCommand,
     },
     /// Message another agent.
-    #[command(after_help = "A live chat receives the message once it is idle.")]
+    #[command(
+        after_help = "A chat whose agent can take messages while it works gets the message during its turn. Other chats get it once they are idle. An agent in a terminal may have to read it with `cagents inbox`."
+    )]
     Send(SendArgs),
     /// Message another agent and wait for its reply.
     Ask(AskArgs),
@@ -735,6 +737,19 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Stop the background service and start it again, even when it doesn't answer.
+    #[command(
+        after_help = "Says what closes and asks first. The service gets five seconds to exit before that same process is killed. \
+            A script passes the `daemon` that --check names to --confirm; one that changed since is left alone."
+    )]
+    Restart {
+        /// Report what a restart would stop, and change nothing.
+        #[arg(long, conflicts_with = "confirm")]
+        check: bool,
+        /// Restart the service --check named, without asking.
+        #[arg(long, value_name = "DAEMON")]
+        confirm: Option<String>,
+    },
     /// Print a short-lived shutdown capability for `daemon stop --confirm`.
     Preflight,
     /// Save resumable chats and terminals and stop for a full application upgrade.
@@ -873,7 +888,8 @@ pub enum ProjectCommand {
         #[arg(long)]
         last: bool,
     },
-    /// Close a project and every channel in it.
+    /// Close a project and delete every channel in it. Close its chats and
+    /// terminals first: with no window open, they may keep running.
     Close {
         /// A folder or path inside a Git repository, or a key `project list`
         /// prints, which still names a project whose folder was removed
@@ -937,7 +953,8 @@ pub enum ChannelCommand {
         #[arg(long, value_name = "N", help = LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Delete a channel everywhere.
+    /// Delete a channel in every window. Its chats and terminals keep running,
+    /// so close them first.
     Close {
         /// The shared channel ID.
         channel_id: ChannelId,

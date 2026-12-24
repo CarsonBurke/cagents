@@ -128,7 +128,7 @@ impl EarlyKey {
                 },
             ),
             keyboard::Key::Named(Named::Backspace) if !chord => Some(Self::Backspace),
-            _ if chord => None,
+            _ if crate::interaction::is_chord(*modifiers) => None,
             _ => text
                 .as_ref()
                 .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))

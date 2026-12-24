@@ -13,6 +13,9 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
+    /// The run is over, and subagents of it are still at work or being stopped.
+    /// Look again in a minute; nothing else need tell that they have ended.
+    LeftAtWork,
     /// The provider finished and its console still has time to print the result.
     AwaitingConsoleOutput,
     UserOwned,
@@ -337,6 +340,38 @@ pub(in crate::host) enum AutomationRelease {
     Reuse,
 }
 
+/// What becomes of the subagents a run's turn left at work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lingering {
+    /// They end by themselves, and the run is let go of then.
+    Wait,
+    /// Nobody waits for what they make any more.
+    Stop,
+    /// They ought to have ended. The person is told what still runs.
+    GiveUp,
+}
+
+/// `held` is how long they have been there since the run ended, and `waiting`
+/// for how long each has only waited on background work of its own, such as a
+/// server it started, which may never end.
+fn lingering(ended: State, held: Duration, waiting: Option<Duration>) -> Lingering {
+    const MINUTE: Duration = Duration::from_secs(60);
+    /// How long one asked to stop has for it.
+    const STOPS: Duration = MINUTE.saturating_mul(5);
+    const WAITS: Duration = MINUTE.saturating_mul(60);
+    const WORKS: Duration = MINUTE.saturating_mul(6 * 60);
+    match (ended, waiting) {
+        (State::Succeeded, None) if held >= WORKS => Lingering::GiveUp,
+        (State::Succeeded, None) => Lingering::Wait,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS + STOPS => Lingering::GiveUp,
+        (State::Succeeded, Some(waiting)) if waiting >= WAITS => Lingering::Stop,
+        (State::Succeeded, Some(_)) => Lingering::Wait,
+        // Stopped or failed: they would go on changing files for no one.
+        _ if held >= STOPS => Lingering::GiveUp,
+        _ => Lingering::Stop,
+    }
+}
+
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
@@ -503,6 +538,30 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if !snapshot.ready || snapshot.waiting || !snapshot.requests.is_empty() {
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
             }
+            // A turn can end with subagents still at work. A removal, or a run
+            // they hold for too long, is told of them by the close below.
+            if release == AutomationRelease::Fresh && snapshot.holds_work() {
+                let live = || snapshot.subagents.iter().filter(|agent| agent.is_live());
+                let waiting = live().all(|agent| agent.status == chat::ToolStatus::Waiting);
+                let execution = host.execution();
+                let (held, waiting) =
+                    execution.left_at_work(expected.id, waiting, std::time::Instant::now());
+                match lingering(expected.state, held, waiting) {
+                    Lingering::Stop if snapshot.capabilities.stop_subagent => {
+                        execution
+                            .stopped_at_work(expected.id, snapshot.work_hold().subagents().names());
+                        let subagents = live().map(|agent| agent.id.clone()).collect();
+                        // One may have ended since. Any that goes on is asked
+                        // again, until it is given up on.
+                        if let Err(error) = stop_subagents(&handle, subagents) {
+                            tracing::warn!(run = %expected.id, %error, "a subagent of a run that ended was not stopped");
+                        }
+                        return Ok(Reconciliation::LeftAtWork);
+                    }
+                    Lingering::Wait | Lingering::Stop => return Ok(Reconciliation::LeftAtWork),
+                    Lingering::GiveUp => {}
+                }
+            }
             Some(snapshot.generation)
         } else if release == AutomationRelease::Reuse {
             return Err("The provider ended and cannot accept another scheduled prompt".into());
@@ -650,6 +709,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         .unwrap_or_else(|p| p.into_inner())
         .agent_run_is_queued(expected.id)?;
     if waits {
+        super::keep_cut_turn(host, &registry, expected.id);
         // No provider has it: it waits to start, or to go on. It ends before
         // the courier hears of it, which would end it as what stopped it did.
         if !finish_failure_registry(
@@ -689,4 +749,31 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         handle.interrupt_run(expected.id)
     })
     .map_err(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_run_left_at_work_is_waited_for_stopped_or_told_of() {
+        let hours = |hours: f32| Duration::from_secs_f32(hours * 3600.0);
+        for (ended, held, waiting, then) in [
+            (State::Succeeded, 5.0, None, Lingering::Wait),
+            (State::Succeeded, 6.0, None, Lingering::GiveUp),
+            // One that only waits may do so for ever, as on a server.
+            (State::Succeeded, 2.0, Some(0.0), Lingering::Wait),
+            (State::Succeeded, 7.0, Some(1.0), Lingering::Stop),
+            (State::Succeeded, 1.5, Some(1.5), Lingering::GiveUp),
+            (State::Cancelled, 0.0, None, Lingering::Stop),
+            (State::Failed, 0.0, Some(0.0), Lingering::Stop),
+            (State::Cancelled, 0.5, None, Lingering::GiveUp),
+        ] {
+            assert_eq!(
+                lingering(ended, hours(held), waiting.map(hours)),
+                then,
+                "{ended:?} {held} {waiting:?}"
+            );
+        }
+    }
 }

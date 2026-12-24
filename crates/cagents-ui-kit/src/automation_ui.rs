@@ -12,7 +12,6 @@ use crate::{
         prompts::{Decision, Outcome},
     },
     candidates::steward::MAX_AT_ONCE,
-    chat::permission_mode,
     design::space,
     ui_controls::Calendar,
 };
@@ -31,19 +30,25 @@ use uuid::Uuid;
 mod draft_view;
 mod formatting;
 mod rows;
+mod run_page;
 mod run_result;
+mod run_work;
 use draft_view::*;
 use formatting::*;
 pub use formatting::{
     confirmation_cancel_id, confirmation_confirm_id, draft_dialog_discard_id,
     draft_dialog_focus_id, draft_dialog_keep_id, draft_editor_focus_id, open_run_agent_id,
-    permission_label, question_opener_id, schedule_description, when_description,
+    permission_allows, permission_label, question_opener_id, schedule_description,
+    when_description,
 };
 use rows::{Derived, Tracked};
+pub use run_work::{RunWork, WorkItem};
 
 /// Why an automation can't be added while no project is open.
 const NEEDS_PROJECT: &str = "Open a project folder first";
 const PAGE: usize = 50;
+/// Said after saving an automation that is paused, and only while it is.
+const SAVED_PAUSED: &str = "Saved. It’s paused until you enable it.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
 const PAUSE_CAUSE_EVENTS: usize = 20;
@@ -52,7 +57,10 @@ const PAUSE_CAUSE_EVENTS: usize = 20;
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// From this width the automation list sits beside the selection.
 const SIDE_BY_SIDE_WIDTH: f32 = 700.0;
-const LIST_WIDTH: f32 = 240.0;
+const LIST_WIDTH: f32 = 280.0;
+/// The narrowest an automation's name may become beside its controls before
+/// they move beneath it.
+const TITLE_MIN_WIDTH: f32 = 180.0;
 /// The most of a narrow pane's height the stacked list takes from the
 /// selection below it, including short split panes.
 const STACKED_LIST_SHARE: f32 = 0.4;
@@ -217,6 +225,8 @@ pub enum Action {
     /// Shows or hides the selected automation's instructions and launch
     /// settings, which fold beneath its actions.
     ToggleLaunchSettings,
+    /// Shows or hides the prompt the open run's agent was sent.
+    ToggleRunPrompt,
     Prompt(text_editor::Action),
     PromptCursor(text_editor::Cursor),
     Shell(text_editor::Action),
@@ -957,31 +967,17 @@ impl Draft {
             .collect()
     }
 
-    /// The permissions its agent can start with, as a definition names them:
-    /// the agent's own default first, as an empty one. One saved that isn't
-    /// among them stays offered while it is the saved or the chosen one.
+    /// The permissions its agent can start with, as a definition names them.
     fn permission_choices(&self) -> Vec<String> {
-        let provider = provider(self.provider);
-        let mut choices = vec![String::new()];
-        choices.extend(permission_mode::unattended_modes(provider));
         let saved = self
             .baseline
             .as_ref()
             .filter(|values| values.provider == self.provider)
             .map(|values| &values.permission);
-        for mode in saved.into_iter().chain([&self.permission]) {
-            if choices.contains(mode) {
-                continue;
-            }
-            // Another spelling of one offered takes its place, so that what
-            // was saved stays as it was.
-            let meaning = permission_mode::meaning(provider, mode);
-            match choices.iter_mut().find(|choice| choice.as_str() == meaning) {
-                Some(choice) => choice.clone_from(mode),
-                None => choices.push(mode.clone()),
-            }
-        }
-        choices
+        crate::launch_form::permission_choices(
+            provider(self.provider),
+            saved.into_iter().chain([&self.permission]),
+        )
     }
 
     /// Whether a permission prompt starts its runs, rather than a schedule.
@@ -1470,19 +1466,12 @@ pub fn section_tabs<A: Clone>(
 /// at, in the words the Automations control counts it in.
 const UNSEEN_PAUSE: &str = "Paused until you act";
 
-struct LifecycleNotice {
-    id: Uuid,
-    sequence: u64,
-    event: Option<crate::automations::LifecycleEvent>,
-}
-
 #[derive(Default)]
 pub struct State {
     /// The clock and zone a test reads the pane against, in place of the
     /// computer's.
     #[cfg(test)]
     calendar: Option<Calendar>,
-    lifecycle_notice: Option<LifecycleNotice>,
     manual_requests: std::collections::BTreeMap<Uuid, (u64, Uuid)>,
     sequence: u64,
     pending: Option<(u64, Pending)>,
@@ -1550,6 +1539,10 @@ pub struct State {
     run: Option<RunDetail>,
     /// What the open run said, read as Markdown.
     run_result: run_result::RunResult,
+    /// The work the open run's chat did, as the window last read it.
+    run_work: Option<RunWork>,
+    /// The run whose prompt is shown. Any other opens with it folded.
+    run_prompt_open: Option<Uuid>,
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
@@ -1609,6 +1602,27 @@ fn blocking_run(automation: &Automation) -> Option<Uuid> {
     let mut held = automation.held();
     let run = held.next().filter(|_| held.next().is_none());
     run.filter(|_| automation.blocked.is_some())
+}
+
+/// Why `automation`, which the system last paused with `pause`, is paused or
+/// blocked, and what to do.
+fn paused_reason(automation: &Automation, pause: Option<SystemPause>) -> Option<&str> {
+    use crate::automations::LifecycleCause;
+    let blocked = automation.blocked.as_deref();
+    let why = automation.paused_because.as_deref();
+    if why.is_some() && why == LifecycleCause::ReleaseBlocked.why_paused(None) {
+        // The block has the particulars, such as what keeps the chat open.
+        return blocked.or(why);
+    }
+    // What it is blocked over is in the daemon's words, for a pause that none
+    // of its receipts explain. A daemon from before it said why is spoken for
+    // while nothing changed since the pause.
+    why.or(blocked).or_else(|| {
+        pause
+            .filter(|pause| !pause.cause.blocks() && pause.occurred_ms >= automation.updated_ms)?
+            .cause
+            .why_paused(None)
+    })
 }
 
 /// Why `automation`, paused by `cause`, can't be run by hand or removed yet,
@@ -1924,73 +1938,13 @@ impl State {
                 .is_none_or(|(_, pending)| pending.background_read())
     }
 
-    /// Closes a receipt that covers the pane, which holds back what would open
-    /// an automation behind it.
-    pub fn close_receipt(&mut self) {
-        self.lifecycle_notice = None;
-    }
-
-    /// Makes way for a notice that opens an automation itself: what was being
-    /// read behind it is let go, and so is an open receipt.
+    /// Makes way for a notice that opens an automation: what was being read
+    /// behind it is let go.
     pub fn make_way(&mut self) {
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = None;
         self.history_refresh = None;
-        self.lifecycle_notice = None;
         self.clear_error();
-    }
-
-    /// Adopt only the exact authorized historical receipt. No definition or
-    /// latest-row fallback is needed, including for a removed automation.
-    pub fn show_lifecycle_receipt(
-        &mut self,
-        id: Uuid,
-        sequence: u64,
-        result: Result<crate::automations::LifecyclePage, ()>,
-    ) -> bool {
-        if !self.can_open_lifecycle() || id.is_nil() || sequence == 0 || sequence > i64::MAX as u64
-        {
-            return false;
-        }
-        let event = result.ok().and_then(|mut page| {
-            if page.events.len() != 1 || page.next.is_some_and(|next| next != sequence) {
-                return None;
-            }
-            let event = page.events.pop()?;
-            (event.automation == id
-                && event.sequence == sequence
-                && event.actor == crate::automations::LifecycleActor::System
-                && matches!(
-                    event.cause,
-                    crate::automations::LifecycleCause::ProjectClosed
-                        | crate::automations::LifecycleCause::ProjectUnavailable
-                        | crate::automations::LifecycleCause::StartPaused
-                        | crate::automations::LifecycleCause::PrecheckInterrupted
-                        | crate::automations::LifecycleCause::PrecheckPaused
-                        | crate::automations::LifecycleCause::ReleaseBlocked
-                )
-                && !event.enabled
-                && event.revision > 0
-                && event.revision <= i64::MAX as u64
-                && event.occurred_ms <= i64::MAX as u64
-                && !event.firing.is_some_and(|id| id.is_nil()))
-            .then_some(event)
-        });
-        self.sequence = self.sequence.wrapping_add(1);
-        self.pending = None;
-        self.history_refresh = None;
-        self.selected = None;
-        self.run = None;
-        self.forget_lifecycle();
-        self.set_section(Section::Automations);
-        self.clear_error();
-        self.notice = None;
-        self.lifecycle_notice = Some(LifecycleNotice {
-            id,
-            sequence,
-            event,
-        });
-        true
     }
 
     pub fn set_choices(
@@ -2246,6 +2200,16 @@ impl State {
             return;
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
+            // One that may have several under way tells of the one that needs
+            // the person first, which only the list knows.
+            if row.active_firing.is_some()
+                && matches!(
+                    row.event,
+                    Some(crate::automations::When::StewardQueue { .. })
+                )
+            {
+                return;
+            }
             // Nor does one that is over tell of an automation still at another.
             if !firing.state.is_active()
                 && row.active_firing.is_some_and(|active| active != firing.id)
@@ -2705,11 +2669,7 @@ impl State {
     /// poll's other reads of the open automation.
     fn read_lifecycle(&mut self) -> Option<Effect> {
         let id = self.selected.as_ref()?.id;
-        if self.lifecycle_open != Some(id)
-            || self.lifecycle_notice.is_some()
-            || self.draft.is_some()
-            || self.confirmation.is_some()
-        {
+        if self.lifecycle_open != Some(id) || self.draft.is_some() || self.confirmation.is_some() {
             return None;
         }
         self.request(
@@ -2987,12 +2947,10 @@ impl State {
     }
 
     /// Reads, once the open automation's own reads are done, why the system
-    /// paused it when the receipts at hand don't say: the header names the
-    /// cause, which acknowledging its notice on opening would otherwise
-    /// leave only in the Lifecycle list (#7955).
+    /// paused it when the receipts at hand don't say, for what its buttons
+    /// offer and why they can't be pressed.
     fn read_pause_cause(&mut self) -> Option<Effect> {
         if self.shows_commands()
-            || self.lifecycle_notice.is_some()
             || self.discard_draft.is_some()
             || self.draft.is_some()
             || self.confirmation.is_some()
@@ -3038,19 +2996,19 @@ impl State {
     /// when it is current, otherwise from the receipts read for the purpose.
     /// Nothing when it is enabled, the user paused it, or the receipts don't
     /// reach back to the pause.
-    fn pause_cause(&self) -> Option<crate::automations::LifecycleCause> {
+    fn system_pause(&self) -> Option<SystemPause> {
         let selected = self
             .selected
             .as_ref()
             .filter(|selected| !selected.enabled)?;
         match self.current_lifecycle() {
-            Some(events) => system_pause(events),
+            Some(events) => last_system_pause(events),
             None => {
                 self.pause_cause
                     .filter(|read| {
                         read.id == selected.id && read.updated_ms == selected.updated_ms
                     })?
-                    .cause
+                    .pause
             }
         }
     }
@@ -3100,15 +3058,6 @@ impl State {
                 self.changed = true;
             }
         }
-        if self.lifecycle_notice.is_some() {
-            // This surface is historical only. Retained callbacks from the
-            // previous editor cannot mutate or open a different run behind it.
-            if !matches!(action, Action::Browse | Action::InspectRun(_)) {
-                return None;
-            }
-            self.lifecycle_notice = None;
-        }
-
         if self.discard_draft.is_some() && !action.background() && !action.answers_draft_dialog() {
             return None;
         }
@@ -3198,11 +3147,11 @@ impl State {
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
                 // the Lifecycle list can still be read on request.
-                let cause = match result {
+                let pause = match result {
                     Ok(Response::Audit(page))
                         if page.events.iter().all(|event| event.automation == id) =>
                     {
-                        system_pause(&page.events)
+                        last_system_pause(&page.events)
                     }
                     _ => None,
                 };
@@ -3214,7 +3163,7 @@ impl State {
                     self.pause_cause = Some(PauseCause {
                         id,
                         updated_ms,
-                        cause,
+                        pause,
                     });
                 }
                 return self.read_list_beside();
@@ -3365,14 +3314,12 @@ impl State {
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
                         self.requested_run = None;
-                        self.notice = Some(
-                            if enabled {
-                                "Saved."
-                            } else {
-                                "Saved. It’s paused until you enable it."
-                            }
-                            .into(),
-                        );
+                        self.notice = Some(if enabled { "Saved." } else { SAVED_PAUSED }.into());
+                    } else if self.notice.as_deref() == Some(SAVED_PAUSED)
+                        && self.selected.as_ref().is_some_and(|read| read.enabled)
+                    {
+                        // Enabled from another window or the command line.
+                        self.notice = None;
                     }
                     if self.shows_commands() {
                         self.changed = true;
@@ -3973,13 +3920,20 @@ impl State {
                                 .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
                         }
                     }
-                    draft.cursor_placed = true;
                     // What is selected stays, and the placeholder follows it.
                     if draft.prompt.selection().is_some() {
                         draft
                             .prompt
                             .perform(text_editor::Action::Move(text_editor::Motion::Right));
                     }
+                    // Pressed at the end of a word or a sentence, it is a word
+                    // of its own; after "#" or a slash it belongs to that.
+                    if draft.cursor_placed && ends_a_word(&draft.prompt) {
+                        draft
+                            .prompt
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Insert(' ')));
+                    }
+                    draft.cursor_placed = true;
                     draft
                         .prompt
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
@@ -4034,6 +3988,14 @@ impl State {
                     None
                 } else {
                     selected
+                };
+            }
+            Action::ToggleRunPrompt => {
+                let run = self.run.as_ref().map(|run| run.firing.id);
+                self.run_prompt_open = if self.run_prompt_open == run {
+                    None
+                } else {
+                    run
                 };
             }
             Action::PromptCursor(cursor) => {
@@ -4404,9 +4366,20 @@ impl State {
                 .width(Length::Fill)
                 .into();
         };
-        row = row.push(trail);
+        row = row.push(widget::container(trail).width(Length::Fill));
         if let Some(progress) = progress {
             row = row.push(progress_indicator(progress));
+        }
+        // However long the form, saving it is always in reach. The trail
+        // leads back without saving, so a narrow pane needs no Cancel.
+        if self.draft.is_some() {
+            if !compact {
+                row = row.push(button("Cancel", Action::CancelEdit, !busy));
+            }
+            row = row.push(
+                crate::ui_controls::button::primary("Save")
+                    .on_press_maybe((!busy).then_some(Action::Save)),
+            );
         }
         widget::container(row)
             .padding([space::S, space::L])
@@ -4441,42 +4414,6 @@ impl State {
                 .get(&selected.definition.when.schedule()?.timezone)
                 .ok()
         });
-        if let Some(receipt) = &self.lifecycle_notice {
-            let mut content = widget::column::with_children(vec![
-                button("Back to automations", Action::Browse, true),
-                crate::design::title("Change to an automation").into(),
-                crate::design::body(format!(
-                    "Automation {} · Receipt {}",
-                    receipt.id, receipt.sequence
-                ))
-                .into(),
-            ])
-            .spacing(space::M)
-            .width(Length::Fill);
-            if let Some(event) = &receipt.event {
-                content = content
-                    .push(crate::design::heading(event.cause.label()))
-                    .push(crate::design::body(format!("{} · {} · Revision {}",
-                        moment(calendar, event.occurred_ms), event.actor.label(), event.revision)))
-                    .push(crate::design::body("This records a past system event. It does not describe the automation's current status."));
-            } else {
-                content = content
-                    .push(crate::design::heading("This exact receipt is unavailable"))
-                    .push(crate::design::body("It may have expired from retained history or no longer be available on this backend. The automation's current state is in the Automations list."));
-            }
-            return crate::interaction::overflow_fade_y(
-                widget::scrollable(content.padding(crate::design::with_vertical_rail(
-                    cosmic::iced::Padding::from(space::L),
-                )))
-                .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
-                    crate::design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(Length::Fill),
-                crate::design::base,
-            );
-        }
-
         let width = size.width;
         let busy = self
             .pending
@@ -4641,14 +4578,7 @@ impl State {
             if let Some(limit) = self.edit_limit() {
                 content = content.push(crate::design::caption(limit));
             }
-            content = content.push(draft.view(
-                busy,
-                &self.models,
-                &self.turned_off,
-                self.steward_queue,
-                self.error.as_deref(),
-                width,
-            ));
+            content = content.push(draft.view(&self.models, &self.turned_off, self.steward_queue));
         } else {
             if self.run.is_none() {
                 if !self.is_all_history() {
@@ -4841,23 +4771,19 @@ impl State {
                         let busy = busy || self.selected_unconfirmed();
                         // Status and actions lead; the instructions and launch
                         // settings, which can run long, unfold on request.
-                        // Opening it acknowledges the pause's notice, so the
-                        // header says what the notice did.
                         let state = if selected.enabled {
-                            "Enabled".to_owned()
+                            "Enabled"
                         } else {
-                            self.pause_cause()
-                                .and_then(|cause| cause.pause_reason())
-                                .map_or_else(
-                                    || "Paused".to_owned(),
-                                    |reason| format!("Paused · {reason}"),
-                                )
+                            "Paused"
                         };
                         let evented = selected.definition.when.is_event();
-                        content =
-                            content.push(crate::design::title(selected.definition.name.as_str()));
+                        let name = crate::design::title(selected.definition.name.as_str());
+                        // What it is doing, beneath its name and controls.
+                        let mut about = widget::column::with_capacity(4)
+                            .spacing(space::XS)
+                            .width(Length::Fill);
                         if let Some(reference) = &selected.definition.builtin {
-                            content = content.push(
+                            about = about.push(
                                 crate::design::caption(if builtin::unedited(&selected.definition) {
                                     "Built-in · Follows cagents' updates to it until you edit it"
                                 } else if builtin::latest(&reference.key)
@@ -4870,10 +4796,10 @@ impl State {
                                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                             );
                             if let Some(description) = builtin::description(&reference.key) {
-                                content = content.push(crate::design::body(description));
+                                about = about.push(crate::design::body(description));
                             }
                         }
-                        content = content.push(crate::design::body(
+                        about = about.push(crate::design::body(
                             match selected.definition.when.event_summary() {
                                 Some(event) => format!("{state} · {event}"),
                                 None => match &selected.next {
@@ -4881,35 +4807,21 @@ impl State {
                                         "{state} · Next: {}",
                                         next_moment(calendar, next, selected_zone.as_ref())
                                     ),
-                                    None => state,
+                                    None => state.to_owned(),
                                 },
                             },
                         ));
-                        let cause = self.pause_cause();
+                        let pause = self.system_pause();
+                        let cause = pause.map(|pause| pause.cause);
                         let held = held_reason(selected, cause);
-                        if let Some(blocked) = &selected.blocked {
-                            content = content.push(crate::design::body(blocked));
-                            // It may be far down the history.
-                            if let Some(run) = blocking_run(selected).filter(|_| {
-                                cause
-                                    != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
-                            }) {
-                                content =
-                                    content.push(button("See the run", Action::Run(run), !busy));
-                            }
-                        } else if held.is_none()
-                            && matches!(
-                                cause,
-                                Some(
-                                    crate::automations::LifecycleCause::ReleaseBlocked
-                                        | crate::automations::LifecycleCause::RunInterrupted
-                                        | crate::automations::LifecycleCause::PrecheckInterrupted
-                                )
-                            )
-                        {
-                            content = content.push(crate::design::body(
-                                "Nothing holds this automation up any more. Enable it to carry on.",
-                            ));
+                        if let Some(why) = paused_reason(selected, pause) {
+                            about = about.push(crate::design::body(why));
+                        }
+                        // It may be far down the history.
+                        if let Some(run) = blocking_run(selected).filter(|_| {
+                            cause != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
+                        }) {
+                            about = about.push(button("See the run", Action::Run(run), !busy));
                         }
                         let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
@@ -4960,10 +4872,8 @@ impl State {
                         {
                             actions.push(button("Restore default…", Action::RestoreDefault, !busy));
                         }
-                        content = content
-                            .push(widget::row::with_children(actions).spacing(space::S).wrap());
                         let open = self.launch_settings_open == Some(selected.id);
-                        content = content
+                        about = about
                             .push(crate::design::caption({
                                 let directory = crate::ui_controls::display_path(
                                     &selected.definition.agent.target.directory,
@@ -5000,7 +4910,15 @@ impl State {
                                         }
                                     ),
                                 }
-                            }))
+                            }));
+                        content = content
+                            .push(
+                                crate::ui_controls::labeled_controls(name, actions)
+                                    .min_label(TITLE_MIN_WIDTH)
+                                    .spacing(space::S)
+                                    .label_gap(space::M),
+                            )
+                            .push(about)
                             .push(
                                 crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",
@@ -5028,7 +4946,7 @@ impl State {
                 }
                 if self.selected.is_some() || self.is_all_history() {
                     if self.selected.is_some() {
-                        content = content.push(crate::design::title("Run history"));
+                        content = content.push(crate::design::section_heading("Run history"));
                     }
                     let empty = match &self.history_status {
                         HistoryStatus::Loading if self.history.is_empty() => {
@@ -5049,35 +4967,41 @@ impl State {
                             ));
                             None
                         }
-                        HistoryStatus::Loaded if self.history.is_empty() => Some(
-                            crate::ui_controls::placeholder(if self.is_all_history() {
-                                "No run history available"
-                            } else {
-                                "No runs yet"
-                            })
-                            .icon(crate::ui_controls::Icon::History.handle())
-                            .detail(if self.is_all_history() {
-                                "Runs of every automation appear here, newest first."
-                            } else if self
-                                .selected
-                                .as_ref()
-                                .is_some_and(|selected| selected.definition.when.answers_prompts())
-                            {
-                                "Runs appear here when an agent asks for permission while it's enabled."
-                            } else if self.selected.as_ref().is_some_and(|selected| {
-                                matches!(selected.definition.when, When::PullRequestMerged { .. })
-                            }) {
-                                "Runs, and their answers, appear here when a worktree's pull request merges while it's enabled."
-                            } else if self
-                                .selected
-                                .as_ref()
-                                .is_some_and(|selected| selected.definition.when.stewards())
-                            {
-                                "Runs appear here when it takes items from the steward queue while it's enabled."
-                            } else {
-                                "Runs appear here when the schedule fires or you choose Run now."
-                            }),
-                        ),
+                        HistoryStatus::Loaded
+                            if self.history.is_empty() && self.is_all_history() =>
+                        {
+                            Some(
+                                crate::ui_controls::placeholder("No run history available")
+                                    .icon(crate::ui_controls::Icon::History.handle())
+                                    .detail("Runs of every automation appear here, newest first."),
+                            )
+                        }
+                        // Under an automation, a line says how to get one.
+                        HistoryStatus::Loaded if self.history.is_empty() => {
+                            let when = self.selected.as_ref().map(|open| &open.definition.when);
+                            content = content.push(
+                                widget::column::with_children(vec![
+                                    crate::design::body("No runs yet").into(),
+                                    crate::design::caption(match when {
+                                        Some(When::PermissionPrompt { .. }) => {
+                                            "While it's enabled, it runs when an agent asks for permission."
+                                        }
+                                        Some(When::PullRequestMerged { .. }) => {
+                                            "While it's enabled, it runs when a worktree's pull request merges."
+                                        }
+                                        Some(When::StewardQueue { .. }) => {
+                                            "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
+                                        }
+                                        Some(When::Schedule(_)) | None => {
+                                            "It runs on its schedule while it's enabled, or when you choose Run now."
+                                        }
+                                    })
+                                    .into(),
+                                ])
+                                .spacing(space::XXS),
+                            );
+                            None
+                        }
                         HistoryStatus::Unrequested
                         | HistoryStatus::Loading
                         | HistoryStatus::Loaded => None,
@@ -5098,7 +5022,7 @@ impl State {
                     if self.history_next.is_some() {
                         content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
-                    if !self.history.is_empty() {
+                    if !self.history.is_empty() && self.is_all_history() {
                         content = content.push(crate::design::caption(format!(
                             "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
                             crate::automations::HISTORY_RETAINED_ROWS,
@@ -5108,7 +5032,7 @@ impl State {
                 }
                 if let Some(selected) = &self.selected {
                     let open = self.lifecycle_open == Some(selected.id);
-                    content = content.push(crate::design::title("Changes")).push(
+                    content = content.push(
                         crate::ui_controls::button::disclosure(
                             "Show changes",
                             "Hide changes",
@@ -5155,117 +5079,8 @@ impl State {
                 }
             }
             if let Some(run) = &self.run {
-                content = content.push(breadcrumb(self.run_trail(run), "Run", Some(1), busy));
-                content = content
-                    .push(crate::design::title(format!(
-                        "{} · {}",
-                        run.definition.name,
-                        firing_state_label(&run.firing, calendar)
-                    )))
-                    .push(crate::design::body(
-                        if run.firing.skipped_occurrences.is_some() {
-                            format!(
-                                "Target: {}",
-                                crate::ui_controls::display_path(
-                                    &run.definition.agent.target.directory
-                                )
-                            )
-                        } else {
-                            format!(
-                                "{}: {}\nTarget: {}",
-                                if run.firing.awaits_start() {
-                                    "Waiting since"
-                                } else {
-                                    "Started"
-                                },
-                                moment(calendar, run.firing.created_ms),
-                                crate::ui_controls::display_path(
-                                    &run.definition.agent.target.directory
-                                )
-                            )
-                        },
-                    ));
-                if let Some(finished) = run.firing.finished_ms {
-                    content = content.push(crate::design::body(format!(
-                        "Finished: {}",
-                        moment(calendar, finished)
-                    )));
-                }
-                if run.firing.release_pending {
-                    // Where that got stuck, what to do about it.
-                    let stuck = self
-                        .selected
-                        .as_ref()
-                        .filter(|selected| blocking_run(selected) == Some(run.firing.id))
-                        .and_then(|selected| selected.blocked.as_deref());
-                    content = content.push(crate::design::body(stuck.unwrap_or(
-                        "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
-                    )));
-                }
-                if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
-                    content = content.push(crate::design::body(on));
-                }
-                if let Some(diagnostic) = &run.firing.diagnostic {
-                    content = content.push(crate::design::body(diagnostic));
-                }
-                if run.firing.waits_for().is_some()
-                    && !run.firing.trigger.follows_enabled()
-                    && self.is_paused(run.firing.automation)
-                {
-                    content = content.push(crate::design::body(
-                        "The automation is paused, but this run was started by hand, so it still goes on.",
-                    ));
-                }
-                if let Some(result) = run.run.as_ref().map(|run| &run.result) {
-                    // A run that never started has no result text; an empty
-                    // body would leave a blank row above the controls.
-                    if !result.text.is_empty() {
-                        content = content.push(self.run_result.view());
-                    }
-                    if let Some(diagnostic) = &result.diagnostic
-                        && run.firing.diagnostic.as_ref() != Some(diagnostic)
-                    {
-                        content = content.push(crate::design::body(diagnostic));
-                    }
-                    if result.truncated {
-                        content = content.push(crate::design::body(
-                            "This result was shortened to keep history bounded.",
-                        ));
-                    }
-                }
-                let open_agent = run_agent_for_open(run);
-                let mut actions = vec![
-                    crate::ui_controls::button::secondary("Open agent")
-                        .id(open_run_agent_id(run.firing.id))
-                        .on_press_maybe(
-                            (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
-                        )
-                        .into(),
-                ];
-                // It goes with the run, so it is last: nothing moves under
-                // the pointer when the run finishes.
-                if run.firing.state.is_active() {
-                    actions.push(
-                        crate::ui_controls::button::secondary("Cancel run")
-                            .id(cancel_run_id(run.firing.id))
-                            .on_press_maybe((!busy && can_cancel_run(run)).then_some(
-                                Action::CancelRun {
-                                    automation: run.firing.automation,
-                                    firing: run.firing.id,
-                                },
-                            ))
-                            .into(),
-                    );
-                }
-                content =
-                    content.push(widget::row::with_children(actions).spacing(space::S).wrap());
-                if run.firing.state.is_active() && run.chat_detached {
-                    content = content.push(crate::design::caption(
-                        "This chat is now managed from its own pane.",
-                    ));
-                }
-                if let Err(Some(reason)) = open_agent {
-                    content = content.push(crate::design::caption(reason));
+                for part in self.run_page(run, calendar, busy) {
+                    content = content.push(part);
                 }
             }
         }
@@ -5345,9 +5160,34 @@ impl State {
                 .into()
             }
         };
+        // Its place is kept while there is none: a field typed into beneath it
+        // stays the same field as the reason comes and goes.
+        let refusal = widget::container(
+            self.draft
+                .as_ref()
+                .filter(|_| self.confirmation.is_none())
+                .and_then(|draft| draft.refusal(self.error.as_deref()))
+                .map_or_else(
+                    || widget::Space::new().into(),
+                    |refusal| {
+                        Element::from(
+                            widget::scrollable(
+                                widget::container(refusal)
+                                    .padding([space::S, space::L])
+                                    .width(Length::Fill),
+                            )
+                            .direction(vertical())
+                            .width(Length::Fill),
+                        )
+                    },
+                ),
+        )
+        .max_height(size.height * STACKED_LIST_SHARE)
+        .width(Length::Fill);
         widget::column::with_children(vec![
             self.header(busy, width),
             crate::design::horizontal_rule(),
+            refusal.into(),
             body,
         ])
         .width(Length::Fill)
@@ -5510,6 +5350,7 @@ pub mod test_support {
             next: None,
             active_firing: None,
             also_active: Vec::new(),
+            paused_because: None,
             reuse_agent: None,
             channel: None,
             blocked: None,

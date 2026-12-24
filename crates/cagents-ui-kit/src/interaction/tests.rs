@@ -315,6 +315,109 @@ fn tab_continues_from_a_pointer_closed_popovers_opener() {
     assert_eq!(in_view(true, true, false, None, &[tab]), None);
 }
 
+/// Space presses the focused button wherever it is in the window, once however
+/// long it is held, and stays a space in a field. Its repeats type nothing
+/// where the press took the keyboard.
+#[test]
+fn space_presses_the_focused_control_and_types_in_a_field() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, event::Status, keyboard, mouse};
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Told {
+        Pressed,
+        Typed(String),
+    }
+    let space = |repeat| {
+        let key = keyboard::Key::Character(" ".into());
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat,
+        })
+    };
+    let ids = ["button", "disabled", "field"].map(Id::new);
+    let [button, disabled, field] = &ids;
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    // Sends each key with the control it names focused.
+    let mut told = |keys: &[(&Id, Event)]| {
+        let mut ui = UserInterface::build(
+            super::window_input(
+                cosmic::widget::row::with_children(vec![
+                    cosmic::widget::button::custom(crate::design::caption("Send"))
+                        .id(button.clone())
+                        .on_press(Told::Pressed)
+                        .into(),
+                    cosmic::widget::button::custom(crate::design::caption("Off"))
+                        .id(disabled.clone())
+                        .into(),
+                    cosmic::widget::text_input("", "")
+                        .id(field.clone())
+                        .on_input(Told::Typed)
+                        .width(100)
+                        .into(),
+                ]),
+                true,
+            ),
+            Size::new(600.0, 100.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let mut captured = Vec::new();
+        for (id, event) in keys {
+            ui.operate(&renderer, &mut focusable::focus::<()>((*id).clone()));
+            let (_, statuses) = ui.update(
+                std::slice::from_ref(event),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            captured.push(statuses.first() == Some(&Status::Captured));
+        }
+        (messages, captured)
+    };
+
+    // Other tests press with Space at the same time, so that one is heard of
+    // can be checked here, but not that none is.
+    assert_eq!(
+        told(&[(button, space(false))]),
+        (vec![Told::Pressed], vec![true])
+    );
+    assert!(super::take_space_press(), "the application hears of it");
+    assert_eq!(
+        told(&[(button, space(false)), (field, space(true))]),
+        (vec![Told::Pressed], vec![true, true]),
+        "a held Space neither presses again nor types"
+    );
+    assert!(super::space_press_held(), "until it is let go");
+    assert_eq!(
+        told(&[(field, space(false))]),
+        (vec![Told::Typed(" ".into())], vec![true])
+    );
+    assert!(!super::space_press_held(), "typing presses nothing");
+    let (typed, captured) = told(&[(field, space(false)), (field, space(true))]);
+    assert_eq!(
+        (typed.len(), captured),
+        (2, vec![true, true]),
+        "held, it repeats"
+    );
+    assert_eq!(
+        told(&[(disabled, space(false))]),
+        (Vec::new(), vec![false]),
+        "one that can't act leaves the key"
+    );
+}
+
 /// The runtime never hears of a Tab the window answers itself, so the window
 /// reports that one, and only that one.
 #[test]
@@ -677,6 +780,11 @@ enum Step {
     Focus(bool),
     /// A key is pressed and released, after focus has moved.
     Key(cosmic::iced::keyboard::key::Named),
+    /// The same with modifiers held for the press and let go before the key.
+    Chord(
+        cosmic::iced::keyboard::Modifiers,
+        cosmic::iced::keyboard::key::Named,
+    ),
     /// A key that types this text is pressed and released.
     Text(&'static str),
     /// The pointer moves this far, away from the control.
@@ -729,9 +837,13 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
                 );
                 Vec::new()
             }
-            Step::Key(_) | Step::Text(_) => {
+            Step::Key(_) | Step::Chord(..) | Step::Text(_) => {
+                let modifiers = match step {
+                    Step::Chord(modifiers, _) => *modifiers,
+                    _ => Modifiers::empty(),
+                };
                 let key = match step {
-                    Step::Key(named) => Key::Named(*named),
+                    Step::Key(named) | Step::Chord(_, named) => Key::Named(*named),
                     Step::Text(text) => Key::Character((*text).into()),
                     _ => unreachable!(),
                 };
@@ -743,7 +855,7 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
                             keyboard::key::NativeCode::Unidentified,
                         ),
                         location: Location::Standard,
-                        modifiers: Modifiers::empty(),
+                        modifiers,
                         text: None,
                         repeat: false,
                     }),
@@ -819,7 +931,7 @@ fn focus_tip_on(mut element: Element<'_, u8>, steps: &[Step]) -> bool {
 #[test]
 fn keyboard_focus_shows_a_controls_tooltip() {
     use Step::{Focus, Frame, Key, Pointer, Window};
-    use cosmic::iced::keyboard::key::Named;
+    use cosmic::iced::keyboard::{Modifiers, key::Named};
     let settled = || Frame(Duration::ZERO);
     let late = || Frame(2 * FOCUS_TIP_DELAY);
     let later = || Frame(4 * FOCUS_TIP_DELAY);
@@ -847,6 +959,26 @@ fn keyboard_focus_shows_a_controls_tooltip() {
     assert!(
         !focus_tip(&[Key(Named::Escape), Focus(true), settled(), late()]),
         "Escape that returns focus here shows nothing"
+    );
+    for modifiers in [Modifiers::ALT, Modifiers::CTRL, Modifiers::LOGO] {
+        assert!(
+            !focus_tip(&[
+                Step::Chord(modifiers, Named::PageDown),
+                Focus(true),
+                settled(),
+                late()
+            ]),
+            "a shortcut that opens a pane shows no tip on the control it focuses"
+        );
+    }
+    assert!(
+        focus_tip(&[
+            Step::Chord(Modifiers::SHIFT, Named::Tab),
+            Focus(true),
+            settled(),
+            late()
+        ]),
+        "Shift+Tab onto a control shows its tip"
     );
     assert!(
         !after_tab(vec![Key(Named::Tab), Focus(false), settled(), late()]),
@@ -4405,4 +4537,93 @@ fn a_key_is_taken_from_a_named_control_that_is_cut_off() {
     assert!(!taken(400.0, 390.0, wide, named.clone()), "scrolled to");
     assert!(taken(0.0, 0.0, narrow, named.clone()), "past the pane");
     assert!(!taken(0.0, 0.0, narrow, Id::new("other")), "not asked for");
+}
+
+/// Option types characters on macOS, such as `@` on a German keyboard; Alt
+/// makes a chord everywhere else.
+#[test]
+fn option_types_on_macos_and_alt_is_a_chord_elsewhere() {
+    use cosmic::iced::keyboard::Modifiers as Held;
+    for (held, macos, linux) in [
+        (Held::empty(), false, false),
+        (Held::SHIFT, false, false),
+        (Held::ALT, false, true),
+        (Held::ALT | Held::SHIFT, false, true),
+        (Held::CTRL, true, true),
+        (Held::LOGO, true, true),
+        (Held::ALT | Held::LOGO, true, true),
+    ] {
+        assert_eq!(super::chord_held(held, true), macos, "{held:?} on macOS");
+        assert_eq!(super::chord_held(held, false), linux, "{held:?} on Linux");
+    }
+}
+
+/// A dialog says what it is by its title, however its header is built. One that
+/// takes its place is the same node, whose new title is said.
+#[test]
+fn a_dialog_is_named_by_its_title() {
+    use cosmic::iced::mouse;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use iced_accessibility::accesskit::{Live, NodeId, Role};
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    let mut read = |title: &'static str, cache: &mut Cache| {
+        let content: Element<'_, ()> = widget::column::with_children(vec![
+            // A button ahead of the title, and the title in a wrapper.
+            widget::row::with_children(vec![
+                crate::ui_controls::button::secondary("Back")
+                    .on_press(())
+                    .into(),
+                focus_scope(widget::text(title)),
+            ])
+            .into(),
+            widget::text("This can't be undone.").into(),
+            crate::ui_controls::button::secondary("Cancel")
+                .on_press(())
+                .into(),
+        ])
+        .into();
+        let ui = UserInterface::build(
+            dialog(content),
+            Size::new(400.0, 200.0),
+            std::mem::take(cache),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let dialogs: Vec<_> = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .filter(|node| node.node().role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].node().is_modal());
+        // Only the title is said, not everything else that changes in it.
+        for inside in tree.root().iter().chain(tree.children()) {
+            if dialogs[0]
+                .node()
+                .children()
+                .contains(&NodeId::from(inside.id().clone()))
+            {
+                let quiet = dialogs[0].node().live().map(|_| Live::Off);
+                assert_eq!(inside.node().live(), quiet);
+            }
+        }
+        let found = (
+            NodeId::from(dialogs[0].id().clone()),
+            dialogs[0].node().label().map(str::to_owned),
+            dialogs[0].node().live(),
+        );
+        *cache = ui.into_cache();
+        found
+    };
+    let (first, name, live) = read("Delete it?", &mut cache);
+    assert_eq!(name.as_deref(), Some("Delete it?"));
+    assert_eq!(live, None);
+    for title in ["Delete them all?", "Delete it?"] {
+        let (next, name, live) = read(title, &mut cache);
+        assert_eq!(name.as_deref(), Some(title));
+        assert_eq!(live, Some(Live::Polite));
+        assert_eq!(first, next);
+    }
 }

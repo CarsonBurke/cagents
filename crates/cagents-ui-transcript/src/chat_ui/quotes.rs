@@ -1,6 +1,6 @@
 //! Lines of code a message is about, folded to one chip each.
 //!
-//! A quote is part of the message's text, as `Ask an agent` writes it: where
+//! A quote is part of the message's text, as `Ask about these lines` writes it: where
 //! the lines are, then the lines in a fence. That text is what is saved,
 //! queued and sent, so an agent reads it whole and a phone or an older window
 //! shows it. Only the message box and the message as shown take it apart, and
@@ -438,15 +438,21 @@ impl From<Content<cosmic::Renderer>> for Composer {
 
 /// Takes `range` out of `content`, whose selection stays with the text it was
 /// in. Cut rather than read again, which could join line endings the rest
-/// keeps apart.
+/// keeps apart. Where `range` ends inside a line break, as when the words
+/// after a quote begin with a carriage return, the whole break goes.
 fn cut(content: &mut Content<cosmic::Renderer>, range: Range<usize>) {
     let whole = excerpt(content);
     let selection = content.selection_span();
+    let [start, end] = [range.start, range.end].map(|offset| whole.position(offset));
+    let (Some(from), Some(to)) = (whole.offset(start), whole.offset(end)) else {
+        return;
+    };
+    let range = from..to;
     attachment_draft::move_to(
         content,
         Cursor {
-            position: whole.position(range.end),
-            selection: Some(whole.position(range.start)),
+            position: end,
+            selection: Some(start),
         },
     );
     content.perform(Action::Edit(Edit::Paste(Arc::new(String::new()))));
@@ -554,6 +560,22 @@ mod tests {
             composer(&format!("/review this\n\n{ONE}{TWO}")).words(),
             "/review this"
         );
+    }
+
+    /// The quote's last line break and the carriage return after it read as
+    /// one break, which no caret can be inside.
+    #[test]
+    fn words_that_begin_with_a_carriage_return_leave_the_quote_folded() {
+        for words in ["\rWhy?", "\r\nWhy?", "\r"] {
+            let mut content = Content::with_text(&format!("{ONE}{words}"));
+            content.perform(Action::Move(Motion::DocumentEnd));
+            let mut composer = Composer::from(content);
+            assert_eq!(composer.quotes().len(), 1, "{words:?}");
+            assert_eq!(composer.words().trim(), words.trim(), "{words:?}");
+            assert!(composer.flat().is_some(), "{words:?}");
+            composer.perform(Action::Edit(Edit::Insert('!')));
+            assert!(composer.words().ends_with('!'), "{words:?}");
+        }
     }
 
     #[test]

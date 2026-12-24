@@ -11,28 +11,40 @@ use iced_accessibility::{
     accesskit::{Node, Rect, Role},
 };
 
-/// Page-controlled titles can contain a credential URL or arbitrary secret
-/// text. Bounding or attempting to recognize URL-shaped substrings does not
-/// establish a safe presentation boundary. Preserve them in navigation state,
-/// but name a page by its site and use SanitizedLocation in application chrome.
-pub(super) const TITLE: &str = "Browser";
+/// `title`, as its page reported it, as a tab shows it: one line of bounded
+/// length, without control or direction characters. `None` when nothing is
+/// left to read.
+#[cfg(target_os = "linux")]
+pub(super) fn tab_title(title: &str) -> Option<String> {
+    normalize_card_name(title).filter(|title| title.chars().any(char::is_alphanumeric))
+}
 
-/// The site a pane is on, as its address names it without what may be private
-/// there, or [`TITLE`] on a page that has none.
-pub(super) fn site(session: &crate::model::BrowserSession) -> &str {
-    let url = &session.current_url;
-    if !matches!(url.scheme(), "http" | "https") {
-        return TITLE;
+impl Cagents {
+    /// The title of the page in `card`, for its tab and nothing else: a page
+    /// writes its own, which can hold anything from it, such as a message's
+    /// subject or a token, so it is kept in the window's memory and every
+    /// other place names the page by its site ([`presentation_title`]).
+    /// `None` until the page reports one, and for a page that isn't known to
+    /// be the person's own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn page_title<'a>(&'a self, card: &'a CardState) -> Option<&'a str> {
+        let CardKind::Browser(session) = &card.kind else {
+            return None;
+        };
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card.id) else {
+            return None;
+        };
+        browser.title.as_deref().filter(|_| {
+            self.given_pane_name(card.id).is_none()
+                && self.browser_stand_in(card.id).is_none()
+                && self.browser_pane_owner(card.id, session.id) == browser_agents::Owner::Person
+        })
     }
-    let site = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    site.strip_prefix("www.")
-        .filter(|rest| rest.contains('.'))
-        .unwrap_or(site)
 }
 
 pub(super) fn presentation_title<'a>(kind: &'a CardKind, title: &'a str) -> &'a str {
     match kind {
-        CardKind::Browser(session) => site(session),
+        CardKind::Browser(session) => session.site(),
         _ => title,
     }
 }
@@ -372,6 +384,33 @@ impl Cagents {
     }
 }
 
+/// The root of the installation `host` belongs to, which the AppImage and
+/// install.sh lay out as `PREFIX/versions/VERSION/bin/browser/`; `None` for
+/// a package, an unpacked archive or a build.
+#[cfg(target_os = "linux")]
+fn installation_prefix(host: &std::path::Path) -> Option<&std::path::Path> {
+    let versions = host.ancestors().nth(4)?;
+    if versions.ends_with("versions") {
+        versions.parent()
+    } else {
+        None
+    }
+}
+
+/// `prefix` as the installer named it, which its uninstaller looks for in the
+/// links to remove. The window's own path has its links resolved, so a home
+/// folder reached through one reads differently there.
+#[cfg(target_os = "linux")]
+fn installed_as(prefix: &std::path::Path) -> std::path::PathBuf {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|data| data.is_absolute())
+        .or_else(|| Some(std::path::Path::new(&std::env::var_os("HOME")?).join(".local/share")));
+    data.map(|data| data.join("cagents-install"))
+        .filter(|named| std::fs::canonicalize(named).is_ok_and(|resolved| resolved == prefix))
+        .unwrap_or_else(|| prefix.to_owned())
+}
+
 /// The one-time notice that browser pages run outside Chromium's sandbox,
 /// for `why`. `host` is the browser host's executable, which an AppArmor
 /// profile names.
@@ -380,15 +419,26 @@ pub(super) fn unsandboxed_notice(
     why: cagents_browser::protocol::Unsandboxed,
     host: Option<&std::path::Path>,
 ) -> TransientNotice {
+    use cagents::pull_request_signals::shell_quote;
     use cagents_browser::protocol::Unsandboxed;
     let fix = match why {
-        Unsandboxed::AppArmor => format!(
-            "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
-            host.map_or_else(
-                || "the browser host, cagents-browser".to_owned(),
-                |host| host.display().to_string()
-            )
-        ),
+        Unsandboxed::AppArmor => match host.and_then(installation_prefix) {
+            Some(prefix) => {
+                let prefix = installed_as(prefix).display().to_string();
+                format!(
+                    "This system lets a browser use the sandbox only with a permission that the cagents .deb package sets up. Your menu would keep opening this copy, so remove it before you install the .deb: finish or close your chats and terminals, quit cagents, then run {} --prefix {} in your system's own terminal. Your chats and settings stay. The .deb doesn't update in the app. The steps are at cagents.carsonburke.com/docs/installation/#switch-to-the-debian-package.",
+                    shell_quote(&format!("{prefix}/current/bin/cagents-uninstall")),
+                    shell_quote(&prefix),
+                )
+            }
+            None => format!(
+                "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
+                host.map_or_else(
+                    || "the browser host, cagents-browser".to_owned(),
+                    |host| host.display().to_string()
+                )
+            ),
+        },
         Unsandboxed::UsernsCloneOff => "The kernel setting kernel.unprivileged_userns_clone is 0, which turns off the user namespaces the sandbox needs. Set it to 1, then restart cagents.".to_owned(),
         Unsandboxed::NoUserNamespaces => "The kernel setting user.max_user_namespaces is 0, which turns off the user namespaces the sandbox needs. Raise it, then restart cagents.".to_owned(),
         Unsandboxed::Refused => "The system refused the user namespaces the sandbox needs, as containers and Flatpak do. Run cagents outside them to use the sandbox.".to_owned(),
@@ -838,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_page_titles_are_private_to_state_in_every_chrome_presenter() {
+    fn a_page_title_an_earlier_build_saved_shows_nowhere() {
         let raw = "https://alice:password@example.test/page?secret=oauth#token";
         let (mut app, card, _) = app(raw);
         assert_eq!(
@@ -898,9 +948,15 @@ mod tests {
             ("https://example.test:443/", "example.test"),
             ("https://www./", "www."),
             ("http://[::1]:8080/", "[::1]:8080"),
-            ("about:blank", TITLE),
-            ("data:text/plain,secret", TITLE),
-            ("file:///home/alice/secret.html", TITLE),
+            ("about:blank", crate::model::BrowserSession::UNSITED),
+            (
+                "data:text/plain,secret",
+                crate::model::BrowserSession::UNSITED,
+            ),
+            (
+                "file:///home/alice/secret.html",
+                crate::model::BrowserSession::UNSITED,
+            ),
         ] {
             let (app, card, _) = app(address);
             let card = app.card_state(card).unwrap();
@@ -971,6 +1027,21 @@ mod tests {
             "{details}"
         );
         assert!(details.ends_with("could reach your files."), "{details}");
+        // The package's menu entry gives way to an installed copy's, so that
+        // copy is removed first, by its own uninstaller.
+        let host = std::path::Path::new(
+            "/home/a b/.local/share/cagents-install/versions/1.2.3/bin/browser/cagents-browser",
+        );
+        let details = unsandboxed_notice(Unsandboxed::AppArmor, Some(host))
+            .details
+            .unwrap();
+        assert!(
+            details.contains(
+                "'/home/a b/.local/share/cagents-install/current/bin/cagents-uninstall' --prefix '/home/a b/.local/share/cagents-install'"
+            ),
+            "{details}"
+        );
+        assert!(details.contains(".deb"), "{details}");
         let details = unsandboxed_notice(Unsandboxed::UsernsCloneOff, None)
             .details
             .unwrap();

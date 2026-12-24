@@ -146,6 +146,9 @@ impl TreeGitStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
     pub path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    pub innermost: RepoPath,
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
@@ -285,7 +288,7 @@ impl ChangeGroup {
             .iter()
             .map(|row| row.entry.path.clone())
             .collect::<Vec<_>>();
-        let tree = file_rows(&paths);
+        let tree = change_rows(&paths);
         let mut path_order: Vec<usize> = (0..paths.len()).collect();
         path_order.sort_unstable_by(|left, right| paths[*left].cmp(&paths[*right]));
         Self {
@@ -592,6 +595,25 @@ pub struct BranchChangesModel {
 }
 
 impl BranchChangesModel {
+    /// What the diff of one of its files compares.
+    pub fn basis(&self) -> DiffBasis {
+        DiffBasis::MergeBaseToHead {
+            base_ref: self.base_ref.clone(),
+            head: self.head.clone(),
+            merge_base: self.merge_base.clone(),
+        }
+    }
+
+    /// Where `path` is, or would be, among the files the Branch view lists.
+    pub fn review_position(&self, path: &RepoPath) -> ReviewPosition<'_> {
+        let files: Vec<ReviewEntry<'_>> = (self.listed())
+            .map(|row| ReviewEntry::from(&row.entry))
+            .collect();
+        let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
+        let at = tree_position(&paths, path);
+        ReviewPosition { files, at }
+    }
+
     /// The branch's changed files in the order the Branch view lists them,
     /// in a list as in a tree.
     pub fn listed(&self) -> impl Iterator<Item = &BranchChangeRow> {
@@ -638,7 +660,7 @@ impl BranchChangesModel {
             head: comparison.head,
             merge_base: comparison.merge_base,
             rows,
-            tree: file_rows(&paths),
+            tree: change_rows(&paths),
         }
     }
 }
@@ -709,6 +731,8 @@ pub struct SourceControlModel {
     /// pushed. The label the header shows is separate and may be lossy.
     pub branch: Option<ValidatedBranchName>,
     pub detached: bool,
+    /// What Git said is checked out, for an action to be held to.
+    pub head: HeadState,
     /// The commit `HEAD` names, or `None` when `HEAD` is unborn or could not be
     /// read. History is a walk from `HEAD`, so a `HEAD` that moved invalidates
     /// every page already loaded.
@@ -740,6 +764,8 @@ pub struct SourceControlModel {
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// Too many untracked files to list, so their group is empty.
+    pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
     pub files: Vec<FileRow>,
@@ -757,6 +783,9 @@ pub struct SourceControlModel {
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
+    /// A commit the panel has gone back from while a pane still steps through
+    /// its files.
+    pub(super) reviewed_commit: Option<CommitChanges>,
     /// False until a page has landed. Without it an empty `history` is
     /// indistinguishable from a branch that has no commits.
     pub history_loaded: bool,
@@ -809,8 +838,14 @@ pub enum FileTree {
     Deferred,
 }
 
+#[cfg(test)]
 pub(super) fn file_rows(paths: &[RepoPath]) -> Vec<FileRow> {
-    file_rows_from_tree(build_file_tree(paths))
+    file_rows_from_tree(crate::repository::build_file_tree(paths))
+}
+
+/// The rows of a list of changes; see [`build_change_tree`].
+pub(super) fn change_rows(paths: &[RepoPath]) -> Vec<FileRow> {
+    file_rows_from_tree(build_change_tree(paths))
 }
 
 pub(super) fn file_rows_from_listing(
@@ -839,10 +874,11 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
                 accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
-                label: entry.path.file_name().into_owned().into_boxed_str(),
+                label: entry.label.into_boxed_str(),
             };
             FileRow {
                 path: entry.path,
+                innermost: entry.innermost,
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
@@ -1005,7 +1041,7 @@ pub(super) struct SourceControlChrome {
     pub(super) publish_cancel_id: Id,
     pub(super) publish_branch_id: Id,
     pub(super) more_history_id: Id,
-    pub(super) section_ids: [Id; 4],
+    pub(super) section_ids: [Id; 5],
     pub(super) changes_tab_ids: [Id; 3],
     pub(super) panel_tab_ids: [Id; 3],
     pub(super) list_mode_id: Id,
@@ -1147,10 +1183,13 @@ pub(super) fn conflict_label(conflict: ConflictKind) -> String {
 
 /// A widget-identity fragment for a repository path.
 ///
-/// The lossy display alone could collide between two paths that differ only in
-/// undecodable bytes, so the byte length disambiguates them.
+/// Two paths that differ only in undecodable bytes read the same, so such a
+/// path is named by its bytes, after a NUL no path can hold.
 pub(super) fn path_key(path: &RepoPath) -> String {
-    format!("{}#{}", path.display(), path.as_bytes().len())
+    match std::str::from_utf8(path.as_bytes()) {
+        Ok(path) => path.to_owned(),
+        Err(_) => format!("\0{:?}", path.as_bytes()),
+    }
 }
 
 /// A commit's time in full, on the clock the commit itself recorded, so a

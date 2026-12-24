@@ -29,7 +29,8 @@ import zipfile
 CLEAN_HOURS = 24
 FORMAT = 1
 ARCHIVE, RECORD = "target.tar.zst", "warm.json"
-WORKFLOW = ".github/workflows/rust.yml"
+# The runs whose output is kept: those that build and test a lane, and those that only compile it.
+WORKFLOW, COMPILE_WORKFLOW = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml"
 # What no later build reads: tests' scratch space.
 LEFT_OUT = ("tmp/*", "debug/incremental")
 # Clippy's settings, which Cargo follows only once a build has read them.
@@ -40,8 +41,8 @@ class Cold(Exception):
     """There is nothing to start from, for the reason given."""
 
 
-def artifact_name(lane):
-    return f"rust-warm-{lane}"
+def artifact_name(lane, workflow=WORKFLOW):
+    return f"rust-warm-{'compile-' if workflow == COMPILE_WORKFLOW else ''}{lane}"
 
 
 def contents(root):
@@ -76,8 +77,8 @@ def give(root, dated):
 class GitHub:
     """What a run may read of the repository's earlier ones."""
 
-    def __init__(self, repository):
-        self.repository = repository
+    def __init__(self, repository, workflow=WORKFLOW):
+        self.repository, self.workflow = repository, workflow
 
     def read(self, path):
         answer = subprocess.run(["gh", "api", f"repos/{self.repository}/{path}"], capture_output=True, text=True, timeout=60)
@@ -88,13 +89,13 @@ class GitHub:
     def newest(self, lane, branch):
         """The newest artifact for LANE that a push to BRANCH left. A fork can name a
         branch and an artifact like ours, so the run itself has to say what it was."""
-        listed = self.read(f"actions/artifacts?per_page=20&name={artifact_name(lane)}")["artifacts"]
+        listed = self.read(f"actions/artifacts?per_page=20&name={artifact_name(lane, self.workflow)}")["artifacts"]
         for artifact in sorted(listed, key=lambda one: one["created_at"], reverse=True):
             of = artifact["workflow_run"] or {}
             if artifact["expired"] or of.get("head_branch") != branch or of.get("head_repository_id") != of.get("repository_id"):
                 continue
             run = self.read(f"actions/runs/{of['id']}")
-            if run["event"] == "push" and run["path"].partition("@")[0] == WORKFLOW:
+            if run["event"] == "push" and run["path"].partition("@")[0] == self.workflow:
                 return artifact
         raise Cold(f"no run of {branch} left any output for this lane")
 

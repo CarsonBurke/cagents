@@ -90,6 +90,10 @@ pub(super) struct Trail {
     /// The file being opened is one the reader is going back or forward to,
     /// so opening it is not a jump of its own.
     travelling: bool,
+    /// What is on screen is a match shown to a reader moving through a list
+    /// of them, who left the place on the trail to look. The next match
+    /// replaces it, and going to one is the end of that same jump.
+    showing_match: bool,
     /// How far down its preview the file being opened is to show.
     pub(super) opening_preview: Option<f32>,
 }
@@ -124,6 +128,11 @@ impl RepositoryRuntime {
     pub(super) fn place(&self) -> Option<Place> {
         let view = if let Some((basis, old_path)) = &self.committed_selection {
             View::Committed(basis.clone(), old_path.clone())
+        } else if let Some(followed) = self.followed()
+            && self.shows_diff()
+            && followed.basis.is_immutable()
+        {
+            View::Committed(followed.basis.clone(), followed.old_path.clone())
         } else if self.shows_diff()
             && matches!(
                 self.diff_basis,
@@ -151,15 +160,21 @@ impl RepositoryRuntime {
     /// Records that another file or comparison is about to take the place of
     /// this one, unless the reader is only going back or forward.
     pub(super) fn leave_place(&mut self) {
-        if !self.trail.travelling
-            && let Some(from) = self.place()
-        {
+        if self.trail.travelling {
+            return;
+        }
+        self.trail.showing_match = false;
+        if let Some(from) = self.place() {
             self.trail.jumped(from);
         }
     }
 
     /// Records that a jump left `from`, unless it went nowhere.
     pub(super) fn left(&mut self, from: Option<Place>) {
+        if self.trail.travelling {
+            return;
+        }
+        self.trail.showing_match = false;
         // A preview reaches the heading it was sent to only once drawn. One
         // that was there already is passed over on the way back.
         if let Some(from) = from
@@ -167,6 +182,22 @@ impl RepositoryRuntime {
         {
             self.trail.jumped(from);
         }
+    }
+
+    /// Runs `open`, a jump to a match, leaving the trail alone if the last
+    /// one was only shown.
+    pub(super) fn jump_to_match<T>(&mut self, focus: bool, open: impl FnOnce(&mut Self) -> T) -> T {
+        self.trail.travelling = self.trail.showing_match;
+        let opened = open(self);
+        self.trail.travelling = false;
+        self.trail.showing_match = !focus;
+        opened
+    }
+
+    /// The reader is in the file now, so a match shown there is a place of
+    /// its own to leave.
+    pub(super) fn settle_on_match(&mut self) {
+        self.trail.showing_match = false;
     }
 
     fn next_place(&self, travel: Travel) -> Option<&Place> {

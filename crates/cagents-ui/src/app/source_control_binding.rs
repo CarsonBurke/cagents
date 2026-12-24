@@ -337,6 +337,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 let focus = self.reveal_repository_pane(card);
                 Task::batch([
@@ -360,6 +361,7 @@ impl Cagents {
                     card,
                     path,
                     ignored,
+                    found: None,
                 });
                 task
             }
@@ -374,7 +376,14 @@ impl Cagents {
             .pending_panel_open
             .take()
             .expect("the pending open was just matched");
-        let action = if open.ignored {
+        let action = if let Some((target, focus)) = open.found {
+            RepositoryAction::OpenMatch {
+                card,
+                path: open.path,
+                target,
+                focus,
+            }
+        } else if open.ignored {
             let Ok(path) = RepoPath::parse(&open.path) else {
                 return Task::none();
             };
@@ -442,6 +451,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
         self.refresh_ui.source_cancel = Some(cancellation.clone());
@@ -739,11 +749,46 @@ impl Cagents {
         &self,
         key: &ActiveWorktreeKey,
     ) -> Option<crate::repository::Oid> {
-        let head = self.sidebar_state.amended_commit(key).or_else(|| {
-            self.source_control_model(key)
-                .and_then(|source| source.head_oid.as_deref())
-        })?;
-        crate::repository::Oid::parse_object(head).ok()
+        self.sidebar_state
+            .commit_to_amend(self.source_control_model(key)?)
+    }
+
+    /// The commit of what is staged in `key`'s checkout, held to what the
+    /// panel shows of it.
+    pub(super) fn commit_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        message: String,
+        amend: bool,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: key.canonical_path.clone(),
+                message,
+            },
+            amend,
+            amends: self.commit_to_amend(key).filter(|_| amend),
+            shown: self
+                .source_control_model(key)
+                .map(SourceControlModel::shown_checkout),
+        }
+    }
+
+    /// The `--continue` of the step the panel shows `key`'s checkout at.
+    pub(super) fn continue_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        kind: crate::repository::OperationKind,
+        message: Option<String>,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Continue {
+            worktree: key.canonical_path.clone(),
+            kind,
+            message,
+            shown: self
+                .source_control_model(key)
+                .and_then(SourceControlModel::shown_step),
+        }
     }
 
     /// Reads the last commit's message for a draft that is to amend it and
@@ -779,7 +824,50 @@ impl Cagents {
         })
     }
 
-    /// Starts one mutation against the bound worktree.
+    /// The worktree `card`'s own Stage and Unstage act on: the one its file is
+    /// in, whichever worktree the panels show. A worktree no open project
+    /// lists has none, which the status bar says.
+    pub(super) fn staging_worktree(
+        &mut self,
+        card: CardId,
+        stage: bool,
+    ) -> Option<ActiveWorktreeKey> {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let worktree = &runtime.descriptor.worktree;
+        let key = self
+            .sidebar_model
+            .source_control
+            .as_ref()
+            .filter(|source| source.key.canonical_path == *worktree)
+            .map(|source| source.key.clone())
+            .or_else(|| self.sidebar_model.worktree_at(worktree));
+        if key.is_none() {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                if stage {
+                    "The change wasn’t staged: its worktree isn’t in an open project."
+                } else {
+                    "The change wasn’t unstaged: its worktree isn’t in an open project."
+                },
+            ));
+        }
+        key
+    }
+
+    /// Whether `key`'s changes can be staged from what is open: a panel on
+    /// the worktree, or a pane showing one of its files.
+    pub(super) fn stages_from_open(&self, key: &ActiveWorktreeKey) -> bool {
+        self.source_control_is_active(key)
+            || self.cards.values().any(|runtime| {
+                matches!(runtime, CardRuntime::Repository(runtime)
+                    if runtime.descriptor.worktree == key.canonical_path)
+            })
+    }
+
+    /// Starts one mutation against the bound worktree, or, to stage or
+    /// unstage, against that of an open file.
     ///
     /// Refused outright when the panel has moved on or a command is already
     /// running: two `git add` runs against one index corrupt each other's
@@ -791,7 +879,11 @@ impl Cagents {
         kind: MutationKind,
         commit_revision: Option<u64>,
     ) -> Option<uuid::Uuid> {
-        if !self.source_control_is_active(key)
+        let reachable = match kind {
+            MutationKind::Stage | MutationKind::Unstage => self.stages_from_open(key),
+            _ => self.source_control_is_active(key),
+        };
+        if !reachable
             || self.folder_scope(key)
             || self
                 .source_control_mutations
@@ -801,7 +893,7 @@ impl Cagents {
         }
         if self
             .source_control_model(key)
-            .is_none_or(SourceControlModel::busy)
+            .is_some_and(SourceControlModel::busy)
         {
             return None;
         }
@@ -989,6 +1081,37 @@ impl Cagents {
         })
     }
 
+    /// Runs one change of the stash, and lists it again once Git is done,
+    /// whatever came of it.
+    pub(super) fn stash_task(
+        &mut self,
+        key: ActiveWorktreeKey,
+        kind: MutationKind,
+        action: MutationOperation,
+        request: RepositoryRequest,
+    ) -> Task<Message> {
+        let Some(operation) = self.begin_mutation(&key, kind, None) else {
+            return Task::none();
+        };
+        let list = read_stashes(key.clone());
+        self.mutation_task(key, operation, action, request, move |reply| {
+            (
+                mutation_report(action, reply.and_then(RepositoryReply::into_mutation)),
+                false,
+            )
+        })
+        .chain(list)
+    }
+
+    /// Lists the stash of a worktree whose changes were just read. An agent
+    /// that stashes changes the worktree too, so nothing asks in between.
+    pub(super) fn load_stashes(&self, key: &ActiveWorktreeKey) -> Task<Message> {
+        if !self.source_control_is_active(key) || self.folder_scope(key) {
+            return Task::none();
+        }
+        read_stashes(key.clone())
+    }
+
     /// Looks for what the lost discards of `key` saved, now that a read of the
     /// worktree has come through to say it can be asked.
     pub(super) fn find_lost_discards(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
@@ -1060,6 +1183,23 @@ impl Cagents {
         + Send
         + 'static,
     ) -> Task<Message> {
+        self.mutation_work(key, operation, action, move |cancellation| {
+            report(cagents_source_control::answer_repository(
+                request,
+                cancellation,
+            ))
+        })
+    }
+
+    /// As [`Self::mutation_task`], for one that takes several requests: `work`
+    /// asks them off the UI thread and reports on them all.
+    pub(super) fn mutation_work(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        action: MutationOperation,
+        work: impl FnOnce(&CancellationToken) -> (Option<MutationReport>, bool) + Send + 'static,
+    ) -> Task<Message> {
         let mutation = self
             .source_control_mutations
             .get(&key.canonical_path)
@@ -1076,10 +1216,7 @@ impl Cagents {
         };
         let run = cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                let (outcome, committed) = report(cagents_source_control::answer_repository(
-                    request,
-                    &cancellation,
-                ));
+                let (outcome, committed) = work(&cancellation);
                 let outcome = if cancellation.is_cancelled() {
                     outcome.map(MutationReport::cancelled)
                 } else {
@@ -1112,6 +1249,22 @@ async fn ask_repository(
     })
     .await
     .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
+}
+
+fn read_stashes(key: ActiveWorktreeKey) -> Task<Message> {
+    cosmic::task::future(async move {
+        let stashes = ask_repository(
+            RepositoryRequest::Stashes {
+                worktree: key.canonical_path.clone(),
+            },
+            CancellationToken::default(),
+        )
+        .await
+        .and_then(RepositoryReply::into_stashes)
+        .inspect_err(|error| tracing::debug!(%error, "could not list the stash"))
+        .ok();
+        Message::Sidebar(SidebarAction::StashesRead { key, stashes })
+    })
 }
 
 fn saved_discards(worktree: &Path) -> RepositoryRequest {

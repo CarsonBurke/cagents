@@ -24,19 +24,6 @@ On Linux, `echo $XDG_SESSION_TYPE` shows `wayland` in a Wayland session. If it
 shows `x11`, log out and choose the Wayland session on the login screen.
 [Requirements](installation.md#requirements) has the full list.
 
-## Install an agent and sign in
-
-Install at least one. If you already use one in a terminal, it is ready: cagents
-uses the sign-in it has.
-
-- **Claude Code:** follow [Anthropic's instructions](https://code.claude.com/docs/en/setup),
-  then run `claude` in a terminal and sign in when it asks.
-- **Codex:** follow [OpenAI's instructions](https://developers.openai.com/codex/cli/),
-  then run `codex` in a terminal and sign in when it asks.
-
-Oh My Pi, Antigravity and Muse work too. You can add more accounts later, in
-[Accounts](account-configuration.md).
-
 ## Install cagents
 
 ### On Linux
@@ -72,6 +59,21 @@ There is also a [Debian package](installation.md#debian-packages) and an
 3. If macOS blocks it, close the message. Open **System Settings → Privacy &
    Security**, scroll to **Security** and click **Open Anyway**, then **Open**.
 
+## Get an agent ready
+
+The window lists the agents and how each stands. You need one that says **Ready**.
+If you already use one in a terminal, it is: cagents uses the sign-in it has.
+
+- **Install** runs the maker's own command in a terminal in the window. When the
+  agent is found, the terminal closes and its row says what is left, usually
+  **Sign in**. Otherwise the terminal stays open and offers **Try again**.
+- **Sign in** opens the agent's own sign-in, which continues in your browser.
+
+To install one yourself, follow the instructions for
+[Claude Code](https://code.claude.com/docs/en/setup) or
+[Codex](https://developers.openai.com/codex/cli/). You can add more accounts later,
+in [Accounts](account-configuration.md).
+
 ## Open your project
 
 Press `Ctrl+Shift+O`, or `Cmd+O` on a Mac, and choose your project's folder. It
@@ -84,10 +86,10 @@ steps below.
 ## Ask an agent for something
 
 1. Select your project on the left, then press `Ctrl+T`, or `Cmd+T` on a Mac, for
-   a new conversation.
+   a new chat.
 2. Look under the message box. It shows the agent's model and what it may do
-   without asking. Click either to change it. For a first try, choose a permission
-   mode that asks before it edits. Oh My Pi has no permission modes to choose from.
+   without asking. Click either to change it. For a first try, choose permissions
+   that ask before it edits. Oh My Pi has none to choose from.
 3. Type something small that you can check, such as:
 
    ```text
@@ -103,21 +105,22 @@ that one through, and **Deny** refuses it. To stop it altogether, press
 while it works.
 
 You can switch to other work, or close the window, and it keeps going. The
-conversation says **Finished** once it is done.
+chat says **Finished** once it is done.
 
 If the agent you want isn't offered, see [If something goes wrong](#if-something-goes-wrong).
 
 ## Check the changes and commit them
 
-1. Find the line in the inspector, the column beside the conversation, that counts
+1. Find the line in the inspector, the column beside the chat, that counts
    what changed, such as **1 file changed**. If you don't see the inspector, press
    `Alt+I`, or `Cmd+Option+I` on a Mac.
 2. Click that line to list the files, then click a file to see what changed in it.
-   If something isn't right, tell the agent in the conversation.
-3. Point at **Unstaged** and click the **+** that appears, to stage those files for
-   the commit. Do the same at **Untracked** if the agent made new ones. Pointing at
-   one file gives it a **+** of its own.
-4. Write a line in **Commit subject** and choose **Commit**.
+   If something isn't right, tell the agent in the chat.
+3. Write a line in **Commit subject** and choose the button under it,
+   such as **Commit 1 file**.
+
+To commit only some of the files, point at each one and click the **+** that appears.
+The button then says **Commit** and takes just those.
 
 That is a finished piece of work. If the project has a remote, such as GitHub, the
 same place offers to push it.
@@ -126,9 +129,11 @@ same place offers to push it.
 
 - **Work on several things at once.** Give each its own worktree, a second copy of
   the project on its own branch, so agents don't edit the same files. Right-click
-  the project and choose **New worktree**. See [Worktrees](user-guide.md#worktrees).
-- **Bring in a conversation you already had** in a terminal, from
-  [Resume a saved conversation](user-guide.md#resume-a-saved-conversation).
+  the project and choose **New worktree…**. When the work is good, open a pull
+  request, or ask the agent to merge it into your main branch if you don't use GitHub.
+  See [Worktrees](user-guide.md#worktrees).
+- **Bring in a chat you already had** in a terminal, from
+  [Resume a saved chat](user-guide.md#resume-a-saved-chat).
 - **Open and review pull requests.** Install [GitHub's `gh`](https://cli.github.com/)
   and run `gh auth login`, then see
   [Pull request review](user-guide.md#pull-request-review).

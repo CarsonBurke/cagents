@@ -356,6 +356,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
         },
         amend: false,
         amends: None,
+        shown: None,
     });
     let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
         panic!("expected a created commit, got {commit:?}");
@@ -370,6 +371,72 @@ fn source_control_requests_are_answered_by_the_devices_git() {
         b"#42 Keep the full subject\n"
     );
     assert!(snapshot(&answer).status.entries.is_empty());
+}
+
+/// What a 0.2.19 window sends names neither the checkout nor the step it
+/// showed. This device still commits and continues for it.
+#[test]
+fn a_commit_and_a_continue_from_an_older_window_are_carried_out() {
+    use cagents::repository::{CommitOutcome, MutationOutcome, RepositoryReply};
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    git_output(&root, &["init", "-q", "--template=", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["config", "commit.gpgSign", "false"]);
+    let answer = |request: serde_json::Value| -> RepositoryReply {
+        let Reply::Repository(reply) = execute(request.to_string()).unwrap() else {
+            panic!("a repository request has a repository reply");
+        };
+        serde_json::from_str(&reply).unwrap()
+    };
+    let edit = |contents: &str| {
+        std::fs::write(root.join("file"), contents).unwrap();
+        git_output(&root, &["add", "file"]);
+    };
+    edit("base\n");
+    let committed = answer(serde_json::json!({
+        "Commit": {
+            "request": { "worktree": root, "message": "base" },
+            "amend": false,
+        }
+    }));
+    assert!(
+        matches!(
+            committed,
+            RepositoryReply::Commit(CommitOutcome::Created { .. })
+        ),
+        "{committed:?}"
+    );
+
+    git_output(&root, &["checkout", "-q", "-b", "side"]);
+    edit("side\n");
+    git_output(&root, &["commit", "-qm", "side"]);
+    git_output(&root, &["checkout", "-q", "main"]);
+    edit("main\n");
+    git_output(&root, &["commit", "-qm", "main"]);
+    git_output(&root, &["checkout", "-q", "side"]);
+    let rebase = std::process::Command::new("git")
+        .current_dir(&root)
+        .args(["rebase", "-q", "main"])
+        .output()
+        .unwrap();
+    assert!(!rebase.status.success(), "it stops at a conflict");
+    edit("both\n");
+    let continued = answer(serde_json::json!({
+        "Continue": { "worktree": root, "kind": "rebase", "message": "side, resolved" }
+    }));
+    assert!(
+        matches!(
+            continued,
+            RepositoryReply::Mutation(MutationOutcome::Applied { .. })
+        ),
+        "{continued:?}"
+    );
+    assert_eq!(
+        git_output(&root, &["log", "--format=%s"]),
+        b"side, resolved\nmain\nbase\n"
+    );
 }
 
 /// A device window's Files panel draws ignored entries muted beside the
@@ -420,11 +487,25 @@ fn a_browsing_snapshot_names_the_devices_ignored_entries() {
     assert!(ignored.ignored.is_empty() && ignored.ignored_directories.is_empty());
 }
 
+/// One that waited for the worktree too long would be cut off half way.
+#[test]
+fn a_device_change_starts_only_with_most_of_its_time_left() {
+    let fetch = RepositoryRequest::Fetch {
+        worktree: "/srv/demo".into(),
+        remote: "origin".into(),
+    };
+    let mut limits = DeadlineExecutor::for_request(&fetch).unwrap();
+    assert!(!limits.waited_too_long());
+    limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    assert!(limits.waited_too_long());
+}
+
 #[test]
 fn an_expired_device_push_does_not_start_another_git_command() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(30),
         review: false,
     };
@@ -442,6 +523,7 @@ fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + UNDO_JOIN,
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(60),
         review: false,
     };
@@ -558,6 +640,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         },
         amend: false,
         amends: None,
+        shown: None,
     };
     let commit = DeadlineExecutor::for_request(&commit).unwrap();
     let budget = commit
@@ -568,6 +651,7 @@ fn a_device_github_request_runs_under_a_deadline() {
 
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
+        latest_start: std::time::Instant::now(),
         per_command: Duration::from_millis(200),
         review: false,
     };
@@ -1006,4 +1090,100 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
         assert_ne!(next, committed);
         assert_eq!(std::fs::read_to_string(root.join(&path)).unwrap(), "next");
     }
+}
+
+/// A commit's hooks and a push hold the worktree for a while. A save only
+/// waits for another save of its file.
+#[test]
+fn a_save_does_not_wait_for_a_commit_in_its_worktree() {
+    use cagents::repository::editor_file::{
+        FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
+    };
+
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::write(root.join("notes.txt"), "original").unwrap();
+    let ask = |request: RepositoryRequest| -> RepositoryReply {
+        let Reply::Repository(encoded) = execute_request_for_peer(request, None).unwrap() else {
+            panic!("expected a repository reply");
+        };
+        serde_json::from_str(&encoded).unwrap()
+    };
+    let RepositoryReply::File(FileReadReply::Part {
+        revision: Some(revision),
+        bytes,
+        ..
+    }) = ask(RepositoryRequest::ReadFile(FileReadRequest {
+        worktree: root.clone(),
+        path: "notes.txt".into(),
+        offset: 0,
+        expected: None,
+    }))
+    else {
+        panic!("expected the file");
+    };
+    let lock = mutation_lock(root.clone());
+    let commit = lock.lock().unwrap();
+    let (saved, save) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let reply = ask(RepositoryRequest::WriteFile(FileWriteRequest {
+                worktree: root.clone(),
+                path: "notes.txt".into(),
+                expected: SaveExpectation::Observed {
+                    revision,
+                    content_hash: Some(*blake3::hash(&bytes).as_bytes()),
+                },
+                content: "edited".into(),
+            }));
+            saved.send(reply).unwrap();
+        });
+        let reply = save.recv_timeout(std::time::Duration::from_secs(30));
+        // Lets a save that did wait finish, so the test fails rather than hangs.
+        drop(commit);
+        assert!(matches!(
+            reply,
+            Ok(RepositoryReply::FileWritten(
+                FileWriteOutcome::SavedObserved { .. }
+            ))
+        ));
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "edited"
+    );
+}
+
+#[test]
+fn a_device_reads_what_each_checkout_holds_and_leaves_out_one_it_cannot() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(directory.path()).unwrap();
+    let (changed, clean) = (root.join("changed"), root.join("clean"));
+    for checkout in [&changed, &clean] {
+        std::fs::create_dir(checkout).unwrap();
+        git_output(checkout, &["init", "-q", "--template=", "-b", "main"]);
+        std::fs::write(checkout.join("file"), "text").unwrap();
+    }
+    git_output(&changed, &["add", "file"]);
+    let Reply::Repository(encoded) = execute_request_for_peer(
+        RepositoryRequest::Statuses {
+            worktree: changed.clone(),
+            checkouts: vec![changed.clone(), root.join("removed"), clean.clone()],
+        },
+        None,
+    )
+    .unwrap() else {
+        panic!("expected a repository reply");
+    };
+    let mut statuses = serde_json::from_str::<RepositoryReply>(&encoded)
+        .unwrap()
+        .into_statuses()
+        .unwrap();
+    statuses.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let held = statuses
+        .iter()
+        .map(|(path, status)| (path, status.dirty.staged, status.untracked_omitted))
+        .collect::<Vec<_>>();
+    assert_eq!(held, [(&changed, 1, true), (&clean, 0, true)]);
+    assert!(statuses.iter().all(|(_, status)| status.entries.is_empty()));
 }

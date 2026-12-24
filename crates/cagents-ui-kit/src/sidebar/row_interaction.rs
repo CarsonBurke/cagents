@@ -1,4 +1,7 @@
-use super::{HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT, ProjectId, SidebarAction, SidebarFilter};
+use super::{
+    ActiveWorktreeKey, ChangeArea, ChangeGesture, HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT,
+    ProjectId, RepoPath, SidebarAction, SidebarFilter,
+};
 use crate::interaction::{PinnedHeaders, RowMark, over_tooltip_control};
 use cosmic::iced::advanced::Renderer as _;
 #[cfg(target_os = "linux")]
@@ -12,7 +15,7 @@ use cosmic::iced::{
     keyboard, mouse, window,
 };
 use cosmic::{Element, Renderer, Theme};
-use std::{cell::Cell, rc::Rc};
+use std::{borrow::Cow, cell::Cell, rc::Rc};
 
 /// Broadcasts that leave focus alone: redraw, the runtime's resize
 /// request, pointer motion and wheel scrolling.
@@ -52,8 +55,8 @@ fn is_inert_key(event: &Event) -> bool {
     matches!(
         event,
         Event::Keyboard(
-            keyboard::Event::KeyPressed { key, .. } | keyboard::Event::KeyReleased { key, .. }
-        ) if !crate::interaction::moves_focus(key)
+            keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. }
+        ) if !crate::interaction::moves_focus(event)
     )
 }
 
@@ -74,7 +77,6 @@ pub(super) enum HeaderPass {
     Draw,
     /// The layer a pinned header draws in.
     Clip,
-    Drag,
 }
 
 #[cfg(test)]
@@ -179,13 +181,110 @@ enum Kind {
     },
 }
 
-/// What Space and Delete do on a control. A key with nothing to do is left
-/// alone.
+/// What keys do on a control. A key with nothing to do is left alone.
+#[derive(Default)]
 pub(super) struct RowKeys {
     pub(super) space: Option<SidebarAction>,
     pub(super) delete: Option<SidebarAction>,
+    pub(super) escape: Option<SidebarAction>,
+    /// Ctrl+Z.
+    pub(super) undo: Option<SidebarAction>,
+    pub(super) select: Option<RowSelect>,
     /// Says so to a screen reader, where the control doesn't already.
-    pub(super) described: Option<&'static str>,
+    pub(super) described: Option<Cow<'static, str>>,
+}
+
+/// The file a row picks with the pointer or the keyboard.
+pub(super) struct RowSelect {
+    pub(super) key: ActiveWorktreeKey,
+    pub(super) area: ChangeArea,
+    pub(super) path: RepoPath,
+    /// Whether it can be picked; a plain click lets go of the others anyway.
+    pub(super) offered: bool,
+    pub(super) picked: bool,
+    /// The file drawn as open. A press on another pane's list gives that pane
+    /// the focus first, and by the time the click is answered none may be.
+    pub(super) open: Option<RepoPath>,
+}
+
+impl RowSelect {
+    fn action(&self, gesture: ChangeGesture) -> SidebarAction {
+        SidebarAction::SelectChanges {
+            key: self.key.clone(),
+            area: self.area,
+            path: self.path.clone(),
+            gesture,
+            open: self.open.clone().filter(|_| gesture == ChangeGesture::Join),
+        }
+    }
+
+    /// What a press on the row with `modifiers` held does to what is picked,
+    /// and whether it does that instead of opening the file.
+    fn pressed(&self, modifiers: keyboard::Modifiers) -> (ChangeGesture, bool) {
+        let additive = modifiers.control() || modifiers.logo();
+        if self.offered && modifiers.shift() {
+            (ChangeGesture::Range { extend: additive }, true)
+        } else if self.offered && additive {
+            (ChangeGesture::Join, true)
+        } else {
+            (ChangeGesture::Anchor, false)
+        }
+    }
+}
+
+impl RowKeys {
+    /// What a key press asks for. A held key acts once: the keyboard goes to
+    /// the next file as one leaves the list, so a repeat would run on through
+    /// them. Only picking a range goes on.
+    fn pressed(
+        &self,
+        key: &keyboard::Key,
+        physical_key: keyboard::key::Physical,
+        modifiers: keyboard::Modifiers,
+        repeat: bool,
+    ) -> Option<SidebarAction> {
+        use keyboard::key::Named;
+        let select = self.select.as_ref().filter(|select| select.offered);
+        if let keyboard::Key::Named(key @ (Named::ArrowUp | Named::ArrowDown)) = key {
+            return select
+                .filter(|_| modifiers == keyboard::Modifiers::SHIFT)
+                .map(|select| {
+                    select.action(ChangeGesture::Step {
+                        down: *key == Named::ArrowDown,
+                    })
+                });
+        }
+        if repeat {
+            return None;
+        }
+        let space = is_space(key, physical_key);
+        if modifiers.is_empty() {
+            return match key {
+                _ if space => self.space.clone(),
+                keyboard::Key::Named(Named::Delete | Named::Backspace) => self.delete.clone(),
+                keyboard::Key::Named(Named::Escape) => self.escape.clone(),
+                _ => None,
+            };
+        }
+        if modifiers == keyboard::Modifiers::SHIFT && space {
+            return select.map(|select| select.action(ChangeGesture::Toggle));
+        }
+        if modifiers == keyboard::Modifiers::COMMAND {
+            return match crate::interaction::latin_key(key, physical_key) {
+                Some('a') => select.map(|select| select.action(ChangeGesture::Group)),
+                Some('z') => self.undo.clone(),
+                _ => None,
+            };
+        }
+        None
+    }
+}
+
+/// Whether a key is Space, which with Shift held may be named by its place
+/// alone.
+fn is_space(key: &keyboard::Key, physical_key: keyboard::key::Physical) -> bool {
+    matches!(key, keyboard::Key::Character(key) if key.as_str() == " ")
+        || physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Space)
 }
 
 /// How near a drag must come to the list's top or bottom to scroll it.
@@ -225,8 +324,8 @@ struct State {
     focus_within: bool,
     /// Whether `focused`, `focus_within` and `selection_area` are
     /// current: they are found again after each event that may move
-    /// focus and each operation, and lapse when the row is rebuilt or
-    /// laid out again.
+    /// focus and each operation that moves it, and lapse when the row is
+    /// rebuilt or laid out again.
     focus_known: bool,
     /// Whether the last layout narrowed the base row for its actions.
     revealed: bool,
@@ -283,6 +382,62 @@ impl Operation for FocusWithin {
             self.0 |= state.is_focused();
             self.2 = Some(bounds);
         }
+    }
+}
+
+/// Passes an operation on to a row's controls, noting whether it moved focus.
+struct NotingFocus<'a> {
+    operation: &'a mut dyn Operation,
+    moved: &'a mut bool,
+}
+
+impl Operation for NotingFocus<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let moved = &mut *self.moved;
+        self.operation.traverse(&mut |operation| {
+            operate(&mut NotingFocus {
+                operation,
+                moved: &mut *moved,
+            });
+        });
+    }
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.operation.container(id, bounds);
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.operation
+            .scrollable(id, bounds, content_bounds, translation, state);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        let before = state.is_focused();
+        self.operation.focusable(id, bounds, state);
+        *self.moved |= state.is_focused() != before;
+    }
+    fn text_input(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.operation.text_input(id, bounds, state);
+    }
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.operation.text(id, bounds, text);
+    }
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.operation.custom(id, bounds, state);
     }
 }
 
@@ -425,6 +580,17 @@ impl<'a> RowInteraction<'a> {
         }
     }
 
+    /// Whether the row is one of several picked on purpose.
+    fn selected(&self) -> bool {
+        match &self.kind {
+            Kind::Selectable { selected, .. } => *selected,
+            Kind::Listed {
+                keys: Some(keys), ..
+            } => keys.select.as_ref().is_some_and(|select| select.picked),
+            _ => false,
+        }
+    }
+
     /// Whether `focus` finds this row's focus, rather than leaving it to
     /// the members of a container.
     fn tracks_focus(&self) -> bool {
@@ -564,6 +730,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
 
     fn state(&self) -> tree::State {
         tree::State::new(State {
+            modifiers: crate::interaction::held_modifiers(),
             scroll: match self.kind {
                 Kind::FilteredScroll { filter: active, .. } => Some(Box::new(FilterScrollState {
                     active,
@@ -711,6 +878,8 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         if let Kind::Listed { mut mark, .. } = self.kind {
             operation.custom(None, layout.bounds(), &mut mark);
         }
+        let tracks_focus = self.tracks_focus();
+        let mut moved = false;
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             let header_height = matches!(self.kind, Kind::Group { .. }).then(|| {
@@ -740,15 +909,26 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 if let Some(inset) = &mut inset {
                     operation.custom(None, layout.bounds(), inset);
                 }
-                child
-                    .as_widget_mut()
-                    .operate(tree, layout, renderer, operation);
+                let child = child.as_widget_mut();
+                if tracks_focus {
+                    let mut noting = NotingFocus {
+                        operation: &mut *operation,
+                        moved: &mut moved,
+                    };
+                    child.operate(tree, layout, renderer, &mut noting);
+                } else {
+                    child.operate(tree, layout, renderer, operation);
+                }
                 if inset.is_some() {
                     operation.custom(None, layout.bounds(), &mut RevealInset::Exit);
                 }
             }
         });
-        self.focus(tree, layout, renderer);
+        // Finding a row's focus walks its controls again, so only after a
+        // layout or an operation that moved it.
+        if moved || !tree.state.downcast_ref::<State>().focus_known {
+            self.focus(tree, layout, renderer);
+        }
     }
 
     fn update(
@@ -878,25 +1058,60 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             keys: Some(keys), ..
         } = &self.kind
             && state.focused
+            && !shell.is_event_captured()
             && let Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
+                physical_key,
                 modifiers,
-                repeat: false,
+                repeat,
+                ..
+            }) = event
+            && let Some(action) = keys.pressed(key, *physical_key, *modifiers, *repeat)
+        {
+            // Escape is the row's menu's while that is open.
+            let menu = matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                && crate::interaction::any_raised(
+                    &mut self.children[0],
+                    &mut tree.children[0],
+                    layout.child(0),
+                    renderer,
+                );
+            if !menu {
+                shell.publish(action);
+                shell.capture_event();
+                return;
+            }
+        }
+        // A file's Space never presses its row, which would open the file:
+        // while Git still has the file, there is nothing for it to do.
+        if let Kind::Listed {
+            keys: Some(keys), ..
+        } = &self.kind
+            && state.focused
+            && keys.select.is_some()
+            && !shell.is_event_captured()
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                physical_key,
+                modifiers,
                 ..
             }) = event
             && modifiers.is_empty()
+            && is_space(key, *physical_key)
         {
-            // A held key acts once: the keyboard goes to the next file as one
-            // leaves the list, so a repeat would run on through them.
-            let action = match key {
-                keyboard::Key::Character(key) if key.as_str() == " " => &keys.space,
-                keyboard::Key::Named(
-                    keyboard::key::Named::Delete | keyboard::key::Named::Backspace,
-                ) => &keys.delete,
-                _ => &None,
-            };
-            if let Some(action) = action {
-                shell.publish(action.clone());
+            shell.capture_event();
+            return;
+        }
+        if let Kind::Listed {
+            keys: Some(keys), ..
+        } = &self.kind
+            && let Some(select) = &keys.select
+            && let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && hovered
+        {
+            let (gesture, instead) = select.pressed(state.modifiers);
+            shell.publish(select.action(gesture));
+            if instead {
                 shell.capture_event();
                 return;
             }
@@ -1386,7 +1601,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             return;
         }
         // Multi-selection shares the neutral row fill without a leading accent.
-        if matches!(self.kind, Kind::Selectable { selected: true, .. }) {
+        if self.selected() {
             // The row's own button, not the indented slot around it, so
             // the mark lines up with the active row's highlight.
             let bounds = state.selection_bounds(layout).unwrap_or(layout.bounds());
@@ -1547,11 +1762,14 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             Kind::Selectable { selected: true, .. } => on_button(&|node| node.set_selected(true)),
             Kind::Listed {
                 keys: Some(keys), ..
-            } => {
-                if let Some(described) = keys.described {
-                    on_button(&|node| node.set_description(described));
+            } => on_button(&|node| {
+                if self.selected() {
+                    node.set_selected(true);
                 }
-            }
+                if let Some(described) = &keys.described {
+                    node.set_description(&**described);
+                }
+            }),
             _ => {}
         }
         // Descendants received zero ancestor offset above, so their bounds
@@ -1583,16 +1801,12 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         renderer: &Renderer,
         destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
     ) {
-        self.capture_viewport_origin(layout);
-        if let Kind::Reorder { viewport, .. } = &self.kind {
-            viewport.0.set(viewport.content_top(layout));
-        }
-        #[cfg(test)]
-        if matches!(self.kind, Kind::Group { .. })
-            && let Some(header) =
-                child_layouts(&self.kind, tree.state.downcast_ref::<State>(), layout).next()
-        {
-            record_header(HeaderPass::Drag, header);
+        // Every message rebuilds the window's destinations. The project list
+        // offers none: a pane dropped on a channel finds it through an
+        // operation (see `crate::reorder`). So the walk ends here instead of
+        // visiting each row.
+        if matches!(self.kind, Kind::FilteredScroll { .. }) {
+            return;
         }
         for ((child, tree), layout) in self.children.iter().zip(&tree.children).zip(child_layouts(
             &self.kind,

@@ -1044,12 +1044,11 @@ where
             crate::app::cosmic::WINDOWING_SYSTEM.get(),
             Some(crate::app::cosmic::WindowingSystem::Wayland)
         ) {
+            use iced_core::widget::text::HasSelectableText;
+
             let state = tree.state.downcast_ref::<State>();
             if state.context_menu_position.is_some() {
-                let selected_text = state
-                    .cursor()
-                    .selection(&state.tracked_value)
-                    .map(|(start, end)| state.tracked_value.select(start, end).to_string());
+                let selected_text = self.selected_text(tree);
                 let has_selection = selected_text.is_some();
                 let click_position = state.context_menu_position.unwrap();
                 let menu_bar_state = state.menu_bar_state.clone();
@@ -1078,7 +1077,6 @@ where
             if let Some(action) =
                 crate::widget::text_context_menu::take_pending_action(&pending_action)
             {
-                use iced_core::widget::text::HasSelectableText;
                 match action {
                     crate::widget::text_context_menu::TextCtxAction::Copy => {}
                     crate::widget::text_context_menu::TextCtxAction::Cut => {
@@ -2187,17 +2185,18 @@ pub fn update<'a, Message: Clone + 'static>(
                     }
                 }
 
-                match key.as_ref() {
+                match platform::line_key(key, modifiers).as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Enter) => {
                         if let Some(on_submit) = on_submit {
                             shell.publish((on_submit)(unsecured_value.to_string()));
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(value);
                                 state.cursor.select_range(0, cursor_pos);
                             } else {
@@ -2223,10 +2222,11 @@ pub fn update<'a, Message: Clone + 'static>(
                         update_cache(state, &value);
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) => {
-                        if platform::is_jump_modifier_pressed(modifiers)
+                        if (platform::is_jump_modifier_pressed(modifiers)
+                            || modifiers.macos_command())
                             && state.cursor.selection(value).is_none()
                         {
-                            if is_secure {
+                            if is_secure || modifiers.macos_command() {
                                 let cursor_pos = state.cursor.end(unsecured_value);
                                 state.cursor.select_range(cursor_pos, unsecured_value.len());
                             } else {
@@ -3565,6 +3565,21 @@ fn replace_paragraph(
 mod platform {
     use iced_core::keyboard;
 
+    /// `key`, or on macOS the Home or End that Command and a sideways arrow
+    /// stand for there.
+    pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
+        use keyboard::key::Named;
+        match key {
+            keyboard::Key::Named(Named::ArrowLeft) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::Home)
+            }
+            keyboard::Key::Named(Named::ArrowRight) if modifiers.macos_command() => {
+                keyboard::Key::Named(Named::End)
+            }
+            key => key.clone(),
+        }
+    }
+
     #[inline]
     pub fn is_jump_modifier_pressed(modifiers: keyboard::Modifiers) -> bool {
         if cfg!(target_os = "macos") {
@@ -3636,7 +3651,12 @@ use iced_core::widget::tree::Tree as WidgetTree;
 impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
     for TextInput<'_, Message>
 {
+    /// What the field's menu can copy or cut. A hidden value is neither, as
+    /// the keys refuse it too.
     fn selected_text(&self, tree: &WidgetTree) -> Option<String> {
+        if self.is_secure {
+            return None;
+        }
         let state = tree.state.downcast_ref::<State>();
         let (start, end) = state.cursor().selection(&state.tracked_value)?;
         Some(state.tracked_value.select(start, end).to_string())

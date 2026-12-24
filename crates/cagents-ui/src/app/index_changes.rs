@@ -120,11 +120,11 @@ impl IndexQueue {
 pub(super) fn markers_remain(paths: &[RepoPath]) -> String {
     match paths {
         [path] => format!(
-            "{} still has conflict markers. Stage it again to mark it resolved.",
+            "{} still has conflict markers. Stage it in the Changes panel to mark it resolved.",
             path.display()
         ),
         paths => format!(
-            "{} still have conflict markers. Stage them again to mark them resolved.",
+            "{} still have conflict markers. Stage them in the Changes panel to mark them resolved.",
             paths
                 .iter()
                 .map(ToString::to_string)
@@ -162,7 +162,7 @@ impl Cagents {
             clicks: vec![selection],
             conflicted,
         };
-        let queues = self.source_control_is_active(&key) && !self.folder_scope(&key);
+        let queues = self.stages_from_open(&key) && !self.folder_scope(&key);
         if let Some(running) = self
             .source_control_mutations
             .get_mut(&key.canonical_path)

@@ -18,6 +18,8 @@ pub enum ProjectCommand {
     NewWorktree,
     RepositoryUrl,
     OpenEditor(String),
+    /// Queue the worktree's work for the automations that steward it.
+    Steward(crate::candidates::steward::Mode),
     Delete,
     Remove,
 }
@@ -93,7 +95,8 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         | ProjectCommand::RepositoryUrl
         | ProjectCommand::PullRequest => 2,
         ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
-        ProjectCommand::Delete | ProjectCommand::Remove => 4,
+        ProjectCommand::Steward(_) => 4,
+        ProjectCommand::Delete | ProjectCommand::Remove => 5,
     }
 }
 
@@ -111,63 +114,39 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::MoveUp => Icon::ChevronUp,
         ProjectCommand::MoveDown => Icon::ChevronDown,
         ProjectCommand::ResetSidebarOrder => Icon::History,
+        ProjectCommand::Steward(mode) => crate::steward_ui::mode_icon(*mode),
         ProjectCommand::Delete | ProjectCommand::Remove => Icon::Delete,
     }
 }
 
 /// What a window's project and checkout menus can offer beyond the row
-/// itself: this computer's external editors, and the device the window
-/// works on, if it isn't this computer.
+/// itself: the external editors that open its files, and the device the
+/// window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectMenus<'a> {
     pub(super) editors: &'a [SidebarEditor],
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
-}
-
-/// The commands a device window's menu offers for a project row
-/// (`worktree_id` `None`) or a checkout row, alone or as one of several
-/// selected rows. The app checks that its device routing runs every one.
-pub fn device_menu_commands(
-    project_id: ProjectId,
-    worktree_id: Option<WorktreeId>,
-    device: &str,
-) -> Vec<ProjectCommand> {
-    [None, Some(2)]
-        .into_iter()
-        .flat_map(|selection_count| {
-            project_menu_commands(
-                project_id,
-                worktree_id,
-                true,
-                true,
-                ProjectMenus {
-                    editors: &[],
-                    device: Some(device),
-                    primary: false,
-                },
-                selection_count,
-            )
-        })
-        .map(|(_, _, command)| command)
-        .collect()
+    /// The row's worktree has a pull request, which opens though GitHub refuses
+    /// new ones.
+    pub(super) known_pull_request: bool,
+    /// The daemon keeps a steward queue to put a worktree's work on.
+    pub(super) steward: bool,
 }
 
 /// The commands a project or checkout row's menu lists, before grouping.
 /// A device window lists only what runs on the device, and says where: its
-/// files open in cagents' own browser, its GitHub commands use the device's
-/// gh, and this computer's editors are left out rather than offered as dead
-/// ends.
+/// files open in cagents' own browser, and its GitHub commands use the
+/// device's gh.
 pub(super) fn project_menu_commands(
     project_id: ProjectId,
     worktree_id: Option<WorktreeId>,
     git: bool,
-    github_ready: bool,
+    github: GitHubOffer,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
 ) -> Vec<(String, Option<icon::Handle>, ProjectCommand)> {
-    let local = menus.device.is_none();
     let mut commands = vec![
         (
             match menus.device {
@@ -185,7 +164,11 @@ pub(super) fn project_menu_commands(
         ),
     ];
     if git {
-        commands.push(("New worktree".to_owned(), None, ProjectCommand::NewWorktree));
+        commands.push((
+            "New worktree…".to_owned(),
+            None,
+            ProjectCommand::NewWorktree,
+        ));
     }
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
     if worktree_id.is_some() {
@@ -196,12 +179,19 @@ pub(super) fn project_menu_commands(
                 None,
                 ProjectCommand::NewWorktreeFromBranch,
             ));
-            if github_ready {
+            if github != GitHubOffer::Absent {
                 commands.push((
                     "Open or create pull request…".into(),
                     None,
                     ProjectCommand::PullRequest,
                 ));
+            }
+            // The main checkout is where work lands, not work to take further.
+            if menus.steward && !menus.primary {
+                use crate::candidates::steward::Mode;
+                for mode in [Mode::Soft, Mode::Merge] {
+                    commands.push((mode.label().to_owned(), None, ProjectCommand::Steward(mode)));
+                }
             }
         }
     } else {
@@ -213,15 +203,14 @@ pub(super) fn project_menu_commands(
             ProjectCommand::ResetSidebarOrder,
         ));
     }
-    // Editors run on this computer, so a device window has none to offer.
-    commands.extend(menus.editors.iter().filter(|_| local).map(|editor| {
+    commands.extend(menus.editors.iter().map(|editor| {
         (
             editor.open_label(),
-            Some(editor_icon(editor)),
+            Some(crate::external_editor::icon(editor)),
             ProjectCommand::OpenEditor(editor.id.clone()),
         )
     }));
-    if github_ready {
+    if github == GitHubOffer::Ready {
         commands.push((
             "Open repository on GitHub".to_owned(),
             None,
@@ -257,7 +246,7 @@ pub(super) fn context_controls<'a>(
     modal_open: bool,
     git: bool,
     has_branch: bool,
-    github_ready: bool,
+    github: GitHubOffer,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
     offers: RowOffers,
@@ -269,7 +258,7 @@ pub(super) fn context_controls<'a>(
         modal_open,
         git,
         has_branch,
-        github_ready,
+        github,
         menus,
         selection_count,
         None,
@@ -284,7 +273,7 @@ pub(super) fn context_controls_with_display<'a>(
     modal_open: bool,
     git: bool,
     has_branch: bool,
-    github_ready: bool,
+    github: GitHubOffer,
     menus: ProjectMenus<'_>,
     selection_count: Option<usize>,
     display: Option<(
@@ -296,7 +285,8 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
-    let primary = menus.primary;
+    let (primary, steward) = (menus.primary, menus.steward);
+    let known_pull_request = menus.known_pull_request;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -305,17 +295,20 @@ pub(super) fn context_controls_with_display<'a>(
             project_id,
             worktree_id,
             git,
-            github_ready,
+            github,
             ProjectMenus {
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                known_pull_request,
+                steward,
             },
             selection_count,
         );
         commands.sort_by_key(|(_, _, command)| project_menu_group(command));
         let mut previous_group = None;
         let mut entries = Vec::new();
+        let mut refused = Vec::new();
         if offers != RowOffers::default() && selection_count == Some(1) {
             // A header without a worktree speaks for its Folder's root.
             let worktree = worktree_id.unwrap_or_else(|| folder_root_of(project_id));
@@ -341,34 +334,34 @@ pub(super) fn context_controls_with_display<'a>(
                 entries.push(Item::Divider);
             }
             previous_group = Some(group);
-            let item = if !has_branch
+            let icon = icon
+                .clone()
+                .unwrap_or_else(|| project_menu_icon(command).handle());
+            let detached = !has_branch
                 && matches!(
                     command,
                     ProjectCommand::CopyBranch
                         | ProjectCommand::NewWorktreeFromBranch
                         | ProjectCommand::PullRequest
-                ) {
+                );
+            let refusal = github.refusal(device.as_deref()).filter(|_| {
+                has_branch && !known_pull_request && *command == ProjectCommand::PullRequest
+            });
+            let item = if detached || refusal.is_some() {
                 Item::ButtonDisabled
             } else {
                 Item::Button
             };
+            if let Some(refusal) = refusal {
+                refused.push((entries.len(), label.clone(), refusal, icon.clone()));
+            }
             entries.push(item(
-                if !has_branch
-                    && matches!(
-                        command,
-                        ProjectCommand::CopyBranch
-                            | ProjectCommand::NewWorktreeFromBranch
-                            | ProjectCommand::PullRequest
-                    )
-                {
+                if detached {
                     format!("{label} (detached HEAD)")
                 } else {
                     label.clone()
                 },
-                Some(
-                    icon.clone()
-                        .unwrap_or_else(|| project_menu_icon(command).handle()),
-                ),
+                Some(icon),
                 ContextCommand::Project(
                     project_id,
                     worktree_id,
@@ -434,7 +427,12 @@ pub(super) fn context_controls_with_display<'a>(
             entries.push(Item::Divider);
             entries.push(Item::Folder("Worktrees in the sidebar".into(), choices));
         }
-        items(&std::collections::HashMap::new(), entries)
+        let mut trees = items(&std::collections::HashMap::new(), entries);
+        for (index, label, refusal, icon) in refused {
+            trees[index] =
+                crate::repository_widget::diff_menu::refused_entry(label, refusal, Some(icon));
+        }
+        trees
     })
 }
 
@@ -491,7 +489,7 @@ impl widget::menu::Action for FileContextCommand<'_> {
 }
 
 /// What a file row's menu can offer beyond copying its path: the host's
-/// willingness to mutate the working tree, this computer's external editors,
+/// willingness to mutate the working tree, the external editors that open it,
 /// and the device the window works on, if it isn't this computer.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct FileMenus<'a> {
@@ -504,12 +502,7 @@ impl<'a> FileMenus<'a> {
     pub(super) fn of(model: &'a SidebarModel) -> Self {
         let device = model.device.as_deref();
         Self {
-            // Editors run on this computer, so a device's files have none.
-            editors: if device.is_some() {
-                &[]
-            } else {
-                &model.external_editors
-            },
+            editors: &model.external_editors,
             file_management: device.is_none()
                 && model.file_management
                 && matches!(model.data_state, SidebarDataState::Ready),
@@ -660,7 +653,7 @@ pub(super) fn file_context_controls<'a>(
         entries.extend(editors.iter().map(|editor| {
             widget::menu::Item::Button(
                 editor.open_label(),
-                Some(editor_icon(editor)),
+                Some(crate::external_editor::icon(editor)),
                 FileContextCommand::Editor {
                     key,
                     path,
@@ -699,10 +692,90 @@ pub(super) fn file_context_controls<'a>(
     })
 }
 
-fn editor_icon(editor: &SidebarEditor) -> icon::Handle {
-    if Path::new(&editor.icon).is_absolute() {
-        icon::from_path(PathBuf::from(&editor.icon))
-    } else {
-        icon::from_name(editor.icon.as_str()).handle()
+/// A menu entry that does what a control elsewhere on its row does.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunAction<'a>(pub(super) &'a SidebarAction);
+
+impl PartialEq for RunAction<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
     }
+}
+
+impl Eq for RunAction<'_> {}
+
+impl widget::menu::Action for RunAction<'_> {
+    type Message = SidebarAction;
+
+    fn message(&self) -> SidebarAction {
+        self.0.clone()
+    }
+}
+
+/// One entry of a changed file's menu; `None` between groups.
+pub(super) type ChangeEntry = Option<(String, Icon, Option<SidebarAction>, Option<ChangeKey>)>;
+
+/// The keys that do the same on the row, as its menu shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChangeKey {
+    Space,
+    Delete,
+    Escape,
+    Select,
+    SelectAll,
+}
+
+impl ChangeKey {
+    fn bind(self) -> widget::menu::KeyBind {
+        use cosmic::iced::keyboard::{Key, key::Named};
+        use widget::menu::key_bind::Modifier;
+        widget::menu::KeyBind {
+            modifiers: match self {
+                Self::Space | Self::Delete | Self::Escape => Vec::new(),
+                Self::Select => vec![Modifier::Shift],
+                Self::SelectAll if cfg!(target_os = "macos") => vec![Modifier::Super],
+                Self::SelectAll => vec![Modifier::Ctrl],
+            },
+            key: match self {
+                Self::Space | Self::Select => Key::Character(" ".into()),
+                Self::SelectAll => Key::Character("a".into()),
+                Self::Delete => Key::Named(Named::Delete),
+                Self::Escape => Key::Named(Named::Escape),
+            },
+        }
+    }
+}
+
+/// The right-click menu of a changed file's row, whose `entries` are read as
+/// it opens. An entry without an action is shown as unavailable.
+pub(super) fn change_context_controls<'a>(
+    content: Element<'a, SidebarAction>,
+    entries: impl Fn() -> Vec<ChangeEntry> + 'a,
+) -> Element<'a, SidebarAction> {
+    use widget::menu::Item;
+    crate::interaction::context_menu_lazy(content, move || {
+        let entries = entries();
+        let keys = entries
+            .iter()
+            .flatten()
+            .filter_map(|(_, _, action, key)| Some(((*key)?.bind(), RunAction(action.as_ref()?))))
+            .collect();
+        // Shown, never run: a disabled entry still needs an action.
+        let unavailable = SidebarAction::Refresh;
+        let items = entries
+            .iter()
+            .map(|entry| match entry {
+                None => Item::Divider,
+                Some((label, icon, Some(action), _)) => {
+                    Item::Button(label.clone(), Some(icon.handle()), RunAction(action))
+                }
+                Some((label, icon, None, _)) => Item::ButtonDisabled(
+                    label.clone(),
+                    Some(icon.handle()),
+                    RunAction(&unavailable),
+                ),
+            })
+            .collect();
+        widget::menu::items(&keys, items)
+    })
 }

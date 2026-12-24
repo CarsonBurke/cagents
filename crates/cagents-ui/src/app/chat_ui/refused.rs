@@ -550,8 +550,14 @@ mod tests {
     /// from the press until that turn ends.
     #[test]
     fn a_stopped_turn_reads_as_stopping_until_it_ends() {
+        use crate::agent::standing::Standing;
         let (mut app, card, target) = live_app_for(Provider::Codex, Some("stopping"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        // Only a chat on show keeps up with what its provider does.
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .set_visible(true)
+            .unwrap();
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.ready = true;
             snapshot.busy = true;
@@ -559,8 +565,15 @@ mod tests {
         });
         let status = |app: &Cagents| chat_runtime(app, card).conversation_status(false).1;
         assert_ne!(status(&app), chat::TURN_STOPPING);
+        app.sidebar_state.set_card_activity(
+            card,
+            crate::agent::Activity::new(Provider::Codex, crate::agent::ActivityState::Working),
+        );
+        let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+        assert_eq!(standing(&app), Standing::Working);
         drop(app.handle_chat_ui(Action::Interrupt(target)));
         assert_eq!(status(&app), chat::TURN_STOPPING);
+        assert_eq!(standing(&app), Standing::Stopping, "as the pane says");
         settle(&mut app, card, Ok(()));
         assert_eq!(status(&app), chat::TURN_STOPPING);
         assert_eq!(

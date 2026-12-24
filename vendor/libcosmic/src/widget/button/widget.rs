@@ -471,11 +471,21 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             // ring, so the keyboard isn't left somewhere it can't be seen.
             if state.is_focused {
                 let focused = theme.active(true, self.selected, &self.style);
-                Style {
+                let resting = theme.active(false, self.selected, &self.style);
+                let mut style = Style {
                     outline_width: focused.outline_width,
                     outline_color: focused.outline_color,
                     ..disabled
+                };
+                // A ring drawn inside the button is a border that only focus
+                // gives it.
+                if (focused.border_width, focused.border_color)
+                    != (resting.border_width, resting.border_color)
+                {
+                    style.border_width = focused.border_width;
+                    style.border_color = focused.border_color;
                 }
+                style
             } else {
                 disabled
             }
@@ -672,8 +682,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             &mut tree.children[0],
             layout
                 .children()
-                .next()
-                .unwrap()
+                .next()?
                 .with_virtual_offset(layout.virtual_offset()),
             renderer,
             viewport,

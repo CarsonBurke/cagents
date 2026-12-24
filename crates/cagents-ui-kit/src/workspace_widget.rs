@@ -161,6 +161,12 @@ pub enum GlobalShortcut {
     GoForward,
     /// Asks for a line of the focused editor's file to go to.
     GoToLine,
+    /// Searches the text of the worktree's files.
+    SearchFiles,
+    /// Opens the pull request after the open one in the focused review
+    /// pane's list.
+    ReviewNextPullRequest,
+    ReviewPreviousPullRequest,
 }
 
 /// Where a shortcut applies, which decides when its chord is withheld from
@@ -661,13 +667,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ReviewNextChange,
-        label: "Next changed hunk",
+        label: "Next change, then next file",
         repeatable: true,
         scope: ShortcutScope::Review,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ReviewPreviousChange,
-        label: "Previous changed hunk",
+        label: "Previous change, then previous file",
         repeatable: true,
         scope: ShortcutScope::Review,
     },
@@ -694,6 +700,24 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         label: "Go to line",
         repeatable: false,
         scope: ShortcutScope::Editor,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::SearchFiles,
+        label: "Search the text of files",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ReviewNextPullRequest,
+        label: "Next pull request",
+        repeatable: false,
+        scope: ShortcutScope::Review,
+    },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ReviewPreviousPullRequest,
+        label: "Previous pull request",
+        repeatable: false,
+        scope: ShortcutScope::Review,
     },
 ];
 
@@ -808,6 +832,9 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::GoBack => &shortcuts.go_back,
         GlobalShortcut::GoForward => &shortcuts.go_forward,
         GlobalShortcut::GoToLine => &shortcuts.go_to_line,
+        GlobalShortcut::SearchFiles => &shortcuts.search_files,
+        GlobalShortcut::ReviewNextPullRequest => &shortcuts.review_next_pull_request,
+        GlobalShortcut::ReviewPreviousPullRequest => &shortcuts.review_previous_pull_request,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,
@@ -1223,6 +1250,94 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
     cosmic::iced::advanced::widget::operate(Restore {
         query: Box::new(operation::scoped(container, focusable::count())),
         target,
+    })
+}
+
+/// Gives the keyboard to the first control Tab stops on inside `container`,
+/// where a reader on the keyboard goes on from, or to `fallback` while there is
+/// none there. It is scrolled into view. A control inside that has the keyboard
+/// already keeps it.
+pub fn focus_first_within<Message: Send + 'static>(
+    container: widget::Id,
+    fallback: widget::Id,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+    use cosmic::iced::core::id::IdEq;
+
+    /// Looks for a stop in the container, and then, walked again, focuses it.
+    #[derive(Clone)]
+    struct Enter {
+        container: widget::Id,
+        fallback: widget::Id,
+        /// The next traversal enters the container.
+        entering: bool,
+        within: bool,
+        /// Something inside has the keyboard.
+        held: bool,
+        /// A stop was found inside.
+        found: bool,
+        /// The second walk, which moves the keyboard.
+        moving: bool,
+    }
+
+    impl<Message: Send + 'static> Operation<Message> for Enter {
+        fn container(&mut self, id: Option<&widget::Id>, _bounds: Rectangle) {
+            self.entering = !self.within && id.is_some_and(|id| IdEq::eq(&id.0, &self.container.0));
+        }
+
+        fn focusable(
+            &mut self,
+            _id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            let first = self.within && !self.found && state.is_focus_stop();
+            self.found |= first;
+            if self.moving {
+                if first {
+                    state.focus();
+                } else if state.is_focused() {
+                    state.unfocus();
+                }
+            } else {
+                self.held |= self.within && state.is_focused();
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            let entered = std::mem::take(&mut self.entering);
+            self.within |= entered;
+            operate(self);
+            if entered {
+                self.within = false;
+            }
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            if self.moving {
+                Outcome::Chain(Box::new(crate::interaction::revealing_focused::<Message>()))
+            } else if self.held {
+                Outcome::None
+            } else if self.found {
+                Outcome::Chain(Box::new(Self {
+                    found: false,
+                    moving: true,
+                    ..self.clone()
+                }))
+            } else {
+                Outcome::Chain(Box::new(focusable::focus(self.fallback.clone())))
+            }
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Enter {
+        container,
+        fallback,
+        entering: false,
+        within: false,
+        held: false,
+        found: false,
+        moving: false,
     })
 }
 

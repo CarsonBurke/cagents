@@ -52,6 +52,8 @@ mod device_load_ui;
 mod device_mirrors;
 mod device_reconnect;
 mod device_refusals;
+mod device_source_watch;
+mod device_statuses;
 mod device_ui;
 mod device_update_ui;
 pub(crate) mod dialog_ui;
@@ -85,6 +87,7 @@ mod card_runtime;
 mod card_views;
 mod chat_activity;
 mod file_navigation;
+mod file_search;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -184,6 +187,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
@@ -201,6 +205,7 @@ mod terminal_release;
 mod terminal_save;
 mod terminal_transfer;
 mod terminal_ui;
+mod unsent_pull_request;
 mod update_resume;
 mod update_ui;
 mod work_ui;
@@ -213,6 +218,7 @@ mod workspace_switcher;
 mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
+mod worktree_restore;
 mod worktree_ui;
 pub use daemon_stop::run_daemon_stop_confirmation;
 pub use device_reconnect::{Request as DeviceReconnectRequest, run_device_reconnect};
@@ -656,6 +662,8 @@ pub struct Cagents {
     stage_after_save: HashMap<CardId, branch_ui::StageAfterSave>,
     /// When a diff's header last staged a file and went on to the next.
     review_advanced: Option<Instant>,
+    /// Each pane's search of its worktree's files.
+    file_searches: file_search::Searches,
     deferred_navigation: VecDeque<Message>,
     /// What the messages dispatched since the last projection owe it; see
     /// [`Cagents::dispatch`].
@@ -1079,6 +1087,8 @@ impl Cagents {
             self.project_ui
                 .acknowledged_merged_worktree_notices
                 .clone_from(&view.acknowledged_merged_worktree_notices);
+            self.device_ui.disk_notice =
+                device_load_ui::DiskNotice::restored(view.saw_disk_is_full);
         }
         let saved_scope = (
             self.durable.active_worktree.clone(),
@@ -1151,21 +1161,11 @@ impl Cagents {
 
     /// The strip's entry for `card`, at its saved width.
     fn workspace_card(card: &CardState) -> WorkspaceCard {
-        let width = if card.width_fraction.is_finite() && card.width_fraction > 0.0 {
-            CardWidth::Fraction(card.width_fraction.min(1.0))
-        } else {
-            CardWidth::Fraction(0.5)
-        };
-        WorkspaceCard::new(
+        WorkspaceCard::from_saved(
             card.id,
             browser_host::presentation_title(&card.kind, &card.title),
-            width,
+            card.width_fraction,
         )
-        .unwrap_or_else(|_| WorkspaceCard {
-            id: card.id,
-            accessible_name: "Pane".into(),
-            width: CardWidth::Fraction(0.5),
-        })
     }
 
     fn repository_load_task(
@@ -1796,6 +1796,7 @@ impl Application for Cagents {
             pending_panel_open: None,
             stage_after_save: HashMap::new(),
             review_advanced: None,
+            file_searches: file_search::Searches::default(),
             deferred_navigation: VecDeque::new(),
             owed_projection: None,
             attention_scope_changed: false,
@@ -1900,6 +1901,7 @@ impl Application for Cagents {
         app.sidebar_state
             .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.start_chart_range(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
         // starts at zero, and `PanSurface` only publishes its real bounds once
         // it has been mounted and redrawn. A strip projected against zero
@@ -1955,9 +1957,7 @@ impl Application for Cagents {
                 _ => None,
             };
             if let Some(terminal) = terminal {
-                app.terminal_recovery
-                    .pending_handoffs
-                    .insert(terminal.id, terminal.clone());
+                app.terminal_recovery.owe_handoff(terminal);
             }
         }
         app.refresh_sidebar_channels();
@@ -2042,7 +2042,6 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
-            part!("start page", self.start_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
@@ -2108,6 +2107,10 @@ impl Application for Cagents {
                         channel,
                         token: activation.token,
                     },
+                    Some(instance::UiPlace::Notice(notice)) => Message::ActivateNotice {
+                        notice,
+                        token: activation.token,
+                    },
                     None => Message::ActivateUi {
                         token: activation.token,
                     },
@@ -2165,6 +2168,21 @@ impl Application for Cagents {
                 _ => None,
             }),
         ];
+        if self.refresh_ui.focused && self.left_in_front() {
+            // Whatever takes the press, someone is here again.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Keyboard(keyboard::Event::KeyPressed { .. })
+                        | iced::Event::Mouse(
+                            iced::mouse::Event::ButtonPressed(_)
+                                | iced::mouse::Event::WheelScrolled { .. }
+                        )
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::NotificationUi(notification_ui::Action::Used))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {
@@ -2765,6 +2783,7 @@ fn spawn_browser(
                 |draft| BrowserAddress::user_input(draft.to_string()),
             ),
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

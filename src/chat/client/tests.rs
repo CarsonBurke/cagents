@@ -1193,6 +1193,140 @@ fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
     daemon.join().unwrap();
 }
 
+fn outdated_switch() -> StartFailure {
+    StartFailure {
+        message: super::super::failure::ACCOUNT_SWITCH_OUTDATED.into(),
+        recovery: super::super::Recovery::NotAdmitted,
+    }
+}
+
+/// A conversation a send just showed, and what it showed.
+fn shown_before_a_switch() -> (ClientHandle, Arc<Snapshot>) {
+    let handle = ClientHandle::fixture(
+        omp_card(Some(CONVERSATION), None),
+        Snapshot {
+            generation: 7,
+            turn_generation: 3,
+            ready: true,
+            selected_model: Some("one".into()),
+            ..Snapshot::default()
+        },
+    );
+    let shown = handle.snapshot();
+    (handle, shown)
+}
+
+/// Publishes `edit` to what `handle` shows, as its connection would.
+fn show_newer(handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
+    let mut next = (*handle.snapshot()).clone();
+    next.generation += 1;
+    edit(&mut next);
+    handle.publish_snapshot_for_test(next);
+}
+
+/// The last reports of a turn can follow its end, and the send that moves the
+/// conversation can come between them. It asks again by itself, from the state
+/// the conversation shows by then.
+#[test]
+fn a_switch_asked_from_a_state_just_past_asks_again_from_the_newer_one() {
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = Vec::new();
+    let answer = handle.ask_until_current(&shown, &SwitchCancel::default(), |generation| {
+        asked.push(generation);
+        if asked.len() < 3 {
+            show_newer(&handle, |_| {});
+            return Err(outdated_switch());
+        }
+        Ok("moved")
+    });
+    assert_eq!(answer.expect("the switch went ahead"), "moved");
+    assert_eq!(asked, [7, 8, 9]);
+
+    // One that never settles is refused in the end.
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&handle.snapshot(), &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(outdated_switch())
+        })
+        .expect_err("it never settled");
+    assert_eq!(asked, SWITCH_ASKS);
+    assert_eq!(refused.message, outdated_switch().message);
+}
+
+/// The person decided on what they saw. Another turn, other settings or an
+/// ended conversation is for them to look at, and any other refusal stands.
+#[test]
+fn a_switch_is_not_asked_again_for_a_conversation_the_person_has_not_seen() {
+    let changes: [fn(&mut Snapshot); 5] = [
+        |snapshot| snapshot.turn_generation += 1,
+        |snapshot| snapshot.selected_model = Some("another".into()),
+        |snapshot| snapshot.reasoning = Some("high".into()),
+        |snapshot| snapshot.permission_mode = Some("plan".into()),
+        |snapshot| snapshot.exited = true,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let (handle, shown) = shown_before_a_switch();
+        let mut asked = 0;
+        let refused = handle
+            .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+                asked += 1;
+                show_newer(&handle, change);
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("it asks nobody else");
+        assert_eq!(asked, 1, "change {index}");
+        assert_eq!(refused.message, outdated_switch().message);
+    }
+
+    let (handle, shown) = shown_before_a_switch();
+    let mut asked = 0;
+    let refused = handle
+        .ask_until_current(&shown, &SwitchCancel::default(), |_| {
+            asked += 1;
+            show_newer(&handle, |_| {});
+            Err::<(), _>(StartFailure {
+                message: "This conversation has work under way.".into(),
+                recovery: super::super::Recovery::NotAdmitted,
+            })
+        })
+        .expect_err("the refusal stands");
+    assert_eq!(asked, 1);
+    assert_eq!(refused.message, "This conversation has work under way.");
+}
+
+/// A send taken back between two askings asks nothing more.
+#[test]
+fn a_switch_cancelled_before_it_is_asked_again_ends_there() {
+    let (handle, shown) = shown_before_a_switch();
+    let cancel = SwitchCancel::default();
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let (answered, refused) = std::sync::mpsc::channel();
+    let asking = cancel.clone();
+    let switch = thread::spawn(move || {
+        let mut asked = 0;
+        let ended = handle
+            .ask_until_current(&shown, &asking, |_| {
+                asked += 1;
+                drop(asking.ask(&stream).unwrap());
+                answered.send(()).unwrap();
+                Err::<(), _>(outdated_switch())
+            })
+            .expect_err("the send was taken back");
+        (asked, ended)
+    });
+    refused.recv().unwrap();
+    // It waits for a newer state by now, or is about to.
+    crate::test_timing::eventually("the switch waiting to be asked again", || {
+        !cancel.0.lock().unwrap().answered
+    });
+    assert_eq!(cancel.cancel(), Cancelled::BeforeAsking);
+    let (asked, withdrawn) = switch.join().unwrap();
+    assert_eq!(asked, 1);
+    assert_eq!(withdrawn.message, switch_withdrawn().message);
+}
+
 /// A cancel that comes after the daemon answered leaves the connection
 /// alone, since a switch that went ahead goes on using it.
 #[test]
@@ -1355,28 +1489,9 @@ fn source_clock_never_rewinds_when_new_publications_arrive() {
     assert_eq!(clock.unwrap().at(received + Duration::from_secs(4)), 15_000);
 }
 
-fn handoff_terminal() -> crate::model::TerminalSession {
-    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    }
+/// A saved terminal without a live proof, as an ended one is.
+fn handoff_terminal() -> (TerminalId, Option<HostSessionProof>) {
+    (TerminalId::new(), None)
 }
 
 fn handoff_proof() -> HostSessionProof {
@@ -1443,12 +1558,11 @@ fn handoff_batch_continues_after_a_refusal_and_an_incomplete_saved_proof() {
         handoff_terminal(),
         handoff_terminal(),
     ];
-    terminals[1].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+    terminals[1].1 = Some(HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(""),
-        boot_id: handoff_proof().boot_id,
-        host_incarnation: handoff_proof().host_incarnation,
-    };
-    let expected = [terminals[0].id, terminals[2].id, terminals[3].id];
+        ..handoff_proof()
+    });
+    let expected = [terminals[0].0, terminals[2].0, terminals[3].0];
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1509,11 +1623,10 @@ fn handoff_batch_preserves_success_but_stops_using_a_failed_connection() {
             handoff_terminal(),
             handoff_terminal(),
         ];
-        terminals[3].continuity = crate::model::TerminalContinuity::DetachedSameBoot {
-            host_session_id: handoff_proof().host_session_id,
-            boot_id: handoff_proof().boot_id,
+        terminals[3].1 = Some(HostSessionProof {
             host_incarnation: crate::model::HostIncarnation::new("previous"),
-        };
+            ..handoff_proof()
+        });
         let (client, mut server) = UnixStream::pair().unwrap();
         let worker = thread::spawn(move || {
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -1616,46 +1729,13 @@ const CONVERSATION: &str = "01a0ab66-21d6-7065-9fe5-95f302b669e1";
 
 #[test]
 fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
-        host_incarnation: HostIncarnation::new("incarnation"),
-    };
-    let recipe = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "unused".into(),
-        arguments: Vec::new(),
-        working_directory: "/".into(),
-        environment: BTreeMap::new(),
-    };
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: recipe.clone(),
-        continuity: TerminalContinuity::RelaunchAvailable {
-            recipe,
-            last_exit: None,
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    use crate::model::HostIncarnation;
+    let proof = handoff_proof();
     // A persisted descriptor with no live proof still commits on the
     // discovered host, as one naming that host does. An incarnation change
     // after discovery must fail.
     for (live, changed) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut terminal = terminal.clone();
-        if live {
-            terminal.continuity = TerminalContinuity::DetachedSameBoot {
-                host_session_id: proof.host_session_id.clone(),
-                boot_id: proof.boot_id.clone(),
-                host_incarnation: proof.host_incarnation.clone(),
-            };
-        }
+        let terminal = (TerminalId::new(), live.then(|| proof.clone()));
         let (client, mut server) = UnixStream::pair().unwrap();
         let proof = proof.clone();
         let worker = thread::spawn(move || {
@@ -1721,40 +1801,18 @@ fn exited_terminal_commit_discovers_host_but_pins_the_acknowledgement() {
 
 #[test]
 fn a_replacement_daemon_retires_the_previous_daemons_handoff() {
-    use crate::model::{
-        BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalSession,
-    };
+    use crate::model::HostIncarnation;
     let previous = HostSessionProof {
-        host_session_id: HostSessionId::new("session"),
-        boot_id: BootId::new("boot"),
         host_incarnation: HostIncarnation::new("previous"),
+        ..handoff_proof()
     };
     let replacement = HostSessionProof {
         host_incarnation: HostIncarnation::new("replacement"),
-        ..previous.clone()
+        ..handoff_proof()
     };
     // A closed card saved before its daemon was replaced still carries the
     // previous daemon's identity; its receipt went away with that daemon.
-    let terminal = TerminalSession {
-        owned_codex_listener: None,
-        recovery_origin: None,
-        predecessor: None,
-        id: TerminalId::new(),
-        launch: LaunchRecipe {
-            unset_environment: Default::default(),
-            program: "unused".into(),
-            arguments: Vec::new(),
-            working_directory: "/".into(),
-            environment: BTreeMap::new(),
-        },
-        continuity: TerminalContinuity::DetachedSameBoot {
-            host_session_id: previous.host_session_id.clone(),
-            boot_id: previous.boot_id.clone(),
-            host_incarnation: previous.host_incarnation.clone(),
-        },
-        resume_hint: None,
-        transcript_path: None,
-    };
+    let terminal = (TerminalId::new(), Some(previous));
     let (client, mut server) = UnixStream::pair().unwrap();
     let worker = thread::spawn(move || {
         server
@@ -5356,8 +5414,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]

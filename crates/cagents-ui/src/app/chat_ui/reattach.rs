@@ -377,6 +377,29 @@ impl Cagents {
         )
     }
 
+    /// Whether nobody can say for now what `card`'s conversation is doing:
+    /// its connection was lost and the window is still trying to get it back,
+    /// or it was started before and the daemon that would know can't be
+    /// reached. Its agent may be at work all the same.
+    pub(in crate::app) fn chat_out_of_reach(&self, card: CardId) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => {
+                let reattach = &self.chat_ui.reattach;
+                runtime.disconnected
+                    && !runtime.latest_snapshot().exited
+                    && (reattach.pending(card)
+                        || (reattach.tracks(card) && self.daemon_out_of_reach()))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                self.daemon_out_of_reach()
+                    && self.card_state(card).is_some_and(|state| {
+                        matches!(&state.kind, CardKind::Chat(session) if !session.is_unstarted())
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// The daemon answers again after it could not be reached. Whatever a
     /// conversation gave up on while it was away is worth asking of the one
     /// that is back, with a new set of attempts, and nothing still has a
@@ -1010,6 +1033,25 @@ mod tests {
         due
     }
 
+    /// Between attempts and during one, nobody can say what the agent does, so
+    /// it keeps one name and place rather than flicker to "starting".
+    #[test]
+    fn a_chat_being_reconnected_is_not_called_starting() {
+        use crate::agent::standing::Standing;
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        app.observe_agent_activity_for_card(card, None);
+        let standing = |app: &Cagents| {
+            let state = app.card_state(card).expect("the chat's card");
+            app.card_agent(state).map(|(_, standing)| standing)
+        };
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
+        make_attempt(&mut app, card);
+        assert!(app.chat_start_pending(card));
+        assert_eq!(standing(&app), Some(Standing::NotConnected));
+    }
+
     #[test]
     fn a_due_reattach_keeps_its_attempt_until_the_workspace_is_writable() {
         let mut app = test_app();
@@ -1051,6 +1093,29 @@ mod tests {
         assert!(chat_runtime(&app, card).disconnected);
         assert!(!chat_runtime(&app, card).rejoin.follows());
         assert!(attempt(&app, card).is_none());
+    }
+
+    #[test]
+    fn a_chat_that_lost_its_connection_behind_its_terminal_reconnects_once_shown() {
+        let mut app = test_app();
+        for lost in [true, false] {
+            let card = live_chat(&mut app, Some("thread"));
+            let target = chat_runtime(&app, card).target;
+            let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+                panic!("chat runtime");
+            };
+            app.chat_ui.parked.insert(card, runtime);
+            if lost {
+                let wake = Wake::Disconnected("fixture".into());
+                drop(app.handle_chat_ui(Action::Wake(target, wake)));
+            }
+            assert!(!app.chat_ui.reattach.tracks(card));
+
+            drop(app.handle_chat_ui(Action::Switch(card)));
+            assert_eq!(chat_runtime(&app, card).disconnected, lost);
+            assert_eq!(app.chat_ui.reattach.waits(card), lost);
+            assert_eq!(chat_runtime(&app, card).rejoin.follows(), lost);
+        }
     }
 
     /// Refuses the attempt that is out, and checks the next waits `delay`.

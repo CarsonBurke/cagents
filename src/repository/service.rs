@@ -368,8 +368,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
     /// Reads remote URLs from configuration rather than parsing `git remote
     /// -v`, whose columns are ambiguous for a URL containing whitespace.
+    ///
+    /// It also reads what branches were started from ([`created_base`]), which
+    /// spares every snapshot a second process.
     pub fn remotes_command(&self, worktree: &Path) -> CommandSpec {
-        self.git_read(worktree, ["config", "-z", "--get-regexp", r"^remote\."])
+        self.git_read(
+            worktree,
+            [
+                "config",
+                "-z",
+                "--get-regexp",
+                r"^(remote\.|branch\..*\.cagents-base$)",
+            ],
+        )
     }
 
     pub fn refs_command(&self, worktree: &Path) -> CommandSpec {
@@ -436,11 +447,41 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         upstream: &Oid,
         cancellation: &CancellationToken,
     ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream),
+            cancellation,
+        )
+    }
+
+    /// The same, but counting only commits this repository already has: a
+    /// partial clone would otherwise ask its remote for one it lacks.
+    pub fn ahead_behind_here(
+        &self,
+        worktree: &Path,
+        head: &Oid,
+        upstream: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
+        self.count_ahead_behind(
+            self.ahead_behind_command(worktree, head, upstream)
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            cancellation,
+        )
+    }
+
+    fn ahead_behind_command(&self, worktree: &Path, head: &Oid, upstream: &Oid) -> CommandSpec {
         let range = format!("{head}...{upstream}");
-        let command = self.git_read(
+        self.git_read(
             worktree,
             ["rev-list", "--left-right", "--count", range.as_str()],
-        );
+        )
+    }
+
+    fn count_ahead_behind(
+        &self,
+        command: CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<(u64, u64), RepositoryError> {
         let output = self.run_checked(&command, cancellation)?;
         let parsed = parse_ahead_behind_counts(&output.stdout);
         invalid_output(parsed, output)
@@ -988,15 +1029,38 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         options: SnapshotOptions,
         cancellation: &CancellationToken,
     ) -> Result<SnapshotListing, RepositoryError> {
+        // A folder of dependencies nobody ignored holds more files than are
+        // worth listing. What Git tracks is still worth showing then.
         let (status, status_output) =
-            self.status_with_output(worktree, options.untracked_changes, cancellation)?;
+            match self.status_with_output(worktree, options.untracked_changes, cancellation) {
+                Err(RepositoryError::Process(failure))
+                    if options.untracked_changes
+                        && failure.kind == ProcessFailureKind::OutputLimit =>
+                {
+                    let (mut status, output) =
+                        self.status_with_output(worktree, false, cancellation)?;
+                    status.untracked_overflow = true;
+                    (status, output)
+                }
+                read => read?,
+            };
 
-        let files_command = if options.untracked_files {
-            self.working_files_command(worktree)
-        } else {
-            self.git_read(worktree, ["ls-files", "-tc", "--exclude-standard", "-z"])
+        let tracked_files = || {
+            self.run_checked(
+                &self
+                    .git_read(worktree, ["ls-files", "-tc", "--exclude-standard", "-z"])
+                    .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT),
+                cancellation,
+            )
         };
-        let files = self.run_checked(&files_command, cancellation)?;
+        let files = if options.untracked_files && !status.untracked_overflow {
+            match self.run_checked(&self.working_files_command(worktree), cancellation) {
+                Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
+                read => read,
+            }
+        } else {
+            tracked_files()
+        }?;
         let remotes_command = self.remotes_command(worktree);
         let remotes = self.run(&remotes_command, cancellation)?;
         let refs = self.run_checked(&self.refs_command(worktree), cancellation)?;
@@ -1054,6 +1118,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
 
         let parsed = parse_working_files(&files.stdout);
         let files = invalid_output(parsed, files)?;
+        let recorded_base = status
+            .branch()
+            .and_then(|branch| created_base::recorded_base(&remotes.stdout, branch));
         let remotes = remote_records(&remotes_command, remotes)?;
         let parsed = parse_refs(&refs.stdout);
         let refs = invalid_output(parsed, refs)?;
@@ -1077,7 +1144,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             None => 0,
         };
 
-        Ok(RepositorySnapshot {
+        let mut snapshot = RepositorySnapshot {
             status,
             files,
             remotes,
@@ -1086,7 +1153,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote_heads: refs.remote_heads,
             operation,
             upstream_replaced,
-        })
+            created_base: None,
+        };
+        if let Some(recorded) = recorded_base {
+            snapshot.created_base = match self.created_base(
+                worktree,
+                &snapshot,
+                &recorded,
+                cancellation,
+            ) {
+                Ok(base) => base,
+                Err(error) if cancellation.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "could not compare the branch with what it was started from");
+                    None
+                }
+            };
+        }
+        Ok(snapshot)
     }
 
     /// How many commits `branch`'s upstream has that `branch`, the one checked
@@ -1414,7 +1498,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Where the history of two commits parted, if they have any in common.
-    fn merge_base(
+    pub(super) fn merge_base(
         &self,
         worktree: &Path,
         base: &Oid,
@@ -1833,7 +1917,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
                 let stages = self.index_entries(worktree, old_path, cancellation)?;
-                let worktree_side = match root {
+                let mut worktree_side = match root {
                     Ok(root) => read_worktree_side(&root, &request.path),
                     Err(error) => DiffSide::Unreadable {
                         reason: error.to_string(),
@@ -1851,8 +1935,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         worktree: worktree_side,
                     });
                 }
+                let staged = self.entry_side(worktree, stage(0), cancellation)?;
+                if let (
+                    DiffSide::Text {
+                        executable: recorded,
+                        ..
+                    },
+                    DiffSide::Text { executable, .. },
+                ) = (&staged, &mut worktree_side)
+                    && recorded != executable
+                    && !self.trusts_file_modes(worktree, cancellation)?
+                {
+                    *executable = *recorded;
+                }
                 Ok(DiffContent::Comparison {
-                    old: self.entry_side(worktree, stage(0), cancellation)?,
+                    old: staged,
                     new: worktree_side,
                     old_label: "Index".into(),
                     new_label: "Working tree".into(),
@@ -1908,7 +2005,29 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 old_label: format!("{} ({})", base_ref.short_name(), merge_base.short()),
                 new_label: format!("#{number} ({})", head.short()),
             }),
+            DiffBasis::PullRequestSince { .. } => self.diff(
+                &DiffRequest {
+                    basis: request.basis.to_read(),
+                    ..request.clone()
+                },
+                cancellation,
+            ),
         }
+    }
+
+    /// Whether Git takes a file's own mode for whether it can be run. Where
+    /// the file system doesn't keep modes, it leaves that as recorded.
+    fn trusts_file_modes(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = self.git_read(
+            worktree,
+            ["config", "--type=bool", "--get", "core.fileMode"],
+        );
+        let output = self.run(&command, cancellation)?;
+        Ok(!output.success || output.stdout.trim_ascii() != b"false")
     }
 
     /// Index entries for exactly one path, including every conflict stage.
@@ -2161,6 +2280,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Option<OperationKind>, RepositoryError> {
         self.operation_state(worktree, false, cancellation)
             .map(|operation| operation.map(|operation| operation.kind))
+    }
+
+    /// The step the current sequencer operation is at, of how many, where Git
+    /// counts them.
+    pub fn operation_progress(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(u32, u32)>, RepositoryError> {
+        self.operation_state(worktree, false, cancellation)
+            .map(|operation| operation.and_then(|operation| operation.progress))
     }
 
     pub(super) fn operation_state(
@@ -2705,6 +2835,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             remote: request.target.remote().to_owned(),
             remote_ref: destination.clone(),
             oid,
+            warnings: self
+                .follow_pushed(request, &destination)
+                .err()
+                .into_iter()
+                .collect(),
         };
         // Capture the endpoints before Git attempts the push. External Git
         // clients may change remote configuration while the command runs;
@@ -2723,10 +2858,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut unattempted = false;
         let failure = match self.run(&command, cancellation) {
             // The commit itself went, whatever the branch is at by now.
-            Ok(output) if output.success && commit.is_some() => {
-                self.follow_pushed(request, &destination);
-                return Ok(pushed(local_oid));
-            }
+            Ok(output) if output.success && commit.is_some() => return Ok(pushed(local_oid)),
             Ok(output) if output.success => {
                 // The refspec names the branch so Git can retain first-publish
                 // --set-upstream behavior. Another Git client may advance it
@@ -2824,25 +2956,55 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         })
     }
 
-    /// Has the branch follow where its commit was pushed, as `--set-upstream`
-    /// does for a push by name. The push is done, so one that can't is no
-    /// failure of it: the next push goes to the same place.
-    fn follow_pushed(&self, request: &PushRequest, destination: &RemoteSideRef) {
+    /// Has the branch follow where its commit was pushed, where a push by name
+    /// with `--set-upstream` hasn't already: Git calls that push a success
+    /// also when another command, or one that crashed, had the configuration
+    /// locked.
+    fn follow_pushed(
+        &self,
+        request: &PushRequest,
+        destination: &RemoteSideRef,
+    ) -> Result<(), MutationFailure> {
         if !request.target.sets_upstream() {
-            return;
+            return Ok(());
         }
-        let Some(branch) = destination.as_str().strip_prefix("refs/heads/") else {
-            return;
+        // The push is done, so whoever cancelled it still has this done.
+        let cancellation = &CancellationToken::new();
+        let local = request.branch.as_str();
+        let upstream = [
+            ("remote", request.target.remote()),
+            ("merge", destination.as_str()),
+        ];
+        let recorded = |(key, value): (&str, &str)| {
+            self.pr_values(
+                &request.worktree,
+                &format!("branch.{local}.{key}"),
+                cancellation,
+            )
+            .is_ok_and(|values| values.last().is_some_and(|last| last == value))
         };
-        let command = self.git_mutation(
-            &request.worktree,
-            [
-                "branch".to_owned(),
-                format!("--set-upstream-to={}/{branch}", request.target.remote()),
-                request.branch.as_str().to_owned(),
-            ],
-        );
-        let _ = self.run(&command, &CancellationToken::new());
+        if upstream.into_iter().all(recorded) {
+            return Ok(());
+        }
+        // `git branch --set-upstream-to` would need a tracking branch, which a
+        // clone of a single branch keeps for no other.
+        for (key, value) in upstream {
+            let command = self.git_mutation(
+                &request.worktree,
+                [
+                    "config".to_owned(),
+                    "--replace-all".to_owned(),
+                    format!("branch.{local}.{key}"),
+                    value.to_owned(),
+                ],
+            );
+            match self.run(&command, cancellation) {
+                Ok(output) if output.success => {}
+                Ok(output) => return Err(git_failure(&command, output).into()),
+                Err(failure) => return Err(failure.into()),
+            }
+        }
+        Ok(())
     }
 
     /// A slash-containing argument can also name a local repository path.
@@ -3303,9 +3465,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .ok_or(ValidationError::DestinationOutsideRoot)?;
             (root.clone(), root.join(leaf))
         };
-        if inspect_destination(&destination) != DestinationResidualState::Absent {
-            return Err(ValidationError::DestinationOccupied.into());
-        }
         // A worktree deleted without Git stays registered at its missing
         // folder, still holding its branch. Recreating it in that same folder
         // takes the registration over; any other checkout of the branch, or a
@@ -3317,12 +3476,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::InvalidBranch(format!(
-                "{} is already checked out at {}; use that worktree or switch its branch first",
-                branch.as_str(),
-                worktree.path.display()
-            ))
+            return Err(ValidationError::BranchCheckedOut {
+                branch: branch.as_str().to_owned(),
+                path: worktree.path.clone(),
+                missing: !worktree.path.exists(),
+            }
             .into());
+        }
+        // Said after it, as the folder in the way is often that worktree's.
+        if inspect_destination(&destination) != DestinationResidualState::Absent {
+            return Err(ValidationError::DestinationOccupied.into());
         }
         Ok(CreateWorktreeRequest {
             replaces_missing,
@@ -3473,8 +3636,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(head) = self.resolve_head(repository, cancellation)? {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
+        if refs.local.is_empty() && refs.remote.is_empty() {
+            return Err(match remote.or(remotes.first()) {
+                None => ValidationError::NoCommits,
+                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+            }
+            .into());
+        }
         Err(ValidationError::InvalidBase(
-            "No default branch or commit exists; create an initial commit or specify a base".into(),
+            "No default branch was found; choose the branch to start from".into(),
         )
         .into())
     }

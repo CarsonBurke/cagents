@@ -14,7 +14,7 @@ use std::{path::Path, sync::Arc};
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
-    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis,
+    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, last_commit,
     load_directory_files, load_directory_listing, read_repository_files, resolve_basis,
     resolved_branch_basis, search_directory_files,
 };
@@ -22,8 +22,9 @@ use crate::{
     device_folders::DeviceSession,
     diff_view::read_repository_diff,
     editor::{FileIoError, FileRead, PdfTone},
+    file_watch::FileWatch,
     repository::{
-        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit,
+        CancellationToken, DiffBasis, DiffContent, FileInventoryDigest, PullRequestGit, RepoPath,
         ValidatedRefName,
     },
 };
@@ -56,10 +57,18 @@ impl FileHost {
     }
 
     /// Whether the pane's files are on this computer, so that what only this
-    /// computer has (a directory lease, a filesystem watch, crash-recovery
-    /// custody, language servers, an external editor) applies to them.
+    /// computer has (a directory lease, crash-recovery custody, language
+    /// servers) applies to them.
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local)
+    }
+
+    /// Reports changes to the pane's files, unless this host can't.
+    pub(super) fn watch(&self) -> Option<FileWatch> {
+        match self {
+            Self::Local => Some(FileWatch::here()),
+            Self::Device(device) => device.watch(),
+        }
     }
 
     /// Reads and classifies one file of `worktree`. `original` is the
@@ -75,12 +84,21 @@ impl FileHost {
         match self {
             Self::Local => crate::editor::read_file_at(worktree, path, tone, original),
             Self::Device(device) => {
-                let result =
-                    Self::connect(device)
-                        .map_err(FileIoError::Device)
-                        .and_then(|mut session| {
-                            device_host::read(session.as_mut(), worktree, path, tone)
-                        });
+                let result = Self::connect(device)
+                    .map_err(FileIoError::DeviceLost)
+                    .and_then(|mut session| {
+                        let read = device_host::read(session.as_mut(), worktree, path, tone);
+                        match read {
+                            Err(FileIoError::Device(message)) if session.lost() => {
+                                Err(FileIoError::DeviceLost(message))
+                            }
+                            read => read,
+                        }
+                    });
+                // A lost read says nothing of the file, so it isn't one of it.
+                if let Err(lost @ FileIoError::DeviceLost(_)) = result {
+                    return Err(lost);
+                }
                 Ok(FileRead::from_device(worktree, result))
             }
         }
@@ -171,6 +189,20 @@ impl FileHost {
             Self::Device(device) => Self::connect(device).and_then(|mut session| {
                 device_host::resolve_basis(session.as_mut(), worktree, choice)
             }),
+        }
+    }
+
+    /// The last commit that changed `path`, against its first parent.
+    pub(super) fn last_commit_of(
+        &self,
+        worktree: &Path,
+        path: &Path,
+    ) -> Result<ResolvedBasis, String> {
+        let path = Some(RepoPath::parse(path).map_err(|error| error.to_string())?);
+        match self {
+            Self::Local => last_commit(worktree, path),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| device_host::last_commit(session.as_mut(), worktree, path)),
         }
     }
 

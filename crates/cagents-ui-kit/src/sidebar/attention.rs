@@ -3,8 +3,11 @@
 //! order: a failure stays until it is dealt with, and news only until read.
 
 use crate::{
-    agent::ActivityState,
-    chat::unfinished::{self, Fact},
+    agent::{
+        ActivityState,
+        standing::{Evidence, Failure, Standing},
+    },
+    chat::unfinished::Fact,
     ui_controls::Icon,
 };
 
@@ -186,6 +189,26 @@ impl State {
         }
     }
 
+    /// The mark of an agent's standing, if it has one. Unread news has a
+    /// mark too, but tells of the reader and not of the agent.
+    pub const fn of_standing(standing: Standing) -> Option<Self> {
+        match standing {
+            Standing::Working | Standing::Stopping => Some(Self::Working),
+            Standing::Approval => Some(Self::Approval),
+            Standing::Plan => Some(Self::Plan),
+            Standing::Question => Some(Self::Question),
+            Standing::Waiting => Some(Self::Waiting),
+            Standing::Failed(_) => Some(Self::Failed),
+            Standing::Limited => Some(Self::Limited),
+            Standing::Background => Some(Self::Background),
+            Standing::Starting
+            | Standing::Idle
+            | Standing::Running
+            | Standing::NotConnected
+            | Standing::NotRunning => None,
+        }
+    }
+
     /// The state an agent's reported activity alone gives it, if any. One
     /// that only has a turn scheduled is idle until then, and shows its
     /// clock.
@@ -209,49 +232,6 @@ pub enum Concern {
     /// The run ended without its provider saying how.
     Unconfirmed,
     Failed,
-}
-
-/// How a chat's last run went wrong, from least to most serious. It holds
-/// until the chat is tried again or carries on, or the person marks it done;
-/// reading the chat does not end it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Failure {
-    /// The machine or the background service stopped while it ran.
-    CutOff,
-    /// The agent's own program ended by itself.
-    Crashed,
-    Failed,
-}
-
-impl Failure {
-    /// The failure `fact` records, or `None` for one that records something
-    /// else a stopped chat left behind.
-    pub fn of(fact: &Fact) -> Option<Self> {
-        match fact.kind.as_str() {
-            unfinished::CUT_OFF => Some(Self::CutOff),
-            unfinished::CRASHED => Some(Self::Crashed),
-            unfinished::FAILED | super::START_REFUSED => Some(Self::Failed),
-            _ => None,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::CutOff => "Cut off",
-            Self::Crashed => "Crashed",
-            Self::Failed => "Failed",
-        }
-    }
-
-    /// What a row says beside its mark, so the mark is not told apart by its
-    /// colour and shape alone.
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::CutOff => "cut off",
-            Self::Crashed => "crashed",
-            Self::Failed => "failed",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -301,6 +281,14 @@ impl Summary {
             background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
             left_running: usize::from(activity == Some(ActivityState::LeftRunning)),
         }
+    }
+
+    /// A card of which `evidence` is known, with its unread news.
+    pub fn of(evidence: Evidence, unread: bool, concern: Option<Concern>) -> Self {
+        Self::card(evidence.activity, unread, concern)
+            .failing(evidence.failure)
+            .limited(evidence.limited)
+            .requesting(evidence.requesting)
     }
 
     /// A card whose last run went wrong and was not dealt with since, read or
@@ -1074,5 +1062,48 @@ mod tests {
             Summary::card(Some(ActivityState::Scheduled), false, None).state(),
             None
         );
+    }
+
+    /// A row counts what its agents do and other views name what one does:
+    /// the two never disagree about the same facts.
+    #[test]
+    fn a_row_marks_what_the_agents_standing_says() {
+        for activity in [
+            None,
+            Some(ActivityState::Unknown),
+            Some(ActivityState::Idle),
+            Some(ActivityState::Working),
+            Some(ActivityState::Waiting),
+            Some(ActivityState::Approval),
+            Some(ActivityState::Question),
+            Some(ActivityState::Plan),
+            Some(ActivityState::Background),
+            Some(ActivityState::LeftRunning),
+            Some(ActivityState::Scheduled),
+        ] {
+            for failure in [
+                None,
+                Some(Failure::CutOff),
+                Some(Failure::Crashed),
+                Some(Failure::Failed),
+            ] {
+                for (limited, requesting) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let evidence = Evidence {
+                        activity,
+                        requesting,
+                        failure,
+                        limited,
+                        ..Evidence::default()
+                    };
+                    assert_eq!(
+                        State::of_standing(evidence.standing()),
+                        Summary::of(evidence, false, None).state(),
+                        "{evidence:?}"
+                    );
+                }
+            }
+        }
     }
 }

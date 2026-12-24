@@ -25,6 +25,14 @@ pub enum MobileCommand {
         /// The phone's name or its key's SSH fingerprint.
         phone: String,
     },
+    /// Let in a phone that another of your computers is paired with, as the
+    /// request on standard input says. That computer runs this over SSH.
+    #[command(hide = true)]
+    Introduce,
+    /// Remove a phone that another of your computers introduced, as the
+    /// request on standard input says.
+    #[command(hide = true)]
+    Withdraw,
     /// Manage optional phone alerts through an ntfy relay.
     Notify {
         #[command(subcommand)]
@@ -35,7 +43,11 @@ pub enum MobileCommand {
 impl MobileCommand {
     pub fn uses_daemon(&self) -> bool {
         match self {
-            Self::Phones | Self::Allow { .. } | Self::Remove { .. } => true,
+            Self::Phones
+            | Self::Allow { .. }
+            | Self::Remove { .. }
+            | Self::Introduce
+            | Self::Withdraw => true,
             Self::Notify { command } => matches!(command, NotifyCommand::Test),
         }
     }

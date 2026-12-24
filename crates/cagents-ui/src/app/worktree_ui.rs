@@ -688,6 +688,9 @@ pub(super) struct WorktreePathIndex {
     /// Every worktree row at each path: a path listed under two projects is a
     /// row of both.
     rows: HashMap<PathBuf, Vec<(ProjectId, WorktreeId)>>,
+    /// Paths whose worktree row went away, so a file left in one is never
+    /// taken for the repository's around it. One listed again is a row first.
+    former: HashSet<PathBuf>,
     /// Counts rebuilds, so what is derived from the maps can tell they moved.
     generation: u64,
 }
@@ -798,6 +801,11 @@ impl WorktreePathIndex {
                 }
             }
         }
+        for (source, path, _) in &previous {
+            if matches!(source, PathSource::Worktree(..)) && !self.rows.contains_key(path) {
+                self.former.insert(path.clone());
+            }
+        }
         changed
     }
 
@@ -838,6 +846,25 @@ impl WorktreePathIndex {
             self.first_row(ancestor)
                 .map(|(project, _)| (project, ancestor))
         })
+    }
+
+    /// The listed checkout holding `directory`, as [`Self::checkout_of`]
+    /// finds it, but none for a directory in a worktree nested there that is
+    /// gone: one no longer listed, or one `retired` knows.
+    pub(super) fn checkout_holding(
+        &self,
+        directory: &Path,
+        retired: impl Fn(&Path) -> bool,
+    ) -> Option<&Path> {
+        for ancestor in directory.ancestors() {
+            if let Some((checkout, _)) = self.first_row.get_key_value(ancestor) {
+                return Some(checkout);
+            }
+            if self.former.contains(ancestor) || retired(ancestor) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every worktree row at `path`.
@@ -2151,22 +2178,37 @@ impl Cagents {
         self.unchanneled_card_worktree(card)
     }
 
-    /// Where a session pane shown in `channel` works, when that is another
-    /// project than the channel's, as "Works in api · main": a pane moved to
-    /// another project's channel keeps its checkout (#6630). A checkout no
-    /// listed project holds, such as one whose project has since closed, is
-    /// named by its path once the channel's project has listed its own rows,
-    /// so a list still loading never marks a pane that works at home. `None`
-    /// for a pane working in the channel's own project.
+    /// Where a session pane works, when that is another project than the one
+    /// it is shown in, as "Works in api · main": a pane moved to another
+    /// project's channel keeps its checkout (#6630), and one opened in
+    /// another directory joins the view it was opened from (#6997). `channel`
+    /// is the channel holding it, if any does. A checkout no listed project
+    /// holds, such as one whose project has since closed, is named by its
+    /// path once the project showing the pane has listed its own rows, so a
+    /// list still loading never marks a pane that works at home. `None` for a
+    /// pane working in the project it is shown in, and for a sign-in or an
+    /// install, which work on an account or a provider wherever they run.
     pub(super) fn pane_works_elsewhere(
         &self,
         card: &CardState,
-        channel: &crate::model::ProjectChannel,
+        channel: Option<&crate::model::ProjectChannel>,
     ) -> Option<String> {
         let directory = match &card.kind {
-            CardKind::Terminal(session) => &session.launch.working_directory,
+            CardKind::Terminal(session)
+                if !crate::account::login::is_sign_in(&session.launch)
+                    && crate::account::install::installs(&session.launch).is_none() =>
+            {
+                &session.launch.working_directory
+            }
             CardKind::Chat(session) => &session.launch.recipe.working_directory,
             _ => return None,
+        };
+        let shown_in = match channel {
+            Some(channel) => channel.project_id,
+            // Without a filing of its own it is shown where it works.
+            None => self
+                .worktree_paths
+                .project_of(self.durable.card_scopes.get(&card.id)?)?,
         };
         let found = directory.ancestors().find_map(|at| {
             self.worktree_paths
@@ -2174,7 +2216,7 @@ impl Cagents {
                 .map(|(project, row)| (at, project, row))
         });
         let Some((at, project, row)) = found else {
-            let home = self.sidebar_model.project(channel.project_id)?;
+            let home = self.sidebar_model.project(shown_in)?;
             let outside = home.unreachable.is_none()
                 && !home.worktrees.is_empty()
                 && !home
@@ -2185,12 +2227,12 @@ impl Cagents {
                 .then(|| format!("Works in {}", crate::ui_controls::display_path(directory)));
         };
         // A checkout two projects list is at home in either.
-        if project == channel.project_id
+        if project == shown_in
             || self
                 .worktree_paths
                 .rows(at)
                 .iter()
-                .any(|(listed, _)| *listed == channel.project_id)
+                .any(|(listed, _)| *listed == shown_in)
         {
             return None;
         }
@@ -2302,6 +2344,32 @@ impl Cagents {
         create_if_empty: bool,
     ) -> (bool, Task<Message>) {
         self.show_worktree(path, create_if_empty, DurableChange::Content)
+    }
+
+    /// Opens the worktree at `path` as its row in `project` does.
+    pub(super) fn open_project_worktree(
+        &mut self,
+        project: Option<ProjectId>,
+        path: PathBuf,
+    ) -> Task<Message> {
+        let row = project
+            .and_then(|id| self.sidebar_model.project(id))
+            .and_then(|project| {
+                let worktree = project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == path)?;
+                Some(SidebarAction::OpenWorktree {
+                    project_id: project.id,
+                    worktree_id: worktree.id,
+                    path: worktree.path.clone(),
+                })
+            });
+        match row {
+            Some(action) => self.dispatch(Message::Sidebar(action)),
+            // A worktree the sidebar has not listed yet still opens.
+            None => self.navigate_to_worktree(path, false),
+        }
     }
 
     /// Shows the worktree at `path` when nothing but where this window is

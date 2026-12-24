@@ -7195,6 +7195,98 @@ fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
 }
 
 #[test]
+fn only_the_person_moves_notices_between_desktops() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::named::{CarriedNotice, PresentNotices, ShowDeviceNotices},
+    };
+
+    let (_, host) = panic_test_host("named-device-notices");
+    host.client_standing()
+        .lock()
+        .agent_clients
+        .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
+    let connect = |client_id| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let daemon_host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
+        (ControlClient::from_stream(stream).unwrap(), daemon)
+    };
+    let offer = PresentNotices {
+        window: uuid::Uuid::new_v4(),
+        idle_ms: 0,
+        preferences: Some("{}".into()),
+        posted: Vec::new(),
+        declined: Vec::new(),
+    };
+    let show = ShowDeviceNotices {
+        device: "build-host".into(),
+        window: "device-0123456789abcdef".into(),
+        notices: Vec::new(),
+        posted: Vec::new(),
+    };
+    let code = |error| match error {
+        ControlError::Remote { code, .. } => code,
+        error => panic!("{error}"),
+    };
+
+    let (mut agent, daemon) = connect(2);
+    assert_eq!(
+        code(agent.present_notices(offer.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        code(agent.show_device_notices(show.clone()).unwrap_err()),
+        ProtocolErrorCode::PermissionDenied
+    );
+    drop(agent);
+    daemon.join().unwrap();
+
+    let (mut person, daemon) = connect(1);
+    let shown = person.show_device_notices(show.clone()).unwrap().unwrap();
+    assert_eq!(
+        shown.problem.as_deref(),
+        Some("The background service here can't show notifications")
+    );
+    let notice = CarriedNotice {
+        id: uuid::Uuid::new_v4(),
+        event: "{}".into(),
+    };
+    for refused in [
+        ShowDeviceNotices {
+            device: "This computer".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            window: "../main".into(),
+            ..show.clone()
+        },
+        ShowDeviceNotices {
+            notices: vec![notice; crate::terminal_ipc::named::MAX_CARRIED_NOTICES + 1],
+            ..show
+        },
+    ] {
+        assert_eq!(
+            code(person.show_device_notices(refused).unwrap_err()),
+            ProtocolErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(
+        code(
+            person
+                .present_notices(PresentNotices {
+                    preferences: Some("not json".into()),
+                    ..offer
+                })
+                .unwrap_err()
+        ),
+        ProtocolErrorCode::InvalidRequest
+    );
+    drop(person);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn a_phones_watch_requires_a_negotiated_capability() {
     use crate::terminal_ipc::{
         capabilities::Capability,
@@ -7362,6 +7454,75 @@ fn only_the_persons_connection_reaches_phone_access_and_a_removed_phones_closes(
     for daemon in [agent_daemon, person_daemon, bridge_daemon] {
         daemon.join().unwrap();
     }
+}
+
+#[test]
+fn an_agents_session_lets_in_no_phone_another_computer_introduces() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::ControlClient,
+        mobile::{
+            access::Allowed,
+            introductions,
+            pairing::{self, AuthorizedKeys, PublicKey},
+            phones,
+        },
+    };
+
+    let (_, host) = panic_test_host("introduced-phone-access");
+    let home = tempfile::tempdir().unwrap();
+    let keys = AuthorizedKeys::in_home(home.path());
+    let record = home.path().join("data").join("phones.json");
+    host.phone_access().open(record, Ok(keys.clone()));
+    let connect = |client_id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let daemon = thread::spawn(move || serve(peer, client_id, host));
+        (ControlClient::from_stream(client).unwrap(), daemon)
+    };
+    host.client_standing()
+        .bind_agent(1, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (mut agent, daemon) = connect(1);
+
+    let introduced = home.path().join("introduced").join("phones.json");
+    let key = PublicKey::ed25519(&[1; 32]);
+    let own: crate::device::DeviceId = uuid::Uuid::new_v4().to_string().parse().unwrap();
+    let request = serde_json::json!({
+        "version": 1, "device": own, "key": key.openssh(), "name": "Pixel 9",
+        "allowed": Allowed::asked(),
+    })
+    .to_string();
+    introductions::receive(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        std::path::Path::new("/x/cagents"),
+        request.as_bytes(),
+        || unreachable!("it is refused before anything is read"),
+    )
+    .unwrap_err();
+    let request =
+        serde_json::json!({ "version": 1, "device": own, "key": key.openssh() }).to_string();
+    introductions::give_up(
+        &introduced,
+        &mut agent,
+        Some(own),
+        &keys,
+        request.as_bytes(),
+    )
+    .unwrap_err();
+    // Neither can it take a phone out of `authorized_keys`.
+    let line = pairing::bridge_command(std::path::Path::new("/x/cagents"), &key).unwrap();
+    keys.add_phone(&key, "Pixel 9", &line).unwrap();
+    phones::unpair(Ok(&mut agent), &keys, &key).unwrap_err();
+    assert_eq!(keys.phones().unwrap().len(), 1);
+    std::fs::remove_file(keys.path()).unwrap();
+    assert!(!introduced.parent().unwrap().exists());
+    assert!(!keys.path().exists());
+    drop(agent);
+    daemon.join().unwrap();
 }
 
 /// When something else manages `authorized_keys`, the person can still allow

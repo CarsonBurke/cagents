@@ -298,6 +298,21 @@ impl<Lease> Admission<Lease> {
         self.send = None;
     }
 
+    /// How the Send waiting for input was asked to go, if one is.
+    pub fn pending_send_mode(&self) -> Option<PromptMode> {
+        match self.send {
+            Some(PendingSend::Waiting(request) | PendingSend::Ready(_, request)) => {
+                Some(request.mode)
+            }
+            None => None,
+        }
+    }
+
+    /// Every input still loading, oldest first.
+    pub fn staging_ids(&self) -> Vec<InputId> {
+        self.staging.iter().map(|input| input.id).collect()
+    }
+
     /// An asynchronous progress update cannot bring back a cancelled input.
     pub fn staging_contains(&self, input: InputId) -> bool {
         self.staging.iter().any(|job| job.id == input)

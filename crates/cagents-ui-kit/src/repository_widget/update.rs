@@ -28,8 +28,18 @@ impl RepositoryRuntime {
             action,
             RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
         );
+        let opens_comparison = matches!(
+            action,
+            RepositoryAction::OpenWorkingDiff { .. }
+                | RepositoryAction::OpenCommittedFile { .. }
+                | RepositoryAction::ApplyDiffBasis { .. }
+        );
         let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
+        if opens_comparison {
+            // One that was refused leaves nowhere to start for a later one.
+            self.opens_at = None;
+        }
         if over_diff
             && self.find_open
             && self.editable_surface_visible()
@@ -116,6 +126,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplyMarkdownMode { .. }
                 | RepositoryAction::ApplyDiffMode { .. }
                 | RepositoryAction::ToggleDiffWrap { .. }
+                | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
@@ -207,7 +218,11 @@ impl RepositoryRuntime {
                 // either: no rebuild, no assignment to `files`, no repaint.
                 // A comparison that could not be named again last time, for
                 // a save or a choice in progress, gets another chance.
-                self.refresh_head_basis(identity.card)
+                let rebase = self.refresh_head_basis(identity.card);
+                if self.search_failed() {
+                    return Task::batch([rebase, self.refresh_selected_status(identity.card)]);
+                }
+                rebase
             }
             RepositoryAction::FilesLoaded { identity, result } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -257,10 +272,13 @@ impl RepositoryRuntime {
                 let background_changed =
                     (std::mem::take(&mut self.background_file_refresh) && changed) || head_moved;
                 if background_changed {
+                    // The rows being read stay until Git's replace them.
+                    self.retain_displayed_diff();
                     self.drop_mutable_diffs();
                 }
                 let refresh_selected =
-                    (self.mutation_refresh_pending || background_changed) && result.is_ok();
+                    (self.mutation_refresh_pending || background_changed || self.search_failed())
+                        && result.is_ok();
                 self.files = result.map_or_else(FileListState::Failed, FileListState::Ready);
                 let rebase = self.refresh_head_basis(identity.card);
                 let relist = Task::batch([self.relist_expanded_directories(identity.card), rebase]);
@@ -271,8 +289,14 @@ impl RepositoryRuntime {
                     relist
                 }
             }
-            RepositoryAction::OpenFile { .. } | RepositoryAction::OpenFileFromBrowser { .. }
-                if self.blocks_navigation() =>
+            RepositoryAction::OpenFile { .. }
+            | RepositoryAction::OpenFileFromBrowser { .. }
+            | RepositoryAction::OpenMatch { .. }
+                if self.blocks_navigation()
+                    && !matches!(
+                        &action,
+                        RepositoryAction::OpenMatch { path, .. } if self.has_open_file(path)
+                    ) =>
             {
                 self.defer_open(action)
             }
@@ -296,6 +320,7 @@ impl RepositoryRuntime {
                 self.update_inner(RepositoryAction::FileLoadedAt { identity, result })
             }
             RepositoryAction::RetryDocumentWatch { .. } => {
+                self.end_document_rest();
                 self.document_reload_pending = self.document_watch.is_some();
                 Task::none()
             }
@@ -317,18 +342,40 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
-                self.document_reading = false;
+                self.document_read_ends(result.is_ok());
+                if self.document_read_outrun {
+                    self.document_reload_pending = true;
+                    return Task::none();
+                }
                 let watched = result.as_ref().ok().and_then(|read| read.watch_revision);
                 if let (Some(revision), Some(watch)) = (watched, &self.document_watch)
                     && revision != watch.revision()
                 {
                     self.document_reload_pending = true;
-                    return Task::none();
+                    // A device answers with one version of the file, and one
+                    // that keeps being written may have moved on every time.
+                    if self.host.is_local() {
+                        return Task::none();
+                    }
                 }
-                // A device pane has no watch, and reads in the background
-                // only to learn what a conflicting save found.
+                // A device that can't be watched is still read in the
+                // background, to learn what a conflicting save found.
                 let background = (self.document_watch.is_some() || !self.host.is_local())
                     && !matches!(self.document, DocumentState::Loading { .. });
+                // The link went down under the read, which says nothing of
+                // the file. The watch reads it once the device answers again.
+                if let Some(watch) = &self.document_watch {
+                    match &result {
+                        Ok(_) => watch.arrived(),
+                        Err(FileIoError::DeviceLost(_))
+                            if background && watch.error().is_none() =>
+                        {
+                            watch.missed();
+                            return Task::none();
+                        }
+                        Err(_) => {}
+                    }
+                }
                 // A save's events are reconciled against its final disk hash.
                 if background && (self.is_saving() || self.has_editor_recovery()) {
                     self.document_reload_pending = true;
@@ -336,10 +383,16 @@ impl RepositoryRuntime {
                 }
                 let mut device_revision = None;
                 let mut local_revision = None;
+                let mut executable = 0;
+                let mut unsaved = None;
+                let mut outside = None;
                 let mut editorconfig = crate::editor_indent::EditorConfig::default();
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
                         local_revision = read.local_revision;
+                        executable = read.executable;
+                        unsaved = read.unsaved.clone();
+                        outside = read.outside.clone();
                         editorconfig = read.editorconfig;
                         let (origin, result) = read.into_parts();
                         if let crate::editor::ReadOrigin::Device { revision } = origin {
@@ -361,6 +414,45 @@ impl RepositoryRuntime {
                     )),
                     Err(error) => Err(error),
                 };
+                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // This pane was opened for one file, not to browse its
+                // directory, so a link out of that directory is followed the
+                // way any editor follows one: the pane is the target's.
+                if opening
+                    && self.directory_only
+                    && self.descriptor.selected_file.as_ref() == Some(&identity.path)
+                    && let Some(target) = outside
+                    && let Some((directory, name)) = target.parent().zip(target.file_name())
+                {
+                    let fragment = self.pending_fragment.take();
+                    let view = RepositoryView {
+                        repository: directory.to_path_buf(),
+                        worktree: directory.to_path_buf(),
+                        selected_file: Some(name.into()),
+                        ..self.descriptor.clone()
+                    };
+                    let load = self.retarget_file(identity.card, view);
+                    let shown = fragment.map_or_else(Task::none, |fragment| {
+                        self.preview_fragment(identity.card, &fragment)
+                    });
+                    return Task::batch([load, shown]);
+                }
+                // A file that went away before its edits were saved: they are
+                // shown as they would be had it gone while they were open.
+                let gone =
+                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
+                let result = if gone {
+                    Ok(LoadedFile {
+                        source: identity.path.clone(),
+                        content: FileContent::Editable {
+                            text: String::new(),
+                            content_hash: blake3::hash(b""),
+                            markdown: language::markdown_by_name(&identity.path).unwrap_or(false),
+                        },
+                    })
+                } else {
+                    result
+                };
                 // A refused noneditable replacement does not attest the old
                 // retained buffer merely because its read succeeded.
                 let attested = result.is_ok() && !self.rejects_reload_replacement(&result);
@@ -375,7 +467,40 @@ impl RepositoryRuntime {
                 }
                 if background {
                     let comparing = self.current_disk_comparison().is_some();
+                    // The file moved and a link to its new place was left
+                    // where it was: the buffer goes with it, and is saved
+                    // there. A clean buffer opens it afresh below.
+                    let moved = match (&self.document, &result) {
+                        (
+                            DocumentState::Editable(document),
+                            Ok(LoadedFile {
+                                source,
+                                content: FileContent::Editable { .. },
+                            }),
+                        ) if (document.dirty || document.disk_problem.is_some())
+                            && document.source == document.path
+                            && *source != document.source =>
+                        {
+                            Some(source.clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(source) = moved {
+                        self.push_lsp_close_notification();
+                        if let DocumentState::Editable(document) = &mut self.document {
+                            document.source = source;
+                        }
+                        self.push_lsp_open(&identity.worktree);
+                    }
                     if let DocumentState::Editable(document) = &mut self.document {
+                        if matches!(
+                            &result,
+                            Ok(LoadedFile { source, content: FileContent::Editable { .. } })
+                                if *source == document.source
+                        ) {
+                            document.executable = executable;
+                            document.left_link = false;
+                        }
                         let unchanged = matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { content_hash, .. } })
                             if *content_hash == document.disk_hash && *source == document.source
                                 && device_revision == document.device_revision);
@@ -452,6 +577,11 @@ impl RepositoryRuntime {
                                 }
                                 result => {
                                     let problem = DiskProblem::of(document, result);
+                                    if document.left_link
+                                        && problem == (DiskProblem::Relinked { opens: false })
+                                    {
+                                        return Task::none();
+                                    }
                                     document.note_disk_problem(problem);
                                 }
                             }
@@ -484,8 +614,6 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let card = identity.card;
-                // A reload of a kept buffer carries that buffer's own history.
-                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
                 // A Reload the buffer on screen takes as an edit: the read is
                 // now the version on disk its device saves are held against.
                 let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
@@ -499,6 +627,7 @@ impl RepositoryRuntime {
                         document.settle_unconfirmed(device_revision);
                     }
                     document.local_history_revision = local_revision;
+                    document.executable = executable;
                     document.set_editorconfig(editorconfig);
                     if opening
                         && let Some(retained) = self
@@ -508,7 +637,15 @@ impl RepositoryRuntime {
                     {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
-                        document.reload_undo = retained.reload_undo;
+                        document.file_basis = retained.file_basis;
+                    }
+                    if opening && let Some(unsaved) = unsaved {
+                        let edits = document.recover_unsaved(unsaved);
+                        if gone {
+                            document.note_disk_problem(DiskProblem::Deleted);
+                        }
+                        self.push_lsp_edits(edits);
+                        self.refresh_find_matches();
                     }
                 }
                 if background {
@@ -546,6 +683,7 @@ impl RepositoryRuntime {
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
                     self.pending_line = None;
+                    self.pending_match = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
                     // only when this editor is mounted and owns input again.
@@ -612,6 +750,7 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
+                    let line = line.or_else(|| self.land_pending_match(identity.card));
                     let fragment = self
                         .pending_fragment
                         .take()
@@ -794,6 +933,9 @@ impl RepositoryRuntime {
                     line_task = self
                         .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
+                }
+                if let Some(task) = self.land_pending_match(identity.card) {
+                    line_task = task;
                 }
                 self.refresh_find_matches();
                 // A read-only or unreadable file is not a document a language
@@ -1083,6 +1225,25 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
+            RepositoryAction::EditLines { card, edit } => {
+                if !self.editable_surface_visible() {
+                    return Task::none();
+                }
+                let DocumentState::Editable(document) = &mut self.document else {
+                    return Task::none();
+                };
+                let applied = document.edit_lines(edit);
+                self.last_editor_input = EditorInput::Source;
+                self.language.context_menu_at = None;
+                self.dismiss_editor_results();
+                match applied {
+                    Applied::Changed(edit) => {
+                        self.push_lsp_change(edit);
+                        self.markdown_task(card)
+                    }
+                    Applied::Unchanged => Task::none(),
+                }
+            }
             RepositoryAction::EditorAction { card, action } => {
                 // While a Reload reads the file, the buffer it keeps on screen
                 // still scrolls and takes the caret and selection, which the
@@ -1141,7 +1302,10 @@ impl RepositoryRuntime {
                     text_editor::Action::Edit(_) | text_editor::Action::Scroll { .. }
                 );
                 let applied = match &mut self.document {
-                    DocumentState::Editable(document) => document.apply(action),
+                    DocumentState::Editable(document) => {
+                        document.auto_close = self.auto_close;
+                        document.apply(action)
+                    }
                     _ => Applied::Unchanged,
                 };
                 // A caret movement is not a document change, and neither is
@@ -1216,6 +1380,10 @@ impl RepositoryRuntime {
                 saved_text,
                 result,
             } => {
+                let write_protected = matches!(
+                    result,
+                    Err(crate::editor::retained_save::RetainedSaveError::WriteProtected)
+                );
                 let cleanup = result
                     .as_ref()
                     .ok()
@@ -1247,6 +1415,9 @@ impl RepositoryRuntime {
                 });
                 if owns_snapshot && let DocumentState::Editable(document) = &mut self.document {
                     document.cleanup_recovery = cleanup;
+                    if write_protected {
+                        document.write_protection = WriteProtection::Refused;
+                    }
                 }
                 task
             }
@@ -1325,6 +1496,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let mut saved = false;
+                self.document_read_outrun = self.document_reading && !self.host.is_local();
                 if let DocumentState::Editable(document) = &mut self.document {
                     let ticket = document.active_save.take().expect("matched save ticket");
                     document.error_from_document_watch = false;
@@ -1341,34 +1513,25 @@ impl RepositoryRuntime {
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
                             document.saved_snapshot = ticket.snapshot_source;
+                            if let Some(basis) = ticket.basis {
+                                basis.choose_over(&document.file_basis);
+                            }
                             document.refresh_dirty();
-                            let undone = document
-                                .disk_version
-                                .as_ref()
-                                .is_some_and(|version| version.undone);
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
                             if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
                                 self.document_reload_pending =
                                     self.document_watch.is_some() || !self.host.is_local();
+                                document.left_link = true;
                             }
                             // The buffer now is the file, whichever version
                             // was waiting to be chosen.
                             document.resolve_disk_state();
                             self.disk_comparison = None;
-                            if undone && document.dirty {
-                                // Undone past this save while it was written:
-                                // the buffer is still text the reader took
-                                // back from the file, and must not be saved
-                                // over it unasked.
-                                document.conflict = true;
-                                document.disk_version = Some(DiskVersion {
-                                    text: document.saved_text.clone(),
-                                    disk_hash: content_hash,
-                                    device_revision: document.device_revision,
-                                    undone: true,
-                                });
-                            }
+                            // Stepped back past this save while it was
+                            // written: the buffer is older text again, and
+                            // must not be saved over the file unasked.
+                            document.ask_if_older();
                             document.durability_warning = match durability {
                                 SaveDurability::Durable => None,
                                 SaveDurability::Unconfirmed { error } => Some(error),
@@ -1387,6 +1550,7 @@ impl RepositoryRuntime {
                             );
                             // Read the newer file, so the reader can compare
                             // it or keep their edits over it.
+                            self.end_document_rest();
                             self.document_reload_pending =
                                 self.document_watch.is_some() || !self.host.is_local();
                         }
@@ -1607,6 +1771,7 @@ impl RepositoryRuntime {
                 }
                 // In the background, so that failing again takes nothing
                 // from the buffer: not its keyboard, nor its right to save.
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 Task::none()
             }
@@ -1870,6 +2035,9 @@ impl RepositoryRuntime {
                 self.restore_visible_scroll()
             }
             RepositoryAction::ToggleDiffWrap { .. } => self.toggle_diff_wrap(),
+            RepositoryAction::SetDiffIgnoreWhitespace { card, ignore } => {
+                self.update_diff_ignore_whitespace(card, ignore)
+            }
             RepositoryAction::MeasureDiffWrap { card, available } => {
                 self.measure_diff_wrap(card, available)
             }
@@ -1888,6 +2056,7 @@ impl RepositoryRuntime {
                 let task = self.open_file_entry(card, file);
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
+                self.start_opened_comparison();
                 Task::batch([
                     task,
                     self.ensure_current_diff(card),
@@ -1982,6 +2151,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
+                if !previous.is_immutable() {
+                    return self.settle_departed_change(&identity, &previous, result);
+                }
                 // A comparison that cannot be named for this `HEAD` is
                 // remembered, so the next read does not ask again until
                 // `HEAD` moves; one waiting only on the reader, who moved on
@@ -2025,7 +2197,9 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 // The comparison it replaces names commits that no longer
-                // describe the branch.
+                // describe the branch. Its rows stay until the new ones are
+                // read, and the reader on their line.
+                self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
                 self.diff_basis = basis;
                 let load = self.ensure_current_diff(identity.card);
@@ -2038,9 +2212,12 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.basis_resolution = None;
+                self.followed = None;
+                self.departed = None;
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.reset_diff_viewports();
+                self.start_opened_comparison();
                 let load = self.ensure_current_diff(card);
                 let working = self.trigger_diff_surface_working_diff(card);
                 self.restore_native_viewport();
@@ -2078,7 +2255,12 @@ impl RepositoryRuntime {
                 extend,
             } => {
                 let mut action = *action;
-                if !self.accepts_selected(&identity) || self.diff_basis != basis {
+                // Rows kept on screen until this comparison is read number the
+                // lines of the one before it.
+                if !self.accepts_selected(&identity)
+                    || self.diff_basis != basis
+                    || self.retained_diff().is_some_and(|kept| !kept.restyle)
+                {
                     return Task::none();
                 }
                 if let Some(anchor) = review_begin_anchor(&mut action) {
@@ -2383,8 +2565,21 @@ impl RepositoryRuntime {
                 self.deferred_open = None;
                 self.travel(card, travel)
             }
+            RepositoryAction::OpenMatch {
+                card,
+                path,
+                target,
+                focus,
+            } => {
+                self.deferred_open = None;
+                self.open_match(card, path, target, focus)
+            }
+            RepositoryAction::MatchMissed { .. } => Task::none(),
             RepositoryAction::EditorFocus { change, .. } => {
                 self.keyboard_focus = change == text_editor::FocusChange::Keyboard;
+                if change != text_editor::FocusChange::Lost {
+                    self.settle_on_match();
+                }
                 Task::none()
             }
             RepositoryAction::ZoomFont { .. } | RepositoryAction::ToggleTabFocus { .. } => {

@@ -945,7 +945,6 @@ dependencies = [
  "cagents-mobile-api",
  "cagents-os",
  "cagents-repository",
- "cagents-source-control",
  "clap",
  "clap_complete",
  "croner",
@@ -957,6 +956,7 @@ dependencies = [
  "getrandom 0.4.3",
  "glob",
  "hmac",
+ "ignore",
  "image",
  "imara-diff",
  "jiff",
@@ -964,8 +964,10 @@ dependencies = [
  "libc",
  "memchr",
  "notify",
+ "num-traits",
  "object",
  "p256",
+ "percent-encoding",
  "png 0.18.1",
  "postcard",
  "pulldown-cmark",
@@ -990,6 +992,7 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+ "zeroize",
  "zstd 0.13.3",
 ]
 
@@ -1043,6 +1046,7 @@ dependencies = [
  "image",
  "jiff",
  "libc",
+ "memchr",
  "percent-encoding",
  "postcard",
  "rusqlite",
@@ -1095,6 +1099,7 @@ dependencies = [
  "libc",
  "memchr",
  "postcard",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1245,6 +1250,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
@@ -1351,7 +1357,6 @@ dependencies = [
  "crossbeam-channel",
  "directories",
  "foldhash 0.2.0",
- "glob",
  "iced",
  "iced_accessibility",
  "image",
@@ -1433,12 +1438,15 @@ dependencies = [
  "lsp-types",
  "mermaid-rs-renderer",
  "notify",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "phf",
  "png 0.18.1",
  "pulldown-cmark",
  "qrcode",
  "regex",
  "resvg",
- "roxmltree",
+ "roxmltree 0.21.3",
  "serde",
  "serde_json",
  "shlex 2.0.1",
@@ -1456,6 +1464,7 @@ dependencies = [
  "unicode-width",
  "url",
  "uuid",
+ "wayland-client",
  "yaml-rust",
 ]
 
@@ -3077,7 +3086,7 @@ version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbc773e24e02d4ddd8395fd30dc147524273a83e54e0f312d986ea30de5f5646"
 dependencies = [
- "roxmltree",
+ "roxmltree 0.20.0",
 ]
 
 [[package]]
@@ -6573,6 +6582,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rtrb"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8085,7 +8103,7 @@ dependencies = [
  "kurbo 0.11.3",
  "log",
  "pico-args",
- "roxmltree",
+ "roxmltree 0.20.0",
  "rustybuzz",
  "simplecss",
  "siphasher",

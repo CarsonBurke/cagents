@@ -527,12 +527,23 @@ impl Cagents {
             None
         };
         let caption_source = self.card_caption_source(card);
-        let works_in = home.and_then(|home| self.pane_works_elsewhere(card, home));
+        let works_in = self.pane_works_elsewhere(card, home);
+        #[cfg(target_os = "linux")]
+        let page = self.page_title(card);
+        #[cfg(not(target_os = "linux"))]
+        let page = None;
         let chrome = if self.card_chrome.get(&card.id).is_none_or(|chrome| {
-            !chrome.describes(type_label, &title, &caption_source, works_in.as_deref())
+            !chrome.describes(
+                type_label,
+                &title,
+                page,
+                &caption_source,
+                works_in.as_deref(),
+            )
         }) {
             let caption = caption_source.caption();
             let mut chrome = CardChrome::new(card.id, type_label, &title, &caption)
+                .with_page_title(page)
                 .with_caption_source(caption_source.into_owned())
                 .with_works_in(works_in);
             if let CardKind::Terminal(session) = &card.kind
@@ -1103,10 +1114,13 @@ impl Cagents {
             conversation: Some(own).filter(named).or_else(|| {
                 // What the channel took from this conversation, which a pane
                 // saved before it was named never heard. One that has not
-                // begun gave it nothing: an earlier chat did.
+                // begun gave it nothing: an earlier chat did. Nor did one
+                // right of the agent the channel is named after.
                 leads
                     .filter(|channel| {
-                        !channel.title_source.is_given() && session.launch.session_id.is_some()
+                        !channel.title_source.is_given()
+                            && session.launch.session_id.is_some()
+                            && !self.agent_leads(channel, card.id)
                     })
                     .map(|channel| channel.title.as_str())
                     .filter(named)
@@ -1139,7 +1153,7 @@ impl Cagents {
             return self.browser_agent_title(session.id).unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
                 let session = self.browser_stand_in(card.id).unwrap_or(session);
-                browser_host::site(session)
+                session.site()
             });
         }
         if let CardKind::Chat(session) = &card.kind {
@@ -1345,6 +1359,7 @@ impl Cagents {
         self.sidebar_state.forget_card_attention(card);
         self.sidebar_state.clear_agent_activity(card);
         self.pull_request_inspector.forget_card(card);
+        self.forget_file_search(card);
         if let Some(runtime) = self.cards.remove(&card) {
             match runtime {
                 CardRuntime::Terminal(_handle) => {
@@ -1608,7 +1623,13 @@ impl Cagents {
         self.lifecycle.remove(card);
         self.sidebar_state.clear_agent_activity(card);
         self.set_residency(card, Residency::Hibernated);
-        if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
+        // An install says how it went once its agent has been looked for.
+        let installs = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::account::install::installs(&session.launch).is_some()
+        );
+        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}

@@ -63,7 +63,9 @@ pub enum Capability {
     SessionListingV2,
     ChatLatest,
     DeviceAccountModels,
+    AccountCheck,
     UsageReport,
+    AccountReport,
     ChatRunningCommands,
     LimitWaits,
     ChatSent,
@@ -81,6 +83,16 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    DeviceFileReplace,
+    WorktreeRestore,
+    AgentsLost,
+    PresentNotices,
+    ShowDeviceNotices,
+    AttendedSide,
+    WorktreeCreation,
+    AgentStandings,
+    WatchFiles,
+    SearchFiles,
 }
 
 impl Capability {
@@ -135,7 +147,9 @@ impl Capability {
         Self::SessionListingV2,
         Self::ChatLatest,
         Self::DeviceAccountModels,
+        Self::AccountCheck,
         Self::UsageReport,
+        Self::AccountReport,
         Self::ChatRunningCommands,
         Self::LimitWaits,
         Self::ChatSent,
@@ -153,6 +167,16 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::DeviceFileReplace,
+        Self::WorktreeRestore,
+        Self::AgentsLost,
+        Self::PresentNotices,
+        Self::ShowDeviceNotices,
+        Self::AttendedSide,
+        Self::WorktreeCreation,
+        Self::AgentStandings,
+        Self::WatchFiles,
+        Self::SearchFiles,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -207,7 +231,9 @@ impl Capability {
             Self::SessionListingV2 => "agent.session_listing.v2",
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
+            Self::AccountCheck => "device.accounts.check.v1",
             Self::UsageReport => "usage.report.v1",
+            Self::AccountReport => "account.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
             Self::LimitWaits => "chat.limit_waits.v1",
             Self::ChatSent => "chat.sent.v1",
@@ -227,6 +253,16 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::DeviceFileReplace => "device.file.replace.v1",
+            Self::WorktreeRestore => "worktree.restore.v1",
+            Self::AgentsLost => "agent.lost.v1",
+            Self::PresentNotices => "notifications.presenter.v1",
+            Self::ShowDeviceNotices => "notifications.device.v1",
+            Self::AttendedSide => "notifications.attended.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
+            Self::AgentStandings => "agent.standing.v1",
+            Self::WatchFiles => "device.files.watch.v1",
+            Self::SearchFiles => "device.files.search.v1",
         }
     }
 

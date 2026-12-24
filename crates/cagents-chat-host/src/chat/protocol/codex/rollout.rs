@@ -27,15 +27,23 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::super::terminal_output;
+use super::recorded_agents;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
-    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
+    ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role,
+    ToolStatus, Usage,
 };
 
-/// Rollouts are append-only JSON lines; a conversation this large is refused
-/// rather than read into memory.
-const MAX_ROLLOUT: u64 = 256 * 1024 * 1024;
+/// About how much of a rollout is read at a time for a page of a saved
+/// conversation. Turns stay whole, so one read can cover more.
+const PAGE_BYTES: u64 = 1024 * 1024;
+/// How many items a page holds before it stops taking in earlier turns.
+const PAGE_ITEMS: usize = 100;
+/// How much text and output a page holds before it does the same: a few long
+/// replies can be as large as a whole conversation of short ones.
+const PAGE_TEXT: usize = 2 * 1024 * 1024;
 /// Keep an opening lookup cheap even when a conversation begins with images,
 /// tool output or lengthy instructions.
 const OPENING_BYTES: u64 = 16 * 1024 * 1024;
@@ -62,6 +70,57 @@ pub fn read(path: &Path) -> Result<Vec<Item>, String> {
     Ok(Rollout::open(path)?.read().0)
 }
 
+/// A finished conversation, read from its end a page at a time: it can be far
+/// too long to hold at once.
+pub struct Pages {
+    rollout: Rollout,
+    batches: Vec<Batch>,
+    /// How many of the batches, oldest first, were not handed over yet.
+    remaining: usize,
+}
+
+impl Pages {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let rollout = Rollout::open(path)?;
+        let batches = rollout
+            .batches(PAGE_BYTES, false)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            remaining: batches.len(),
+            rollout,
+            batches,
+        })
+    }
+
+    pub fn are_several(&self) -> bool {
+        self.batches.len() > 1
+    }
+
+    pub fn has_earlier(&self) -> bool {
+        self.remaining > 0
+    }
+
+    /// The items before those already handed over, oldest first. A failed
+    /// read can be tried again.
+    pub fn earlier(&mut self) -> std::io::Result<Vec<Item>> {
+        let mut remaining = self.remaining;
+        let mut read = Vec::new();
+        let (mut count, mut text) = (0, 0);
+        while remaining > 0 && count < PAGE_ITEMS && text < PAGE_TEXT {
+            let items = self.rollout.replay(&self.batches[remaining - 1])?;
+            remaining -= 1;
+            count += items.len();
+            text += items
+                .iter()
+                .map(|item| item.content.byte_len())
+                .sum::<usize>();
+            read.push(items);
+        }
+        self.remaining = remaining;
+        Ok(read.into_iter().rev().flatten().collect())
+    }
+}
+
 /// One securely opened rollout and the file version we observed on opening it.
 pub struct Rollout {
     file: File,
@@ -72,9 +131,6 @@ pub struct Rollout {
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
         let (file, metadata) = open(path)?;
-        if metadata.len() > MAX_ROLLOUT {
-            return Err("The Codex rollout must be a regular file smaller than 256 MiB".into());
-        }
         Ok(Self {
             file,
             metadata,
@@ -105,9 +161,9 @@ impl Rollout {
         (items, finished)
     }
 
-    /// What came after the message its sender gave the ID `message`
-    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
-    pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
+    /// What the turn did after the message its sender gave the ID `message`
+    /// (`clientUserMessageId`), or `None` if it isn't there.
+    pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
         let length = self.metadata.len();
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
         let mut record = Vec::new();
@@ -127,8 +183,12 @@ impl Rollout {
                         && item["client_id"] == message
                 })
             {
-                let rest = self.span(end, length.saturating_sub(end));
-                return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
+                let turn = rest_of_turn(&mut reader)?;
+                return Ok(Some(After {
+                    items: parse_from(self.span(end, turn.bytes), line, &self.stopped_by_updates),
+                    usage: turn.usage,
+                    answered: turn.answered,
+                }));
             }
         }
         Ok(None)
@@ -137,15 +197,46 @@ impl Rollout {
     /// Index whole turns and physical line numbers. Cold cursor reads also
     /// capture potential explicit IDs without decoding ordinary records.
     pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {
+        self.batches_from(Position::default(), target_bytes, capture_ids)
+    }
+
+    /// The batches of a rollout that has only grown since `known` were
+    /// indexed with the same target. The last of them can have grown too, so
+    /// reading starts over from there.
+    pub fn grown_batches(
+        &self,
+        known: &[Batch],
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
+        let Some((last, whole)) = known.split_last() else {
+            return self.batches(target_bytes, capture_ids);
+        };
+        let mut batches = whole.to_vec();
+        batches.extend(self.batches_from(last.start, target_bytes, capture_ids)?);
+        Ok(batches)
+    }
+
+    /// Index from `first`, which has to begin the file or a turn.
+    fn batches_from(
+        &self,
+        first: Position,
+        target_bytes: u64,
+        capture_ids: bool,
+    ) -> std::io::Result<Vec<Batch>> {
         const TURN_MARKER_BYTES: u64 = 4096;
         let record_bytes = if capture_ids {
             ID_RECORD_BYTES
         } else {
             TURN_MARKER_BYTES
         };
-        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
+        let length = self.metadata.len().saturating_sub(first.byte);
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(first.byte, length));
         let mut batches = Vec::new();
-        let mut start = Boundary::default();
+        let mut start = Boundary {
+            position: first,
+            ..Boundary::default()
+        };
         let mut turn = start;
         let mut next = start;
         let mut explicit = capture_ids.then(Vec::new);
@@ -238,6 +329,24 @@ impl Rollout {
         Ok(items)
     }
 
+    /// What the rollout ended on when it was opened.
+    pub fn ending(&self) -> std::io::Result<Ending> {
+        const BYTES: u64 = 4096;
+        let end = self.metadata.len();
+        let mut bytes = vec![0; end.min(BYTES) as usize];
+        let start = end - bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start)?;
+        Ok(Ending { end, bytes })
+    }
+
+    /// Whether the rollout still holds `ending` where it was. Codex only
+    /// appends to a rollout, so one that does still has all that came before.
+    pub fn continues(&self, ending: &Ending) -> bool {
+        let mut bytes = vec![0; ending.bytes.len()];
+        let start = ending.end - ending.bytes.len() as u64;
+        self.file.read_exact_at(&mut bytes, start).is_ok() && bytes == ending.bytes
+    }
+
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
         Positioned {
             file: &self.file,
@@ -266,13 +375,28 @@ struct Position {
     line: usize,
 }
 
+/// The last bytes of a rollout and where they ended.
+pub struct Ending {
+    end: u64,
+    bytes: Vec<u8>,
+}
+
+impl Ending {
+    /// How long the rollout was.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+}
+
 /// A range beginning at the file's start or a confirmed turn boundary.
+#[derive(Clone)]
 pub struct Batch {
     start: Position,
     end: Position,
     explicit: ExplicitIds,
 }
 
+#[derive(Clone)]
 enum ExplicitIds {
     Unscanned,
     Known(Arc<[IdHint]>),
@@ -655,6 +779,83 @@ struct IdentityItem {
     id: Option<String>,
 }
 
+/// What a rollout has of a turn after the message that began it.
+pub struct After {
+    /// Oldest first.
+    pub items: Vec<Item>,
+    /// The conversation's counts as of the turn's last response, as a live
+    /// one reports them.
+    pub usage: Usage,
+    /// Whether Codex completed the turn with an answer. One that failed, was
+    /// stopped or never ended did not.
+    pub answered: bool,
+}
+
+#[derive(Default)]
+struct RestOfTurn {
+    bytes: u64,
+    usage: Usage,
+    answered: bool,
+}
+
+/// Reads on in `reader` to the end of the turn under way there: what ended
+/// it, the start of another, or the last whole record.
+fn rest_of_turn(reader: &mut impl BufRead) -> std::io::Result<RestOfTurn> {
+    let mut turn = RestOfTurn::default();
+    let mut failed = false;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let bytes = reader.read_until(b'\n', &mut line)?;
+        if bytes == 0 || !line.ends_with(b"\n") {
+            return Ok(turn);
+        }
+        let before = turn.bytes;
+        turn.bytes += bytes as u64;
+        // Most records are long and none of these.
+        if !std::str::from_utf8(&line).is_ok_and(|line| line.contains("\"event_msg\"")) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        let payload = &record["payload"];
+        if payload["type"] == "token_count" {
+            if payload["info"].is_object() {
+                turn.usage = usage(&payload["info"]);
+            }
+            continue;
+        }
+        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+            RecordKind::TurnEnd => {
+                let answer = payload["last_agent_message"].as_str().unwrap_or_default();
+                turn.answered = !failed && !answer.trim().is_empty();
+                return Ok(turn);
+            }
+            RecordKind::Aborted => return Ok(turn),
+            RecordKind::TurnStart => {
+                turn.bytes = before;
+                return Ok(turn);
+            }
+            RecordKind::Error => failed = true,
+            _ => {}
+        }
+    }
+}
+
+/// The counts of a `token_count` record.
+fn usage(info: &Value) -> Usage {
+    let (total, last) = (&info["total_token_usage"], &info["last_token_usage"]);
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    Usage {
+        input_tokens: count(&total["input_tokens"]),
+        output_tokens: count(&total["output_tokens"]),
+        context_tokens: count(&last["total_tokens"]),
+        context_limit: count(&info["model_context_window"]),
+        ..Usage::default()
+    }
+}
+
 fn starts_turn(line: &[u8]) -> bool {
     // The prefilter can miss an escaped spelling. Only a match confirmed by
     // the replay parser can start a new batch.
@@ -721,7 +922,7 @@ fn open(path: &Path) -> Result<(File, Metadata), String> {
         .map_err(|error| format!("Cannot open the Codex rollout: {error}"))?;
     let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
-        return Err("The Codex rollout must be a regular file smaller than 256 MiB".into());
+        return Err("The Codex rollout must be a regular file".into());
     }
     Ok((file, metadata))
 }
@@ -730,8 +931,12 @@ fn open(path: &Path) -> Result<(File, Metadata), String> {
 /// reach its start. Read only the account's exact rollout and stop at the first
 /// user text that names the conversation.
 pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
-    let path = crate::agent::codex_rollout(home, id).ok()?;
-    let (file, metadata) = open(&path).ok()?;
+    opening_title_at(&crate::agent::codex_rollout(home, id).ok()?, id)
+}
+
+/// [`opening_title`] from the rollout at `path`.
+pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::OpeningTitle> {
+    let (file, metadata) = open(path).ok()?;
     let mut reader = BufReader::new(file.take(metadata.len().min(OPENING_BYTES)));
     let mut line = Vec::new();
     let mut exact = false;
@@ -1040,6 +1245,13 @@ fn parse_from(
                     represented: false,
                     finished: false,
                     opaque_exec: payload["type"] == "custom_tool_call" && payload["name"] == "exec",
+                    // Codex offers its own under these names, or under none,
+                    // which it also calls "functions".
+                    own: matches!(
+                        payload["namespace"].as_str().unwrap_or_default(),
+                        "" | "functions" | "multi_agent_v1" | "collaboration"
+                    ),
+                    returned: None,
                 });
             }
             RecordKind::RawOutput => turn.output(payload),
@@ -1177,6 +1389,11 @@ struct RawCall {
     represented: bool,
     finished: bool,
     opaque_exec: bool,
+    /// Whether the call may have been one of Codex's own to another agent,
+    /// rather than an MCP server's of the same name.
+    own: bool,
+    /// What it answered, whole, where it was such a call.
+    returned: Option<String>,
 }
 
 impl RawCall {
@@ -1185,12 +1402,43 @@ impl RawCall {
             return false;
         };
         superseded_by(name) == Some(kind)
-            || (name == "spawn_agent" && kind == Recorded::SubAgentActivity)
+            || (kind == Recorded::SubAgentActivity
+                && match item["kind"].as_str() {
+                    Some("started") => name == "spawn_agent",
+                    Some("interacted") => {
+                        matches!(name.as_str(), "send_message" | "followup_task")
+                    }
+                    Some("interrupted") => {
+                        matches!(name.as_str(), "interrupt_agent" | "stop_agent")
+                    }
+                    _ => false,
+                })
             || (kind == Recorded::McpToolCall
                 && item["tool"].as_str().is_some_and(|tool| {
                     name.strip_suffix(tool)
                         .is_some_and(|prefix| prefix.ends_with("__"))
                 }))
+    }
+}
+
+impl RawCall {
+    /// The call as the chat shows it, with its place: one to another agent
+    /// says what it did, as it did live.
+    fn shown(mut self) -> (usize, Item) {
+        if self.own
+            && let ItemContent::Tool {
+                name,
+                input,
+                status: ToolStatus::Succeeded,
+                ..
+            } = &self.item.content
+            && let Some((role, content)) =
+                recorded_agents::call(name, input, self.returned.as_deref())
+        {
+            self.item.role = role;
+            self.item.content = content;
+        }
+        (self.at, self.item)
     }
 }
 
@@ -1211,12 +1459,15 @@ impl RawTurn {
         call.finished = true;
         if let ItemContent::Tool {
             name,
+            input,
             output,
             status,
-            ..
         } = &mut call.item.content
         {
             let text = value_text(&payload["output"]);
+            if call.own && recorded_agents::call(name, input, None).is_some() {
+                call.returned = Some(text.clone());
+            }
             // Codex's reply to a model that named a tool it doesn't have,
             // which nothing ran: a failure, said in the reader's words.
             if ["unsupported call: ", "unsupported custom tool call: "]
@@ -1238,7 +1489,7 @@ impl RawTurn {
             Some("ImageView") => Recorded::ImageView,
             Some("WebSearch") => Recorded::WebSearch,
             Some("CollabAgentToolCall") => Recorded::CollabAgentToolCall,
-            Some("SubAgentActivity") if item["kind"] == "started" => Recorded::SubAgentActivity,
+            Some("SubAgentActivity") => Recorded::SubAgentActivity,
             Some("McpToolCall") => Recorded::McpToolCall,
             _ => return,
         };
@@ -1279,7 +1530,7 @@ impl RawTurn {
                 // running more work. Only the wrapper's own output lets
                 // its attributed children replace it.
                 .filter(|call| !call.represented || (call.opaque_exec && !call.finished))
-                .map(|call| (call.at, call.item)),
+                .map(RawCall::shown),
         );
     }
 }
@@ -1362,12 +1613,14 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 /// - CollabAgentToolCall: spawn_agent, send_input, wait, wait_agent,
 ///   close_agent, resume_agent.
 ///
-/// A SubAgentActivity item with kind "started" also supersedes spawn_agent.
+/// A SubAgentActivity item also supersedes the call it records: spawn_agent
+/// for one of kind "started", send_message or followup_task for "interacted"
+/// and interrupt_agent or stop_agent for "interrupted".
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
-/// Every other name, including update_plan, send_message, followup_task and
-/// sleep, has no superseding kind. Keeping an unknown call twice is safer
-/// than hiding work that no item describes.
+/// Every other name, including update_plan and sleep, has no superseding
+/// kind. Keeping an unknown call twice is safer than hiding work that no
+/// item describes.
 fn superseded_by(raw_name: &str) -> Option<Recorded> {
     match raw_name {
         "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" | "exec"
@@ -1382,12 +1635,46 @@ fn superseded_by(raw_name: &str) -> Option<Recorded> {
     }
 }
 
+/// How a recorded step ended. A rollout holds items once they are complete.
 fn item_status(item: &Value) -> ToolStatus {
-    match item["status"].as_str() {
-        Some("failed") => ToolStatus::Failed,
-        Some("declined") => ToolStatus::Denied,
-        Some("in_progress" | "inProgress") => ToolStatus::Running,
-        _ => ToolStatus::Succeeded,
+    super::step_status(item["status"].as_str(), true)
+}
+
+/// A path as the file system knows it: Codex records some as `file://` URIs.
+fn recorded_path(path: &Value) -> String {
+    let path = path.as_str().unwrap_or_default();
+    path.starts_with("file://")
+        .then(|| url::Url::parse(path).ok()?.to_file_path().ok())
+        .flatten()
+        .and_then(|path| path.into_os_string().into_string().ok())
+        // How Codex writes a path it can't put in a URI.
+        .filter(|path| !path.contains('\0'))
+        .unwrap_or_else(|| path.strip_prefix("file://").unwrap_or(path).to_owned())
+}
+
+/// An MCP call, named as the live chat names it: by the app it went through
+/// or its server, and then its tool.
+fn mcp_call(item: &Value) -> ItemContent {
+    let named = |key: &str| item[key].as_str().filter(|name| !name.trim().is_empty());
+    let tool = named("actionName")
+        .or_else(|| named("tool"))
+        .unwrap_or("tool");
+    let error = item["error"]["message"].as_str();
+    ItemContent::Tool {
+        name: match named("appName").or_else(|| named("server")) {
+            Some(server) => format!("{server} / {tool}"),
+            None => tool.to_owned(),
+        },
+        input: super::arguments(&item["arguments"]),
+        output: match error {
+            Some(error) => bounded(error),
+            None => bounded(&content_text(&item["result"]["content"])),
+        },
+        status: if error.is_some() || item["result"]["isError"] == true {
+            ToolStatus::Failed
+        } else {
+            item_status(item)
+        },
     }
 }
 
@@ -1482,55 +1769,39 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
         "CommandExecution" => ItemContent::Command {
             label: String::new(),
             command: command_line(&item["command"]),
-            working_directory: item["cwd"]
-                .as_str()
-                .map(|cwd| cwd.strip_prefix("file://").unwrap_or(cwd).to_owned())
-                .unwrap_or_default(),
+            working_directory: recorded_path(&item["cwd"]),
             action: CommandAction::Run,
             status: status(),
             exit_code: item["exit_code"]
                 .as_i64()
                 .and_then(|code| i32::try_from(code).ok()),
             duration_ms: None,
-            output: bounded(item["aggregated_output"].as_str().unwrap_or_default()),
+            output: bounded(&terminal_output::display(
+                item["aggregated_output"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+            )),
         },
         "FileChange" => ItemContent::Changes {
             changes: recorded_changes(&item["changes"]),
             status: status(),
         },
-        "McpToolCall" => ItemContent::Tool {
-            name: item["tool"].as_str().unwrap_or("tool").into(),
-            input: value_text(&item["arguments"]),
-            output: bounded(&content_text(&item["result"]["content"])),
-            status: if item["result"]["isError"] == true {
-                ToolStatus::Failed
-            } else {
-                status()
-            },
-        },
-        "CollabAgentToolCall" => ItemContent::Tool {
-            name: "Agent".into(),
-            input: item["tool"].as_str().unwrap_or_default().into(),
-            output: String::new(),
-            status: status(),
-        },
-        "SubAgentActivity" if item["kind"] == "started" => ItemContent::Tool {
-            name: "Agent".into(),
-            input: item["agent_path"].as_str().unwrap_or_default().into(),
-            output: String::new(),
-            status: ToolStatus::Succeeded,
-        },
-        "SubAgentActivity" => return None,
+        "McpToolCall" => mcp_call(item),
+        "CollabAgentToolCall" | "SubAgentActivity" => return recorded_agents::item(item),
         "WebSearch" => ItemContent::WebSearch {
             query: item["query"].as_str().unwrap_or_default().into(),
             results: Vec::new(),
         },
-        "ImageView" => ItemContent::Image {
-            path: item["path"].as_str().unwrap_or_default().into(),
-            description: String::new(),
-            reference: None,
-            steered: false,
-        },
+        "ImageView" => {
+            let path = recorded_path(&item["path"]);
+            ItemContent::Image {
+                description: super::image_file_name(&path).unwrap_or_default().into(),
+                path,
+                reference: None,
+                steered: false,
+            }
+        }
         // The `compacted` record that accompanies it carries any summary.
         "ContextCompaction" => return None,
         "Extension" => ItemContent::Tool {
@@ -1628,6 +1899,140 @@ mod tests {
 
     thread_local! {
         pub(super) static LINE_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_saved_conversation_reads_from_its_end_one_page_at_a_time() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        let padding = "x".repeat(PAGE_BYTES as usize / 40);
+        for turn in 0..160 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            for text in [format!("Reply {turn}"), padding.clone()] {
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let whole = read(&path).unwrap();
+        assert_eq!(whole.len(), 320);
+        let mut pages = Pages::open(&path).unwrap();
+        assert!(pages.are_several());
+        let newest = pages.earlier().unwrap();
+        assert!((PAGE_ITEMS..whole.len()).contains(&newest.len()));
+        assert!(pages.has_earlier());
+        let mut read = vec![newest];
+        while pages.has_earlier() {
+            read.insert(0, pages.earlier().unwrap());
+        }
+        assert_eq!(read.concat(), whole);
+        assert!(pages.earlier().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_index_follows_a_growing_rollout_as_if_read_whole() {
+        use std::io::Write as _;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        for turn in 0..40 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            // Turns under, around and well over the size of a batch.
+            for reply in 0..turn % 7 {
+                let text = format!("Reply {turn}.{reply} {}", "x".repeat(turn * 5));
+                records.push_str(&message("assistant", &text).to_string());
+                records.push('\n');
+            }
+        }
+        let spans = |batches: &[Batch]| {
+            batches
+                .iter()
+                .map(|batch| (batch.start.byte, batch.start.line, batch.end.byte))
+                .collect::<Vec<_>>()
+        };
+        std::fs::write(&path, "").unwrap();
+        let mut known = Vec::new();
+        // Pieces end within records as well as between them.
+        for piece in records.as_bytes().chunks(701) {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(piece)
+                .unwrap();
+            let rollout = Rollout::open(&path).unwrap();
+            known = rollout.grown_batches(&known, 600, true).unwrap();
+            assert_eq!(spans(&known), spans(&rollout.batches(600, true).unwrap()));
+        }
+        assert!(known.len() > 10);
+    }
+
+    #[test]
+    fn a_long_finished_conversation_opens_on_its_end_and_loads_what_came_before() {
+        use crate::chat::{Command, Event, Launch};
+        let id = "01a1b0ba-e200-7000-8000-000000000002";
+        let root = tempfile::tempdir().unwrap();
+        let day = root.path().join("sessions/2026/11/06");
+        std::fs::create_dir_all(&day).unwrap();
+        let path = day.join(format!("rollout-2026-11-06T12-00-00-{id}.jsonl"));
+        let mut records = format!(
+            "{}\n",
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/tmp"}})
+        );
+        for turn in 0..4 {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            for (role, text) in [
+                ("user", format!("Question {turn}")),
+                ("assistant", "x".repeat(PAGE_BYTES as usize)),
+            ] {
+                records.push_str(&message(role, &text).to_string());
+                records.push('\n');
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+        for name in ["HOME", "CODEX_HOME"] {
+            recipe
+                .environment
+                .insert(name.into(), root.path().to_str().unwrap().to_owned());
+        }
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe,
+            session_id: Some(id.into()),
+            draft_model: None,
+        };
+        let (_, mut adapter) = super::super::create_history_for_start(&launch, "Finished").unwrap();
+        let mut step = adapter.initialize().unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::OpeningTitle(_)))
+        );
+        let mut read: Vec<Item> = Vec::new();
+        let mut pages = 0;
+        loop {
+            let (items, has_earlier) = step
+                .events
+                .into_iter()
+                .find_map(|event| match event {
+                    Event::History {
+                        items, has_earlier, ..
+                    } => Some((items, has_earlier)),
+                    _ => None,
+                })
+                .unwrap();
+            read.splice(0..0, items);
+            pages += 1;
+            if !has_earlier {
+                break;
+            }
+            step = adapter.command(Command::LoadEarlier).unwrap();
+        }
+        assert!(pages > 1);
+        assert_eq!(read, super::read(&path).unwrap());
+        assert!(adapter.command(Command::LoadEarlier).is_err());
     }
 
     #[test]
@@ -2193,7 +2598,7 @@ mod tests {
                 "command cargo test",
                 "command cargo clippy",
                 "tool exec",
-                "tool spawn_agent",
+                "tool spawnAgent",
                 "New checks pass.",
                 "Tidy up",
                 "tool plan",
@@ -2256,6 +2661,91 @@ mod tests {
             item["id"] = "unrelated".into();
             let items = parse(lines(&[raw("second"), completed(item)]).as_bytes());
             assert_eq!(items.len(), 2, "{name}: different IDs cannot supersede");
+        }
+    }
+
+    /// A saved step reads as it did live, whatever way Codex recorded it.
+    #[test]
+    fn a_saved_step_says_what_it_said_live() {
+        let saved = |item: Value| turn_item(&item).unwrap().1;
+        let ItemContent::Command {
+            output,
+            working_directory,
+            ..
+        } = saved(
+            json!({"type":"CommandExecution","command":["bash","-lc","make"],
+            "cwd":"file:///work/my%20project","status":"completed",
+            "aggregated_output":"\u{1b}[32mok\u{1b}[0m\n10%\r100%"}),
+        )
+        else {
+            panic!("not a command");
+        };
+        assert_eq!(output, "ok\n100%");
+        assert_eq!(working_directory, "/work/my project");
+
+        for (item, name, output, status) in [
+            (
+                json!({"type":"McpToolCall","server":"linear","tool":"get_issue","arguments":{},
+                    "status":"failed","error":{"message":"No such issue"}}),
+                "linear / get_issue",
+                "No such issue",
+                ToolStatus::Failed,
+            ),
+            (
+                json!({"type":"McpToolCall","server":"codex_apps","appName":"Linear","tool":"linear_get_issue",
+                    "actionName":"get_issue","arguments":{},"status":"completed",
+                    "result":{"content":[{"type":"text","text":"Open"}]}}),
+                "Linear / get_issue",
+                "Open",
+                ToolStatus::Succeeded,
+            ),
+            (
+                json!({"type":"McpToolCall","tool":"get_issue","arguments":{},"status":"inProgress"}),
+                "get_issue",
+                "",
+                ToolStatus::Stopped,
+            ),
+        ] {
+            let ItemContent::Tool {
+                name: shown,
+                output: said,
+                status: ended,
+                ..
+            } = saved(item)
+            else {
+                panic!("not a tool");
+            };
+            assert_eq!(
+                (shown.as_str(), said.as_str(), ended),
+                (name, output, status)
+            );
+        }
+
+        for (status, ended) in [
+            ("in_progress", ToolStatus::Stopped),
+            ("interrupted", ToolStatus::Stopped),
+            ("declined", ToolStatus::Denied),
+            ("completed", ToolStatus::Succeeded),
+        ] {
+            let ItemContent::Changes { status: shown, .. } =
+                saved(json!({"type":"FileChange","changes":{},"status":status}))
+            else {
+                panic!("not an edit");
+            };
+            assert_eq!(shown, ended, "{status}");
+        }
+
+        for path in ["file:///work/Screen%20shot.png", "/work/Screen shot.png"] {
+            let ItemContent::Image {
+                path, description, ..
+            } = saved(json!({"type":"ImageView","path":path}))
+            else {
+                panic!("not an image");
+            };
+            assert_eq!(
+                (path.as_str(), description.as_str()),
+                ("/work/Screen shot.png", "Screen shot.png")
+            );
         }
     }
 
@@ -2434,9 +2924,9 @@ mod tests {
         assert_eq!(
             tool_summary(&rollout),
             [
-                "tool spawn_agent",
+                "tool spawnAgent",
                 "command cargo test",
-                "tool wait_agent",
+                "tool wait",
                 "command cargo clippy",
                 "tool update_plan",
             ]
@@ -2462,11 +2952,75 @@ mod tests {
         assert_eq!(
             tool_summary(&rollout),
             [
-                "tool Agent",
-                "tool send_message",
+                "tool spawnAgent",
+                "tool sendMessage",
                 "command cargo test",
-                "tool followup_task",
+                "tool followupTask",
                 "tool sleep",
+            ]
+        );
+    }
+
+    /// A message and a stop leave one row each, and one Codex did not carry
+    /// out keeps the call that says why.
+    #[test]
+    fn each_step_with_another_agent_shows_once() {
+        let call = |id: &str, name: &str, arguments: &str| json!({"type":"response_item","payload":{"type":"function_call","call_id":id,"namespace":"collaboration","name":name,"arguments":arguments}});
+        let returned = |id: &str, output: &str| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":output}});
+        let activity = |id: &str, kind: &str| {
+            completed(
+                json!({"type":"SubAgentActivity","id":id,"kind":kind,"agent_thread_id":"thread-a","agent_path":"/root/review"}),
+            )
+        };
+        let rollout = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            call(
+                "a",
+                "send_message",
+                r#"{"target":"review","message":"gAAAA"}"#,
+            ),
+            activity("a", "interacted"),
+            returned("a", ""),
+            call("b", "wait_agent", "{}"),
+            returned("b", r#"{"message":"Wait completed.","timed_out":false}"#),
+            activity("turn-completed:1", "completed"),
+            call("c", "interrupt_agent", r#"{"target":"review"}"#),
+            activity("c", "interrupted"),
+            returned("c", r#"{"previous_status":"running"}"#),
+            call(
+                "d",
+                "followup_task",
+                r#"{"target":"gone","message":"gAAAA"}"#,
+            ),
+            returned("d", "agent with id gone not found"),
+            call("e", "stop_agent", r#"{"target":"review"}"#),
+            activity("e", "interrupted"),
+            returned("e", ""),
+            // Another server's tool of the same name is not Codex's.
+            json!({"type":"response_item","payload":{"type":"function_call","namespace":"mcp__mail","name":"send_message","arguments":"{}"}}),
+        ]);
+        let steps = parse(rollout.as_bytes())
+            .into_iter()
+            .map(|item| match item.content {
+                ItemContent::Tool {
+                    name,
+                    input,
+                    status,
+                    ..
+                } => (name, input, status),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let step = |name: &str, input: &str, status| (name.into(), input.into(), status);
+        assert_eq!(
+            steps,
+            [
+                step("sendMessage", "", ToolStatus::Succeeded),
+                step("wait", "", ToolStatus::Succeeded),
+                step("interruptAgent", "", ToolStatus::Succeeded),
+                step("followupTask", "", ToolStatus::Failed),
+                step("interruptAgent", "", ToolStatus::Succeeded),
+                step("send_message", "{}", ToolStatus::Succeeded),
             ]
         );
     }
@@ -2481,7 +3035,7 @@ mod tests {
                 json!({"type":"SubAgentActivity","id":"agent-finished","kind":"finished","agent_path":"/root/review"}),
             ),
         ]);
-        assert_eq!(tool_summary(&rollout), ["tool spawn_agent"]);
+        assert_eq!(tool_summary(&rollout), ["tool spawnAgent"]);
     }
 
     #[test]

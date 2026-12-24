@@ -50,6 +50,11 @@ use retirement::*;
 const UNANSWERED_GRACE: Duration = Duration::from_secs(15);
 const CHAT_ATTACH_TIMEOUT: Duration = Duration::from_secs(70);
 const CHAT_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often one send asks for its account switch while what the conversation
+/// shows keeps going out of date.
+const SWITCH_ASKS: usize = 4;
+/// How long a refused switch waits for the newer state it was refused for.
+const SWITCH_NEWER_STATE: Duration = Duration::from_secs(2);
 const CHAT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub fn restore_intent(intent: Intent, policy: crate::instance::WindowRestorePolicy) -> Intent {
@@ -768,6 +773,8 @@ struct ReadState {
     /// a base the daemon's changes can follow.
     resync: bool,
     ahead: Ahead,
+    /// Whether the chat was hidden since the last answer taken in sight.
+    behind: bool,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -821,6 +828,21 @@ impl Reads {
             state.ahead = Ahead::No;
         }
         ended
+    }
+    fn fall_behind(&self) {
+        self.state().behind = true;
+    }
+    /// An answer arrived for a chat that is `visible`: what is held is what
+    /// there is, unless the answer could not be used. Returns whether it may
+    /// not have been until now.
+    fn catch_up(&self, visible: &AtomicBool) -> bool {
+        let mut state = self.state();
+        visible.load(Ordering::Acquire) && !state.resync && std::mem::take(&mut state.behind)
+    }
+    /// Whether the chat fell behind and no read is to tell what it missed.
+    fn left_behind(&self) -> bool {
+        let state = self.state();
+        state.behind && !state.due && state.pending.is_none()
     }
     /// Ask for one read of a hidden chat.
     fn ask_ahead(&self) {
@@ -1429,6 +1451,14 @@ impl ClientHandle {
         self.inner
             .publication
             .replace(snapshot, &self.inner.body_requested, false, false);
+        self.deliver_unchanged_for_test();
+    }
+
+    /// Deliver the reply that says nothing changed since what is held.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn deliver_unchanged_for_test(&self) {
+        self.inner.reads.catch_up(&self.inner.visible);
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1719,9 +1749,90 @@ impl ClientHandle {
         )
     }
 
-    /// Moves the idle conversation `source` to `replacement`'s account
-    /// before a send, unless `cancel` takes the send back first.
+    /// Moves this idle conversation, saved as `source`, to `replacement`'s
+    /// account before a send made while it showed `shown`, unless `cancel`
+    /// takes the send back first.
     pub fn switch_account(
+        &self,
+        endpoint: DeviceEndpoint,
+        source: Session,
+        replacement: Session,
+        shown: &Snapshot,
+        cancel: SwitchCancel,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let wake = Arc::new(wake);
+        self.ask_until_current(shown, &cancel, |generation| {
+            let wake = Arc::clone(&wake);
+            Self::ask_to_switch(
+                endpoint,
+                source.clone(),
+                replacement.clone(),
+                generation,
+                cancel.clone(),
+                move |change| wake(change),
+            )
+        })
+    }
+
+    /// Asks for a switch from the state in `shown`, and again from this
+    /// conversation's newer one where the daemon finds the first out of date.
+    ///
+    /// A turn's last reports, such as its final usage, can follow its end, so
+    /// a send right after it names a state that has just passed. The switch
+    /// is still the one the person asked for while no other turn has begun
+    /// and the settings it takes along are those they saw. The daemon judges
+    /// each state afresh, so one with work under way is refused as ever.
+    fn ask_until_current<T>(
+        &self,
+        shown: &Snapshot,
+        cancel: &SwitchCancel,
+        mut ask: impl FnMut(u64) -> Result<T, StartFailure>,
+    ) -> Result<T, StartFailure> {
+        let mut generation = shown.generation;
+        for _ in 1..SWITCH_ASKS {
+            let refused = match ask(generation) {
+                Err(failure)
+                    if failure.recovery == super::Recovery::NotAdmitted
+                        && failure.message == super::failure::ACCOUNT_SWITCH_OUTDATED =>
+                {
+                    failure
+                }
+                answered => return answered,
+            };
+            cancel.ask_again();
+            // The newer state arrives over this conversation's own
+            // connection, which the refusal can overtake.
+            let deadline = Instant::now() + SWITCH_NEWER_STATE;
+            let newer = loop {
+                let current = self.snapshot();
+                if current.generation != generation {
+                    break current;
+                }
+                if cancel.cancelled() {
+                    return Err(switch_withdrawn());
+                }
+                if !self.is_connected() || Instant::now() >= deadline {
+                    return Err(refused);
+                }
+                thread::sleep(Duration::from_millis(10));
+            };
+            if newer.exited
+                || newer.turn_generation != shown.turn_generation
+                || newer.permission_mode != shown.permission_mode
+                || newer.selected_model != shown.selected_model
+                || newer.reasoning != shown.reasoning
+                || newer.fast_mode != shown.fast_mode
+            {
+                return Err(refused);
+            }
+            generation = newer.generation;
+        }
+        ask(generation)
+    }
+
+    /// Asks the daemon once for the switch of [`Self::switch_account`].
+    fn ask_to_switch(
         endpoint: DeviceEndpoint,
         source: Session,
         replacement: Session,
@@ -2601,7 +2712,12 @@ impl ClientHandle {
                         // the visible frame. The daemon announces a change
                         // for that frame too, and the read this makes finds
                         // nothing newer.
-                        Some(true) if std::mem::take(&mut fell_behind) => {
+                        // One shown again before the daemon heard it was
+                        // hidden ignored what was announced meanwhile.
+                        Some(true)
+                            if std::mem::take(&mut fell_behind)
+                                || visibility_reads.left_behind() =>
+                        {
                             visibility_reads.mark_due();
                         }
                         _ => {}
@@ -2881,11 +2997,15 @@ impl ClientHandle {
                             if resident != Some(true) && body_requested.load(Ordering::Acquire) {
                                 reads.resync();
                             }
-                            if shown() { wake(Wake::Changed); }
+                            if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         } else if body_requested.load(Ordering::Acquire) && !publication.current.load().resident {
                             // A conditional read was already in flight at hide.
                             // Its unchanged response cannot hydrate an evicted base.
                             reads.resync();
+                        } else if reads.catch_up(&visible) {
+                            // Nothing was missed, which the surface can't tell
+                            // from an answer that is still to come.
+                            wake(Wake::Changed);
                         }
                         answered(false);
                     },
@@ -2923,7 +3043,7 @@ impl ClientHandle {
                         let resident = publication.current.load().resident;
                         if !accepted || (body_requested.load(Ordering::Acquire) && !resident) {
                             reads.resync();
-                        } else if shown() { wake(Wake::Changed); }
+                        } else if shown() { reads.catch_up(&visible); wake(Wake::Changed); }
                         answered(false);
                         let state = publication.current.load();
                         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_client", chat_id = %id,
@@ -3060,6 +3180,11 @@ impl ClientHandle {
         self.inner.alive.load(Ordering::Acquire)
     }
 
+    /// Whether a chat shown again may still hold what it held when it was
+    /// hidden: the read made for showing it has not been answered.
+    pub fn is_behind(&self) -> bool {
+        self.inner.reads.state().behind
+    }
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.publication.current.load().snapshot.clone()
     }
@@ -3687,6 +3812,9 @@ impl ClientHandle {
             return Err("Chat is disconnected".into());
         }
         let changed = self.inner.visible.swap(interested, Ordering::AcqRel) != interested;
+        if changed && !interested {
+            self.inner.reads.fall_behind();
+        }
         if interested || !retain_body {
             self.inner.reads.cancel_ahead();
         }
@@ -3834,10 +3962,11 @@ impl ClientHandle {
 /// Retire replay evidence only after every durable reference owned by this GUI
 /// has been replaced and saved. This never starts a daemon or a provider process.
 /// Retrying a lost acknowledgement is harmless.
+/// Each terminal comes with the live proof saved for it, if it has one.
 /// Results correspond to the input order. A rejected terminal does not block
 /// other receipts, and a missing daemon has no in-memory receipts to retire.
 pub fn acknowledge_terminal_handoffs(
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     if terminals.is_empty() {
         return Vec::new();
@@ -3851,7 +3980,7 @@ pub fn acknowledge_terminal_handoffs(
 
 fn acknowledge_terminal_handoffs_on(
     connection: Result<crate::control::ControlClient, crate::control::ControlError>,
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     use crate::control::ControlError;
 
@@ -3870,24 +3999,24 @@ fn acknowledge_terminal_handoffs_on(
     let mut connection_failure: Option<String> = None;
     terminals
         .iter()
-        .map(|terminal| {
+        .map(|(terminal, host)| {
             // Exited descriptors have no live proof; their saved UUID retires only
             // a matching receipt and never authorizes execution.
-            if let Some(expected) = terminal.continuity.live_proof() {
+            if let Some(expected) = host {
                 if !expected.is_complete() {
                     return Err(
                         "Terminal handoff acknowledgement has an incomplete daemon proof".into(),
                     );
                 }
                 // A different, proven daemon never held this in-memory receipt.
-                if &expected != client.proof() {
+                if expected != client.proof() {
                     return Ok(());
                 }
             }
             if let Some(error) = &connection_failure {
                 return Err(error.clone());
             }
-            match client.commit_terminal_handoff(terminal.id) {
+            match client.commit_terminal_handoff(*terminal) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     // A correlated refusal leaves the stream in step. Transport

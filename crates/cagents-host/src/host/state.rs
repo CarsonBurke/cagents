@@ -144,33 +144,102 @@ impl SharedUpgradeEvidence {
 /// Lock order: `HostMutex<HostState>` -> `SharedHeldFollowups`. Never acquire
 /// `HostMutex<HostState>` while holding this lock.
 #[derive(Clone)]
-pub(in crate::host) struct SharedHeldFollowups(
-    Arc<super::lock::LeafMutex<BTreeMap<TerminalId, BTreeSet<ClientId>>>>,
-);
+pub(in crate::host) struct SharedHeldFollowups(Arc<super::lock::LeafMutex<HeldFollowups>>);
+
+#[derive(Default)]
+struct HeldFollowups {
+    holders: BTreeMap<TerminalId, BTreeSet<ClientId>>,
+    /// The conversations no window may hold anything for now, whose follow-ups
+    /// are still on their way.
+    coming: BTreeMap<TerminalId, Coming>,
+}
+
+struct Coming {
+    until: Instant,
+    /// Whether the conversation moved here with them, so that its windows have
+    /// yet to say again that they hold them.
+    moved: bool,
+}
+
+/// What a person has lined up in their windows for one conversation. What the
+/// daemon itself holds mail back with is none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum LinedUp {
+    No,
+    Held,
+    /// No window holds it now, but it may arrive for this much longer.
+    Coming(Duration),
+}
+
+impl HeldFollowups {
+    fn comes(&mut self, chat_id: TerminalId, within: Duration, moved: bool) {
+        let now = Instant::now();
+        self.coming.retain(|_, coming| coming.until > now);
+        let until = now + within;
+        self.coming.insert(chat_id, Coming { until, moved });
+    }
+}
 
 impl SharedHeldFollowups {
+    /// How soon after a window lets go of follow-ups the prompt with them
+    /// arrives, which it can send just after.
+    const SENDING: Duration = Duration::from_secs(1);
+
     pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
         Self(Arc::new(super::lock::LeafMutex::watched(
             "held_followups",
             super::lock::rank::HELD_FOLLOWUPS,
             leaf_watch,
-            BTreeMap::new(),
+            HeldFollowups::default(),
         )))
     }
 
     pub(in crate::host) fn is_held(&self, chat_id: TerminalId) -> bool {
-        self.0.lock().contains_key(&chat_id)
+        self.0.lock().holders.contains_key(&chat_id)
     }
 
     pub(in crate::host) fn has_client(&self, client: ClientId) -> bool {
         self.0
             .lock()
+            .holders
             .values()
             .any(|holders| holders.contains(&client))
     }
 
     pub(in crate::host) fn held_chats(&self) -> Vec<TerminalId> {
-        self.0.lock().keys().copied().collect()
+        self.0.lock().holders.keys().copied().collect()
+    }
+
+    pub(in crate::host) fn lined_up(&self, chat_id: TerminalId) -> LinedUp {
+        let held = self.0.lock();
+        if held.holders.get(&chat_id).is_some_and(|holders| {
+            holders
+                .iter()
+                .any(|client| *client != super::agent_execution::EXECUTION_CLIENT)
+        }) {
+            return LinedUp::Held;
+        }
+        held.coming
+            .get(&chat_id)
+            .map(|coming| coming.until.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+            .map_or(LinedUp::No, LinedUp::Coming)
+    }
+
+    /// The conversation goes on in `chat_id`, whose windows say `within` that
+    /// they hold the follow-ups they held before.
+    pub(in crate::host) fn expect(&self, chat_id: TerminalId, within: Duration) {
+        self.0.lock().comes(chat_id, within, true);
+    }
+
+    /// Whether a window that says now that it holds follow-ups for `chat_id`
+    /// can mean those it held before the conversation moved there.
+    pub(in crate::host) fn expects(&self, chat_id: TerminalId) -> bool {
+        self.0
+            .lock()
+            .coming
+            .get(&chat_id)
+            .is_some_and(|coming| coming.moved && coming.until > Instant::now())
     }
 
     pub(in crate::host) fn set_held(
@@ -181,31 +250,42 @@ impl SharedHeldFollowups {
     ) -> bool {
         let mut map = self.0.lock();
         if held {
-            map.entry(chat_id).or_default().insert(client)
-        } else {
-            let changed = map
-                .get_mut(&chat_id)
-                .is_some_and(|holders| holders.remove(&client));
-            if map.get(&chat_id).is_some_and(BTreeSet::is_empty) {
-                map.remove(&chat_id);
-            }
-            changed
+            return map.holders.entry(chat_id).or_default().insert(client);
         }
+        let Some(holders) = map.holders.get_mut(&chat_id) else {
+            return false;
+        };
+        let released = holders.remove(&client);
+        if holders.is_empty() {
+            map.holders.remove(&chat_id);
+        }
+        if released && client != super::agent_execution::EXECUTION_CLIENT {
+            map.comes(chat_id, Self::SENDING, false);
+        }
+        released
     }
 
     pub(in crate::host) fn release_client(&self, client: ClientId) -> bool {
         let mut map = self.0.lock();
-        let mut released = false;
-        map.retain(|_, holders| {
-            released |= holders.remove(&client);
+        let mut released = Vec::new();
+        map.holders.retain(|chat_id, holders| {
+            if holders.remove(&client) {
+                released.push(*chat_id);
+            }
             !holders.is_empty()
         });
-        released
+        for chat_id in &released {
+            // What it sent last can still be on its way in.
+            map.comes(*chat_id, Self::SENDING, false);
+        }
+        !released.is_empty()
     }
 
     #[cfg(test)]
     pub(in crate::host) fn clear_chat(&self, chat_id: TerminalId) {
-        self.0.lock().remove(&chat_id);
+        let mut map = self.0.lock();
+        map.holders.remove(&chat_id);
+        map.coming.remove(&chat_id);
     }
 }
 
@@ -1001,6 +1081,8 @@ pub(crate) struct HostLock {
     agent_probes: Arc<super::activity::Probes>,
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
+    worktree_restores: super::worktree_removal::Restores,
+    unattended_removals: std::sync::Mutex<crate::process::CancellationToken>,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1043,6 +1125,7 @@ impl HostLock {
         let agent_probes = Arc::clone(&state.agent_probes);
         let account_lifecycle = Arc::clone(&state.account_lifecycle);
         let worktree_removals = Arc::clone(&state.worktree_removals);
+        let worktree_restores = state.worktree_restores.clone();
         let native_execution_observations = state.native_execution_observations.clone();
         let native_actor_outcomes = state.native_actor_outcomes.clone();
         let exited_queue_archive = state.exited_queue_archive.clone();
@@ -1083,6 +1166,8 @@ impl HostLock {
             agent_probes,
             account_lifecycle,
             worktree_removals,
+            worktree_restores,
+            unattended_removals: Default::default(),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1245,8 +1330,22 @@ impl HostLock {
         &self.account_lifecycle
     }
 
+    /// Stops the removals nobody asked for, until the next round of them. An
+    /// upgrade or shutdown that a removal held up cancels it.
+    pub(in crate::host) fn unattended_removals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::process::CancellationToken> {
+        self.unattended_removals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {
         &self.worktree_removals
+    }
+
+    pub(in crate::host) fn worktree_restores(&self) -> &super::worktree_removal::Restores {
+        &self.worktree_restores
     }
 
     pub(in crate::host) fn native_execution_observations(
@@ -1474,6 +1573,11 @@ pub(crate) struct TerminalRecord {
     /// The provider last reported running here, which decides whether the
     /// courier can alert this terminal. Its working state does not matter.
     agent_provider: Option<crate::agent::Provider>,
+    /// The agent last seen here, which may have only left the foreground.
+    pub(super) last_agent: Option<crate::model::agent_recovery::AgentProcessIdentity>,
+    /// Whether the terminal's title was set while that agent ran. One from
+    /// before is the shell's, or that of a program that left.
+    agent_titled: bool,
     /// The terminal's settings-derived permission ceiling captured at launch,
     /// so later edits to provider settings files cannot raise it (#7875).
     pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
@@ -1501,7 +1605,7 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
-    /// What names a channel that has no chat while an agent works here, not
+    /// What names a channel this terminal leads while an agent works here, not
     /// after it left for the shell: what the provider calls its
     /// agent's conversation here, else what the terminal's title does, which
     /// ranks below any provider's name. Muse titles its terminal with a name
@@ -1512,6 +1616,7 @@ impl TerminalRecord {
         let (title, source) = match self.conversation_title() {
             Some(title) => (title, Provider),
             None if provider == crate::agent::Provider::Muse => return None,
+            None if !self.agent_titled => return None,
             None => (self.agent_terminal_title()?, Prompt),
         };
         crate::workspace_model::channel_title(title).map(|title| (title, source))
@@ -1528,6 +1633,49 @@ impl TerminalRecord {
         self.working_directory
             .as_ref()
             .map_or(&self.session.launch.working_directory, |(_, path)| path)
+    }
+}
+
+/// What the agent in a terminal says of its channel's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::host) enum TerminalAgent {
+    Absent,
+    /// None was seen at the last look, but the one that was here may still
+    /// be: it was stopped, the look failed, or the daemon just started.
+    Unknown,
+    Unnamed,
+    Named(String, crate::model::ChannelTitleSource),
+}
+
+impl HostState {
+    pub(in crate::host) fn terminal_agent(&self, session: &TerminalSession) -> TerminalAgent {
+        let expected = super::model::may_hold_agent(session);
+        let Some(record) = self.terminals.get(&session.id) else {
+            // Not started again since the daemon was.
+            return if expected {
+                TerminalAgent::Unknown
+            } else {
+                TerminalAgent::Absent
+            };
+        };
+        if !record.running {
+            return TerminalAgent::Absent;
+        }
+        if record.agent_provider.is_none() {
+            let here = record
+                .last_agent
+                .map_or(expected, |agent| !agent.has_exited());
+            return if here {
+                TerminalAgent::Unknown
+            } else {
+                TerminalAgent::Absent
+            };
+        }
+        record
+            .channel_name()
+            .map_or(TerminalAgent::Unnamed, |(title, source)| {
+                TerminalAgent::Named(title, source)
+            })
     }
 }
 
@@ -1969,6 +2117,7 @@ pub(crate) struct HostState {
     pub(super) control_gate: Arc<super::control_gate::ControlGate>,
     pub(super) account_lifecycle: super::account_lifecycle::Reservations,
     pub(super) worktree_removals: super::worktree_removal::Reservations,
+    pub(super) worktree_restores: super::worktree_removal::Restores,
     upgrade: Option<PreparedUpgrade>,
     /// Explicit conversation closure ends the need to retain its issued pane aliases.
     pub(super) unconfirmed_deliberate_closes: BTreeMap<TerminalId, (uuid::Uuid, u64)>,
@@ -2168,6 +2317,7 @@ impl HostState {
             terminal_recovery_proc_root: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
+            worktree_restores: Default::default(),
             proof,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
@@ -2339,10 +2489,12 @@ impl HostState {
         self.chat_resolutions.remove(&client_id);
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
-        if self.watchers_state.disconnect_client(client_id).is_some()
-            && let Some(notifications) = self.services.notifications()
-        {
-            notifications.presence(client_id, None);
+        let watched = self.watchers_state.disconnect_client(client_id).is_some();
+        if let Some(notifications) = self.services.notifications() {
+            if watched {
+                notifications.presence(client_id, None);
+            }
+            notifications.forget(client_id);
         }
         self.clients.remove(&client_id);
         #[cfg(target_os = "linux")]
@@ -2871,6 +3023,9 @@ impl HostState {
             if let Some(notifications) = self.services.notifications() {
                 notifications.presence(client_id, None);
             }
+        }
+        if let Some(notifications) = self.services.notifications() {
+            notifications.forget(client_id);
         }
         for receipt in self.chat_handoffs.values_mut() {
             receipt.detach(client_id);
@@ -3658,6 +3813,8 @@ impl HostState {
                 display_title: None,
                 working_directory: None,
                 agent_provider: None,
+                last_agent: None,
+                agent_titled: false,
                 launched_ceiling,
             },
         );

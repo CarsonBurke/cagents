@@ -164,6 +164,9 @@ impl Codex {
                 self.activity.set_reserved(false);
             }
             if let Some(error) = frame.get("error") {
+                if let Some(request) = frame["id"].as_str() {
+                    self.submissions.turned_down(request);
+                }
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
                 if let Pending::CourierSteer { turn } = pending {
@@ -257,6 +260,11 @@ impl Codex {
                 if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
+                if matches!(pending, Pending::TurnModel { .. }) {
+                    // The choice still waits for the next turn, as shown.
+                    tracing::debug!(%error, "Codex keeps the running turn's model");
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Terminals) {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
@@ -272,6 +280,9 @@ impl Codex {
                 // default says, which the usage reading still gives.
                 if matches!(pending, Pending::ChildList { .. } | Pending::Config) {
                     return Ok(step);
+                }
+                if matches!(pending, Pending::QueueList) {
+                    self.queue_unlisted(&mut step)?;
                 }
                 if matches!(pending, Pending::QueueList) && error["code"].as_i64() == Some(-32601) {
                     self.queue_available = false;
@@ -406,6 +417,10 @@ impl Codex {
                         step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex sign-in is still unavailable; finish signing in before resuming".into()});
                         return Ok(step);
                     };
+                    if !crate::account::codex::on_a_plan(result) {
+                        step.events.push(Event::LoginVerificationFailed {failure, detail: "Codex now uses an API key or cloud login. Start a new chat to use it.".into()});
+                        return Ok(step);
+                    }
                     if identity.email.is_none()
                         || expected
                             .as_ref()
@@ -450,11 +465,18 @@ impl Codex {
                         renamed: None,
                         source_order: self.next_id.saturating_add(1),
                     };
-                    if self.thread.is_some() {
-                        self.call(&mut step, "thread/resume", json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}), pending)?;
+                    let (method, mut params) = if self.thread.is_some() {
+                        (
+                            "thread/resume",
+                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
+                        )
                     } else {
-                        self.call(&mut step, "thread/start", self.start.clone(), pending)?;
+                        ("thread/start", self.start.clone())
+                    };
+                    if let Some(projects) = &self.projects {
+                        params["config"]["projects"] = projects.clone();
                     }
+                    self.call(&mut step, method, params, pending)?;
                     self.call(
                         &mut step,
                         "model/list",
@@ -1001,6 +1023,7 @@ impl Codex {
                 }
                 Pending::QueueAdd | Pending::QueueStart => self.read_queue(&mut step)?,
                 Pending::QueueDelete(id) => {
+                    self.submissions.removed(&id);
                     step.events.push(Event::QueueRemoval(chat::QueueRemoval {
                         id,
                         removed: true,
@@ -1217,6 +1240,7 @@ impl Codex {
                 Pending::QueueList => {
                     if let Err(message) = self.queue_page(result, &mut step) {
                         self.queue_listing.clear();
+                        self.queue_unlisted(&mut step)?;
                         step.events.push(Event::Error {
                             message,
                             fatal: false,
@@ -1266,6 +1290,16 @@ impl Codex {
                 }
                 Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
                 Pending::Steer => {}
+                Pending::TurnModel {
+                    turn,
+                    model,
+                    reasoning,
+                } => {
+                    // Otherwise the turn ended before the choice reached it.
+                    if result["status"] == "applied" {
+                        self.running_model_changed(&turn, model, reasoning, &mut step);
+                    }
+                }
             }
             if let Some(request) = prompt {
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
@@ -1542,6 +1576,12 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
+                        // Without it, a refusal asks again.
+                        if self.submissions.turn_started()
+                            && let Err(error) = self.read_queue(&mut step)
+                        {
+                            tracing::debug!(%error, "Could not read the queue a turn may have used");
+                        }
                     }
                 }
                 // A completed ID is current only when a start, active attach,
@@ -1668,6 +1708,7 @@ impl Codex {
                 }
                 if current {
                     if method == "turn/completed" {
+                        self.submissions.turn_ended();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }
@@ -1716,9 +1757,11 @@ impl Codex {
                 if method == "turn/completed" && current && turn["status"] == "interrupted" {
                     step.events.push(Event::Item(stopped_marker(turn_id)));
                 }
-                // Its diff can no longer change, and its row says all of it.
+                // Its diff can no longer change, and its row says all of it. Nor
+                // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
+                    self.outage_unanswered(Some(turn_id), &mut step);
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -1739,10 +1782,7 @@ impl Codex {
                     });
                 }
                 if turn["error"].is_object() {
-                    let message = turn["error"]["message"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| turn["error"].to_string());
+                    let message = errors::error_report(&turn["error"]);
                     // Codex repeats a child's final error notification in the
                     // turn's failed completion; one failure keeps one item.
                     let reported = self
@@ -1787,6 +1827,11 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if params["item"]["type"] == "userMessage" {
+                    self.submissions.recorded(&params["item"]);
+                } else if !done && outage::from_model(&params["item"]) {
+                    self.model_answered(params, &mut step);
+                }
                 if thread.is_some()
                     && !step.suppress_current_notification
                     && params["item"]["type"] == "contextCompaction"
@@ -1890,6 +1935,7 @@ impl Codex {
             | "item/plan/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
+                self.model_answered(params, &mut step);
                 let base = item_key(string(params, "turnId")?, string(params, "itemId")?);
                 let thinking = method.contains("reasoning");
                 let id = if thinking {
@@ -2034,15 +2080,12 @@ impl Codex {
                 self.disconnect_thread(method, thread.is_some(), &mut step);
             }
             "error" => {
-                let message = params["error"]["message"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| params["error"].to_string());
+                let error = &params["error"];
                 if params["willRetry"] == true {
-                    // Work is still in progress. Keep the advisory in the
-                    // timeline without giving it terminal error provenance.
-                    step.events.push(transcript_notice("codex-retry", message));
+                    let notice = self.retry_notice(&errors::error_message(error), params);
+                    step.events.push(notice);
                 } else if self.is_child {
+                    let message = errors::error_report(error);
                     // Child errors stay in the child timeline. Remember an
                     // explicit error so its later completion can restate it.
                     if let Some(turn) = params["turnId"].as_str() {
@@ -2051,11 +2094,20 @@ impl Codex {
                     step.events.push(provider_error_notice(message));
                 } else {
                     step.events.push(Event::Error {
-                        message,
+                        message: errors::error_report(error),
                         fatal: false,
                     });
                 }
             }
+            "item/autoApprovalReview/completed" => step.events.extend(self.auto_reviewed(params)),
+            "model/rerouted" => self.rerouted(params, &mut step),
+            "hook/started" => self.hook_started(params),
+            "hook/completed" => self.hook_completed(params, &mut step)?,
+            // Each call its reviewer let through, which its row shows running.
+            "guardianWarning"
+                if params["message"].as_str().is_some_and(|message| {
+                    message.starts_with("Automatic approval review approved (")
+                }) => {}
             "warning" | "configWarning" | "guardianWarning" | "deprecationNotice" => {
                 let summary = params["message"]
                     .as_str()
@@ -2072,7 +2124,10 @@ impl Codex {
                         }
                     }
                 }
-                step.events.push(session_notice(message));
+                let notice = self
+                    .explain_reroute(&message)
+                    .unwrap_or_else(|| session_notice(message));
+                step.events.push(notice);
             }
             // The turn's cumulative diff restates the file changes its own
             // items show; only the files none of them edited are its own.

@@ -367,7 +367,7 @@ pub(in crate::host) fn hand(
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        let route = to_agent(host, &registry, &seal, message, limited)?;
+        let route = to_agent(host, &registry, &seal, message, limited, false)?;
         if !matches!(
             &route,
             AgentDelivery::Conversation(None) | AgentDelivery::Managed(None)
@@ -615,15 +615,44 @@ pub(super) fn run_stays_unsaid(
     Ok(crate::host::unfinished::is_halted(host, &registry, session)? != Some(false))
 }
 
+/// Whether nothing runs `agent`'s conversation, in `session`, since someone
+/// closed it, so that no other session's message opens it again. One the person
+/// sent does, along with those that wait before it.
+fn stays_closed(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &crate::agent_execution::Agent,
+    session: &chat::Session,
+    lineage: Lineage,
+) -> Result<bool, String> {
+    if host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(registry.was_put_away(agent)?
+        && !registry
+            .deliverable_to(lineage, super::now())?
+            .iter()
+            .any(|message| message.from.is_user()))
+}
+
 /// Has an agent cagents hosts take this message as its next run. Only an
 /// agent a session or the user's CLI owns qualifies, and only until a
-/// person takes it over.
+/// person takes it over. `ahead_of_prompt` is whether the agent's owner prompts
+/// it behind this message: it then becomes a run even while every agent slot is
+/// taken, and even if the agent's conversation was closed, rather than stay a
+/// message.
 fn to_agent(
     host: &SharedHost,
     registry: &SharedRegistry,
     seal: &Seal,
     message: &Message,
     limited: bool,
+    ahead_of_prompt: bool,
 ) -> Result<AgentDelivery, String> {
     let Some(lineage) = message.to.lineage else {
         return Ok(AgentDelivery::Conversation(None));
@@ -669,6 +698,12 @@ fn to_agent(
     let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
         return Ok(AgentDelivery::Conversation(None));
     };
+    if !ahead_of_prompt && stays_closed(host, registry, &agent, session, lineage)? {
+        return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
+            agent: agent.id,
+            reason: "The person closed its conversation; it receives the message once that is open again".into(),
+        })));
+    }
     // What the person wrote for its conversation goes first, and the message
     // after it, together with any other waiting, as a person's conversation
     // takes messages. Writing does not take the agent over; sending does.
@@ -697,6 +732,7 @@ fn to_agent(
             session.id,
             &agent.origin,
             &request,
+            ahead_of_prompt,
             super::now(),
         );
     let accepted = match handoff {
@@ -758,7 +794,7 @@ pub(super) fn hand_earlier(
         else {
             return Ok(());
         };
-        let why = match to_agent(host, registry, &seal, &message, limited)?.into_receipt() {
+        let why = match to_agent(host, registry, &seal, &message, limited, true)?.into_receipt() {
             Some(Handoff::Run { .. } | Handoff::Ended { .. } | Handoff::Unknown { .. }) => continue,
             None => {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2299,8 +2335,9 @@ impl Handle {
 
     /// Starts the prompts agents hold behind work that has since ended,
     /// except a message that would go before what the person wrote for its
-    /// conversation. Returns whether one failed to start, or the queue could
-    /// not be read, and when to look again for one that waits.
+    /// conversation. Returns whether to try again soon, as when one failed to
+    /// start, waits for an agent slot, or the queue could not be read, and when
+    /// to look again for one that waits.
     fn start_queued(&self, host: &SharedHost) -> (bool, Option<u64>) {
         let now = super::now();
         let mut due: Option<u64> = None;
@@ -2624,7 +2661,14 @@ impl Handle {
         waits: Waits,
     ) -> Result<Delivered, String> {
         let returned = if exact.is_none() {
-            match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
+            match to_agent(
+                host,
+                &self.0.registry,
+                &self.0.seal,
+                message,
+                limited,
+                false,
+            ) {
                 Ok(AgentDelivery::Conversation(_)) => false,
                 Ok(AgentDelivery::Returned(_)) => true,
                 Ok(AgentDelivery::Managed(receipt)) => {
@@ -2725,9 +2769,15 @@ impl Handle {
             return Ok(Delivered::Elsewhere);
         };
         let now = super::now();
-        if chat.held
-            && let Some(until) = self.yields(chat.id, now)
-        {
+        // Where cagents' own request to go on waits for them, so does this,
+        // also while no window says that it holds them, as just after a move:
+        // the turn it began would come instead of that request.
+        let yields = chat
+            .held
+            .then(|| self.yields(chat.id, now))
+            .flatten()
+            .or_else(|| self.continuations().giving_way(recipient, now));
+        if let Some(until) = yields {
             tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
             return Ok(Delivered::Yields(until));
         }

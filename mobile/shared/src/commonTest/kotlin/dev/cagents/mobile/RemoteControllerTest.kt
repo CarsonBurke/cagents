@@ -42,6 +42,7 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 private const val S = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
 
@@ -115,6 +116,21 @@ class RemoteControllerTest {
 
         connection.send(sessionsEvent("waiting"))
         controller.await { it.sessions?.single()?.activity == Activity.Waiting }
+    }
+
+    @Test
+    fun aComputerAddedMeanwhileShowsWithoutConnectingAgain() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.await { it.connection == ConnectionState.Connected && it.computers.isEmpty() }
+        val key = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s"
+        connection.send(
+            """{"type":"event","event":"computers","data":{"computers":[""" +
+                """{"name":"laptop","user":"sam","port":22,"host_key":"$key","hosts":["laptop.example"]}]}}""",
+        )
+        assertEquals("laptop", controller.await { it.computers.isNotEmpty() }.computers.single().name)
+        assertEquals(ConnectionState.Connected, controller.state.value.connection)
     }
 
     @Test
@@ -772,14 +788,122 @@ class RemoteControllerTest {
         assertEquals("conversation.unwatch", connection.nextRequest().op)
     }
 
+    @Test
+    fun aConversationOpenedAgainOfflineShowsWhatItHeldAndSinceWhen() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.send(sessionsEvent("working"))
+        connection.loadHello(controller, checkpoint = "before")
+        controller.await { it.live }
+
+        controller.close(S)
+        // The connection goes on for a while without it.
+        advanceTimeBy(5.minutes)
+        connection.hangUp()
+        controller.await { it.connection is ConnectionState.Retrying }
+        controller.open(S)
+        val held = controller.state.value.conversations.getValue(S)
+        assertEquals("Hello", (held.items.single().body as ItemBody.Text).text)
+        assertTrue(held.stale)
+        assertTrue(held.staleSince!!.elapsedNow() >= 5.minutes)
+        // What it showed then isn't read again on the strength of this.
+        assertNull(held.readCheckpoint)
+
+        val next = bridge.acceptWelcomed()
+        next.ok(next.expect("conversation.watch"))
+        next.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello there")}]", checkpoint = "after"))
+        val fresh = controller.await { it.conversations[S]?.stale == false }.conversations.getValue(S)
+        assertEquals("Hello there", (fresh.items.single().body as ItemBody.Text).text)
+        assertEquals("after", fresh.readCheckpoint)
+    }
+
+    @Test
+    fun aConversationOpenedAgainAsksOnlyWhatTheListStillNames() = runTest {
+        fun listed(request: String?) = """{"type":"event","event":"sessions","data":{"sessions":[{"id":"$S","lineage":"$S","surface":"chat",""" +
+            (request?.let { """"request":{"kind":"approval","summary":"Bash: ls","id":"$it"},""" } ?: "") +
+            """"title":"Fix the build","activity":"working","exited":false,"watchable":true}]}}"""
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.send(listed("r1"))
+        connection.loadHello(controller)
+        val asking = """{"type":"event","event":"conversation","data":{"session":"$S","reset":false,"state":{"busy":true,"ready":true,""" +
+            """"requests":[{"id":"r1","kind":"approval","title":"Bash"},{"id":"r2","kind":"approval","title":"Bash"}]},"items":[],"appends":[]}}"""
+        connection.send(asking)
+        fun RemoteState.asks() = conversations[S]?.state?.requests?.map { it.id }
+        controller.await { it.asks() == listOf("r1", "r2") }
+
+        controller.close(S)
+        // The first answered on the computer meanwhile, then the other.
+        connection.send(listed("r2"))
+        controller.await { it.sessions?.single()?.request?.id == "r2" }
+        controller.open(S)
+        assertEquals(listOf("r2"), controller.state.value.asks())
+
+        controller.close(S)
+        connection.send(listed(null))
+        controller.await { it.sessions?.single()?.request == null }
+        controller.open(S)
+        assertEquals(emptyList(), controller.state.value.asks())
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+    }
+
+    @Test
+    fun theAgeOfAConversationLeftCountsWhileThePhoneSleeps() = runTest {
+        val awake = testScheduler.timeSource
+        val ages = TestTimeSource()
+        val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), awake, ages = ages)
+        controller.start()
+        bridge.acceptWelcomed().loadHello(controller)
+        controller.close(S)
+        ages += 2.hours
+        controller.open(S)
+        assertEquals(2.hours, controller.state.value.conversations.getValue(S).staleSince!!.elapsedNow())
+    }
+
+    @Test
+    fun onlyTheConversationsLeftLastAreKept() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        val sessions = (1..9).map { "s$it" }
+        for (session in sessions) {
+            controller.open(session)
+            connection.ok(connection.expect("conversation.watch"))
+            connection.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]").replace(S, session))
+            controller.await { it.conversations[session]?.loaded == true }
+            controller.close(session)
+        }
+        sessions.forEach(controller::open)
+        assertEquals(sessions.drop(1), sessions.filter { controller.state.value.conversations.getValue(it).loaded })
+    }
+
+    @Test
+    fun conversationsLeftAreForgottenWithTheirComputer() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.loadHello(controller)
+        controller.close(S)
+        controller.open(S)
+        assertTrue(controller.state.value.conversations.getValue(S).loaded)
+        controller.close(S)
+
+        controller.restart(computerChanged = true)
+        controller.open(S)
+        assertFalse(controller.state.value.conversations.getValue(S).loaded)
+    }
+
     private fun unreadable(reset: Boolean) =
         """{"type":"event","event":"conversation","data":{"session":"$S","reset":$reset,"state":"from a newer cagents","items":[],"appends":[]}}"""
 
     /** Opens the conversation and loads it with one text item, "Hello". */
-    private suspend fun FakeConnection.loadHello(controller: RemoteController) {
+    private suspend fun FakeConnection.loadHello(controller: RemoteController, checkpoint: String? = null) {
         controller.open(S)
         ok(expect("conversation.watch"))
-        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]"))
+        send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]", checkpoint = checkpoint))
         controller.await { it.conversations[S]?.loaded == true }
     }
 

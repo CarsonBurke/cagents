@@ -509,8 +509,8 @@ impl Cagents {
                         ..
                     } => pull_requests
                         .iter()
-                        .map(|(pull_request, checks)| {
-                            SidebarPullRequest::from_github(loaded.project.id, pull_request, checks)
+                        .map(|(pull_request, _)| {
+                            SidebarPullRequest::from_github(loaded.project.id, pull_request)
                                 .read_by(*read)
                         })
                         .collect(),
@@ -537,6 +537,15 @@ impl Cagents {
                 )
                 .with_kind(loaded.project.kind);
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
+                sidebar_project.github_refusal = match &loaded.github {
+                    // GitHub hasn't answered this load yet, so the last
+                    // reason stands rather than flickering away.
+                    GitHubAvailability::Loading { .. } => self
+                        .sidebar_model
+                        .project(project_id)
+                        .and_then(|project| project.github_refusal),
+                    answered => answered.refusal(),
+                };
                 if let GitHubAvailability::Ready { read, .. } = &loaded.github {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);
                     self.refresh_ui.listed_at_time(
@@ -696,7 +705,10 @@ impl Cagents {
                     &error,
                 ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = self.apply_closed_project_tombstones();
+                task = Task::batch([
+                    self.apply_closed_project_tombstones(),
+                    self.look_for_unread_project(project_id),
+                ]);
             }
         }
         ControlFlow::Continue(task)

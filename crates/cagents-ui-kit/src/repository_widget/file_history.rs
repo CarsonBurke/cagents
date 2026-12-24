@@ -1,9 +1,13 @@
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use crate::{editor_history::History, fs_safety::FileRevision};
+use crate::{
+    editor_history::{Basis, History},
+    fs_safety::FileRevision,
+};
 
 const MAX_FILES: usize = 16;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -17,7 +21,7 @@ pub(super) struct DiskRevision {
 
 pub(super) struct FileHistory {
     pub history: History,
-    pub reload_undo: Option<(u64, blake3::Hash)>,
+    pub file_basis: Arc<Basis>,
     pub line_layout: blake3::Hash,
 }
 
@@ -163,7 +167,7 @@ mod tests {
         );
         FileHistory {
             history,
-            reload_undo: None,
+            file_basis: Basis::read(blake3::hash(b"")),
             line_layout: blake3::hash(b""),
         }
     }

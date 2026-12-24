@@ -178,6 +178,175 @@ fn a_patch_marks_the_final_line_without_a_newline() {
     );
 }
 
+/// [`build_diff`] for a reader who has asked to ignore whitespace.
+fn build_unspaced(before: &str, after: &str) -> DiffModel {
+    build_plain_diff(
+        before.into(),
+        after.into(),
+        AUTO,
+        MONO,
+        true,
+        &CancellationToken::new(),
+    )
+    .unwrap()
+}
+
+/// The new-side lines `model` shows as added.
+fn added_lines(model: &DiffModel) -> Vec<&str> {
+    model
+        .inline_rows
+        .iter()
+        .filter(|row| row.kind == DiffRowKind::Addition)
+        .map(|row| model.inline_text(row))
+        .collect()
+}
+
+#[test]
+fn ignoring_whitespace_hides_a_reindent_and_counts_its_lines() {
+    let before = "fn f() {\nlet a = 1;\nlet b = 2;\n}\n";
+    let after = "fn f() {\n    let a = 1;\n\tlet  b = 2;  \r\n}\n";
+    let exact = build_diff(before, after);
+    assert_eq!((exact.additions, exact.deletions), (2, 2));
+    assert_eq!(exact.hidden_whitespace(), 0);
+
+    let model = build_unspaced(before, after);
+    assert!(model.is_empty() && model.hunks.is_empty());
+    assert_eq!(model.hidden_whitespace(), 2);
+    assert_eq!(model.line_counts, [4, 4]);
+    assert_eq!(model.unchanged_runs(DiffMode::Inline).len(), 1);
+    // Each side keeps its own text, and one row for both shows the new one.
+    let row = &model.split_rows[1];
+    assert_eq!(model.split_old_text(row), Some("let a = 1;"));
+    assert_eq!(model.split_new_text(row), Some("    let a = 1;"));
+    assert!(model.hides_whitespace_in(row));
+    assert!(!model.hides_whitespace_in(&model.split_rows[0]));
+    assert_eq!(model.inline_text(&model.inline_rows[1]), "    let a = 1;");
+    assert_eq!(model.inline_text(&model.inline_rows[2]), "\tlet  b = 2;  ");
+}
+
+#[test]
+fn ignoring_whitespace_keeps_joined_words_blank_lines_and_other_spaces() {
+    for (before, after, added) in [
+        ("foo bar\n", "foobar\n", vec!["foobar"]),
+        ("a\nb\n", "a\n\nb\n", vec![""]),
+        ("a\nb\n", "a\n   \nb\n", vec!["   "]),
+        ("a b\n", "a\u{a0}b\n", vec!["a\u{a0}b"]),
+        ("a\n", "\u{2003}a\n", vec!["\u{2003}a"]),
+        ("a\nb\n", "a\nb", vec!["b [no newline]"]),
+        ("", "  ", vec!["  "]),
+    ] {
+        let model = build_unspaced(before, after);
+        assert_eq!(added_lines(&model), added, "{before:?} -> {after:?}");
+        assert_eq!(model.hidden_whitespace(), 0, "{before:?} -> {after:?}");
+    }
+    let removed = build_unspaced("a\n\nb\n", "a\nb\n");
+    assert_eq!((removed.additions, removed.deletions), (0, 1));
+}
+
+#[test]
+fn lines_equal_but_for_whitespace_hash_equally() {
+    use std::hash::{BuildHasher as _, RandomState};
+    let state = RandomState::new();
+    let same = ["a b\n", "  a\tb\r\n", "a  b \n", "\ta \t b\n"];
+    for line in same {
+        assert_eq!(Unspaced(line), Unspaced(same[0]));
+        assert_eq!(
+            state.hash_one(Unspaced(line)),
+            state.hash_one(Unspaced(same[0])),
+            "{line:?}"
+        );
+    }
+    for other in ["ab\n", "a b", "a\u{a0}b\n", "\n", "b a\n", ""] {
+        assert_ne!(Unspaced(other), Unspaced(same[0]), "{other:?}");
+    }
+}
+
+/// A hunk's patch carries the lines as they are, so it still applies, even
+/// where the hunk is only there for a final newline.
+#[test]
+fn hunks_found_without_whitespace_still_patch_exactly() {
+    let (before, after) = ("a\nb", "a\n  b\nc\n");
+    let model = build_unspaced(before, after);
+    assert_eq!(model.hidden_whitespace(), 0);
+    assert_eq!(model.hunks.len(), 1);
+    let repository = indexed(before);
+    apply_hunk(repository.path(), &model, 0, PatchTarget::Before);
+    assert_eq!(index_text(repository.path()), after);
+
+    for (name, before, after) in HUNK_CASES {
+        let model = build_unspaced(before, after);
+        for (index, hunk) in model.hunks.iter().enumerate() {
+            let repository = indexed(before);
+            apply_hunk(repository.path(), &model, index, PatchTarget::Before);
+            assert_eq!(
+                index_text(repository.path()),
+                spliced(before, &hunk.before, after, &hunk.after),
+                "{name} hunk {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_changed_line_marks_no_whitespace_while_it_is_ignored() {
+    let (before, after) = ("let value = one;\n", "    let value = two;\n");
+    let marks = |model: &DiffModel| -> Vec<String> {
+        let row = &model.split_rows[0];
+        let text = model.split_new_text(row).unwrap();
+        row.new_changed
+            .iter()
+            .map(|range| text[range.clone()].to_owned())
+            .collect()
+    };
+    assert_eq!(marks(&build_diff(before, after)), ["    ", "two"]);
+    let model = build_unspaced(before, after);
+    assert_eq!(marks(&model), ["two"]);
+    assert_eq!(
+        model.inline_rows[1].changed,
+        model.split_rows[0].new_changed
+    );
+    // Where a space is all that changed, it is what the line has to show.
+    assert_eq!(marks(&build_unspaced("if(x) {\n", "if (x) {\n")), [" "]);
+}
+
+/// Ignoring whitespace can take another line for the one that moved, without
+/// hiding any change, and then its hunks are not the file's.
+#[test]
+fn hunks_say_whether_an_exact_comparison_has_them_too() {
+    let (before, after) = ("y\nx\n  x\n", "x\ny\n");
+    let model = build_unspaced(before, after);
+    assert_eq!(model.hidden_whitespace(), 0);
+    assert_ne!(model.hunks, build_diff(before, after).hunks);
+    assert!(!model.has_exact_hunks());
+
+    assert!(build_diff(before, after).has_exact_hunks());
+    assert!(build_unspaced("a\nb\n", "a\nc\n").has_exact_hunks());
+    assert!(build_unspaced("a\n", "a\n").has_exact_hunks());
+    assert!(!build_unspaced("a\nb\n", " a\nc\n").has_exact_hunks());
+}
+
+/// The plain rows are measured before any colours tell the sides apart.
+#[test]
+fn a_plain_width_covers_a_new_side_wider_only_in_whitespace() {
+    let wide = format!("{}value\n", " ".repeat(60));
+    assert_eq!(
+        build_unspaced("value\n", &wide).max_line_width,
+        build_diff(&wide, &wide).max_line_width
+    );
+}
+
+/// The editor marks lines from this whichever way its diff is shown.
+#[test]
+fn ignoring_whitespace_still_knows_every_line_that_was_added() {
+    let (before, after) = ("a\nb\nc\nd\n", "a\n  b\nc\nD\ne\n");
+    let model = build_unspaced(before, after);
+    assert_eq!(added_lines(&model), ["D", "e"]);
+    assert_eq!(
+        model.ignored_whitespace.unwrap().added,
+        diff_added_source_lines(before, after, &CancellationToken::new()).unwrap()
+    );
+}
+
 /// The default syntax theme, spelled once for the call sites that only
 /// need *a* theme rather than a particular one.
 const AUTO: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
@@ -641,7 +810,15 @@ fn cancelled_comparison_never_publishes_a_partial_diff() {
         )
         .is_err()
     );
-    assert!(build_diff_rows(&Arc::from("old\n"), &Arc::from("new\n"), &cancellation).is_err());
+    assert!(
+        build_diff_rows(
+            &Arc::from("old\n"),
+            &Arc::from("new\n"),
+            false,
+            &cancellation
+        )
+        .is_err()
+    );
     assert!(
         build_document_diff(
             "old\n",
@@ -675,7 +852,7 @@ fn a_plain_comparison_gets_its_colors_later() {
     };
     let token = CancellationToken::new();
     let path = Path::new("sample.rs");
-    let plain = RenderedDiff::plain(content.clone(), AUTO, MONO, &token);
+    let plain = RenderedDiff::plain(content.clone(), AUTO, MONO, false, &token);
     let RenderedDiff::Text { model, .. } = &plain else {
         panic!("text rows")
     };
@@ -1151,6 +1328,58 @@ fn indentation_edits_keep_substantive_line_correspondence() {
 }
 
 #[test]
+fn a_long_reindented_block_marks_only_the_indentation_and_the_edit() {
+    // Far more lines than can be weighed pair by pair, with the brackets that
+    // repeat all over a real block.
+    let line = |index: usize| match index % 4 {
+        2 => ")".to_owned(),
+        3 => "}".to_owned(),
+        _ => format!("let value_{index} = compute_{index}(input);"),
+    };
+    let before: Vec<String> = (0..600).map(line).collect();
+    let mut after: Vec<String> = before.iter().map(|line| format!("    {line}")).collect();
+    after[300] = "    let value_300 = compute_300(output);".into();
+    after.insert(100, "    let added = entirely_new();".into());
+    let model = build_diff(
+        &format!("{}\n", before.join("\n")),
+        &format!("if ready:\n{}\n", after.join("\n")),
+    );
+    let row = |old_line: usize| {
+        model
+            .split_rows
+            .iter()
+            .find(|row| row.old_line == Some(old_line as u32))
+            .expect("old line has a row")
+    };
+    assert_eq!(model.hunks.len(), 1, "one block, not many small ones");
+    for index in [0, 1, 298, 301, 596, 597] {
+        let row = row(index + 1);
+        let new = model.split_new_text(row).expect("paired line");
+        assert_eq!(new.trim(), before[index]);
+        assert_eq!(highlighted(new, &row.new_changed), ["    "], "line {index}");
+        assert!(row.old_changed.is_empty(), "line {index}");
+    }
+    let edited = row(301);
+    let new = model.split_new_text(edited).expect("paired line");
+    assert_eq!(highlighted(new, &edited.new_changed), ["    ", "output"]);
+    assert_eq!(
+        highlighted(&before[300], &edited.old_changed),
+        ["input"],
+        "the real edit stands out from the new indentation"
+    );
+    let added = model
+        .split_rows
+        .iter()
+        .find(|row| {
+            model
+                .split_new_text(row)
+                .is_some_and(|text| text.contains("entirely_new"))
+        })
+        .expect("the added line has a row");
+    assert_eq!(added.old_line, None);
+}
+
+#[test]
 fn unrelated_block_lines_do_not_anchor_on_repeated_spaces_or_punctuation() {
     let model = build_diff(
         "    alpha  ( old );\n    beta  ( stale );\n;;  ,,\n",
@@ -1242,6 +1471,116 @@ fn line_ending_only_changes_have_distinct_visible_rows() {
             .iter()
             .any(|row| shifted.inline_text(row) == "same [LF]")
     );
+}
+
+/// A line's new text doesn't hide that the file lost its final newline.
+#[test]
+fn a_final_newline_that_came_or_went_shows_on_a_changed_line() {
+    let texts = |model: &DiffModel| -> Vec<String> {
+        model
+            .inline_rows
+            .iter()
+            .map(|row| model.inline_text(row).to_owned())
+            .collect()
+    };
+    for (before, after, shown) in [
+        ("a\n", "b", vec!["a", "b [no newline]"]),
+        ("a", "b\n", vec!["a [no newline]", "b"]),
+        ("a\n", "a\nb", vec!["a", "b [no newline]"]),
+        ("a\nb", "a\n", vec!["a", "b [no newline]"]),
+        // Neither file has one, or one file has no lines.
+        ("a", "b", vec!["a", "b"]),
+        ("", "b", vec!["b"]),
+        ("a", "", vec!["a"]),
+    ] {
+        assert_eq!(
+            texts(&build_diff(before, after)),
+            shown,
+            "{before:?} -> {after:?}"
+        );
+    }
+    let split = build_diff("a\n", "a\nb");
+    let added = split.split_rows.last().unwrap();
+    assert_eq!(split.split_new_text(added), Some("b [no newline]"));
+}
+
+/// A file whose every line ending changed says so on all its lines. One that
+/// mixes endings says so only where a line's text stayed.
+#[test]
+fn a_converted_file_shows_its_endings_on_changed_lines() {
+    let added = |before, after| {
+        let model = build_diff(before, after);
+        added_lines(&model)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(added("a\r\nb\r\n", "a\nc\n"), ["a [LF]", "c [LF]"]);
+    assert_eq!(added("a\n", "b\r\n"), ["b [CRLF]"]);
+    assert_eq!(added("a\r\nb\nc\r\n", "a\r\nb\nd\n"), ["d"]);
+    // Ignoring whitespace ignores this too.
+    let unspaced = build_unspaced("a\r\nb\r\n", "a\nc\n");
+    assert_eq!(added_lines(&unspaced), ["c"]);
+}
+
+/// What separates paragraphs for the shaper is drawn, measured and wrapped as
+/// a space within the row's one line, and moves no byte after it.
+#[test]
+fn a_separator_inside_a_line_stays_on_its_row() {
+    let palette = DiffPalette::new(&cosmic::Theme::dark());
+    let mut measurer = LineMeasurer::default();
+    let mut shaper = WorkerShaper::new();
+    let mut lines = |text: &str| {
+        shaper.shape_spans(text, &[(0..text.len(), MONO)], MONO);
+        shaper.buffer.lines.len()
+    };
+    for (text, drawn) in [
+        ("é 10%\rdone", "é 10% done"),
+        ("10%\r\u{1b}[Kdone", "10% \u{1b}[Kdone"),
+        ("10%\rdone", "10% done"),
+        ("a\u{1c}b\u{1d}c\u{1e}d", "a b c d"),
+        ("a\u{85}b", "a\u{a0}b"),
+        ("a\u{2029}b", "a\u{2007}b"),
+    ] {
+        let spans = styled_line_spans::<()>(
+            text,
+            &[],
+            &[],
+            DiffRowKind::Addition,
+            &palette,
+            Some(MONO.family),
+        );
+        let shown: String = spans.iter().map(|span| span.text.as_ref()).collect();
+        assert_eq!(shown, drawn);
+        assert_eq!(shown.len(), text.len(), "{text:?}");
+        assert_eq!(lines(&shown), 1, "{text:?}");
+        let (measured, expected) = (
+            measurer.width(text, &[], MONO),
+            measurer.width(drawn, &[], MONO),
+        );
+        assert!(
+            measured == expected || (measured - expected).abs() < 0.02,
+            "{text:?}: {measured} is not {expected}"
+        );
+    }
+    assert_eq!(lines("é 10%\rdone"), 2, "what the row would lose");
+
+    let wrapped = |line: &str| {
+        let model = build_diff("", &format!("{line}\n"));
+        wrapped_rows(
+            &model,
+            DiffMode::Inline,
+            MONO,
+            DIFF_FONT_SIZE,
+            80.0,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("not cancelled")
+    };
+    let rows = wrapped("é several\rwords\u{2029}to wrap");
+    assert!(!rows.is_empty());
+    assert_eq!(rows, wrapped("é several words\u{2007}to wrap"));
 }
 
 #[test]
@@ -1908,7 +2247,7 @@ fn benchmark_large_source_diff() {
     let cancellation = CancellationToken::new();
     for iteration in 0..3 {
         let started = std::time::Instant::now();
-        let mut model = build_diff_rows(&before, &after, &cancellation).unwrap();
+        let mut model = build_diff_rows(&before, &after, false, &cancellation).unwrap();
         let rows = started.elapsed();
         model.syntax =
             highlight_comparison_inner(Some(&before), &before, &after, &path, AUTO, &cancellation)

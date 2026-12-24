@@ -3640,7 +3640,7 @@ fn replay_legacy_extension_recovery(late_failure: bool) {
     assert_eq!(
         result.diagnostic.as_deref(),
         Some(
-            "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running."
+            "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile."
         )
     );
     assert_eq!((*followup, *followup_state), (next_run, State::Succeeded));
@@ -7539,20 +7539,9 @@ fn omp_with_settings(directory: &std::path::Path, mode: &str) -> String {
              [ -n '{mode}' ] || exit 1\n\
              printf '{{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}}' \"${{OMP_PROFILE:-{mode}}}\"\n"
     );
-    // A parallel test's fork can hold this process's writer open while
-    // the script runs, which fails with ETXTBSY; a short-lived shell owns
-    // the only one.
-    let installed = std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"[ -e "$1" ] || { umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1"; }"#,
-            "install",
-        ])
-        .arg(&omp)
-        .arg(script)
-        .status()
-        .unwrap();
-    assert!(installed.success());
+    if !omp.exists() {
+        crate::test_fixture::write_script(&omp, &script).unwrap();
+    }
     omp.to_string_lossy().into_owned()
 }
 

@@ -23,15 +23,15 @@ use cagents::{
     control::{ControlClient, ControlError},
     digest::hex,
     github::{
-        CreatePullRequestRequest, GitHubAvailability, PullRequestCreationOutcome,
+        CreatePullRequestRequest, CreationRefusal, GitHubAvailability, PullRequestCreationOutcome,
         remote_repository_key,
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
         RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
-        StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
-        WorkRange, submodules_unpushed,
+        ShownCheckout, StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName,
+        ValidatedRefName, WorkRange, git_remedy, submodules_unpushed,
     },
     work::{Forge, PullRequestState},
 };
@@ -775,6 +775,10 @@ impl<R: Repository + Change> Steps<'_, R> {
             },
             amend: false,
             amends: None,
+            shown: Some(ShownCheckout {
+                head: standing.snapshot.status.head.clone(),
+                operation: standing.snapshot.operation.as_ref().map(|now| now.kind),
+            }),
         };
         let outcome = self
             .reader
@@ -1028,8 +1032,14 @@ impl<R: Repository + Change> Steps<'_, R> {
             .map_err(|error| unsure("pushed it", &error))?;
         let place = format!("{}/{}", push.offer.remote, push.offer.remote_branch);
         match outcome {
-            PushOutcome::Pushed { .. } => Ok(api::WorkDone {
-                text: format!("Pushed to {place}."),
+            PushOutcome::Pushed { warnings, .. } => Ok(api::WorkDone {
+                text: match warnings.first() {
+                    None => format!("Pushed to {place}."),
+                    Some(warning) => format!(
+                        "Pushed to {place}, but the computer's branch isn't linked to it yet. Publish it from the computer to link it.\n\n{}",
+                        reason(warning)
+                    ),
+                },
                 url: None,
             }),
             PushOutcome::NotPushed { failure } => Err(unavailable(&format!(
@@ -1097,7 +1107,14 @@ impl<R: Repository + Change> Steps<'_, R> {
                 url: Some(url.into()),
             }),
             PullRequestCreationOutcome::NotCreated { failure } => {
-                Err(refused(failure.reported_detail()))
+                Err(refused(match CreationRefusal::of(&failure) {
+                    // gh puts the link on a line of its own, which the detail
+                    // leaves out.
+                    Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                        format!("This branch already has an open pull request: {url}")
+                    }
+                    _ => failure.reported_detail(),
+                }))
             }
             PullRequestCreationOutcome::OutcomeUnknown { failure } => {
                 Err(unsure(OPENED, &failure.reported_detail()))
@@ -1340,10 +1357,14 @@ fn reason(failure: &MutationFailure) -> String {
     match failure {
         MutationFailure::Process(process) => {
             let said = process.stderr_excerpt(MAX_READ_REASON);
-            if said.trim().is_empty() {
+            let said = if said.trim().is_empty() {
                 process.reported_detail()
             } else {
                 ending(&said)
+            };
+            match git_remedy(process) {
+                Some(remedy) => format!("{remedy}\n\n{said}"),
+                None => said,
             }
         }
         failure => failure.to_string(),

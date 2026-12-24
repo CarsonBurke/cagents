@@ -1,8 +1,13 @@
 //! The form sections shared by the editors that save agent work to start
-//! later, automations and saved commands: a titled section, and the model and
+//! later, automations and saved commands: a titled section, the model and
 //! reasoning effort chosen for a provider from the catalog the chat composer
-//! lists.
-use crate::{account::AccountId, agent::Provider, chat::Model, design::space};
+//! lists, and the permissions it can start with.
+use crate::{
+    account::AccountId,
+    agent::Provider,
+    chat::{Model, permission_mode},
+    design::space,
+};
 use cosmic::{Element, iced::Length, widget};
 use std::collections::BTreeMap;
 
@@ -46,6 +51,30 @@ pub enum ModelChoice {
     Custom,
 }
 
+/// The permissions an agent of `provider` can start with, as a launch names
+/// them: the agent's own default first, as an empty one. Those of `kept`, the
+/// saved and the chosen one, stay offered when they aren't among them.
+pub fn permission_choices<'a>(
+    provider: Provider,
+    kept: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let mut choices = vec![String::new()];
+    choices.extend(permission_mode::unattended_modes(provider));
+    for mode in kept {
+        if choices.contains(mode) {
+            continue;
+        }
+        // Another spelling of one offered takes its place, so that what was
+        // saved stays as it was.
+        let meaning = permission_mode::meaning(provider, mode);
+        match choices.iter_mut().find(|choice| choice.as_str() == meaning) {
+            Some(choice) => choice.clone_from(mode),
+            None => choices.push(mode.clone()),
+        }
+    }
+    choices
+}
+
 /// A titled group of a form's fields on a raised surface, with a line under
 /// the title unless `subtitle` is empty.
 pub fn section<'a, Message: 'a>(
@@ -68,6 +97,24 @@ pub fn section<'a, Message: 'a>(
         ))
         .into()
 }
+
+/// One choice of a form: its name, and the control at the end of the line, or
+/// beneath the name where the line can't hold both.
+pub fn row<'a, Message: 'a>(
+    label: &'static str,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(crate::design::body(label), [control.into()])
+        .min_label(ROW_LABEL_MIN)
+        .label_gap(space::M)
+        .into()
+}
+
+/// The narrowest a [`row`]'s name may become beside its control.
+const ROW_LABEL_MIN: f32 = 96.0;
+
+/// The width of a field typed into at the end of a [`row`].
+pub const ROW_FIELD_WIDTH: f32 = 240.0;
 
 /// The model and reasoning effort chosen for one provider. The model is the
 /// provider's default while empty.
@@ -171,15 +218,15 @@ impl ModelSelection {
         typed: impl Fn(String) -> Message + 'static,
     ) -> Element<'a, Message> {
         if models.is_empty() {
-            return widget::column::with_children(vec![
-                crate::design::caption("Model").into(),
-                crate::ui_controls::field::text("The agent's default", &self.model)
-                    .name("Model")
-                    .on_input(typed)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into();
+            return row(
+                "Model",
+                widget::container(
+                    crate::ui_controls::field::text("The agent's default", &self.model)
+                        .name("Model")
+                        .on_input(typed),
+                )
+                .width(ROW_FIELD_WIDTH),
+            );
         }
         let custom = self.is_custom(models);
         let labels = std::iter::once("The agent's default".to_owned())
@@ -197,8 +244,8 @@ impl ModelSelection {
             .iter()
             .map(|model| model.id.clone())
             .collect::<Vec<_>>();
-        let mut column = widget::column::with_children(vec![
-            crate::design::body("Model").into(),
+        let mut column = widget::column::with_children(vec![row(
+            "Model",
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(match index {
                     0 => ModelChoice::Default,
@@ -208,9 +255,8 @@ impl ModelSelection {
                         .map_or(ModelChoice::Custom, ModelChoice::Listed),
                 })
             })
-            .name("Model")
-            .into(),
-        ])
+            .name("Model"),
+        )])
         .spacing(space::XS);
         if custom {
             column = column.push(
@@ -229,17 +275,14 @@ impl ModelSelection {
     ) -> Element<'a, Message> {
         let efforts = self.efforts(models);
         if efforts.is_empty() {
-            return widget::column::with_children(vec![
-                crate::design::body("Reasoning effort").into(),
+            return row(
+                "Reasoning effort",
                 crate::design::caption(if self.listed(models).is_some() {
                     "This model has no choice of effort."
                 } else {
                     "Choose a model from the list to pick its effort."
-                })
-                .into(),
-            ])
-            .spacing(space::XS)
-            .into();
+                }),
+            );
         }
         let selected = self
             .effort
@@ -249,8 +292,8 @@ impl ModelSelection {
         let labels = std::iter::once("The agent's default".to_owned())
             .chain(efforts.iter().cloned())
             .collect::<Vec<_>>();
-        widget::column::with_children(vec![
-            crate::design::body("Reasoning effort").into(),
+        row(
+            "Reasoning effort",
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(
                     index
@@ -258,10 +301,7 @@ impl ModelSelection {
                         .and_then(|index| efforts.get(index).cloned()),
                 )
             })
-            .name("Reasoning effort")
-            .into(),
-        ])
-        .spacing(space::XS)
-        .into()
+            .name("Reasoning effort"),
+        )
     }
 }

@@ -511,15 +511,8 @@ impl Cagents {
                     // daemon's in-memory receipts.
                     self.terminal_recovery
                         .pending_handoffs
-                        .retain(|_, pending| {
-                            pending
-                                .continuity
-                                .live_proof()
-                                .is_none_or(|stored| stored == proof)
-                        });
-                    self.terminal_recovery
-                        .pending_handoffs
-                        .insert(started.session.id, started.session.clone());
+                        .retain(|_, host| host.as_ref().is_none_or(|stored| *stored == proof));
+                    self.terminal_recovery.owe_handoff(&started.session);
                 }
                 self.terminal_recovery.recovery_attempts.remove(&terminal);
                 self.terminal_recovery
@@ -1039,6 +1032,16 @@ impl Cagents {
     }
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
+        if let CardKind::Terminal(session) = &source.kind
+            && crate::account::install::installs(&session.launch).is_some()
+        {
+            // It would download and run the installer's script once more.
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "An install can't be duplicated. Try again from its own tab.",
+            ));
+            return Task::none();
+        }
         let owner = self.card_worktree(&source).map(Path::to_path_buf);
         // A repository browser keeps its current file in window-local
         // navigation, not in the shared pane recipe. Snapshot the live view
@@ -1192,14 +1195,13 @@ impl Cagents {
         let (index, durable_index) = self.pane_insertion_indices_after(source_id);
         let id = card.id;
         let update = match self.workspace.add_card(
-            WorkspaceCard::new(
+            WorkspaceCard::from_saved(
                 id,
                 user_title
                     .as_deref()
                     .unwrap_or_else(|| browser_host::presentation_title(&card.kind, &card.title)),
-                CardWidth::Fraction(card.width_fraction),
-            )
-            .expect("cloned pane has valid width"),
+                card.width_fraction,
+            ),
             index,
             true,
         ) {
@@ -1297,6 +1299,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
@@ -1306,7 +1309,6 @@ impl Cagents {
             }));
         review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
-        review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
         review.set_steward(self.steward.queue.clone());
         review.show_pull_requests(&self.pull_request_observations);
         PullRequestPane {
@@ -1320,6 +1322,8 @@ impl Cagents {
             file_panel_collapsed: view.file_panel_collapsed,
             read: None,
             attended: false,
+            from_candidates: None,
+            asking_about: Vec::new(),
         }
     }
 
@@ -1456,6 +1460,17 @@ impl Cagents {
             && !self.project_elsewhere(project)
     }
 
+    /// The open pane `repository`'s pull requests are reviewed in.
+    pub(super) fn pull_requests_card(&self, repository: &Path) -> Option<CardId> {
+        (self.durable.cards.iter())
+            .find(|card| {
+                card.existence.is_open()
+                    && self.workspace.card(card.id).is_some()
+                    && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
+            })
+            .map(|card| card.id)
+    }
+
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     /// It opens on its description, or with `changes` on its first file not
@@ -1490,13 +1505,8 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let existing = self.durable.cards.iter().find(|card| {
-            card.existence.is_open()
-                && self.workspace.card(card.id).is_some()
-                && matches!(&card.kind, CardKind::PullRequests(view) if view.repository == repository)
-        });
-        let (card, created) = match existing {
-            Some(card) => (card.id, Task::none()),
+        let (card, created) = match self.pull_requests_card(&repository) {
+            Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
         let focus = cosmic::task::message(match list {

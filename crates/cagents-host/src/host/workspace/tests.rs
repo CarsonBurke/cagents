@@ -370,7 +370,12 @@ fn hidden_primary_chat_names_its_channel_and_follows_provider_renames() {
         title: "Release checklist".into(),
     });
     handle.command(Command::Compact).unwrap();
-    super::titles::refresh(&host, super::titles::Target::Chat(session.id)).unwrap();
+    super::titles::refresh(
+        &host,
+        super::titles::Target::Chat(session.id),
+        &mut Default::default(),
+    )
+    .unwrap();
     assert_eq!(name(), ("Release checklist".into(), Manual));
     commit(ModelEdit::RetitleChannel {
         id,
@@ -1025,6 +1030,35 @@ fn an_edit_rebases_only_a_typed_precondition_refusal() {
         assert_eq!(refusal.retryable, retryable);
         assert!(registry.model().unwrap().projects.is_empty());
     }
+}
+
+/// SQLite's own report of a full disk refuses nothing about the edit, which
+/// applies as it stands once there is room.
+#[test]
+fn an_edit_a_full_disk_refused_can_be_asked_again() {
+    let (directory, host, _) = fixture();
+    let writer = writer(&host).unwrap();
+    let mut registry = writer.lock().unwrap();
+    let edit = open_project(directory.path());
+    let refusal = apply_delta_guarded::<()>(&mut registry, &edit, None, None, |_, connection| {
+        let full = connection
+            .execute_batch(
+                "PRAGMA max_page_count = 1; CREATE TABLE filler AS SELECT zeroblob(1000000)",
+            )
+            .expect_err("the store has no room");
+        connection
+            .execute_batch("PRAGMA max_page_count = 1073741823")
+            .unwrap();
+        Err(EditError::Store(full.to_string()))
+    })
+    .expect_err("the edit was refused");
+    assert_eq!(refusal.code, ProtocolErrorCode::StoreBusy);
+    assert!(refusal.retryable);
+    assert!(crate::terminal_ipc::says_disk_is_full(&refusal.message));
+    assert!(registry.model().unwrap().projects.is_empty());
+
+    apply_delta(&mut registry, &edit).unwrap();
+    assert_eq!(registry.model().unwrap().projects.len(), 1);
 }
 
 #[test]

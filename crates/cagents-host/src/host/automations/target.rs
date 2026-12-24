@@ -76,22 +76,44 @@ impl Identity {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fingerprint(directory: &File, metadata: &std::fs::Metadata) -> Option<Fingerprint> {
-    use std::{mem::MaybeUninit, os::fd::AsRawFd};
-
     let created = metadata
         .created()
         .ok()?
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?;
+    let (filesystem, filesystem_type) = filesystem(directory, metadata)?;
+    Some(Fingerprint {
+        boot: crate::model::current_boot_id().ok()?,
+        filesystem,
+        filesystem_type,
+        created,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn fingerprint(_: &File, _: &std::fs::Metadata) -> Option<Fingerprint> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn statfs(directory: &File) -> Option<libc::statfs> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+
     let mut stats = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: the descriptor is held open, and stats is writable.
     if unsafe { libc::fstatfs(directory.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
         return None;
     }
     // SAFETY: fstatfs initialized the struct on success.
-    let stats = unsafe { stats.assume_init() };
+    Some(unsafe { stats.assume_init() })
+}
+
+/// Evidence of the filesystem that a restart keeps, with its type.
+#[cfg(target_os = "linux")]
+fn filesystem(directory: &File, _: &std::fs::Metadata) -> Option<([i32; 2], u64)> {
+    let stats = statfs(directory)?;
     // Btrfs includes the subvolume ID in its fsid. Ext4 uses its on-disk
     // UUID. Other filesystems can derive fsid from a volatile device number.
     if !matches!(
@@ -102,20 +124,68 @@ fn fingerprint(directory: &File, metadata: &std::fs::Metadata) -> Option<Fingerp
     }
     // SAFETY: Linux fsid_t is two signed 32-bit words.
     let filesystem = unsafe { std::mem::transmute::<libc::fsid_t, [i32; 2]>(stats.f_fsid) };
-    if filesystem == [0, 0] {
-        return None;
-    }
-    Some(Fingerprint {
-        boot: crate::model::current_boot_id().ok()?,
-        filesystem,
-        filesystem_type: stats.f_type as u64,
-        created,
-    })
+    (filesystem != [0, 0]).then_some((filesystem, stats.f_type as u64))
 }
 
-#[cfg(not(target_os = "linux"))]
-fn fingerprint(_: &File, _: &std::fs::Metadata) -> Option<Fingerprint> {
-    None
+/// The volume's UUID, whose halves fill both fields: macOS numbers a volume's
+/// fsid and its filesystem's type anew, like the device, on each boot.
+#[cfg(target_os = "macos")]
+fn filesystem(directory: &File, metadata: &std::fs::Metadata) -> Option<([i32; 2], u64)> {
+    use std::{
+        ffi::CStr,
+        os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    };
+
+    #[repr(C)]
+    struct VolumeUuid {
+        length: u32,
+        uuid: [u8; 16],
+    }
+
+    let stats = statfs(directory)?;
+    // SAFETY: fstatfs ends the mount point's path with a NUL.
+    let mount = unsafe { CStr::from_ptr(stats.f_mntonname.as_ptr()) };
+    // Volume attributes are read at the volume's root. Another volume may be
+    // mounted over that path by now.
+    let root = Path::new(std::ffi::OsStr::from_bytes(mount.to_bytes()));
+    if std::fs::symlink_metadata(root).ok()?.dev() != metadata.dev() {
+        return None;
+    }
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut found = VolumeUuid {
+        length: 0,
+        uuid: [0; 16],
+    };
+    // SAFETY: the path ends with a NUL, and both structs outlive the call,
+    // which writes at most the size it is given.
+    let result = unsafe {
+        libc::getattrlist(
+            mount.as_ptr(),
+            (&raw mut wanted).cast(),
+            (&raw mut found).cast(),
+            size_of::<VolumeUuid>(),
+            0,
+        )
+    };
+    if result != 0 || found.length as usize != size_of::<VolumeUuid>() || found.uuid == [0; 16] {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h, rest @ ..] = found.uuid;
+    Some((
+        [
+            i32::from_be_bytes([a, b, c, d]),
+            i32::from_be_bytes([e, f, g, h]),
+        ],
+        u64::from_be_bytes(rest),
+    ))
 }
 
 pub(super) fn open(path: &Path) -> io::Result<Arc<File>> {
@@ -165,7 +235,94 @@ mod tests {
         assert!(verify(&path, &identity).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_volume_is_known_by_its_uuid() {
+        let fixture = crate::fixture_tempdir().unwrap();
+        let path = fixture.path().canonicalize().unwrap();
+        let identity = Identity::capture(&open(&path).unwrap()).unwrap();
+        assert!(identity.has_fingerprint());
+    }
+
+    /// What a restart does to a volume, without one: attached again after
+    /// another, it gets another device number.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "attaches disk images; scripts/test-macos runs it"]
+    fn a_reattached_volume_keeps_its_folder() {
+        use std::ffi::OsStr;
+
+        fn hdiutil(arguments: &[&OsStr]) {
+            let status = std::process::Command::new("/usr/bin/hdiutil")
+                .args(arguments)
+                .status()
+                .unwrap();
+            assert!(status.success(), "hdiutil {arguments:?}");
+        }
+        struct Attached(std::path::PathBuf);
+        impl Drop for Attached {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("/usr/bin/hdiutil")
+                    .args(["detach", "-quiet", "-force"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let fixture = crate::fixture_tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let attach = |name: &str| {
+            let mount = root.join(name);
+            std::fs::create_dir_all(&mount).unwrap();
+            hdiutil(&[
+                "attach".as_ref(),
+                "-quiet".as_ref(),
+                "-nobrowse".as_ref(),
+                "-mountpoint".as_ref(),
+                mount.as_os_str(),
+                root.join(format!("{name}.dmg")).as_os_str(),
+            ]);
+            Attached(mount)
+        };
+        for name in ["project", "other"] {
+            hdiutil(&[
+                "create".as_ref(),
+                "-quiet".as_ref(),
+                "-size".as_ref(),
+                "40m".as_ref(),
+                "-fs".as_ref(),
+                "APFS".as_ref(),
+                "-volname".as_ref(),
+                name.as_ref(),
+                root.join(format!("{name}.dmg")).as_os_str(),
+            ]);
+        }
+
+        let project = attach("project");
+        let folder = project.0.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let mut saved = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert!(saved.has_fingerprint());
+        drop(project);
+        let other = attach("other");
+        let project = attach("project");
+
+        let found = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert_ne!(saved.raw.device, found.raw.device, "not renumbered");
+        assert!(!saved.matches(&found), "one boot never renumbers a folder");
+        saved.fingerprint.as_mut().unwrap().boot = BootId::new("previous");
+        assert!(saved.matches(&found));
+
+        std::fs::remove_dir(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let mut replaced = Identity::capture(&open(&folder).unwrap()).unwrap();
+        assert!(!saved.matches(&replaced));
+        // Even one given the old folder's inode number.
+        replaced.raw.inode = saved.raw.inode;
+        assert!(!saved.matches(&replaced));
+        drop((project, other));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_renumbered_target_passes_its_current_identity_to_the_precheck() {
         let fixture = crate::fixture_tempdir().unwrap();

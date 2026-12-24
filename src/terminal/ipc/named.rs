@@ -66,6 +66,71 @@ impl Operation for AccountModels {
     type Reply = String;
 }
 
+/// Checks one of the device's accounts, as
+/// [`crate::device_service::Operation::AccountProbe`] does, for a window that
+/// says what it knows of a sign-in. The device finds the account in its own
+/// registry, so the check reads its system login as its own windows do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountCheck {
+    pub id: crate::account::AccountId,
+    /// The window's last known home, or `None` when the daemon resolves
+    /// System.
+    pub home: Option<std::path::PathBuf>,
+    pub force: bool,
+    pub sign_in: SignIn,
+}
+
+/// What the window asking for a check knows of a sign-in to the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SignIn {
+    /// Nothing: a disagreement about who is signed in stands.
+    Unknown,
+    /// The login may have changed, so what is cached of its plan is not its.
+    Possible,
+    /// A sign-in that cagents ran for the account has just finished, which
+    /// also settles whose login it is.
+    Finished,
+}
+
+/// As JSON, so what a check found can gain fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountCheckReply(#[serde(with = "automation_reply_json")] pub AccountChecked);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountChecked {
+    pub outcome: crate::account::observations::Outcome,
+    /// What a check that failed had learned by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learned: Option<Box<crate::account::observations::Learned>>,
+}
+
+impl AccountChecked {
+    pub fn new(outcome: crate::account::observations::Outcome) -> Self {
+        use crate::account::observations::Outcome;
+        let learned = match &outcome {
+            Outcome::Failed(failure) => failure.learned.clone(),
+            Outcome::Answered { .. } | Outcome::Busy => None,
+        };
+        Self { outcome, learned }
+    }
+
+    pub fn into_outcome(self) -> crate::account::observations::Outcome {
+        use crate::account::observations::{Failure, Outcome};
+        match self.outcome {
+            Outcome::Failed(Failure { message, .. }) => Outcome::Failed(Failure {
+                message,
+                learned: self.learned,
+            }),
+            outcome => outcome,
+        }
+    }
+}
+
+impl Operation for AccountCheck {
+    const CAPABILITY: Capability = Capability::AccountCheck;
+    type Reply = AccountCheckReply;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -258,6 +323,12 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
     type Reply = crate::work::ClearingPlan;
+}
+
+/// Makes a removed worktree again from the snapshot its removal kept.
+impl Operation for crate::work::Restore {
+    const CAPABILITY: Capability = Capability::WorktreeRestore;
+    type Reply = crate::work::Restored;
 }
 
 /// Recheck one reviewed conversation immediately before an update stops work.
@@ -657,6 +728,58 @@ impl Operation for InterruptAgent {
     type Reply = crate::agent_execution::Interrupted;
 }
 
+/// Reads what each open agent whose status `authority` may read lost when it
+/// was cut off or crashed, in a line, until it works again or the person
+/// settles it. An agent's last run may have succeeded with a command still
+/// running, so its run alone doesn't say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLost {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Only the agents that lost something. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsLostReply(#[serde(with = "automation_reply_json")] pub Vec<AgentLost>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLost {
+    pub agent: crate::model::AgentId,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Operation for AgentsLost {
+    const CAPABILITY: Capability = Capability::AgentsLost;
+    type Reply = AgentsLostReply;
+}
+
+/// Reads what each hosted agent is doing, decided by the daemon from
+/// everything it knows: what the provider reports, and whether the agent is
+/// starting, stopping, out of usage, failed or out of reach. See
+/// [`crate::agent::standing`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandings {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// Every hosted agent, so that one left out is one the daemon says nothing
+/// of, never an idle one. As JSON, so an entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStandingsReply(#[serde(with = "automation_reply_json")] pub Vec<AgentStanding>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStanding {
+    pub session: TerminalId,
+    /// A [`Standing::name`](crate::agent::standing::Standing::name).
+    pub standing: String,
+}
+
+impl Operation for AgentStandings {
+    const CAPABILITY: Capability = Capability::AgentStandings;
+    type Reply = AgentStandingsReply;
+}
+
 /// Starts a new agent as `Submit` does, on the defaults the person set for
 /// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
 /// names no model, reasoning effort or permission mode, and says what stood
@@ -911,6 +1034,28 @@ pub struct UsageReportReply(#[serde(with = "automation_reply_json")] pub crate::
 impl Operation for UsageReport {
     const CAPABILITY: Capability = Capability::UsageReport;
     type Reply = UsageReportReply;
+}
+
+/// Reads account usage as [`crate::agent_execution::Operation::AccountInfo`]
+/// does. That reply's positional fields can't say why a usage reset can't be
+/// used; this one is JSON, which carries it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReport {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub query: crate::account::info::Query,
+    /// Whether archived accounts are read too, each marked as one.
+    pub archived: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountReportReply(
+    #[serde(with = "automation_reply_json")] pub crate::account::info::Report,
+);
+
+impl Operation for AccountReport {
+    const CAPABILITY: Capability = Capability::AccountReport;
+    type Reply = AccountReportReply;
 }
 
 /// A root Antigravity hook reports whether the lead has a turn in progress.
@@ -1426,6 +1571,140 @@ pub const PHONE_WATCHING_LEASE: std::time::Duration = std::time::Duration::from_
 /// The longest [`PhoneWatching::phone`] the daemon takes.
 pub const MAX_PHONE_FINGERPRINT_BYTES: usize = 256;
 
+/// One notice on its way from a device's daemon to the desktop it is shown on.
+/// The event is JSON, as the attention journal keeps it, so a kind of notice
+/// the receiving end predates is left out rather than failing the rest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CarriedNotice {
+    pub id: uuid::Uuid,
+    pub event: String,
+}
+
+/// The longest [`CarriedNotice::event`] either end takes.
+const MAX_CARRIED_EVENT_BYTES: usize = 32 * 1024;
+
+/// How many notices one computer's desktop holds for a device at once.
+pub const MAX_CARRIED_NOTICES: usize = 32;
+
+impl CarriedNotice {
+    pub fn new(notice: &crate::notifications::Notice) -> Option<Self> {
+        let event = serde_json::to_string(&notice.event).ok()?;
+        (event.len() <= MAX_CARRIED_EVENT_BYTES).then_some(Self {
+            id: notice.id,
+            event,
+        })
+    }
+
+    /// The event, unless this end can't read it or it breaks the bounds every
+    /// notice keeps.
+    pub fn event(&self) -> Option<crate::notifications::Event> {
+        if self.event.len() > MAX_CARRIED_EVENT_BYTES {
+            return None;
+        }
+        serde_json::from_str::<crate::notifications::Event>(&self.event)
+            .ok()
+            .filter(|event| event.validate().is_ok())
+    }
+}
+
+/// Offers a device's daemon the desktop of the computer its window is on, and
+/// reads the notices that belong there now.
+///
+/// While an offer stands, the daemon leaves a notice off its own desktop and
+/// hands it here instead, unless someone used one of the device's own windows
+/// more recently. The offer lasts as long as the connection that made it, and
+/// a new connection of the same window takes it over. A notice the window
+/// names in [`Self::declined`], or doesn't name in [`Self::posted`] soon after
+/// it is handed over, goes to the device's own desktop after all, so a window
+/// that hangs or loses its network can't swallow one. Only the person may
+/// offer: an agent's connection is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentNotices {
+    /// The window, the same on each connection it makes.
+    pub window: uuid::Uuid,
+    /// How long ago the window last gained or lost the keyboard.
+    pub idle_ms: u64,
+    /// The [`crate::notifications::Preferences`] of the computer offering its
+    /// desktop, as JSON, or `None` to withdraw the offer.
+    pub preferences: Option<String>,
+    /// The device's notices on that desktop now. A withdrawal leaves these
+    /// where they are and gives the rest back.
+    pub posted: Vec<uuid::Uuid>,
+    /// Notices it was handed and won't show.
+    pub declined: Vec<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresentNoticesReply {
+    /// Every notice that belongs on that desktop now. One it shows that is
+    /// missing here was read or replaced.
+    pub notices: Vec<CarriedNotice>,
+}
+
+impl Operation for PresentNotices {
+    const CAPABILITY: Capability = Capability::PresentNotices;
+    type Reply = PresentNoticesReply;
+}
+
+/// Asks this computer's own daemon to show a device's notices on this
+/// computer's desktop, in place of any it already shows for this connection.
+/// They are withdrawn when the connection closes, since only the window that
+/// asked can open what they are about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowDeviceNotices {
+    /// The name this computer gave the device, which each notice shows.
+    pub device: String,
+    /// The window slot a click opens.
+    pub window: String,
+    pub notices: Vec<CarriedNotice>,
+    /// Those of [`Self::notices`] an earlier daemon already posted, so that
+    /// one started in its place doesn't announce them again.
+    pub posted: Vec<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowDeviceNoticesReply {
+    /// Why this computer's desktop can't show them, or `None` once it does.
+    pub problem: Option<String>,
+    /// Those it leaves out: its settings turn them off, or it can't read them.
+    pub declined: Vec<uuid::Uuid>,
+}
+
+impl Operation for ShowDeviceNotices {
+    const CAPABILITY: Capability = Capability::ShowDeviceNotices;
+    type Reply = ShowDeviceNoticesReply;
+}
+
+/// Asks whose windows are in use, now that another computer can show this
+/// daemon's notices. A window left in front on the other side reads nothing by
+/// itself, until someone presses something there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttendedSide {
+    /// Someone came back to a window that had the keyboard all along, which
+    /// its presence can't say.
+    pub used: Option<WindowUsed>,
+}
+
+/// A key or pointer press in one of this computer's own windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowUsed {
+    /// The window's name in its [`crate::notifications::Presence`], which
+    /// another of its connections publishes.
+    pub window: String,
+    pub ms_ago: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttendedSideReply {
+    /// `None` while no other computer offers its desktop, when nothing says.
+    pub side: Option<crate::notifications::Side>,
+}
+
+impl Operation for AttendedSide {
+    const CAPABILITY: Capability = Capability::AttendedSide;
+    type Reply = AttendedSideReply;
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -1507,6 +1786,39 @@ pub(crate) fn read_response(
     reader: &mut impl Read,
 ) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
+}
+
+/// One step of creating a worktree on the daemon's computer: a
+/// `crate::worktree_creation::Request` as JSON, answered by its `Reply` as
+/// JSON. Both omit optional fields, which this encoding cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreation(pub String);
+
+impl Operation for WorktreeCreation {
+    const CAPABILITY: Capability = Capability::WorktreeCreation;
+    type Reply = String;
+}
+
+/// Hears of changes to files on the daemon's computer: a
+/// `crate::file_watch::Request` as JSON, answered by its `Reply` as JSON once
+/// something changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFiles(pub String);
+
+impl Operation for WatchFiles {
+    const CAPABILITY: Capability = Capability::WatchFiles;
+    type Reply = String;
+}
+
+/// Searches a folder on the daemon's computer: a
+/// `crate::file_search::Request` as JSON, answered by its `Reply` as JSON.
+/// Closing the connection ends the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFiles(pub String);
+
+impl Operation for SearchFiles {
+    const CAPABILITY: Capability = Capability::SearchFiles;
+    type Reply = String;
 }
 
 #[cfg(test)]
@@ -1698,6 +2010,7 @@ mod tests {
                     unfinished: true,
                     at_ms: Some(1),
                     detail: crate::chat::unfinished::still_running(&["Build".into()]),
+                    restarted_at_ms: None,
                     pull_request: None,
                 },
             }],
@@ -2715,6 +3028,7 @@ mod tests {
             last_state: None,
             waiting: None,
             blocked: None,
+            paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
             builtin: None,
@@ -3249,6 +3563,116 @@ mod tests {
         exchange_matches_its_recording(322, &request, &reply);
     }
 
+    /// What a failed check learned crosses beside it, where the failure is
+    /// still the words an older version reads.
+    #[test]
+    fn a_failed_check_carries_what_it_learned() {
+        use crate::account::{
+            Identity,
+            observations::{Failure, Outcome},
+        };
+
+        let failure = Failure::after(
+            "Claude Code could not read usage just now",
+            Some(Identity {
+                email: Some("me@example.test".into()),
+                plan: Some("max".into()),
+                ..Default::default()
+            }),
+            None,
+        );
+        let outcome = Outcome::Failed(failure);
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({"Failed": "Claude Code could not read usage just now"})
+        );
+        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
+        assert_eq!(read.into_outcome(), outcome);
+    }
+
+    #[test]
+    fn account_check_frames_match_the_recording() {
+        let request = AccountCheck {
+            id: "claude/system".parse().unwrap(),
+            home: Some("/home/device/.claude".into()),
+            force: true,
+            sign_in: SignIn::Finished,
+        };
+        let reply = AccountCheckReply(AccountChecked::new(
+            crate::account::observations::Outcome::Busy,
+        ));
+        exchange_matches_its_recording(326, &request, &reply);
+    }
+
+    #[test]
+    fn account_report_frames_match_the_recording() {
+        use crate::account::{
+            UsageReset, UsageSource, UsageStatus,
+            info::{AccountInfo, Query, Report, UsageReading},
+            resets::{ResetKind, ResetRestriction, ResetScope},
+        };
+
+        let request = AccountReport {
+            authority: crate::agent_execution::Authority::default(),
+            query: Query {
+                provider: Some(crate::agent::Provider::Claude),
+                account: Some("claude/system".parse().unwrap()),
+                refresh: true,
+            },
+            archived: true,
+        };
+        let paused = UsageReset {
+            id: "weekly".into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count: 1,
+            expires_at: Some(1_900_000_000),
+            usable: false,
+            unused_limit_hold: None,
+            restriction: Some(ResetRestriction::Paused),
+            claude_usage: None,
+        };
+        let reply = AccountReportReply(Report {
+            sampled_at: 1_800_000_000_000,
+            caller: None,
+            accounts: vec![AccountInfo {
+                id: "claude/system".parse().unwrap(),
+                provider: crate::agent::Provider::Claude,
+                label: Some("Work".into()),
+                registered_identity: None,
+                observed_identity: None,
+                identity_conflict: false,
+                selected_by_caller: false,
+                default_for_new_chats: true,
+                archived: false,
+                usage: Some(UsageReading {
+                    resets: vec![paused],
+                    windows: Vec::new(),
+                    credits: None,
+                    status: UsageStatus::Ok,
+                    ordinary_usage_allowed: None,
+                    observed_at: 1_799_999_990_000,
+                    source: UsageSource::Cache,
+                    plan: Some("max".into()),
+                    plan_display_name: None,
+                    rate_limit_tier: None,
+                    detail: None,
+                    resets_explained: false,
+                }),
+                remaining: Vec::new(),
+                credits: None,
+                credits_remaining_fraction: None,
+                credits_remaining: None,
+                age_ms: Some(10_000),
+                stale: false,
+                detail: None,
+            }],
+            diagnostics: Vec::new(),
+        });
+        exchange_matches_its_recording(319, &request, &reply);
+    }
+
     /// Frames an exchange under protocol `version` and compares it with the
     /// recording named after its capability, which never changes once made.
     /// CAGENTS_RECORD_WIRE_FORMAT=1 makes it.
@@ -3632,6 +4056,7 @@ mod tests {
                 tasks: Tasks::new([Task::new(None, "Build", true)]),
                 ..Background::default()
             }),
+            standing: None,
         }
     }
 
@@ -3696,6 +4121,59 @@ mod tests {
         };
         let response = NamedEnvelope::new(311, 41, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<Interrupted>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn agents_lost_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentsLost::CAPABILITY;
+        let request = AgentsLost {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentsLost>().unwrap(), request);
+        let reply = AgentsLostReply(vec![AgentLost {
+            agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
+            why: "cut off; 1 command was still running: Build".into(),
+            name: None,
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn agent_standings_frames_match_the_recording() {
+        use crate::agent::standing::{Failure, Standing};
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AgentStandings::CAPABILITY;
+        let request = AgentStandings {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(319, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(framed.decode_payload::<AgentStandings>().unwrap(), request);
+        let reply = AgentStandingsReply(vec![AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: Standing::Failed(Failure::CutOff).name().into(),
+        }]);
+        let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<AgentStandingsReply>().unwrap(),
+            reply
+        );
         check_recorded_frames(feature, &framed, &response);
     }
 
@@ -4394,6 +4872,48 @@ mod tests {
     }
 
     #[test]
+    fn device_file_replace_frames_match_the_recording() {
+        use crate::device_service::{
+            editor::Saved,
+            file_replace::{Reply, Request},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let revision = |inode| {
+            serde_json::from_value(serde_json::json!({
+                "device": 3, "inode": inode, "changed_seconds": 7, "changed_nanoseconds": 9,
+            }))
+            .unwrap()
+        };
+        let response = Reply::Replaced(Saved {
+            revision: Some(revision(5)),
+            durability_error: None,
+        });
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.file.replace.v1.json"
+                ),
+                &proof,
+                Request::Replace {
+                    root: "/project".into(),
+                    path: "logo.png".into(),
+                    expected: crate::digest::sha256_hex("A"),
+                    revision: revision(4),
+                    staged: Some("/uploads/logo.png".into()),
+                    sha256: crate::digest::sha256_hex("B"),
+                },
+                response.clone(),
+            ),
+            response
+        );
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 
@@ -4740,6 +5260,7 @@ mod tests {
                 }],
             }),
             background: None,
+            standing: None,
         };
         let feature = MobileSessions::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
@@ -4877,6 +5398,127 @@ mod tests {
         };
         assert_eq!(decoded.capability(), Some(feature));
         assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
+    }
+
+    /// Checks `request` and `reply` against the frames recorded for their
+    /// operation, and that the recorded request reads back as `request`.
+    fn assert_recorded<R: Operation + PartialEq + std::fmt::Debug>(
+        fixture: &str,
+        request: &R,
+        reply: &R::Reply,
+    ) {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        assert_eq!(fixture["feature"], R::CAPABILITY.name());
+        let request_frame =
+            NamedEnvelope::new(300, 42, proof.clone(), R::CAPABILITY, request).unwrap();
+        let reply_frame = NamedEnvelope::new(300, 42, proof, R::CAPABILITY, reply).unwrap();
+        for (name, envelope) in [("request", &request_frame), ("response", &reply_frame)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request_frame.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(&decoded.decode_payload::<R>().unwrap(), request);
+    }
+
+    #[test]
+    fn device_notice_frames_match_the_recording() {
+        let id: uuid::Uuid = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+        let carried = CarriedNotice {
+            id,
+            event: "{}".into(),
+        };
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.presenter.v1.json"
+            ),
+            &PresentNotices {
+                window: id,
+                idle_ms: 300,
+                preferences: Some("{}".into()),
+                posted: vec![id],
+                declined: vec![id],
+            },
+            &PresentNoticesReply {
+                notices: vec![carried.clone()],
+            },
+        );
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.device.v1.json"
+            ),
+            &ShowDeviceNotices {
+                device: "build-host".into(),
+                window: "device-0123456789abcdef".into(),
+                notices: vec![carried],
+                posted: vec![id],
+            },
+            &ShowDeviceNoticesReply {
+                problem: Some("no desktop".into()),
+                declined: vec![id],
+            },
+        );
+        assert_recorded(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/notifications.attended.v1.json"
+            ),
+            &AttendedSide {
+                used: Some(WindowUsed {
+                    window: "main".into(),
+                    ms_ago: 300,
+                }),
+            },
+            &AttendedSideReply {
+                side: Some(crate::notifications::Side::Away),
+            },
+        );
+    }
+
+    #[test]
+    fn a_carried_notice_keeps_its_event_and_drops_one_this_end_cannot_read() {
+        let notice = crate::notifications::Notice {
+            id: uuid::Uuid::new_v4(),
+            event: crate::notifications::Event {
+                target: crate::notifications::Target::Session(TerminalId::new()),
+                source_session: None,
+                provider: Some(crate::agent::Provider::Codex),
+                directory: Some("/srv/project".into()),
+                destination: None,
+                evidence: crate::notifications::Evidence {
+                    key: "turn".into(),
+                    kind: crate::notifications::Kind::Succeeded,
+                },
+                content: None,
+            },
+            delivered: false,
+            acknowledged: false,
+            window: None,
+        };
+        let carried = CarriedNotice::new(&notice).unwrap();
+        assert_eq!(carried.event(), Some(notice.event));
+        for event in [
+            carried.event.replace("Succeeded", "FromTheFuture"),
+            carried.event.replace("turn", &"k".repeat(2000)),
+            "x".repeat(MAX_CARRIED_EVENT_BYTES + 1),
+        ] {
+            assert_eq!(
+                CarriedNotice {
+                    id: carried.id,
+                    event
+                }
+                .event(),
+                None
+            );
+        }
     }
 
     #[test]
@@ -5132,6 +5774,20 @@ mod tests {
     }
 
     #[test]
+    fn worktree_restore_frames_match_the_recording() {
+        let request = crate::work::Restore {
+            project: "/project".into(),
+            snapshot: "refs/cagents/snapshots/1-0123456789ab".into(),
+        };
+        let reply = crate::work::Restored {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            note: Some("moved".into()),
+        };
+        exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
     fn worktree_clearing_frames_match_the_recording() {
         use crate::work::{ClearingPlan, PlanClearing, RemovalPlan, Scope};
 
@@ -5185,5 +5841,112 @@ mod tests {
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
+    }
+
+    /// What a device window and the device's daemon say to each other about
+    /// worktrees and files.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn device_work_frames_match_the_recordings() {
+        use crate::{file_search, file_watch, worktree_creation};
+
+        json_exchanges_match_their_recording(
+            WorktreeCreation,
+            &[
+                r#"{"Project":{"repository":"/project"}}"#,
+                r#"{"Branches":{"repository":"/project"}}"#,
+                r#"{"Compare":{"repository":"/project","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","with":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+                r#"{"Resolve":{"input":{"repository":"/project","input":"feature","base":"main","managed_directory":".worktrees","destination":"","operation_id":"00000000-0000-0000-0000-000000000007"},"consent":null}}"#,
+                r#"{"Start":{"request":{"repository":"/project","managed_root":"/project/.worktrees","managed_ignore_root":"/project/.worktrees","destination":"/project/.worktrees/feature","branch":"feature","base":{"kind":"local_branch","value":"main"},"track":false,"operation_id":"00000000-0000-0000-0000-000000000007","setup_intent":null},"consent":null}}"#,
+                r#"{"Follow":{"operation":"00000000-0000-0000-0000-000000000007","seen":"RunningGit"}}"#,
+                r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
+                r#"{"Operations":{"settled":true}}"#,
+            ],
+            |text| worktree_creation::Request::decode(text)?.encode(),
+            &[
+                r#"{"Project":{"managed_directory":".worktrees","setup":{"Ok":null}}}"#,
+                r#"{"Branches":{"directory":"/project","refs":{"local":[{"name":"refs/heads/main","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","upstream":"refs/remotes/origin/main","head":true}],"remote":[{"name":"refs/remotes/origin/main","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","branch":"main"}],"remote_heads":[{"remote":"origin","target":"refs/remotes/origin/main"}]},"remotes":[{"name":"origin","fetch_url":null,"push_url":null}],"default_base":{"kind":"remote_ref","value":"refs/remotes/origin/main"},"in_use":["main"]}}"#,
+                r#"{"Compared":{"ahead":0,"behind":2}}"#,
+                r#""Trusted""#,
+                r#"{"Resolved":{"Err":{"Other":"No such branch."}}}"#,
+                r#"{"Progress":{"Running":"RunningGit"}}"#,
+                r#"{"Progress":"Unknown"}"#,
+                r#"{"Operations":[{"Finished":{"report":{"operation_id":"00000000-0000-0000-0000-000000000007","generation":1,"request":null,"state":"created","outcome":null,"detail":"created","created_at_unix_ms":5},"setup_waits":true}}]}"#,
+            ],
+            |text| worktree_creation::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            WatchFiles,
+            &[
+                r#"{"targets":[{"target":{"File":"/project/notes.md"},"seen":null},{"target":{"Folder":"/project"},"seen":{"At":"1"}},{"target":{"Checkout":"/project"},"seen":{"Unwatched":"too large"}}],"hold_seconds":120}"#,
+            ],
+            |text| file_watch::Request::decode(text)?.encode(),
+            &[r#"{"observed":[{"At":"2"},"Waiting",{"Unwatched":"too large"}]}"#],
+            |text| file_watch::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            SearchFiles,
+            &[r#"{"Names":{"root":"/project","query":"plan","limit":200}}"#],
+            |text| file_search::Request::decode(text)?.encode(),
+            &[
+                r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
+            ],
+            |text| file_search::Reply::decode(text)?.encode(),
+        );
+    }
+
+    /// Frames each of an operation's JSON requests and replies, which are
+    /// read and written again first: a type that no longer reads or writes
+    /// what a released cagents does fails here.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn json_exchanges_match_their_recording<R: Operation<Reply = String>>(
+        operation: fn(String) -> R,
+        requests: &[&str],
+        rewrite_request: fn(&str) -> Result<String, String>,
+        replies: &[&str],
+        rewrite_reply: fn(&str) -> Result<String, String>,
+    ) {
+        let feature = R::CAPABILITY;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let mut framed_requests = Vec::new();
+        for text in requests {
+            assert_eq!(rewrite_request(text).as_deref(), Ok(*text));
+            let request = operation((*text).to_owned());
+            framed_requests.push(frame(
+                NamedEnvelope::new(322, 48, proof.clone(), feature, &request).unwrap(),
+            ));
+        }
+        let mut framed_replies = Vec::new();
+        for text in replies {
+            assert_eq!(rewrite_reply(text).as_deref(), Ok(*text));
+            framed_replies.push(frame(
+                NamedEnvelope::new(322, 48, proof.clone(), feature, text).unwrap(),
+            ));
+        }
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": framed_requests,
+            "responses": framed_replies,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 }

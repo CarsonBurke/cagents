@@ -525,8 +525,11 @@ fn reopened_shared_window_reports_a_refused_offscreen_attach() {
     );
     assert!(!app.startup_terminal_gave_up(window.projected()));
     let report = app.startup_pane_check().unwrap_err();
+    let tab = app.repository_chrome(app.card_state(window.cached.id).unwrap());
     assert!(
-        report.starts_with("1 saved pane could not reconnect: \u{201c}Terminal\u{201d}."),
+        report.starts_with(&format!(
+            "1 saved pane could not reconnect: \u{201c}{tab}\u{201d}."
+        )),
         "named as its tab is: {report}"
     );
     assert!(!report.contains(&window.cached.id.to_string()), "{report}");
@@ -1007,7 +1010,7 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
         window
             .app
             .apply_workspace_model_update(ModelUpdate::Unavailable(
-                "daemon rejected the request (Internal): registry is unavailable".into(),
+                "registry is unavailable".into(),
             )),
     );
     assert!(window.app.terminal_start_in_flight(card));

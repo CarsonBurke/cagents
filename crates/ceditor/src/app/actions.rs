@@ -330,7 +330,7 @@ impl Editor {
     /// settings writer, which read and *migrated* settings.toml on the way —
     /// so expanding a folder silently rewrote the user's preferences file.
     pub(super) fn capture_session_save(&mut self) -> Option<PreferenceSave> {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return None;
         }
         let session = self.session();
@@ -351,7 +351,7 @@ impl Editor {
     /// Shutdown has no later frame to deliver an acknowledgment on, so the
     /// final navigation write is the one place this blocks.
     pub(super) fn save_session_now(&mut self) {
-        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
+        if self.exiting || self.restoring_session || !self.owns_session {
             return;
         }
         // A matching captured snapshot may still be waiting in the blocking
@@ -437,6 +437,7 @@ impl Editor {
         runtime.set_standalone(true);
         runtime.set_note(untitled);
         runtime.set_auto_save(self.settings.editor_auto_save);
+        runtime.set_auto_close(self.settings.editor_auto_close);
         drop(runtime.set_wrap(self.settings.editor_wrap()));
         runtime.set_line_height(self.settings.terminal_line_height);
         runtime.set_syntax_theme(self.settings.syntax_theme());
@@ -444,6 +445,7 @@ impl Editor {
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         // Only the file this tab opens: an untitled tab shares its root with
         // every other note, and a note's choice must not reach its siblings.
         if let (Some(file), Some(language)) = (&opened.file, opened.language) {
@@ -2034,7 +2036,7 @@ impl Editor {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::Snapshot(id, result)
+            Message::Snapshot(id, Box::new(result))
         })
     }
 
@@ -2097,6 +2099,9 @@ impl Editor {
             .collect();
         for url in applied.open_urls {
             tasks.push(self.open_external_link(url));
+        }
+        if let Some(said) = applied.marks_refused {
+            self.notice = Some(said);
         }
         if let Some(target) = applied.checkout {
             self.begin_review_checkout(id, target);
@@ -2373,6 +2378,46 @@ impl Editor {
         + 'static,
     ) -> Task<Message> {
         self.git_command_reporting(id, kind, run, move |result| Message::Mutation(id, result))
+    }
+
+    /// Reads the last commit's message for a tab's draft that is to amend it
+    /// and has none of its own.
+    pub(super) fn load_amended_message(&mut self, id: CardId) -> Task<Message> {
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        let Some(source) = tab.sidebar.source_control.as_ref() else {
+            return Task::none();
+        };
+        let Some(head) = tab.navigation.wants_amended_message(source) else {
+            return Task::none();
+        };
+        let Ok(oid) = Oid::parse_object(&head) else {
+            return Task::none();
+        };
+        let key = source.key.clone();
+        cosmic::task::future(async move {
+            let worktree = key.canonical_path.clone();
+            let message = tokio::task::spawn_blocking(move || {
+                HistoryMutations::new(&RepositoryService::system("git")).message(
+                    &worktree,
+                    &oid,
+                    &CancellationToken::default(),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()))
+            .inspect_err(|error| {
+                tracing::warn!(%error, "could not read the message of the commit to amend");
+            })
+            .ok()
+            .map(|message| message.trim_end().to_owned());
+            Message::AmendedMessageRead(
+                id,
+                SidebarAction::AmendedMessageRead { key, head, message },
+            )
+        })
     }
 
     /// A Git step that may commit the tab's draft, `submitted`: the draft
