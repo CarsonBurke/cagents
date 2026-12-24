@@ -1643,6 +1643,17 @@ pub(crate) fn read_response(
     read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
 }
 
+/// One step of creating a worktree on the daemon's computer: a
+/// `crate::worktree_creation::Request` as JSON, answered by its `Reply` as
+/// JSON. Both omit optional fields, which this encoding cannot represent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeCreation(pub String);
+
+impl Operation for WorktreeCreation {
+    const CAPABILITY: Capability = Capability::WorktreeCreation;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5440,5 +5451,90 @@ mod tests {
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
         }
+    }
+
+    /// What a device window and the device's daemon say to each other about
+    /// worktrees.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn device_work_frames_match_the_recordings() {
+        use crate::worktree_creation;
+
+        json_exchanges_match_their_recording(
+            WorktreeCreation,
+            &[
+                r#"{"Project":{"repository":"/project"}}"#,
+                r#"{"Resolve":{"input":{"repository":"/project","input":"feature","base":"main","managed_directory":".worktrees","destination":"","operation_id":"00000000-0000-0000-0000-000000000007"},"consent":null}}"#,
+                r#"{"Start":{"request":{"repository":"/project","managed_root":"/project/.worktrees","managed_ignore_root":"/project/.worktrees","destination":"/project/.worktrees/feature","branch":"feature","base":{"kind":"local_branch","value":"main"},"track":false,"operation_id":"00000000-0000-0000-0000-000000000007","setup_intent":null},"consent":null}}"#,
+                r#"{"Follow":{"operation":"00000000-0000-0000-0000-000000000007","seen":"RunningGit"}}"#,
+                r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
+                r#"{"Operations":{"settled":true}}"#,
+            ],
+            |text| worktree_creation::Request::decode(text)?.encode(),
+            &[
+                r#"{"Project":{"managed_directory":".worktrees","setup":{"Ok":null}}}"#,
+                r#""Trusted""#,
+                r#"{"Resolved":{"Err":{"Other":"No such branch."}}}"#,
+                r#"{"Progress":{"Running":"RunningGit"}}"#,
+                r#"{"Progress":"Unknown"}"#,
+                r#"{"Operations":[{"Finished":{"report":{"operation_id":"00000000-0000-0000-0000-000000000007","generation":1,"request":null,"state":"created","outcome":null,"detail":"created","created_at_unix_ms":5},"setup_waits":true}}]}"#,
+            ],
+            |text| worktree_creation::Reply::decode(text)?.encode(),
+        );
+    }
+
+    /// Frames each of an operation's JSON requests and replies, which are
+    /// read and written again first: a type that no longer reads or writes
+    /// what a released cagents does fails here.
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn json_exchanges_match_their_recording<R: Operation<Reply = String>>(
+        operation: fn(String) -> R,
+        requests: &[&str],
+        rewrite_request: fn(&str) -> Result<String, String>,
+        replies: &[&str],
+        rewrite_reply: fn(&str) -> Result<String, String>,
+    ) {
+        let feature = R::CAPABILITY;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let mut framed_requests = Vec::new();
+        for text in requests {
+            assert_eq!(rewrite_request(text).as_deref(), Ok(*text));
+            let request = operation((*text).to_owned());
+            framed_requests.push(frame(
+                NamedEnvelope::new(322, 48, proof.clone(), feature, &request).unwrap(),
+            ));
+        }
+        let mut framed_replies = Vec::new();
+        for text in replies {
+            assert_eq!(rewrite_reply(text).as_deref(), Ok(*text));
+            framed_replies.push(frame(
+                NamedEnvelope::new(322, 48, proof.clone(), feature, text).unwrap(),
+            ));
+        }
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": framed_requests,
+            "responses": framed_replies,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 }

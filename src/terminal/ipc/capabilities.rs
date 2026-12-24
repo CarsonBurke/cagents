@@ -81,6 +81,7 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    WorktreeCreation,
     PresentNotices,
     ShowDeviceNotices,
     AttendedSide,
@@ -156,6 +157,7 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::WorktreeCreation,
         Self::PresentNotices,
         Self::ShowDeviceNotices,
         Self::AttendedSide,
@@ -233,6 +235,7 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::WorktreeCreation => "device.worktree.creation.v1",
             Self::PresentNotices => "notifications.presenter.v1",
             Self::ShowDeviceNotices => "notifications.device.v1",
             Self::AttendedSide => "notifications.attended.v1",
