@@ -2260,8 +2260,9 @@ pub(crate) fn is_folded(
     outermost: &RepoPath,
     innermost: &RepoPath,
 ) -> bool {
+    // A path sorts after those it begins with, so the run lies between its ends.
     folded
-        .iter()
+        .range::<RepoPath, _>(outermost..=innermost)
         .any(|folder| in_run(folder, outermost, innermost))
 }
 
