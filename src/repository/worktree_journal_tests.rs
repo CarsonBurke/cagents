@@ -409,6 +409,34 @@ fn a_deleted_worktree_can_be_created_again_on_its_kept_branch() {
     assert!(destination.join("tracked.txt").is_file());
 }
 
+/// An agent or another window removes a worktree without telling this
+/// journal. Asking for it again makes it again; repeating the request that
+/// made it doesn't.
+#[test]
+fn a_worktree_removed_elsewhere_can_be_created_again() {
+    let mut fixture = Fixture::new();
+    fixture.resolve(fixture.input("foo"));
+    let first = fixture.run(&CancellationToken::new());
+    assert_eq!(first.state, WorktreeOperationState::Created, "{first:?}");
+    let destination = fixture.request.destination.clone();
+    fixture.git(&["worktree", "remove", destination.to_str().unwrap()]);
+
+    let replay = fixture.run(&CancellationToken::new());
+    assert_eq!(
+        replay.state,
+        WorktreeOperationState::LeaseConflict,
+        "{replay:?}"
+    );
+    assert!(fixture.holds(first.operation_id));
+    assert!(!destination.exists());
+
+    fixture.resolve(fixture.input("foo"));
+    let again = fixture.run(&CancellationToken::new());
+    assert_eq!(again.state, WorktreeOperationState::Created, "{again:?}");
+    assert!(destination.join("tracked.txt").is_file());
+    assert!(!fixture.holds(first.operation_id));
+}
+
 /// A worktree whose folder was deleted without Git is still registered
 /// there, holding its branch. Recreating it in the same folder takes that
 /// registration over, while another folder for the branch still refuses.
@@ -1404,17 +1432,7 @@ fn intelligent_creation_preserves_ahead_branch_and_rejects_divergence() {
     ]);
     remote.git(&["switch", "topic"]);
     remote.git(&["commit", "--allow-empty", "-m", "different remote work"]);
-    fixture.resolve(fixture.input("topic"));
-    assert_eq!(
-        fixture.run(&CancellationToken::new()).state,
-        WorktreeOperationState::LeaseConflict
-    );
-    // Removing a created worktree outside the app does not release its
-    // replay-proof identity; only a deletion the user asked the app for does.
-    // A distinct destination permits an independent divergence attempt.
-    let mut input = fixture.input("origin/topic");
-    input.destination = "worktrees/topic-diverged".into();
-    fixture.resolve(input);
+    fixture.resolve(fixture.input("origin/topic"));
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(
         report.state,
