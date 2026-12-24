@@ -3323,7 +3323,8 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-            for step in 0..2 {
+            // The inventory alone shows state 2 its transcript, open already.
+            for step in 0..if state == 2 { 1 } else { 2 } {
                 let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
                 let response = match (step, request.request) {
                     (0, ClientRequest::ChatList) => ServerResponse::ChatListed {
@@ -3402,14 +3403,9 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             0 | 3 => assert!(
                 matches!(result, Ok(ClientRequest::ChatStart { session, source: None, terminate_source: false, .. }) if session == hosted)
             ),
-            1 | 7 => assert!(
+            // Read under an earlier daemon, a transcript opens again as such.
+            1 | 2 | 4 | 7 => assert!(
                 matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == hosted)
-            ),
-            2 | 4 => assert!(
-                result
-                    .unwrap_err()
-                    .message
-                    .contains("changed the explicit retry request")
             ),
             5 | 6 => {
                 let failure = result.unwrap_err();

@@ -54,7 +54,7 @@ person.
 | Importing browser logins: two browsers' profiles with several pages of sites, cookies that are skipped, or only a profile that can't be read | [`tests/fixtures/browser-import-profiles.py`](../tests/fixtures/browser-import-profiles.py), run with the fixture's HOME before **Find browsers**, with the app built `--integrated` |
 | A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | A device with projects and agent histories of its own, for Resume chat in a device window | `native-evidence seed-device fixture-device --profile website --seed 5`; see [A device](#a-device) |
-| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
+| A day of ten things handed to agents: a usage limit, a restart, a conflict, failed checks and two reviewers' "no", until all ten are merged; or ten things spread over three accounts; or ten items in the steward queue | [`tests/fixtures/factory-day.py`](#a-day-of-ten-things-handed-over), run over plain SSH with a matched `cagents` and `cagentsd`; it needs no compositor |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -682,6 +682,24 @@ how much of the first account's week expired unused and whether a reset was spen
 `accounts` has the agents and helpers each carried. What an hour's work costs is
 the script's own rule, which its header states with every number's meaning, so
 compare two builds with it rather than reading the percentages as a provider's.
+
+`--steward` runs a third day: an automation works through ten branches marked for
+the steward queue, three at once.
+
+```sh
+tests/fixtures/factory-day.py run --binaries DIR --steward --restart crash --out every
+```
+
+One asks a question, one fails, one has no worktree, one's pull request merges before
+its turn and one's branch goes before it. With three at work an account runs out
+(`--out one`, the default) or every account does (`--out every`), the daemon restarts
+as `--restart` says, and the channel of a run it cut into is deleted. It exits 1 unless
+all ten end as they should with nothing run twice, and lists what didn't in `wrong`;
+it also fails if one of those disturbances didn't happen. The one whose
+channel is deleted may end failed, saying so, if it was only waiting for its account.
+`items` has each one's story. Four can be at work for a while, as the one that asks
+gives its place to the next and goes on once answered; `over_at_start` lists those
+the queue started beside three others that still held a place.
 
 ## An offline GitHub
 

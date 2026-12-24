@@ -135,6 +135,8 @@ pub(super) fn start_publishing(
         .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
         .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
+    // One whose helper was killed leaves a record that reads as an owner.
+    retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
