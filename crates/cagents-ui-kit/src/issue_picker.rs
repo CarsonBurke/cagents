@@ -386,7 +386,7 @@ impl State {
         [
             ("Not open here", missing),
             ("Already taken", numbered(&self.held)),
-            ("Not read yet", unread),
+            ("Couldn't read", unread),
         ]
         .into_iter()
         .filter(|(_, issues)| !issues.is_empty())

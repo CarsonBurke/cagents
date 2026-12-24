@@ -197,7 +197,7 @@ fn a_paste_names_what_a_page_that_failed_kept_from_it() {
     state.fail(Some("next".into()), "Offline.".into());
     assert_eq!(
         state.left_out(),
-        ["Not open here: octo-org/other#6", "Not read yet: #8, #7"]
+        ["Not open here: octo-org/other#6", "Couldn't read: #8, #7"]
     );
     // What was read can go without them, now that it says so.
     assert!(state.can_attach());
