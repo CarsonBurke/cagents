@@ -171,9 +171,8 @@ impl Cagents {
             .enumerate()
             .filter(|(_, card)| card.existence.is_open())
         {
-            let activity = self.sidebar_state.card_activity(card.id);
-            let (provider, state) = match (&card.kind, activity) {
-                (CardKind::Terminal(session), _)
+            let (provider, state) = match &card.kind {
+                CardKind::Terminal(session)
                     if crate::upgrade::is_worktree_setup_recipe(&session.launch) =>
                 {
                     (
@@ -181,30 +180,17 @@ impl Cagents {
                         AgentState::Setup(self.worktree_setup(card.id, session)),
                     )
                 }
-                (CardKind::Chat(_) | CardKind::Terminal(_), Some(activity)) => (
-                    Some(activity.provider),
-                    match crate::sidebar::AttentionState::of_activity(activity.state) {
-                        Some(crate::sidebar::AttentionState::Working) => AgentState::Working,
-                        Some(crate::sidebar::AttentionState::Background) => AgentState::Background,
-                        Some(wait) => AgentState::Waiting(wait),
-                        None => AgentState::Idle,
-                    },
-                ),
-                (CardKind::Chat(session), None) => {
-                    (Some(session.launch.provider), AgentState::Idle)
-                }
-                // A shell that ended, or whose runtime failed, has nobody in
-                // it.
-                (CardKind::Terminal(session), None)
-                    if !terminal_ended(session)
-                        && !matches!(session.continuity, TerminalContinuity::Failed { .. }) =>
-                {
-                    match crate::agent::Provider::recognize_launch(&session.launch) {
-                        Some(provider) => (Some(provider), AgentState::Starting),
-                        None => (None, AgentState::Shell),
+                kind => match (self.card_agent(card), kind) {
+                    (Some((provider, standing)), _) => {
+                        (Some(provider), AgentState::Agent(standing))
                     }
-                }
-                _ => continue,
+                    (None, CardKind::Terminal(session))
+                        if super::standing::terminal_occupied(session) =>
+                    {
+                        (None, AgentState::Shell)
+                    }
+                    (None, _) => continue,
+                },
             };
             // Where the sidebar files the pane: its matched owner or its
             // explicit scope first, so a pane reached through a symlink or

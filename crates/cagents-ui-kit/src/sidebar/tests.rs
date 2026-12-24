@@ -1574,7 +1574,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     let alone = sidebar_props(&model, &state);
 
     let mut members = ChannelMembers::default();
-    members.add_agent(Provider::Claude, ChannelMemberState::Working);
+    members.add_agent(Provider::Claude, Standing::Working);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     let working = sidebar_props(&model, &state);
@@ -1584,7 +1584,7 @@ fn navigation_cache_redraws_when_a_channels_members_change() {
     *channel = channel.clone().with_members(members);
     assert_eq!(working, sidebar_props(&model, &state));
 
-    members.add_agent(Provider::Codex, ChannelMemberState::Idle);
+    members.add_agent(Provider::Codex, Standing::Idle);
     let channel = &mut model.projects[0].channels[0];
     *channel = channel.clone().with_members(members);
     assert_ne!(
@@ -3654,7 +3654,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
 /// A channel titled `title` whose members are `agents` and `terminals`.
 fn channel_with(
     title: &str,
-    agents: &[(crate::agent::Provider, ChannelMemberState)],
+    agents: &[(crate::agent::Provider, Standing)],
     terminals: usize,
 ) -> SidebarChannel {
     let mut members = ChannelMembers::default();
@@ -3683,9 +3683,9 @@ fn crowded(title: &str) -> SidebarChannel {
     channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
-            (Provider::Omp, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
+            (Provider::Omp, Standing::Idle),
         ],
         1,
     )
@@ -3701,9 +3701,9 @@ fn badged_channels() -> Vec<(SidebarChannel, &'static str)> {
             channel_with(
                 "Release prep",
                 &[
-                    claude(ChannelMemberState::Working),
-                    claude(ChannelMemberState::Idle),
-                    claude(ChannelMemberState::Idle),
+                    claude(Standing::Working),
+                    claude(Standing::Idle),
+                    claude(Standing::Idle),
                 ],
                 0,
             ),
@@ -4083,11 +4083,7 @@ fn a_header_says_what_chats_without_a_row_of_their_own_left_unfinished() {
 fn a_channel_of_one_member_draws_no_badge() {
     use crate::agent::Provider;
     for channel in [
-        channel_with(
-            "Release prep",
-            &[(Provider::Claude, ChannelMemberState::Working)],
-            0,
-        ),
+        channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0),
         channel_with("Shell", &[], 1),
     ] {
         let row = channel_row_layout(&channel, 260.0, false);
@@ -4225,8 +4221,8 @@ fn a_channel_title_keeps_its_line_beside_a_badge() {
     let badged = channel_with(
         title,
         &[
-            (Provider::Claude, ChannelMemberState::Working),
-            (Provider::Codex, ChannelMemberState::Idle),
+            (Provider::Claude, Standing::Working),
+            (Provider::Codex, Standing::Idle),
         ],
         0,
     );
@@ -4258,11 +4254,7 @@ fn a_channel_mark_elsewhere_carries_the_rows_badge() {
     for (channel, count) in badged_channels() {
         assert_eq!(badge(&channel), vec![count], "{:?}", channel.title);
     }
-    let lone = channel_with(
-        "Release prep",
-        &[(Provider::Claude, ChannelMemberState::Working)],
-        0,
-    );
+    let lone = channel_with("Release prep", &[(Provider::Claude, Standing::Working)], 0);
     assert!(badge(&lone).is_empty());
 }
 
@@ -20185,7 +20177,7 @@ fn a_channel_describes_the_members_its_badge_counts() {
     shells.add_terminal();
     shells.add_terminal();
     let mut agent = ChannelMembers::default();
-    agent.add_agent(Provider::Claude, ChannelMemberState::Idle);
+    agent.add_agent(Provider::Claude, Standing::Idle);
 
     let channel = row("main", 2, shells);
     assert_eq!(

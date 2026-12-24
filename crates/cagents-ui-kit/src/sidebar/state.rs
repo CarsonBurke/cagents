@@ -720,24 +720,35 @@ impl SidebarState {
         self.nav.agent_activity(project, worktree)
     }
 
+    /// What the sidebar knows of `card`'s agent. Whether it is starting, has
+    /// ended or is out of reach is the window's to add.
+    pub fn card_evidence(&self, card: CardId) -> Evidence {
+        let entry = self.agent_activity.get(&card);
+        let activity = entry.map(|entry| entry.activity.state);
+        // An unread update that tells of a failure is one until it is read.
+        let failed_update = || {
+            (self.has_card_update(card)
+                && self.update_concerns.get(&card) == Some(&UpdateConcern::Failed))
+            .then_some(Failure::Failed)
+        };
+        Evidence {
+            activity,
+            requesting: self.approval_requests.contains(&card),
+            failure: self.failures.get(&card).copied().or_else(failed_update),
+            // One at work has gone on already.
+            limited: entry.is_some_and(|entry| entry.limited)
+                || self.usage_waits.contains(&card)
+                    && activity != Some(crate::agent::ActivityState::Working),
+            ..Evidence::default()
+        }
+    }
+
     pub fn card_attention(&self, card: CardId) -> AttentionSummary {
-        let activity = self.agent_activity.get(&card);
-        AttentionSummary::card(
-            activity.map(|entry| entry.activity.state),
+        AttentionSummary::of(
+            self.card_evidence(card),
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
-        .failing(self.failures.get(&card).copied())
-        // One at work has gone on already.
-        .limited(activity.map_or_else(
-            || self.usage_waits.contains(&card),
-            |entry| {
-                entry.limited
-                    || self.usage_waits.contains(&card)
-                        && entry.activity.state != crate::agent::ActivityState::Working
-            },
-        ))
-        .requesting(self.approval_requests.contains(&card))
     }
 
     pub(super) fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
