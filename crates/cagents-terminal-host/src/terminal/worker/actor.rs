@@ -75,6 +75,25 @@ impl Worker {
             })
             .map_err(|error| format!("register working directory effect: {error}"))?;
 
+        terminal
+            .on_clipboard_write({
+                let effects = Rc::clone(&effects);
+                move |_, clipboard, text| {
+                    if text.len() > PROGRAM_CLIPBOARD_BYTES {
+                        return false;
+                    }
+                    let clipboard = match clipboard {
+                        Clipboard::Standard => ProgramClipboard::Standard,
+                        Clipboard::Primary => ProgramClipboard::Primary,
+                    };
+                    effects
+                        .borrow_mut()
+                        .push(Effect::ClipboardWrite(clipboard, text.to_owned()));
+                    true
+                }
+            })
+            .map_err(|error| format!("register clipboard effect: {error}"))?;
+
         let execution = execution_recipe.unwrap_or_else(|| session.launch.clone());
         let mut command = match &config.execution_environment {
             Some(environment) => command_from_execution(&execution, environment),
@@ -564,6 +583,7 @@ impl Worker {
             } else {
                 None
             },
+            resume_hint_process: None,
             conversation_reports,
             reported_session: None,
             resume_foreground: None,
@@ -590,12 +610,14 @@ impl Worker {
             mouse_encoder,
             effects,
             bell: Bell::default(),
+            program_copies: ProgramCopies::default(),
             visual,
             visibility,
             generation: 0,
             capture_dirty: false,
             viewport_cache: visual::ViewportCache::default(),
             viewport_anchors: ViewportAnchors::default(),
+            pruned_rows: pruned_rows::PrunedRows::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
@@ -953,6 +975,7 @@ impl Worker {
             }
             self.drain_effects();
             self.publish_bell();
+            self.publish_program_copies();
             let viewport_expiration = self.viewport_cache.expire_idle(Instant::now);
             // Output or a busy input queue must not keep resetting discovery's
             // timeout: an agent can start in an existing shell's process group.
@@ -998,6 +1021,7 @@ impl Worker {
                         self.synchronized_release_after()
                             .into_iter()
                             .chain(self.bell.release_after())
+                            .chain(self.program_copies.release_after())
                             .chain(
                                 (!deferred
                                     && (!self.pending_input.is_empty() || self.reply_pending()))
@@ -1062,6 +1086,9 @@ impl Worker {
         if std::mem::take(&mut self.bell.pending) {
             self.emit(TerminalEvent::Bell);
         }
+        for (clipboard, text) in std::mem::take(&mut self.program_copies.pending) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
+        }
 
         // The parser is about to disappear. Preserve its final grid even when
         // a consumer has not returned credit for the preceding frame.
@@ -1103,7 +1130,17 @@ impl Worker {
                 match cleanup {
                     Ok(()) => true,
                     Err(error) => {
-                        self.error("wait for child", error);
+                        // The program is done and its output is complete; only
+                        // the release of the terminal waits. After a close that
+                        // failed, its completion never comes.
+                        self.error(
+                            if natural_census && !self.checked_close_started {
+                                "wait for processes left running"
+                            } else {
+                                "wait for child"
+                            },
+                            error,
+                        );
                         false
                     }
                 }
@@ -1197,9 +1234,10 @@ impl Worker {
                         .store(visibility == Visibility::Visible, Ordering::Release);
                 }
             }
+            let pruned = self.pruned_rows();
             let history = archive::History::capture(
                 &mut self.terminal,
-                &self.published.snapshot.load_full(),
+                pruned,
                 holder::MAX_SCREEN,
                 self.minimum_contrast,
             );
@@ -1514,10 +1552,14 @@ impl Worker {
                     // Nothing is captured until a reveal, so the read cannot
                     // wait for one. Hibernated or never shown, the published
                     // marker is the answer; hidden, the parser's screen is.
-                    let base = self.published.snapshot.load_full();
+                    let mut base = self.published.snapshot.load_full();
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
+                        let pruned = self.pruned_rows();
+                        if base.scroll.pruned != pruned {
+                            Arc::make_mut(&mut base).scroll.pruned = pruned;
+                        }
                         let rows = rows.unwrap_or(base.rows);
                         self.viewport_anchors
                             .resolve(&self.terminal, &position, rows)
@@ -1876,13 +1918,19 @@ impl Worker {
                 match search::search(&self.terminal, &query, case_sensitive, || {
                     latest.load(Ordering::Acquire) != request
                 }) {
-                    Ok(Some((matches, truncated))) => self.emit(TerminalEvent::SearchResults {
-                        owner,
-                        request,
-                        query,
-                        matches,
-                        truncated,
-                    }),
+                    Ok(Some((mut matches, truncated))) => {
+                        let pruned = self.pruned_rows();
+                        for found in &mut matches {
+                            *found = found.after(pruned);
+                        }
+                        self.emit(TerminalEvent::SearchResults {
+                            owner,
+                            request,
+                            query,
+                            matches,
+                            truncated,
+                        });
+                    }
                     Ok(None) => {}
                     Err(error) => self.error("search terminal", error.to_string()),
                 }
@@ -1896,7 +1944,11 @@ impl Worker {
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {
-                let result = search::selected_text(&self.terminal, selection);
+                let pruned = self.pruned_rows();
+                let result = selection
+                    .among_kept(pruned)
+                    .ok_or_else(search::unavailable)
+                    .and_then(|selection| search::selected_text(&self.terminal, selection));
                 if result.is_err() {
                     self.set_agent_activity(None);
                 }
@@ -1940,14 +1992,6 @@ impl Worker {
         };
         match encode_key_input(&self.terminal, &mut self.key_encoder, input.clone()) {
             Ok(encoded) => {
-                if self.pending_input.key_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal key", "The terminal changed its key protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 let admitted = self.pending_input.admit_key(
                     &input,
@@ -2035,14 +2079,6 @@ impl Worker {
     pub(super) fn encode_mouse(&mut self, input: MouseInput) {
         match encode_mouse_input(&self.terminal, &mut self.mouse_encoder, &input) {
             Ok(encoded) => {
-                if self.pending_input.mouse_release_protocol_unknown(
-                    &input,
-                    &encoded,
-                    self.current_input_claim.as_ref(),
-                ) {
-                    self.error("release terminal mouse button", "The terminal changed its mouse protocol before an owned release. Delivery is unconfirmed; the original input ownership is retained.".into());
-                    return;
-                }
                 self.flush_pty_input();
                 if !self.pending_input.admit_mouse(
                     &input,
@@ -2103,6 +2139,9 @@ impl Worker {
             }
         }
         self.current_size = size;
+        // Rows trade places between the screen and the history here, so the
+        // count must not wait for the next capture.
+        self.pruned_rows();
         if self.visibility == Visibility::Visible {
             self.publish_snapshot(true);
         }
@@ -2252,9 +2291,11 @@ impl Worker {
         if honor_synchronized_output && self.synchronized_output_holds() {
             return;
         }
+        let pruned = self.pruned_rows();
         let Some(visual) = self.visual.as_mut() else {
             return;
         };
+        visual.set_pruned(pruned);
         let next_generation = self.generation.saturating_add(1);
         let activity = *self
             .published
@@ -2292,6 +2333,21 @@ impl Worker {
             Err(error) => self.error("build terminal snapshot", error.to_string()),
         }
         self.finish_viewport_reads();
+    }
+
+    /// How many rows the history has dropped so far.
+    fn pruned_rows(&mut self) -> u64 {
+        match self.pruned_rows.measure(&self.terminal) {
+            Ok(pruned) => pruned,
+            Err(error) => {
+                tracing::debug!(
+                    terminal_id = %self.terminal_id,
+                    %error,
+                    "dropped scrollback rows could not be counted"
+                );
+                self.pruned_rows.last()
+            }
+        }
     }
 
     pub(super) fn finish_viewport_reads(&mut self) {
@@ -2396,6 +2452,10 @@ impl Worker {
                 Effect::Bell => {
                     self.bell.pending = true;
                     self.publish_bell();
+                }
+                Effect::ClipboardWrite(clipboard, text) => {
+                    self.program_copies.push(clipboard, text);
+                    self.publish_program_copies();
                 }
                 Effect::WorkingDirectoryChanged => {
                     let raw = self.terminal.pwd().unwrap_or_default();
@@ -2593,6 +2653,12 @@ impl Worker {
     pub(super) fn publish_bell(&mut self) {
         if self.bell.pending && self.bell.take_ready(std::time::Instant::now()) {
             self.emit(TerminalEvent::Bell);
+        }
+    }
+
+    pub(super) fn publish_program_copies(&mut self) {
+        for (clipboard, text) in self.program_copies.take_ready(Instant::now()) {
+            self.emit(TerminalEvent::ClipboardWrite { clipboard, text });
         }
     }
 
@@ -3435,6 +3501,21 @@ impl Worker {
         // this terminal ran. Read after the walk: a root that wasn't exiting
         // here was still whole when the walk read it.
         let ended = self.agent_exited || self.root_exiting();
+        let left = source.is_some_and(|source| {
+            super::last_agent::names_a_conversation_it_left(
+                self.resume_hint
+                    .as_deref()
+                    .zip(self.resume_hint_process.as_ref()),
+                hint.as_deref(),
+                source,
+            )
+        });
+        if left {
+            return;
+        }
+        if let Some(source) = source {
+            self.resume_hint_process = Some(source.process);
+        }
         if hint != self.resume_hint && !(ended && hint.is_none()) {
             self.resume_hint = hint.clone();
             self.emit(TerminalEvent::ResumeHintChanged(hint));

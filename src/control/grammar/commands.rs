@@ -59,7 +59,7 @@ pub enum CommandCommand {
     },
     /// Run a saved command on the selected subject.
     #[command(
-        after_help = "In a hosted session, --wait also returns when a message arrives. Exit code 5 means the run or message needs your attention."
+        after_help = "In a cagents chat or terminal, --wait also returns when a message arrives. Exit code 5 means the run or message needs your attention."
     )]
     Run {
         /// Saved command name or UUID.

@@ -2,7 +2,7 @@
 
 A new worktree holds only what Git tracks, so files such as `.env` and installed
 dependencies are missing from it. Put `.cagents/worktree.toml` in the project's
-primary checkout to have cagents copy files into each new worktree and run
+main checkout to have cagents copy files into each new worktree and run
 commands there:
 
 ```toml
@@ -30,12 +30,12 @@ cagents work setup run .worktrees/my-feature      # copy approved files and run 
 cagents work setup prepare .worktrees/my-feature --skip
 ```
 
-- `cagents work setup init` inspects the repository's primary checkout (dotenv
+- `cagents work setup init` inspects the repository's main checkout (dotenv
   files, `mise.toml`, Node/pnpm/yarn/bun lockfiles, `uv.lock`) and writes a
   commented starter `.cagents/worktree.toml`. Pass `--dry-run` to preview or
   `--force` to overwrite an existing file.
 - `cagents work setup show` reads `.cagents/worktree.toml` from the repository's
-  primary checkout (whether run from the primary checkout or a linked worktree).
+  main checkout (whether run from the main checkout or a worktree).
 - `cagents work setup trust` writes the approved SHA-256 fingerprint to local
   Git config (`cagents.worktreeSetupTrust`). Pass `--fingerprint` from `show` to
   guard against edits between review and approval. Hosted agent sessions are
@@ -61,7 +61,7 @@ in this clone's local Git configuration and applies to the exact contents of the
 setup file. Editing the file requires reviewing it again. A file cannot grant
 trust to itself. Copy-only configurations do not require command trust.
 
-Copies come from the primary checkout, preserve ordinary permission bits, and
+Copies come from the main checkout, preserve ordinary permission bits, and
 never overwrite tracked files (even deleted tracked files), existing untracked
 files, or symbolic links. Sources missing from a pattern are reported and do not
 fail creation. Patterns must stay within the checkout and cannot select `.git`.
@@ -121,10 +121,10 @@ checkout remains available.
 
 Local and device creation default to `.worktrees/` beneath the checkout. An
 explicit `managed_worktree_directory` setting keeps its configured location.
-Before creating inside the primary checkout, cagents adds an anchored rule to
+Before creating inside the main checkout, cagents adds an anchored rule to
 the clone's common `info/exclude`, using Git's lock-and-rename convention. It
 keeps existing rules and skips the write when Git already ignores the directory
-or the managed location is outside the primary checkout. Tracked `.gitignore`
+or the managed location is outside the main checkout. Tracked `.gitignore`
 is unchanged.
 
 A destination override excludes only that exact checkout, so other files in a

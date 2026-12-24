@@ -3017,6 +3017,7 @@ fn adapter() -> Codex {
         history_loading: false,
         history_refresh: false,
         queue_available: true,
+        queue_delete_unsupported: false,
         queue_stale: false,
         queue_listing: Vec::new(),
         queue_cursors: std::collections::BTreeSet::new(),
@@ -4763,6 +4764,33 @@ fn a_queue_removal_is_answered_as_removed_or_refused() {
                 .any(|write| write["method"] == "thread/queue/list")
         );
     }
+}
+
+#[test]
+fn a_codex_that_cannot_remove_queued_messages_says_so_and_stops_offering_it() {
+    let mut adapter = adapter();
+    assert!(adapter.capabilities().queue_remove);
+    let request = adapter
+        .command(Command::RemoveQueued { id: "q1".into() })
+        .unwrap();
+    let step = adapter
+        .receive(json!({
+            "id": request.writes[0]["id"],
+            "error": {"code": -32601, "message": "Method not found"},
+        }))
+        .unwrap();
+    assert!(
+        step.events
+            .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                id: "q1".into(),
+                removed: false,
+            }))
+    );
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::Capabilities(capabilities)
+            if !capabilities.queue_remove && capabilities.queue && capabilities.queue_start
+    )));
 }
 
 #[test]

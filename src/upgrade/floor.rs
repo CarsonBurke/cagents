@@ -169,7 +169,7 @@ impl Record {
                 continue;
             };
             if identity.is_empty() || identity.len() > 1024 {
-                return Err("The captured conversation identity is invalid".into());
+                return Err("The captured chat identity is invalid".into());
             }
             if !self.aliases.contains(source) {
                 self.aliases.push(source.clone());

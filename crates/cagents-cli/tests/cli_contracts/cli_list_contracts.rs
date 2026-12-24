@@ -1120,7 +1120,7 @@ fn standalone_lists_show_headers_or_explicit_empty_states_without_debug_values()
         (
             Listing::Sessions,
             "SESSION",
-            "No live sessions",
+            "No live chats or terminals",
             "Fixture session",
         ),
         (
@@ -1579,7 +1579,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
         "{human}"
     );
     assert!(
-        human.contains("\n+130 more sessions (idle 130; "),
+        human.contains("\n+130 more chats and terminals (idle 130; "),
         "{human}"
     );
     assert!(!human.contains("(stale)"), "{human}");
@@ -1598,7 +1598,7 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
         })
         .count();
     assert_eq!(rows, 150, "{all}");
-    assert!(!all.contains(" more session"), "{all}");
+    assert!(!all.contains(" more chat"), "{all}");
 
     let ids: serde_json::Value = serde_json::from_str(&output_with(
         Listing::LargeSessions,

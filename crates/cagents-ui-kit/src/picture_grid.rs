@@ -1,7 +1,6 @@
-//! Pictures an answer shows together, such as a page before and after a
-//! change: beside each other where each is still large enough to judge, and
-//! one above the other where it isn't.
-use super::image_preview;
+//! Pictures shown together in an answer or a description, such as a page
+//! before and after a change: beside each other where each is still large
+//! enough to judge, and one above the other where it isn't.
 use cosmic::Element;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
@@ -9,6 +8,8 @@ use cosmic::iced::advanced::{
 };
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse};
 
+/// The tallest a picture in an answer is drawn.
+pub const TALLEST: f32 = 360.0;
 /// The least room a landscape picture needs to be judged beside another: two
 /// fit an answer at its full measure, and none narrower.
 const LANDSCAPE: f32 = 350.0;
@@ -22,7 +23,7 @@ const NARROWEST: f32 = 160.0;
 pub fn least_width(size: Option<(u32, u32)>) -> f32 {
     size.map_or(LANDSCAPE, |(width, height)| {
         let (width, height) = (width as f32, height.max(1) as f32);
-        let drawn = width * (image_preview::MAX_HEIGHT / height).min(1.0);
+        let drawn = width * (TALLEST / height).min(1.0);
         drawn.clamp(NARROWEST, LANDSCAPE)
     })
 }
@@ -295,7 +296,7 @@ mod tests {
         let mut tree = Tree::new(element.as_widget());
         let node = element.as_widget_mut().layout(
             &mut tree,
-            &crate::tests::headless_renderer(),
+            &crate::ui_controls::accessibility_probe::headless_renderer_in(cosmic::font::default()),
             &layout::Limits::new(Size::ZERO, Size::new(width, 4_000.0)),
         );
         let mut bounds: Vec<_> = node.children().iter().map(|node| node.bounds()).collect();

@@ -1514,7 +1514,7 @@ mod tests {
         assert!(idle_impact.parkable_idle_only());
         assert_eq!(
             idle_impact.park_idle_action_label().as_deref(),
-            Some("Update anyway (park 1 idle session)")
+            Some("Update anyway (park 1 idle chat)")
         );
 
         // 3. The same chat with a claimed queued delivery in flight MUST NOT be

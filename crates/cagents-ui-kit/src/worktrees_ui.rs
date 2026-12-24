@@ -278,6 +278,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree is still there.
+    DeletionReasonShown(WorktreeId),
 }
 
 impl Action {
@@ -305,6 +307,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this worktree wasn't deleted.
+    DeletionReasonShown(WorktreeId),
 }
 
 /// One line of the list, by position in the project model and by identity,
@@ -569,6 +573,7 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
             Action::PullRequestMenu(open) => {
                 self.pull_request_menu = open;
                 if open {
@@ -606,6 +611,7 @@ impl State {
         device: Option<&'a str>,
         current: Option<(ProjectId, WorktreeId)>,
         modal_open: bool,
+        focused: bool,
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let view = View {
@@ -615,6 +621,7 @@ impl State {
             device,
             current,
             modal_open,
+            focused,
             shortcuts,
         };
         widget::column::with_children(vec![view.header(), design::horizontal_rule(), view.body()])
@@ -730,8 +737,8 @@ fn row_name(
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
         Some(RowDeletion::Deleting) => format!("{}, deleting", worktree.label()),
-        Some(RowDeletion::Failed { review, .. }) => format!(
-            "Open {}, {}",
+        Some(RowDeletion::Failed { reason, review, .. }) => format!(
+            "Open {}, {}: {reason}",
             worktree.label(),
             if *review {
                 "not deleted"
@@ -794,6 +801,8 @@ struct View<'a> {
     /// The checkout of the pane the user was last in.
     current: Option<(ProjectId, WorktreeId)>,
     modal_open: bool,
+    /// Whether this is the focused pane, which is then on screen.
+    focused: bool,
     /// For the chord of opening a project, which the sidebar binds.
     shortcuts: &'a crate::settings::KeyboardShortcuts,
 }
@@ -1542,9 +1551,7 @@ impl<'a> View<'a> {
                     .into(),
             ),
             Some(RowDeletion::Failed {
-                reason,
-                can_keep,
-                review,
+                can_keep, review, ..
             }) => {
                 let (said, tone, again, keep) = if *review {
                     (
@@ -1561,10 +1568,7 @@ impl<'a> View<'a> {
                         "Keep the worktree and dismiss the failed deletion",
                     )
                 };
-                second.push(crate::interaction::tooltip(
-                    badge(said, Tone::Themed(tone)),
-                    reason.to_string(),
-                ));
+                second.push(badge(said, Tone::Themed(tone)));
                 second.push(
                     crate::ui_controls::button::secondary(again)
                         .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
@@ -1592,19 +1596,28 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // Nothing failed, so what stopped it is worth reading without a hover.
-        if let Some(RowDeletion::Failed {
-            reason,
-            review: true,
-            ..
-        }) = deletion
-        {
-            details.push(
-                design::caption(reason.to_string())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .width(Length::Fill)
-                    .into(),
-            );
+        // The row says why. Read in the focused pane, the status bar stops
+        // saying it too.
+        if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
+            let said = design::caption(reason.to_string())
+                .class(cosmic::theme::Text::Custom(if *review {
+                    design::warning_text
+                } else {
+                    design::destructive_text
+                }))
+                .width(Length::Fill);
+            let id = worktree.id;
+            // A dialog over the pane refuses the report. The sensor is made
+            // afresh each time the reason can be read again.
+            details.push(if self.focused && !self.modal_open {
+                iced::widget::sensor(said)
+                    .key((id, reason.clone()))
+                    .delay(std::time::Duration::from_secs(1))
+                    .on_show(move |_| Action::DeletionReasonShown(id))
+                    .into()
+            } else {
+                said.into()
+            });
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.

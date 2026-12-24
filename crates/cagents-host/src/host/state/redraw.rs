@@ -766,7 +766,11 @@ pub(super) fn record_event_from(
         }
         if !matches!(
             wire_event,
-            WireTerminalEvent::ClipboardText { .. } | WireTerminalEvent::SearchResults { .. }
+            WireTerminalEvent::ClipboardText { .. }
+                | WireTerminalEvent::SearchResults { .. }
+                // What a program copied is news once. Replayed to a window that
+                // attaches later, it would replace what is on the clipboard by then.
+                | WireTerminalEvent::ClipboardWrite { .. }
         ) {
             record.events.push_back((sequence, wire_event.clone()));
         }
