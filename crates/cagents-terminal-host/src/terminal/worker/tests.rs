@@ -3467,6 +3467,22 @@ fn parser_metadata_storm_is_collapsed_before_semantic_delivery() {
 }
 
 #[test]
+fn a_program_asking_for_a_notification_rings_the_bell() {
+    for (output, rings) in [
+        ("\x1b]9;Build finished\x07", true),
+        ("\x1b]777;notify;Build;finished\x1b\\", true),
+        // Progress, which is no request to look.
+        ("\x1b]9;4;1;50\x07", false),
+    ] {
+        let (mut worker, events) = capture_worker();
+        worker.process_output(output.as_bytes().to_vec());
+        let rang = events.try_iter().any(|event| event == TerminalEvent::Bell);
+        assert_eq!(rang, rings, "{output:?}");
+        worker.run();
+    }
+}
+
+#[test]
 fn a_program_can_write_the_clipboards_but_never_read_or_clear_them() {
     use crate::terminal::ProgramClipboard::{Primary, Standard};
     let (mut worker, events) = capture_worker();
