@@ -6562,6 +6562,20 @@ fn an_approval_says_what_the_agent_left_out() {
         "6 more of its changes can\u{2019}t be shown here."
     );
     assert!(!main);
+    // So are the files a call only names.
+    let named: Vec<_> = (0..70)
+        .map(|index| json!({"path": format!("/work/{index}")}))
+        .collect();
+    let (named, main) = asked(
+        json!({"toolCallId": "delete", "kind": "delete", "title": "Delete",
+        "status": "pending", "locations": named}),
+    );
+    assert_eq!(named.details[0].value.lines().count(), 64);
+    assert_eq!(
+        named.unshown,
+        "6 more of the files it names can\u{2019}t be shown here."
+    );
+    assert!(!main);
 }
 
 /// What a call would do is stated in full or said to be missing, on the card

@@ -11859,7 +11859,7 @@ fn a_file_change_approval_shows_the_patch_it_asks_about() {
         ),
         "Codex also asks to write anywhere in the folder it names, until this chat closes.\n\
          A new file here replaces any file already at its path.\n\
-         Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
+         Asks to write in: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
          /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
          /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\
          /work/c.rs \u{2192} /work/d.rs\n```"
@@ -11913,7 +11913,11 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
         assert!(choice.description.contains(says), "{choice:?}");
     }
     let more = asked(files, json!({"environmentId":"remote","runsAfter":"make"}));
-    for said in ["environment: remote", "runsAfter: make"] {
+    for said in [
+        "environment: remote",
+        "runsAfter: make",
+        "Codex also sent something this version of cagents doesn\u{2019}t know.",
+    ] {
         assert!(more.description.contains(said), "{}", more.description);
     }
     assert_eq!(more.subject.unwrap().details.len(), 2);
@@ -12038,7 +12042,7 @@ fn a_file_change_approval_that_names_no_change_says_so_in_words() {
     assert!(request.main_answer().is_none());
     let root = asks_to_change(json!([]), json!({"grantRoot":"/work"}));
     assert!(root.description.contains(says), "{}", root.description);
-    assert!(root.description.contains("Requested root: /work"));
+    assert!(root.description.contains("Asks to write in: /work"));
 }
 
 #[test]

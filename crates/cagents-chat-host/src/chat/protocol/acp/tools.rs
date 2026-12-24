@@ -64,6 +64,8 @@ struct CallBody {
     /// How many parts of its content have nothing this can show as text.
     unread: usize,
     locations: Vec<String>,
+    /// How many more files the call names than `locations` has.
+    locations_left_out: usize,
     /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
     /// bodies serialize through the non-self-describing `postcard` spill cache.
     input_json: Option<String>,
@@ -238,12 +240,11 @@ impl Calls {
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
-            body.locations = locations
+            let mut paths = locations
                 .iter()
-                .filter_map(|location| location["path"].as_str())
-                .take(MAX_DIFFS)
-                .map(str::to_owned)
-                .collect();
+                .filter_map(|location| location["path"].as_str());
+            body.locations = paths.by_ref().take(MAX_DIFFS).map(str::to_owned).collect();
+            body.locations_left_out = paths.count();
             body_changed = true;
         }
         if !update["rawInput"].is_null() {
@@ -494,6 +495,11 @@ impl Calls {
             unsaid.push(format!(
                 "{} more of its changes can\u{2019}t be shown here.",
                 body.diffs_left_out
+            ));
+        } else if body.locations_left_out > 0 {
+            unsaid.push(format!(
+                "{} more of the files it names can\u{2019}t be shown here.",
+                body.locations_left_out
             ));
         }
         if body.unread > 0 {

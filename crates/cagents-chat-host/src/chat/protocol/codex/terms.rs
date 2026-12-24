@@ -220,9 +220,23 @@ fn decision_terms(asked: Asked, id: &str, value: &Value) -> String {
     }
 }
 
+/// What a request can carry beyond its command that [`subject_details`] has
+/// words or a name for.
+const KNOWN_DETAILS: [&str; 5] = [
+    "networkApprovalContext",
+    "additionalPermissions",
+    "cwd",
+    "environmentId",
+    "kind",
+];
+
 /// What a command approval asks for beyond its command and where it runs,
-/// each on a line of its own.
+/// each on a line of its own, and whether any of it isn't known here.
 pub(super) fn approval_details(details: serde_json::Map<String, Value>) -> String {
+    let unknown = details
+        .keys()
+        .any(|key| !KNOWN_DETAILS.contains(&key.as_str()))
+        .then(|| chat::subject::sent_unknown("Codex"));
     details
         .into_iter()
         .map(|(key, value)| match key.as_str() {
@@ -248,6 +262,7 @@ pub(super) fn approval_details(details: serde_json::Map<String, Value>) -> Strin
             }
             _ => raw(&key, &value),
         })
+        .chain(unknown)
         .collect::<Vec<_>>()
         .join("\n")
 }

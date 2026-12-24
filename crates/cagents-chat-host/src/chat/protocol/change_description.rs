@@ -37,7 +37,7 @@ pub(super) fn file_change_description(
         said.push(reason);
     }
     if let Some(root) = root {
-        said.push(format!("Requested root: {}", name(root)));
+        said.push(format!("Asks to write in: {}", name(root)));
     }
     said.extend(changes.iter().map(|change| name(&change.path)));
     let mut patch = String::new();
