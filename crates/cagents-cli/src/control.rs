@@ -39,6 +39,7 @@ mod compact;
 mod completions;
 #[cfg(test)]
 mod daemon_stop_tests;
+mod device_handles;
 mod devices;
 mod fields;
 mod format;
@@ -483,6 +484,21 @@ where
                 ExitCode::FAILURE
             }
         };
+    }
+
+    // A device chosen for the whole command says where its handles are.
+    if cli.global.device.is_none() && !cagents::device::is_remote() {
+        match device_handles::take(&mut cli.command, |name| {
+            cagents::device::saved(name)
+                .map(|device| device.is_some())
+                .map_err(|error| AppError::new("device", error))
+        }) {
+            Ok(device) => cli.global.device = device,
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     // These operations govern the whole daemon, not a hosted session's own
@@ -1103,7 +1119,12 @@ where
             emit_success(cli.global.json, output);
             code
         }
-        Err(error) => {
+        Err(mut error) => {
+            if !cagents::device::is_remote() {
+                let devices = cagents::device::list().unwrap_or_default();
+                let names = devices.into_iter().map(|device| device.name);
+                error = device_handles::elsewhere(error, &names.collect::<Vec<_>>());
+            }
             emit_error(cli.global.json, &error);
             ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
         }
