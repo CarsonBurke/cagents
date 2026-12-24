@@ -22,7 +22,8 @@
 //! once and takes the keyboard: Tab goes around its controls, Space presses
 //! one as Enter does, and Escape hands the keyboard back to the part
 //! ([`HoverCard::returns_focus`]). It stays wherever the pointer is, and
-//! closes once the keyboard goes elsewhere. A card the pointer opened offers
+//! closes once the keyboard goes elsewhere, the pointer presses something
+//! else or what is beneath scrolls. A card the pointer opened offers
 //! its controls to the pointer alone: it goes when the pointer does, and would
 //! take the keyboard with it.
 
@@ -33,7 +34,7 @@ use cosmic::iced::advanced::{
     widget::{Id, Operation, Tree, operation},
 };
 use cosmic::iced::keyboard::{self, key::Named};
-use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, time::Instant, window};
+use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, time::Instant, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
 use crate::design::space;
@@ -65,10 +66,17 @@ pub struct HoverCard<Message> {
     keyed: bool,
     /// Its first control has yet to take the keyboard.
     settling: bool,
-    /// One of its controls has had the keyboard.
-    seated: bool,
-    /// Escape closed it, so its part takes the keyboard back.
+    /// The control that has the keyboard, or had it before the press under
+    /// way.
+    seat: Option<Seat>,
+    /// Its content was read again since it was laid out.
+    reread: bool,
+    /// The pointer pressed something on it and has yet to let go.
+    pressing: bool,
+    /// It closed while it had the keyboard, so its part takes it back.
     returns_focus: bool,
+    /// What Escape says as it closes the card.
+    on_escape: Option<Message>,
     /// Where a card a key opened was last laid out, in the window.
     placed: Option<layout::Node>,
 }
@@ -84,8 +92,11 @@ impl<Message: 'static> HoverCard<Message> {
             dismissed: false,
             keyed: false,
             settling: false,
-            seated: false,
+            seat: None,
+            reread: false,
+            pressing: false,
             returns_focus: false,
+            on_escape: None,
             placed: None,
         }
     }
@@ -97,6 +108,13 @@ impl<Message: 'static> HoverCard<Message> {
             settling: true,
             ..Self::new(now)
         }
+    }
+
+    /// Publishes `message` as Escape closes a card that has the keyboard, for
+    /// an owner beneath which a second press of it would do something else.
+    pub fn on_escape(mut self, message: Message) -> Self {
+        self.on_escape = Some(message);
+        self
     }
 
     /// Whether a key opened it.
@@ -119,15 +137,17 @@ impl<Message: 'static> HoverCard<Message> {
     }
 
     /// Shows `content`, in place of what it showed, keeping the state of the
-    /// controls the two share.
+    /// controls the two share: those with the same name, wherever they are now,
+    /// and otherwise those in the same place.
     pub fn show(&mut self, mut content: Element<'static, Message>) {
         if self.keyed {
             content = super::space_presses(super::form_focus_scope(content));
         }
         match &mut self.content {
             Some((shown, tree)) => {
-                tree.diff(content.as_widget_mut());
+                tree.diff_isolated(content.as_widget_mut());
                 *shown = content;
+                self.reread = true;
             }
             None => {
                 let tree = Tree::new(content.as_widget());
@@ -210,8 +230,11 @@ impl<Message: 'static> HoverCard<Message> {
             dismissed: &mut self.dismissed,
             keyed: self.keyed,
             settling: &mut self.settling,
-            seated: &mut self.seated,
+            seat: &mut self.seat,
+            reread: &mut self.reread,
+            pressing: &mut self.pressing,
             returns_focus: &mut self.returns_focus,
+            on_escape: &mut self.on_escape,
             placed: &mut self.placed,
         })))
     }
@@ -327,6 +350,56 @@ impl Operation for Withheld<'_> {
     }
 }
 
+/// A control of a card's, among those Tab stops on.
+#[derive(Clone)]
+struct Seat {
+    id: Id,
+    index: usize,
+}
+
+/// The controls of a card Tab stops on, and which has the keyboard.
+#[derive(Default)]
+struct Seats {
+    ids: Vec<Id>,
+    held: Option<usize>,
+}
+
+impl Seats {
+    fn seat(&self, index: usize) -> Option<Seat> {
+        let id = self.ids.get(index)?.clone();
+        Some(Seat { id, index })
+    }
+
+    /// Where `seat` is now, or else what is in its place.
+    fn index_of(&self, seat: &Seat) -> usize {
+        self.ids
+            .iter()
+            .position(|id| *id == seat.id)
+            .unwrap_or_else(|| seat.index.min(self.ids.len().saturating_sub(1)))
+    }
+}
+
+impl Operation for Seats {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if let Some(id) = id
+            && super::is_scope_stop(Some(id), state)
+        {
+            if state.is_focused() {
+                self.held = Some(self.ids.len());
+            }
+            self.ids.push(id.clone());
+        }
+    }
+}
+
 struct CardOverlay<'a, Message> {
     content: &'a mut Element<'static, Message>,
     tree: &'a mut Tree,
@@ -336,9 +409,59 @@ struct CardOverlay<'a, Message> {
     dismissed: &'a mut bool,
     keyed: bool,
     settling: &'a mut bool,
-    seated: &'a mut bool,
+    seat: &'a mut Option<Seat>,
+    reread: &'a mut bool,
+    pressing: &'a mut bool,
     returns_focus: &'a mut bool,
+    on_escape: &'a mut Option<Message>,
     placed: &'a mut Option<layout::Node>,
+}
+
+impl<Message> CardOverlay<'_, Message> {
+    /// Notes which control has the keyboard, and returns whether one does.
+    fn note_seat(&mut self, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        let mut seats = Seats::default();
+        self.content
+            .as_widget_mut()
+            .operate(self.tree, layout, renderer, &mut seats);
+        let held = seats.held.and_then(|index| seats.seat(index));
+        let holds = held.is_some();
+        if holds {
+            *self.seat = held;
+        }
+        holds
+    }
+
+    /// Whether the keyboard is the card's still: on one of its controls, or
+    /// off them only while one is pressed, or because it has none.
+    fn holds_keyboard(&mut self, layout: Layout<'_>, renderer: &Renderer) -> bool {
+        *self.pressing || self.note_seat(layout, renderer) || self.seat.is_none()
+    }
+
+    /// Gives the keyboard to the control that had it, wherever that is now,
+    /// or to what took its place. A card just opened gives it to the first.
+    fn take_seat(&mut self, layout: Layout<'_>, renderer: &Renderer) {
+        let mut seats = Seats::default();
+        let content = self.content.as_widget_mut();
+        content.operate(self.tree, layout, renderer, &mut seats);
+        let target = self.seat.as_ref().map_or(0, |seat| seats.index_of(seat));
+        *self.seat = seats.seat(target);
+        if self.seat.is_some() && seats.held != Some(target) {
+            content.operate(
+                self.tree,
+                layout,
+                renderer,
+                &mut super::FocusNth { target, index: 0 },
+            );
+        }
+    }
+
+    /// Closes the card. Its part takes the keyboard if `returns`.
+    fn dismiss(&mut self, returns: bool, shell: &mut Shell<'_, Message>) {
+        *self.dismissed = true;
+        *self.returns_focus = returns;
+        shell.request_redraw();
+    }
 }
 
 impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Message> {
@@ -355,18 +478,12 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
         let at = place_for_anchor(self.anchor, node.size(), bounds);
         let node = node.move_to(at);
         if self.keyed {
-            if std::mem::take(self.settling) {
-                let mut first = super::FocusNth {
-                    target: 0,
-                    index: 0,
-                };
-                self.content.as_widget_mut().operate(
-                    self.tree,
-                    Layout::new(&node),
-                    renderer,
-                    &mut first,
-                );
-                *self.seated = first.index > 0;
+            let layout = Layout::new(&node);
+            let reread = std::mem::take(self.reread);
+            if std::mem::take(self.settling) || (reread && self.seat.is_some() && !*self.pressing) {
+                self.take_seat(layout, renderer);
+            } else {
+                self.note_seat(layout, renderer);
             }
             *self.placed = Some(node.clone());
         }
@@ -391,6 +508,17 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
     ) {
+        // What follows the event that closed it is for what is beneath.
+        if *self.dismissed {
+            return;
+        }
+        let pressed_on = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(cursor.is_over(layout.bounds())),
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                Some(layout.bounds().contains(*position))
+            }
+            _ => None,
+        };
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
                 let over = cursor.is_over(layout.bounds());
@@ -402,20 +530,37 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
                 }
                 *self.on_card = over;
             }
+            // The keyboard goes to what else was pressed.
+            _ if self.keyed && pressed_on == Some(false) => {
+                self.dismiss(false, shell);
+                return;
+            }
             // A press takes the keyboard off the control it lands on, and the
             // card must still be there for the release that activates it.
-            Event::Mouse(mouse::Event::ButtonPressed(_)) if self.keyed => {
-                *self.on_card = cursor.is_over(layout.bounds());
+            _ if self.keyed && pressed_on == Some(true) => {
+                if !*self.pressing {
+                    self.note_seat(layout, renderer);
+                    *self.pressing = true;
+                }
             }
-            Event::Window(window::Event::RedrawRequested(_))
-                if self.keyed && *self.seated && !*self.on_card =>
+            // The part may be out of view and hear of neither.
+            Event::Mouse(mouse::Event::WheelScrolled { .. })
+                if self.keyed && !cursor.is_over(layout.bounds()) =>
             {
-                let focus = super::HeldFocus::of(self.content, self.tree, layout, renderer);
-                if !focus.any {
+                let holds = self.holds_keyboard(layout, renderer);
+                self.dismiss(holds, shell);
+                return;
+            }
+            Event::Window(window::Event::Unfocused) if self.keyed => {
+                let holds = self.holds_keyboard(layout, renderer);
+                self.dismiss(holds, shell);
+                return;
+            }
+            Event::Window(window::Event::RedrawRequested(_)) if self.keyed => {
+                if !self.holds_keyboard(layout, renderer) {
                     // The keyboard is somewhere else now, such as in the
                     // message being written, and stays there.
-                    *self.dismissed = true;
-                    shell.request_redraw();
+                    self.dismiss(false, shell);
                     return;
                 }
             }
@@ -423,10 +568,15 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
                 key: keyboard::Key::Named(Named::Escape),
                 ..
             }) => {
-                *self.dismissed = true;
-                *self.returns_focus = self.keyed;
-                shell.capture_event();
-                shell.request_redraw();
+                let holds = self.keyed && self.holds_keyboard(layout, renderer);
+                self.dismiss(holds, shell);
+                // With the keyboard elsewhere already, so is the key.
+                if holds || !self.keyed {
+                    shell.capture_event();
+                }
+                if holds && let Some(message) = self.on_escape.take() {
+                    shell.publish(message);
+                }
                 return;
             }
             _ => {}
@@ -441,6 +591,22 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for CardOverlay<'_, Mes
             shell,
             &layout.bounds(),
         );
+        // The keyboard stays on the card when the control pressed kept none.
+        if *self.pressing
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonReleased(_))
+                    | Event::Touch(
+                        touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }
+                    )
+            )
+        {
+            *self.pressing = false;
+            if !self.note_seat(layout, renderer) {
+                self.take_seat(layout, renderer);
+                shell.request_redraw();
+            }
+        }
         // What lands on the card is the card's, whether or not a control
         // took it.
         if matches!(
@@ -630,13 +796,14 @@ mod tests {
     const OPEN: u8 = 1;
     const COPY: u8 = 2;
 
+    fn control(name: &'static str, message: u8) -> Element<'static, u8> {
+        cosmic::widget::button::custom(cosmic::widget::text(name))
+            .id(Id::new(name))
+            .on_press(message)
+            .into()
+    }
+
     fn controls() -> Element<'static, u8> {
-        let control = |name: &'static str, message| -> Element<'static, u8> {
-            cosmic::widget::button::custom(cosmic::widget::text(name))
-                .id(Id::new(name))
-                .on_press(message)
-                .into()
-        };
         cosmic::widget::column::with_children(vec![control("open", OPEN), control("copy", COPY)])
             .into()
     }
@@ -737,6 +904,10 @@ mod tests {
             self.sends(event, mouse::Cursor::Unavailable)
         }
 
+        fn escapes(&mut self) -> (Vec<u8>, bool) {
+            self.presses(keyboard::Key::Named(Named::Escape), false)
+        }
+
         fn draws_a_frame(&mut self) {
             let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
             self.sends(event, mouse::Cursor::Unavailable);
@@ -822,5 +993,80 @@ mod tests {
         assert!(!shown.card.is_dismissed());
         let (messages, _) = shown.sends(Event::Mouse(mouse::Event::ButtonReleased(button)), cursor);
         assert_eq!(messages, [COPY]);
+        assert_eq!(shown.focused(), Some(0), "the card has the keyboard again");
+
+        shown.operates(&mut operation::focusable::unfocus::<()>());
+        assert!(!shown.escapes().1, "the key is for what has the keyboard");
+        assert!(shown.card.is_dismissed() && !shown.card.returns_focus());
+    }
+
+    #[test]
+    fn escape_on_a_card_a_key_opened_says_so_once() {
+        const CLOSED: u8 = 9;
+        let mut shown = Shown::new(HoverCard::opened_by_key(Instant::now()).on_escape(CLOSED));
+        assert_eq!(shown.escapes(), (vec![CLOSED], true));
+        assert!(shown.card.on_escape.is_none());
+
+        let mut shown = Shown::new(HoverCard::new(Instant::now() - OPEN_DELAY));
+        assert_eq!(shown.escapes(), (Vec::new(), true));
+        assert!(!shown.card.returns_focus());
+    }
+
+    #[test]
+    fn what_scrolls_or_is_pressed_beneath_closes_a_card_a_key_opened() {
+        let scroll = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        });
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let unfocused = Event::Window(window::Event::Unfocused);
+        for (event, returns) in [(scroll, true), (unfocused, true), (press, false)] {
+            let mut shown = Shown::by_key();
+            let (messages, captured) = shown.sends(event.clone(), mouse::Cursor::Unavailable);
+            assert!(messages.is_empty() && !captured, "{event:?}");
+            assert!(shown.card.is_dismissed(), "{event:?}");
+            assert_eq!(shown.card.returns_focus(), returns, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn content_read_again_keeps_the_keyboard_on_its_control() {
+        let mut shown = Shown::by_key();
+        shown.presses(keyboard::Key::Named(Named::Tab), false);
+        assert_eq!(shown.focused(), Some(1));
+
+        // A section arrives between the two, as checks do.
+        let words = || -> Element<'static, u8> { cosmic::widget::text("checks").into() };
+        shown.card.show(
+            cosmic::widget::column::with_children(vec![
+                control("open", OPEN),
+                cosmic::widget::column::with_children(vec![words(), control("check", 3)]).into(),
+                control("copy", COPY),
+            ])
+            .into(),
+        );
+        assert_eq!(shown.focused(), Some(2));
+        assert_eq!(shown.presses(space(), false).0, [COPY]);
+
+        // It moves into a section of its own.
+        shown.card.show(
+            cosmic::widget::column::with_children(vec![
+                words(),
+                control("open", OPEN),
+                cosmic::widget::row::with_children(vec![control("copy", COPY)]).into(),
+            ])
+            .into(),
+        );
+        assert_eq!(shown.focused(), Some(1));
+        assert_eq!(shown.presses(space(), false).0, [COPY]);
+
+        // It goes, and what is nearest to its place has the keyboard.
+        shown
+            .card
+            .show(cosmic::widget::column::with_children(vec![control("open", OPEN)]).into());
+        shown.draws_a_frame();
+        assert!(!shown.card.is_dismissed());
+        assert_eq!(shown.focused(), Some(0));
+        shown.escapes();
+        assert!(shown.card.returns_focus());
     }
 }

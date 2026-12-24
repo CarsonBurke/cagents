@@ -312,14 +312,18 @@ fn enter_opens_the_focused_link_once() {
 }
 
 #[test]
-fn space_opens_a_plain_link_and_the_menu_key_leaves_it() {
+fn a_plain_link_leaves_space_to_the_window_and_the_menu_key_alone() {
     let mut page = two_paragraphs();
     page.tab();
     page.tab();
-    let (messages, captured) = page.sends(space());
-    assert!(page.opens(&messages, DOCS) && captured);
-    let (messages, captured) = page.sends(key(Named::ContextMenu, Code::ContextMenu));
-    assert!(messages.is_empty() && !captured);
+    for event in [
+        space(),
+        held(space()),
+        key(Named::ContextMenu, Code::ContextMenu),
+    ] {
+        let (messages, captured) = page.sends(event);
+        assert!(messages.is_empty() && !captured);
+    }
     assert_eq!(page.focused(), Some(1));
 }
 
@@ -345,8 +349,15 @@ fn space_moves_to_a_pull_requests_card_and_escape_returns() {
             )]
         ));
 
-        let (_, captured) = page.sends(key(Named::Escape, Code::Escape));
+        let (messages, captured) = page.sends(key(Named::Escape, Code::Escape));
         assert!(captured);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::LinkCardClosed(target))] if *target == page.target
+            ),
+            "a second press is told apart"
+        );
         page.draws_a_frame();
         assert_eq!(page.stops().len(), links);
         assert_eq!(page.focused(), Some(0), "back on the link");
@@ -357,6 +368,208 @@ fn space_moves_to_a_pull_requests_card_and_escape_returns() {
     page.sends(key(Named::Escape, Code::Escape));
     let (messages, _) = page.sends(enter());
     assert!(page.opens(&messages, PULL_REQUEST));
+}
+
+/// An answer in a transcript that grew past it: its row is mounted, but out of
+/// view, so it hears no key and no frame.
+struct Scrolled {
+    renderer: cosmic::Renderer,
+    cache: Cache,
+    target: Target,
+    text: markdown::Text,
+    window: virtualized::Window,
+}
+
+const ELSEWHERE: &str = "elsewhere";
+
+impl Scrolled {
+    fn new() -> Self {
+        Self {
+            renderer: crate::app::tests::headless_renderer(),
+            cache: Cache::new(),
+            target: Target {
+                card: CardId::new(),
+                generation: 0,
+            },
+            text: paragraph(&format!("See {PULL_REQUEST}.")),
+            window: std::rc::Rc::default(),
+        }
+    }
+
+    /// Acts with the transcript scrolled to `top`, under a control of its own.
+    fn at<R>(&mut self, top: f32, act: impl FnOnce(&mut Ui, &mut cosmic::Renderer) -> R) -> R {
+        const VIEW: f32 = 200.0;
+        self.window.set(Some(virtualized::Viewport {
+            top,
+            height: VIEW,
+            bottom: false,
+        }));
+        let (text, target) = (self.text.clone(), self.target);
+        let rows = vec![
+            virtualized::Row::new(1, 0, 40.0, None, move || {
+                labelled_text(
+                    text.spans(style()),
+                    text.inlines(),
+                    design::TEXT_TRANSCRIPT.into(),
+                    iced::Font::DEFAULT,
+                    target,
+                    None,
+                    Some(Logical::new(1, 0)),
+                )
+            }),
+            virtualized::Row::new(2, 0, 2_000.0, None, || {
+                iced::widget::Space::new().height(2_000.0).into()
+            }),
+        ];
+        let transcript = widget::Id::new("transcript");
+        let page = widget::column::with_children(vec![
+            widget::button::custom(widget::text("Elsewhere"))
+                .id(widget::Id::new(ELSEWHERE))
+                .on_press(action(Action::RequestKeyIgnored))
+                .into(),
+            iced::widget::scrollable(virtualized::column(rows, self.window.clone()))
+                .id(transcript.clone())
+                .height(VIEW)
+                .into(),
+        ]);
+        let mut ui = UserInterface::build(
+            page,
+            Size::new(600.0, 600.0),
+            std::mem::take(&mut self.cache),
+            &mut self.renderer,
+        );
+        walk(
+            &mut ui,
+            &self.renderer,
+            Box::new(operation::scrollable::scroll_to::<()>(
+                transcript,
+                operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(top),
+                },
+            )),
+        );
+        let result = act(&mut ui, &mut self.renderer);
+        self.cache = ui.into_cache();
+        result
+    }
+
+    fn sends(&mut self, top: f32, event: Event) -> Vec<Message> {
+        self.at(top, |ui, renderer| {
+            let mut messages = Vec::new();
+            ui.update(
+                &[event],
+                mouse::Cursor::Unavailable,
+                renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages
+        })
+    }
+
+    fn focuses(&mut self, top: f32, id: Id) {
+        self.at(top, |ui, renderer| {
+            walk(
+                ui,
+                renderer,
+                Box::new(operation::focusable::focus::<()>(id)),
+            );
+        });
+    }
+
+    fn focused(&mut self, top: f32) -> Vec<Id> {
+        self.at(top, |ui, renderer| {
+            let mut stops = Stops::default();
+            ui.operate(renderer, &mut stops);
+            let focused = stops.0.into_iter().filter(|(.., focused)| *focused);
+            focused.map(|(id, ..)| id).collect()
+        })
+    }
+}
+
+/// Escape on a card whose link scrolled away gives the link the keyboard at
+/// once, so that what takes it next takes it from there, and the link never
+/// has it as well once it is back in view.
+#[test]
+fn a_link_out_of_view_takes_the_keyboard_back_before_anything_else_can() {
+    const AWAY: f32 = 400.0;
+    let mut page = Scrolled::new();
+    let link = page.at(0.0, |ui, renderer| {
+        let mut stops = Stops::default();
+        ui.operate(renderer, &mut stops);
+        assert_eq!(stops.0.len(), 2, "the control and the link");
+        stops.0[1].0.clone()
+    });
+    page.focuses(0.0, link.clone());
+    for elsewhere in [false, true] {
+        assert!(page.sends(0.0, space()).is_empty());
+        let on_card = page.focused(0.0);
+        assert!(on_card.len() == 1 && on_card[0] != link);
+        assert_eq!(page.focused(AWAY), on_card, "the card stays open");
+
+        let messages = page.sends(AWAY, key(Named::Escape, Code::Escape));
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::LinkCardClosed(_))]
+        ));
+        if elsewhere {
+            page.focuses(AWAY, Id::new(ELSEWHERE));
+            assert_eq!(page.focused(0.0), [Id::new(ELSEWHERE)]);
+            assert!(matches!(
+                page.sends(0.0, enter()).as_slice(),
+                [Message::ChatUi(Action::RequestKeyIgnored)]
+            ));
+        } else {
+            // Out of view it has the keyboard, and takes no key until it is
+            // back.
+            assert_eq!(page.focused(AWAY), [link.clone()]);
+            assert!(page.sends(AWAY, enter()).is_empty());
+            assert_eq!(page.focused(0.0), [link.clone()]);
+        }
+    }
+}
+
+#[test]
+fn links_keep_their_lines_until_the_text_moves() {
+    let mut page = two_paragraphs();
+    // Asking for the stops reads the lines, after this looked.
+    let kept = |page: &mut Page| {
+        page.with(|ui, renderer| {
+            let mut kept = Vec::new();
+            ui.operate(
+                renderer,
+                &mut Texts(|state: &mut State| kept.push(state.stop_lines.get().is_some())),
+            );
+            kept[0]
+        })
+    };
+    assert!(!kept(&mut page));
+    assert!(kept(&mut page), "laid out again alike");
+    page.width = 160.0;
+    assert!(!kept(&mut page), "in another width");
+    assert!(kept(&mut page));
+    page.paragraphs[0] = paragraph(&format!("Then see {PULL_REQUEST} and [the docs]({DOCS})."));
+    assert!(!kept(&mut page), "with other text");
+}
+
+#[test]
+fn links_to_one_address_keep_their_order_when_the_text_moves() {
+    let links = "[one](https://example.com/a) [two](https://example.com/b) \
+                 [three](https://example.com/a) [four](https://example.com/a)";
+    let mut page = Page::new(&[links]);
+    let ids = |page: &mut Page| {
+        page.stops()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect::<Vec<_>>()
+    };
+    let before = ids(&mut page);
+    page.paragraphs = vec![paragraph(&format!("And then {links} [new]({DOCS})"))];
+    let after = ids(&mut page);
+    assert_eq!(after.len(), 5);
+    assert_eq!(after[..4], before[..]);
+    assert!(!before.contains(&after[4]));
 }
 
 #[test]
@@ -533,11 +746,11 @@ fn enter_on_a_link_sends_no_draft() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("link-keys"));
     let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
     snapshot.generation += 1;
-    snapshot.items = vec![said(
+    snapshot.items = vec![Arc::new(said(
         "answer",
         chat::Role::Assistant,
         format!("See [the docs]({DOCS})."),
-    )];
+    ))];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     app.chat_runtime_mut(target)
         .unwrap()

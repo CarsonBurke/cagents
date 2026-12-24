@@ -4612,6 +4612,11 @@ impl Cagents {
                 }
             }
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::LinkCardClosed(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.rest_all_keys();
+                }
+            }
             Action::RequestKeyIgnored => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {
