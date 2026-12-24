@@ -768,6 +768,18 @@ pub struct WorktreeOperationRow {
     pub reopenable: bool,
 }
 
+/// A request to schedule work in a project that waits for the user's approval
+/// while no open pane shows the conversation that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRequest {
+    pub id: uuid::Uuid,
+    pub revision: u64,
+    /// What the work would be called.
+    pub name: String,
+    /// Who asked, for the tooltip and the accessible name.
+    pub origin: String,
+}
+
 /// A deletion the user has confirmed, as the row being deleted shows it.
 ///
 /// Deleting closes every session inside and waits on Git, so it runs behind
@@ -3409,9 +3421,9 @@ struct NavigationListState {
     long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
-    /// How many requests of each project wait for the user's approval with no
-    /// open pane to show them. Only the project's own mark tells of them.
-    project_requests: BTreeMap<ProjectId, usize>,
+    /// The requests of each project that wait for the user's approval with no
+    /// open pane to show them, oldest first.
+    project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -3783,28 +3795,19 @@ impl NavigationListState {
     }
 
     fn project_attention(&self, project: ProjectId) -> AttentionSummary {
-        let mut attention = self
-            .project_attention_map()
+        self.project_attention_map()
             .get(&project)
             .copied()
-            .unwrap_or_default();
-        attention.add(self.project_requests(project));
-        attention
+            .unwrap_or_default()
     }
 
-    /// The project's requests that no open pane shows, which no row under its
-    /// header tells of either.
-    fn project_requests(&self, project: ProjectId) -> AttentionSummary {
-        let requests = self
-            .project_requests
+    /// The project's requests that no open pane shows, each a row under its
+    /// header whether or not the project is folded.
+    fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.project_requests
             .get(&project)
-            .copied()
-            .unwrap_or_default();
-        AttentionSummary {
-            waiting: requests,
-            approval: requests,
-            ..AttentionSummary::default()
-        }
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     /// How much of their project's attention the rows of `channels` speak
@@ -4116,6 +4119,11 @@ pub enum SidebarAction {
         project_id: ProjectId,
         worktree_id: Option<WorktreeId>,
         command: ProjectCommand,
+    },
+    /// Opens the review of a request to schedule work.
+    ReviewRequest {
+        id: uuid::Uuid,
+        revision: u64,
     },
     CancelWorktreeOperation(crate::model::OperationId),
     /// Removes the row of a creation that ended without a worktree.

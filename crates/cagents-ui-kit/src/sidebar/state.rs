@@ -818,9 +818,18 @@ impl SidebarState {
         !changed.is_empty()
     }
 
-    /// Replaces how many requests of each project wait for the user's approval
+    /// The requests of `project` that wait for the user's approval with no
+    /// open pane to show them.
+    pub fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.nav.project_requests(project)
+    }
+
+    /// Replaces the requests of each project that wait for the user's approval
     /// with no open pane to show them. Returns whether any changed.
-    pub fn set_project_requests(&mut self, requests: BTreeMap<ProjectId, usize>) -> bool {
+    pub fn set_project_requests(
+        &mut self,
+        requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    ) -> bool {
         if self.nav.project_requests == requests {
             return false;
         }
@@ -2712,6 +2721,7 @@ impl SidebarState {
             | SidebarAction::OpenRepositoryPicker
             | SidebarAction::ActivateRow(_)
             | SidebarAction::ActivatePaletteWorkspace(_)
+            | SidebarAction::ReviewRequest { .. }
             | SidebarAction::CancelWorktreeOperation(_)
             | SidebarAction::DismissWorktreeOperation(_)
             | SidebarAction::EditWorktreeOperation(_)

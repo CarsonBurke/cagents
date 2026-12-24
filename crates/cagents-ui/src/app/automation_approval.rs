@@ -1062,16 +1062,24 @@ impl Cagents {
         let marked = request_cards.values().copied().collect();
         self.automation_approval.request_cards = request_cards;
         self.sync_pending_proposal_views();
-        // One no open pane shows marks its project, which leads to the
-        // workspace whose notice offers it.
-        let mut unplaced: BTreeMap<ProjectId, usize> = BTreeMap::new();
+        // One no open pane shows gets a row under its project instead.
+        let mut unplaced: BTreeMap<ProjectId, Vec<sidebar::ProjectRequest>> = BTreeMap::new();
         for proposal in &self.automation_approval.available {
-            if let Some(repository) = proposal.repository()
+            if let Proposal::Automation(automation) = proposal
+                && let Some(repository) = proposal.repository()
                 && !self.request_has_pane(proposal)
             {
                 for project in &self.sidebar_model.projects {
                     if project.repository == repository {
-                        *unplaced.entry(project.id).or_default() += 1;
+                        unplaced
+                            .entry(project.id)
+                            .or_default()
+                            .push(sidebar::ProjectRequest {
+                                id: proposal.id(),
+                                revision: proposal.revision(),
+                                name: automation.definition.name.clone(),
+                                origin: self.unplaced_request_origin(proposal),
+                            });
                     }
                 }
             }
@@ -2566,16 +2574,32 @@ mod tests {
             app.unplaced_automation_requests().next().map(Proposal::id),
             Some(unplaced.id)
         );
-        // It marks its project, which no pane's row does for it.
+        // It has a row under its project, which no pane's row is for it.
         let project = app.sidebar_model.projects.last().unwrap().id;
-        assert_eq!(
-            app.sidebar_state.project_attention(project).state(),
-            Some(crate::sidebar::AttentionState::Approval)
-        );
+        let rows = |app: &Cagents| {
+            app.sidebar_state
+                .project_requests(project)
+                .iter()
+                .map(|request| request.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&app), [unplaced.id]);
         // Another project shown: its unplaced request does not head it.
         list_project(&mut app, "/second");
         app.active_workspace = Some("/second".into());
         assert!(app.unplaced_automation_requests().next().is_none());
+        // Its row still opens the review there.
+        drop(app.update(Message::Sidebar(SidebarAction::ReviewRequest {
+            id: unplaced.id,
+            revision: unplaced.revision,
+        })));
+        let reviewed = app.automation_approval.proposal.clone();
+        assert_eq!(reviewed.map(|proposal| proposal.id()), Some(unplaced.id));
+        drop(app.update_automation_approval(Action::Dismiss {
+            id: unplaced.id,
+            revision: unplaced.revision,
+            generation: app.automation_approval.generation,
+        }));
         app.active_workspace = Some("/fixture".into());
 
         // Deciding the request takes it and its mark away.
@@ -2620,11 +2644,11 @@ mod tests {
             app.unplaced_request_origin(&request),
             "Asked by “Tidy the backlog”, which isn't open here."
         );
-        // Its project keeps its mark until it is decided too.
-        assert_eq!(app.sidebar_state.project_attention(project).approval, 1);
+        // It keeps its row until it is decided too.
+        assert_eq!(rows(&app), [request.id()]);
         app.automation_approval.available.clear();
         app.reproject_automation_requests();
-        assert_eq!(app.sidebar_state.project_attention(project).approval, 0);
+        assert!(rows(&app).is_empty());
     }
 
     /// A conversation relaunched or recovered since it asked continues under

@@ -105,6 +105,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         // Only a local worktree operation can be dismissed, and dismissing or
         // cancelling a confirmation changes nothing outside this window.
         | SidebarAction::DismissWorktreeOperation(_)
+        // The review is this window's dialog, over requests it already read.
+        | SidebarAction::ReviewRequest { .. }
         | SidebarAction::CancelDiscard
         | SidebarAction::DismissDiscardUndo { .. }
         | SidebarAction::CancelGitConfirmation
