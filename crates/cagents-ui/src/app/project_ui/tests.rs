@@ -4380,6 +4380,15 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
         session_ended: false,
     });
     let ids = candidates.each_ref().map(|candidate| candidate.id);
+    // A project that can't be read has no worktree to delete with them, and
+    // so nothing that holds up the dismissal.
+    let (mut unreadable, _other_directory, ..) = two_worktrees();
+    unreadable.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    drop(unreadable.ask_candidates_dismissal(candidates.clone().into()));
+    drop(unreadable.update_candidates_selection(Group::DeleteWorktrees(true)));
+    drop(unreadable.update_candidates_selection(Group::Confirm));
+    assert!(unreadable.candidates_selection_ui.dialog.is_none());
+    assert!(unreadable.candidates_selection_ui.confirmed.is_empty());
     drop(app.ask_candidates_dismissal(candidates.into()));
     drop(app.update_candidates_selection(Group::DeleteWorktrees(true)));
     enter_keeps_a_group_that_loses_something(
@@ -4405,6 +4414,78 @@ fn dismissed_worktrees_go_only_on_their_reviews() {
             Some(consent),
             clean_review_of(worktree).consent(false).as_ref()
         );
+    }
+}
+
+/// While a project can't be read, no command, confirmation, retry or wait
+/// asks for the deletion of a worktree of its, whose folder may be gone.
+#[test]
+fn an_unreadable_projects_worktree_is_never_deleted() {
+    let gone = |app: &mut Cagents, gone: bool| {
+        app.sidebar_model.projects[0].unreachable =
+            gone.then(|| "No folder found at /repo".to_owned());
+    };
+    let said = |app: &mut Cagents| app.status.take().unwrap().message;
+    let (mut app, _directory, project, [first, _]) = two_worktrees();
+    let delete = || Action::Command {
+        project_id: project,
+        worktree_id: Some(first.id),
+        command: ProjectCommand::Delete,
+    };
+    let consent = || Answer::clean().consent(false).unwrap();
+
+    // The menu, the Delete key and the palette all send this command.
+    gone(&mut app, true);
+    assert_eq!(app.handle_project_action(delete()).units(), 0);
+    assert!(app.project_ui.dialog.is_none());
+    assert!(said(&mut app).contains("couldn't be read"));
+    assert_eq!(
+        app.delete_selected_worktree(project, first.id, consent())
+            .units(),
+        0
+    );
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // It goes while the question is open.
+    gone(&mut app, false);
+    drop(app.handle_project_action(delete()));
+    app.project_ui
+        .answer_deletion_check(first.id, Answer::clean());
+    gone(&mut app, true);
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    let blocker = app.project_ui.dialog.as_ref().unwrap().blocker.clone();
+    assert!(blocker.is_some_and(|blocker| blocker.contains("couldn't be read")));
+    assert!(!app.project_ui.is_deleting(first.id));
+    drop(app.handle_project_action(Action::Dismiss));
+
+    // It goes while the confirmed deletion waits for a session to start.
+    gone(&mut app, false);
+    drop(app.delete_selected_worktree(project, first.id, consent()));
+    assert!(app.project_ui.is_deleting(first.id));
+    let target = app.project_ui.deletions[&first.id].target.clone();
+    let capture = Box::new(app.capture_worktree_removal(&target));
+    gone(&mut app, true);
+    let waited = app.handle_project_action(Action::AwaitSessions(target, capture));
+    assert_eq!(waited.units(), 0);
+    assert!(!app.project_ui.is_deleting(first.id));
+
+    // Neither kind of retry gets further.
+    for reconfirm in [false, true] {
+        let failure = app
+            .project_ui
+            .deletions
+            .get_mut(&first.id)
+            .unwrap()
+            .failure
+            .as_mut()
+            .unwrap();
+        failure.reconfirm = reconfirm;
+        app.status = None;
+        let retried = app.handle_project_action(Action::RetryDelete(first.id));
+        assert_eq!(retried.units(), 0);
+        assert!(app.project_ui.dialog.is_none());
+        assert!(!app.project_ui.is_deleting(first.id));
+        assert!(said(&mut app).contains("couldn't be read"));
     }
 }
 

@@ -736,6 +736,10 @@ pub(super) fn filtered_projects<'a>(
     compact: bool,
 ) -> Vec<FilteredProject<'a>> {
     let query = project_filter_query(nav, compact);
+    let menus = ProjectMenus {
+        selected_unreadable: nav.selected_unreadable(projects),
+        ..menus
+    };
     let mut filtered: Vec<_> = projects
         .iter()
         .filter_map(|project| {

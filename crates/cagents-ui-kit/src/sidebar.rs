@@ -541,6 +541,7 @@ impl SidebarModel {
             device: self.device.as_deref(),
             primary: false,
             unreadable: false,
+            selected_unreadable: 0,
             known_pull_request: false,
             steward: self.steward_queue,
         }
@@ -3853,6 +3854,17 @@ impl NavigationListState {
                 self.lists_panes(project) && !project.panes.is_empty()
             },
         }
+    }
+
+    /// How many selected checkouts belong to projects that could not be
+    /// read. They can't be deleted, so a deletion of the selection leaves
+    /// them out.
+    fn selected_unreadable(&self, projects: &[SidebarProject]) -> usize {
+        self.rows.worktrees_of(|id| {
+            projects
+                .iter()
+                .any(|project| project.id == id && project.read_failure().is_some())
+        })
     }
 
     /// Whether any project's pane rows may be drawn, and so which of them

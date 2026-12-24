@@ -798,6 +798,15 @@ impl Cagents {
         self.worktree_deletion_blocker(&target)
     }
 
+    /// Why no worktree of `project` can be deleted while the project can't be
+    /// read: what is left of them, and of the work in them, is not known.
+    pub(super) fn unreadable_deletion_blocker(&self, project: ProjectId) -> Option<&'static str> {
+        self.sidebar_model
+            .project(project)?
+            .read_failure()
+            .map(|_| "This project couldn't be read, so its worktrees can't be deleted now.")
+    }
+
     /// Why the worktree can't go with the group the person selected: what
     /// blocks its own deletion, or that its loss needs its own confirmation.
     pub(super) fn group_deletion_blocker(
@@ -1593,8 +1602,11 @@ impl Cagents {
                     if self.workspace_write_held() {
                         return self.run_worktree_deletion(target, capture);
                     }
-                    if running.started_at.elapsed() > Duration::from_secs(45) {
-                        let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
+                    let slow = running.started_at.elapsed() > Duration::from_secs(45);
+                    // Its folder may have gone since the deletion began.
+                    let stopped = self.unreadable_deletion_blocker(target.project).or(slow
+                        .then_some("A terminal or chat did not finish starting; close or retry its card, then retry deletion."));
+                    if let Some(reason) = stopped {
                         let failure = Failure::retry(reason);
                         self.status = Some(deletion_notice(&target, &failure));
                         if let Some(id) = target.worktree
@@ -2399,7 +2411,12 @@ impl Cagents {
         }
     }
 
+    /// Every route to a single worktree's confirmation comes here.
     fn ask_worktree_deletion(&mut self, target: Target) -> Task<Message> {
+        if let Some(reason) = self.unreadable_deletion_blocker(target.project) {
+            self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+            return Task::none();
+        }
         let blocker = self.worktree_deletion_blocker(&target);
         let failure = target
             .worktree
@@ -2969,6 +2986,9 @@ impl Cagents {
         else {
             return Some("The project is no longer open.".into());
         };
+        if let Some(reason) = self.unreadable_deletion_blocker(project.id) {
+            return Some(reason.into());
+        }
         let Some(worktree) = project
             .worktrees
             .iter()

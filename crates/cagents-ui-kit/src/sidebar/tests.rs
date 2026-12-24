@@ -8622,7 +8622,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         name: "Code".into(),
         icon: "code".into(),
     }];
-    let offered = |selected| {
+    let offered = |selected, selected_unreadable| {
         project_menu_commands(
             project_id(1),
             Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
@@ -8633,20 +8633,97 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
                 device: None,
                 primary: false,
                 unreadable: true,
+                selected_unreadable,
                 known_pull_request: false,
                 steward: true,
             },
             Some(selected),
         )
         .into_iter()
-        .map(|(_, _, command)| command)
+        .map(|(label, _, command)| (label, command))
         .collect::<Vec<_>>()
     };
-    assert_eq!(
-        offered(1),
-        [ProjectCommand::CopyPath, ProjectCommand::CopyBranch]
+    for selected_unreadable in [0, 1] {
+        assert_eq!(
+            offered(1, selected_unreadable),
+            [
+                ("Copy path".to_owned(), ProjectCommand::CopyPath),
+                ("Copy branch".to_owned(), ProjectCommand::CopyBranch),
+            ]
+        );
+    }
+    // A selection deletes those of its rows that can go, and counts no other.
+    for (selected, label) in [(2, "Delete 1 worktree…"), (3, "Delete 2 worktrees…")] {
+        assert_eq!(
+            offered(selected, 1),
+            [(label.to_owned(), ProjectCommand::Delete)]
+        );
+    }
+    assert!(offered(2, 2).is_empty());
+}
+
+/// A selection's checkouts count as staying only while their own project
+/// can't be read, and one with nothing to delete opens no menu.
+#[test]
+fn a_selection_counts_the_checkouts_of_unreadable_projects() {
+    let healthy = project();
+    let mut gone = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Gone".into(),
+        "/repo/gone".into(),
+        vec![worktree(4, "one", false), worktree(5, "two", false)],
+        Vec::new(),
     );
-    assert_eq!(offered(2), [ProjectCommand::Delete], "others may be fine");
+    gone.unreachable = Some("No folder found at /repo/gone".into());
+    // An open pane keeps what it last read listed.
+    gone.panes.push(SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(93)),
+        "Fix login".into(),
+        false,
+        None,
+        AttentionSummary::default(),
+    ));
+    let row = |project: &SidebarProject, index: usize| {
+        SelectionRow::Worktree(project.id, project.worktrees[index].id)
+    };
+    let (mixed, all_gone) = (
+        [row(&healthy, 1), row(&gone, 0)],
+        [row(&gone, 0), row(&gone, 1)],
+    );
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![healthy, gone.clone()]);
+    for (rows, unreadable, deletes) in [(mixed, 1, true), (all_gone, 2, false)] {
+        let mut state = expanded_worktree_state();
+        for row in rows {
+            state.select_rows(row, SelectionIntent::Toggle, &rows);
+        }
+        let listed = filtered_projects(&model, &state, false);
+        for project in &listed {
+            assert_eq!(project.menus.selected_unreadable, unreadable);
+        }
+        let menu = || {
+            context_controls(
+                widget::Space::new().width(900).height(900),
+                gone.id,
+                Some(gone.worktrees[0].id),
+                false,
+                true,
+                true,
+                GitHubOffer::Ready,
+                ProjectMenus {
+                    unreadable: true,
+                    ..listed[0].menus
+                },
+                state.nav.rows.group_size(rows[1]),
+                RowOffers::default(),
+            )
+        };
+        let label = "Delete 1 worktree…";
+        assert_eq!(
+            chosen_in_menu(menu(), label).and_then(|sent| sent.last().cloned()),
+            deletes.then_some(SidebarAction::DeleteSelectedRows),
+        );
+    }
 }
 
 /// What the last read found of a checkout is not said as current once its
@@ -8816,6 +8893,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 device,
                 primary: false,
                 unreadable: false,
+                selected_unreadable: 0,
                 known_pull_request: false,
                 steward: false,
             },

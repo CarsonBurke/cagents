@@ -73,6 +73,113 @@ pub(in crate::app) mod tests {
         (app, directory)
     }
 
+    /// Selects, too, the worktree of a second project, whose folder has gone.
+    /// Its channel keeps what it last read listed.
+    fn select_a_gone_worktree(app: &mut Cagents) -> SelectionRow {
+        use crate::sidebar::SidebarWorktree;
+        let [main, linked] = ["/gone", "/gone/linked"].map(|path| {
+            SidebarWorktree::from_durable(crate::model::WorktreeId::new(), path.into(), None)
+        });
+        let project = ProjectId::new();
+        let row = SelectionRow::Worktree(project, linked.id);
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "gone".into(),
+            "/gone/.git".into(),
+            vec![main, linked],
+            Vec::new(),
+        ));
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(ProjectChannel {
+                title_source: Default::default(),
+                id: ChannelId::new(),
+                project_id: project,
+                title: "Planning".into(),
+                ordinal: 0,
+                shared: false,
+                cards: Vec::new(),
+                focused: None,
+                checkout: None,
+            });
+        app.refresh_sidebar_channels();
+        app.select_sidebar_rows(row, SelectionIntent::Toggle);
+        app.sidebar_model.projects[1].unreachable = Some("No folder found at /gone".into());
+        assert!(app.visible_sidebar_rows().contains(&row));
+        row
+    }
+
+    /// A worktree whose project's folder is missing never reaches a deletion
+    /// dialog. The rest of a selection still goes, and only it is counted.
+    #[test]
+    fn a_worktree_of_an_unreadable_project_is_left_out_of_a_group() {
+        let (mut app, _directory) = select_worktrees();
+        let healthy = app.sidebar_state.selected_rows(&app.visible_sidebar_rows());
+        assert_eq!(healthy.len(), 2);
+        let gone = select_a_gone_worktree(&mut app);
+        drop(app.begin_sidebar_group_delete());
+        let dialog = app.sidebar_selection_ui.dialog.take().unwrap();
+        let named = dialog.targets.iter().map(|target| target.row);
+        assert_eq!(named.collect::<Vec<_>>(), healthy);
+        assert_eq!((dialog.blocked(), dialog.left_out), (0, 1));
+
+        // With one of them left, it is asked about as it is alone.
+        app.select_sidebar_rows(healthy[0], SelectionIntent::Toggle);
+        drop(app.begin_sidebar_group_delete());
+        assert!(app.sidebar_selection_ui.dialog.is_none());
+        assert!(app.project_ui.modal_open());
+        drop(app.handle_project_action(project_ui::Action::Dismiss));
+        assert!(!app.project_ui.modal_open());
+
+        // With none, both ways to delete it say why nothing happens.
+        app.select_sidebar_rows(healthy[1], SelectionIntent::Toggle);
+        for delete in [
+            SidebarAction::DeleteSelectedRows,
+            SidebarAction::DeleteRow(gone),
+        ] {
+            app.status = None;
+            drop(app.update(Message::Sidebar(delete)));
+            let said = &app.status.as_ref().unwrap().message;
+            assert!(said.contains("couldn't be read"), "{said}");
+            assert!(app.sidebar_selection_ui.dialog.is_none());
+            assert!(!app.project_ui.modal_open());
+        }
+    }
+
+    /// A folder that goes missing while the question is open holds the group,
+    /// and asking again leaves its worktree out.
+    #[test]
+    fn a_project_that_goes_under_a_group_question_holds_it() {
+        let (mut app, _directory) = select_worktrees();
+        select_a_gone_worktree(&mut app);
+        app.sidebar_model.projects[1].unreachable = None;
+        drop(app.begin_sidebar_group_delete());
+        let ids = app
+            .sidebar_selection_ui
+            .dialog
+            .as_ref()
+            .unwrap()
+            .worktrees()
+            .map(|(_, worktree, _)| worktree)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        for id in &ids {
+            app.project_ui
+                .answer_deletion_check(*id, worktree_deletion::Answer::clean());
+        }
+        app.sidebar_model.projects[1].unreachable = Some("No folder found at /gone".into());
+        drop(app.update_sidebar_selection(Action::Confirm));
+        let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
+        assert_eq!(dialog.blocked(), 1);
+        assert!(!app.project_ui.deletion_running());
+
+        drop(app.update_sidebar_selection(Action::Dismiss));
+        drop(app.begin_sidebar_group_delete());
+        let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
+        assert_eq!((dialog.targets.len(), dialog.left_out), (2, 1));
+    }
+
     /// Selected channels in creation order, whatever order the sidebar
     /// lists them in.
     fn selected(app: &Cagents) -> Vec<ChannelId> {
@@ -941,6 +1048,8 @@ struct Target {
 #[derive(Debug)]
 pub(super) struct Dialog {
     targets: Vec<Target>,
+    /// How many selected worktrees stay because their projects can't be read.
+    left_out: usize,
     error: Option<String>,
 }
 
@@ -1224,11 +1333,9 @@ impl Cagents {
     pub(super) fn begin_sidebar_group_delete(&mut self) -> Task<Message> {
         let visible = self.visible_sidebar_rows();
         self.sidebar_state.prune_row_selection(&visible);
-        let selected = self.sidebar_state.selected_rows(&visible);
-        let first = match selected.as_slice() {
-            [] => return Task::none(),
-            [only] => return self.delete_sidebar_row(*only),
-            [first, ..] => *first,
+        let mut selected = self.sidebar_state.selected_rows(&visible);
+        let Some(&first) = selected.first() else {
+            return Task::none();
         };
         if selected
             .iter()
@@ -1239,6 +1346,28 @@ impl Cagents {
                 "Select only projects, worktrees, or channels to delete together.",
             ));
             return Task::none();
+        }
+        // As the row's menu counts them: a worktree whose project can't be
+        // read stays, and holds up none of the others.
+        let mut unreadable = None;
+        let count = selected.len();
+        selected.retain(|row| {
+            let blocker = match row {
+                SelectionRow::Worktree(project, _) => self.unreadable_deletion_blocker(*project),
+                _ => None,
+            };
+            unreadable = unreadable.or(blocker);
+            blocker.is_none()
+        });
+        let left_out = count - selected.len();
+        match selected.as_slice() {
+            [] => {
+                self.status =
+                    unreadable.map(|reason| TransientNotice::warning(Raised::Asked, reason));
+                return Task::none();
+            }
+            [only] => return self.delete_sidebar_row(*only),
+            _ => {}
         }
         let check = self.check_worktree_deletions(selected.iter().filter_map(|row| match row {
             SelectionRow::Worktree(project, worktree) => Some((*project, *worktree)),
@@ -1252,6 +1381,7 @@ impl Cagents {
             Ok(targets) => {
                 let dialog = Dialog {
                     targets,
+                    left_out,
                     error: None,
                 };
                 let confirmation = dialog.question().skippable();
@@ -1511,6 +1641,16 @@ impl Cagents {
             rows.push(super::notice_body(error.as_str()));
         }
         rows.push(dialog_ui::scrolled_region(members, 240.0));
+        if dialog.left_out > 0 {
+            rows.push(super::notice_detail(if dialog.left_out == 1 {
+                "Another selected worktree stays, because its project couldn't be read.".to_owned()
+            } else {
+                format!(
+                    "{} other selected worktrees stay, because their projects couldn't be read.",
+                    dialog.left_out
+                )
+            }));
+        }
         let refused =
             self.worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree));
         if refused {
