@@ -190,7 +190,7 @@ fn a_worktree_is_only_there_once_it_is_whole() {
         crate::worktree_cleanup::make_whole(
             &fixture.repository,
             path,
-            || {
+            |lock| {
                 git(
                     &fixture.repository,
                     &[
@@ -198,6 +198,9 @@ fn a_worktree_is_only_there_once_it_is_whole() {
                         "add",
                         "-q",
                         "--no-checkout",
+                        "--lock",
+                        "--reason",
+                        lock,
                         "../feature tree",
                         "feature",
                     ],
@@ -232,6 +235,29 @@ fn a_worktree_is_only_there_once_it_is_whole() {
     std::fs::remove_dir_all(path).unwrap();
     fixture.restore(&snapshot).unwrap();
     assert!(path.join("new/file").exists());
+}
+
+/// Nothing will ever take back a lock whose record is gone.
+#[test]
+fn a_lock_nobody_holds_is_left_to_the_person() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    for doing in ["restoring", "deleting"] {
+        let reason =
+            format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
+        git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+        git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(!error.contains("right now"), "{error}");
+        git(&["worktree", "unlock", "../feature tree"]);
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("worktree remove -- "), "{error}");
+        git(&["worktree", "remove", "../feature tree"]);
+    }
+    fixture.restore(&snapshot).unwrap();
 }
 
 #[test]

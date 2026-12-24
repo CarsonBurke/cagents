@@ -170,18 +170,28 @@ fn ensure_free(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(format!("Cannot look at {shown}: {error}")),
     };
-    let registered = crate::repository::RepositoryService::system("git")
-        .list_worktrees(repository, cancellation)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|record| record.path == path);
+    let registration = || {
+        crate::repository::RepositoryService::system("git")
+            .list_worktrees(repository, cancellation)
+            .map(|records| records.into_iter().find(|record| record.path == path))
+            .map_err(|error| error.to_string())
+    };
+    let registered = registration()?;
     if let Some(record) = &registered
         && !there
         && let Some(reason) = &record.lock.reason
-        && reason.starts_with("cagents is ")
+        && let Some(underway) = crate::worktree_cleanup::underway(repository, reason)
     {
+        // One that ended just now has taken its lock back.
+        if underway || registration()?.and_then(|now| now.lock.reason).as_ref() != Some(reason) {
+            return Err(format!(
+                "The worktree at {shown} is being restored or deleted right now. Try again in a moment"
+            ));
+        }
         return Err(format!(
-            "The worktree at {shown} is being restored or deleted right now. Try again in a moment"
+            "The worktree at {shown} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
+            shell_word(repository),
+            shell_word(path)
         ));
     }
     // Git run in a folder without one would take the project around it.
@@ -300,38 +310,41 @@ pub(in crate::host) fn restore(
     let origin = origin(repository, &request.snapshot, cancellation)?;
     ensure_free(repository, &origin.path, &request.snapshot, cancellation)?;
     let checkout = checkout(repository, &origin, cancellation)?;
-    let mut add = git_command(repository).args(UNCHANGED).args([
-        "worktree",
-        "add",
-        "--quiet",
-        "--no-checkout",
-    ]);
-    add = match &checkout {
-        Checkout::Branch(branch) => add.args([
-            OsStr::new("--no-guess-remote"),
-            OsStr::new("--"),
-            origin.path.as_os_str(),
-            OsStr::new(branch),
-        ]),
-        Checkout::NewBranch(branch) => add.args([
-            OsStr::new("--no-track"),
-            OsStr::new("-b"),
-            OsStr::new(branch),
-            OsStr::new("--"),
-            origin.path.as_os_str(),
-            OsStr::new(&origin.head),
-        ]),
-        Checkout::Detached(_) => add.args([
-            OsStr::new("--detach"),
-            OsStr::new("--"),
-            origin.path.as_os_str(),
-            OsStr::new(&origin.head),
-        ]),
-    };
     crate::worktree_cleanup::make_whole(
         repository,
         &origin.path,
-        || {
+        |lock| {
+            let add = git_command(repository).args(UNCHANGED).args([
+                "worktree",
+                "add",
+                "--quiet",
+                "--no-checkout",
+                "--lock",
+                "--reason",
+                lock,
+            ]);
+            let add = match &checkout {
+                Checkout::Branch(branch) => add.args([
+                    OsStr::new("--no-guess-remote"),
+                    OsStr::new("--"),
+                    origin.path.as_os_str(),
+                    OsStr::new(branch),
+                ]),
+                Checkout::NewBranch(branch) => add.args([
+                    OsStr::new("--no-track"),
+                    OsStr::new("-b"),
+                    OsStr::new(branch),
+                    OsStr::new("--"),
+                    origin.path.as_os_str(),
+                    OsStr::new(&origin.head),
+                ]),
+                Checkout::Detached(_) => add.args([
+                    OsStr::new("--detach"),
+                    OsStr::new("--"),
+                    origin.path.as_os_str(),
+                    OsStr::new(&origin.head),
+                ]),
+            };
             run(add, cancellation)
                 .map(drop)
                 .map_err(|error| format!("Git could not make the worktree again: {error}"))

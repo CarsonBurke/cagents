@@ -75,6 +75,46 @@ impl Fixture {
         removal.aside()
     }
 
+    /// Records that a worktree is about to be made at `made`.
+    fn attempt(&self, made: &Path) -> Removal {
+        let record = Record {
+            version: VERSION,
+            being_made: true,
+            path: made.as_os_str().as_bytes().to_vec(),
+            admin: Vec::new(),
+            made: Made { inode: 0, at: None },
+            locks: Vec::new(),
+        };
+        let mut removal = Removal::write(&self.common, made, record, UNCHECKED).unwrap();
+        removal.keep = true;
+        removal
+    }
+
+    /// Has Git make the worktree `made` for an attempt that locks it so.
+    fn make(&self, lock: &str) {
+        self.git(&[
+            "worktree",
+            "add",
+            "--detach",
+            "--no-checkout",
+            "--lock",
+            "--reason",
+            lock,
+            "made",
+            "main",
+        ]);
+    }
+
+    /// Ends what a stopped daemon left, and waits until its files are gone.
+    fn recover(&self) {
+        recover(&self.common);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !self.settled() {
+            assert!(Instant::now() < deadline, "something is left");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn assert_whole(&self) {
         let read = |name: &str| fs::read_to_string(self.worktree.join(name)).unwrap();
         assert_eq!(
@@ -295,29 +335,14 @@ fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
     let fixture = Fixture::new();
     let made = fixture.repository.join("made");
-    let record = || Record {
-        version: VERSION,
-        being_made: true,
-        path: made.as_os_str().as_bytes().to_vec(),
-        admin: Vec::new(),
-        made: Made { inode: 0, at: None },
-        locks: Vec::new(),
-    };
     let stop = |steps: usize| {
-        let mut removal = Removal::write(&fixture.common, &made, record(), DECIDED).unwrap();
+        let mut removal = fixture.attempt(&made);
         if steps > 0 {
-            fixture.git(&[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                "made",
-                "main",
-            ]);
+            fixture.make(removal.reason().trim_end());
         }
         if steps > 1 {
-            removal.adopt(&made).unwrap();
-            removal.set_aside().unwrap();
+            removal.adopt().unwrap();
+            removal.take_unused(&made).unwrap();
         }
         if steps > 2 {
             fs::write(removal.aside().join("notes.txt"), "all").unwrap();
@@ -326,14 +351,8 @@ fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
         if steps > 3 {
             removal.return_folder().unwrap();
         }
-        removal.keep = true;
         drop(removal);
-        recover(&fixture.common);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !fixture.settled() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        fixture.recover();
         (
             made.exists(),
             fixture.git(&["worktree", "list"]).contains("/made "),
@@ -358,15 +377,8 @@ fn a_worktree_someone_already_uses_stays_as_it_is() {
     let error = make_whole(
         &fixture.repository,
         &made,
-        || {
-            fixture.git(&[
-                "worktree",
-                "add",
-                "--detach",
-                "--no-checkout",
-                "made",
-                "main",
-            ]);
+        |lock| {
+            fixture.make(lock);
             fs::write(made.join("mine"), "mine").map_err(|error| error.to_string())
         },
         |_| panic!("nothing is written in there"),
@@ -374,5 +386,134 @@ fn a_worktree_someone_already_uses_stays_as_it_is() {
     .unwrap_err();
     assert!(error.contains("Something wrote"), "{error}");
     assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
+    assert!(fixture.settled());
+}
+
+#[test]
+fn a_worktree_git_could_not_finish_making_leaves_nothing() {
+    isolated!("a_worktree_git_could_not_finish_making_leaves_nothing");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let admin = fixture.common.join("worktrees/made");
+    // Git writes its lock first and these after it, the last one first here.
+    let cut_short = |lock: &str, missing: &[&str]| {
+        fixture.make(lock);
+        for name in missing {
+            fs::remove_file(admin.join(name)).unwrap();
+        }
+    };
+    for missing in [&["HEAD"][..], &["HEAD", "commondir"]] {
+        let removal = fixture.attempt(&made);
+        cut_short(removal.reason().trim_end(), missing);
+        drop(removal);
+        fixture.recover();
+        assert!(!made.exists() && !admin.exists(), "{missing:?}");
+        // Git alone was stopped.
+        let error = make_whole(
+            &fixture.repository,
+            &made,
+            |lock| {
+                cut_short(lock, missing);
+                Err("stopped".into())
+            },
+            |_| panic!("there is nothing to fill"),
+        );
+        assert_eq!(error, Err("stopped".into()));
+        fixture.recover();
+        assert!(!made.exists() && !admin.exists(), "{missing:?}");
+    }
+    // Before its folder leads anywhere, that can be anyone's.
+    let removal = fixture.attempt(&made);
+    cut_short(
+        removal.reason().trim_end(),
+        &["HEAD", "commondir", "gitdir"],
+    );
+    fs::remove_file(made.join(".git")).unwrap();
+    drop(removal);
+    fixture.recover();
+    assert!(made.exists() && !admin.exists());
+}
+
+#[test]
+fn a_worktree_someone_else_made_there_is_not_taken_for_the_attempt() {
+    isolated!("a_worktree_someone_else_made_there_is_not_taken_for_the_attempt");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let lock = fixture.common.join("worktrees/made/locked");
+    // Git is still making the first of these.
+    for reason in [Some("initializing"), None] {
+        let removal = fixture.attempt(&made);
+        fixture.make("initializing");
+        if reason.is_none() {
+            fixture.git(&["worktree", "unlock", "made"]);
+        }
+        drop(removal);
+        fixture.recover();
+        assert!(made.join(".git").exists());
+        assert_eq!(lock.exists(), reason.is_some());
+        fixture.git(&["worktree", "remove", "--force", "--force", "made"]);
+    }
+    // What the attempt had set aside leads to Git's directory for the later
+    // one, which has the same name.
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    removal.adopt().unwrap();
+    removal.take_unused(&made).unwrap();
+    let aside = removal.aside();
+    drop(removal);
+    fixture.git(&["worktree", "unlock", "made"]);
+    fixture.git(&["worktree", "prune", "--expire", "now"]);
+    fixture.git(&["worktree", "add", "--detach", "made", "main"]);
+    fixture.recover();
+    assert!(!aside.exists());
+    assert_eq!(fs::read_to_string(made.join("notes.txt")).unwrap(), "old");
+    assert!(fixture.git(&["worktree", "list"]).contains("/made "));
+}
+
+#[test]
+fn a_file_written_until_the_folder_was_out_of_sight_stays() {
+    isolated!("a_file_written_until_the_folder_was_out_of_sight_stays");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    for moved in [false, true] {
+        let removal = fixture.attempt(&made);
+        fixture.make(removal.reason().trim_end());
+        fs::write(made.join("mine"), "mine").unwrap();
+        if moved {
+            // It stopped before it looked at what is in there.
+            fs::rename(&made, removal.aside()).unwrap();
+        }
+        drop(removal);
+        fixture.recover();
+        assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
+        assert!(fixture.git(&["worktree", "list"]).contains("/made "));
+        assert!(!fixture.common.join("worktrees/made/locked").exists());
+        fixture.git(&["worktree", "remove", "--force", "made"]);
+    }
+}
+
+#[test]
+fn files_stay_unless_the_record_says_that_they_go() {
+    isolated!("files_stay_unless_the_record_says_that_they_go");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    removal.adopt().unwrap();
+    removal.take_unused(&made).unwrap();
+    let (id, aside) = (removal.id, removal.aside());
+    fs::write(aside.join("notes.txt"), "all").unwrap();
+    removal.undecide().unwrap();
+    // The disk takes no more writes.
+    removal.file = File::open(records(&fixture.common).join(id.to_string())).unwrap();
+    let error = removal.give_up(&made, "stopped".into());
+    assert!(
+        error.starts_with("stopped. What was made is left"),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(aside.join("notes.txt")).unwrap(), "all");
+    // The record still says that the folder is whole.
+    resume(&fixture.common, id).unwrap();
+    assert_eq!(fs::read_to_string(made.join("notes.txt")).unwrap(), "all");
     assert!(fixture.settled());
 }
