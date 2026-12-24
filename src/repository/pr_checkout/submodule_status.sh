@@ -3,6 +3,7 @@
 # The executable stays data even when its path contains spaces or shell syntax.
 set -eu
 location=$("$CAGENTS_PR_GIT" --no-optional-locks -c core.fsmonitor=false \
+    -c safe.bareRepository=explicit \
     rev-parse --is-inside-work-tree --show-prefix) || exit 1
 if [ "$location" != true ]; then
     printf '%s\n' 'Submodule safety census did not retain its selected work tree' >&2
@@ -15,6 +16,7 @@ trap 'code=$?; trap - 0; /bin/rm -f -- "$scratch/index" "$scratch/errors" "$scra
 trap 'exit 1' HUP INT TERM
 (
     if "$CAGENTS_PR_GIT" --no-optional-locks -c core.fsmonitor=false \
+        -c safe.bareRepository=explicit \
         ls-files --stage -z 2> "$scratch/errors"; then
         printf 0 > "$scratch/exit"
     else
@@ -33,6 +35,7 @@ case "${1-}" in
     guard) ;;
     '')
         "$CAGENTS_PR_GIT" --no-optional-locks -c core.fsmonitor=false \
+            -c safe.bareRepository=explicit \
             -c diff.autoRefreshIndex=false status --porcelain=v1 \
             --untracked-files=all --ignore-submodules=none -z
         ;;

@@ -225,10 +225,21 @@ impl Runtime {
         }
         if saved_history {
             return Stopped {
-                guidance: snapshot.read_only_reason.as_deref().map_or_else(
-                    || "Saved chat history is read-only.".into(),
-                    |reason| chat::ReadOnlyReason::from(reason).into(),
-                ),
+                guidance: match snapshot.read_only_reason.as_deref() {
+                    _ if resuming || (transitioning && self.idle_resume.is_some()) => {
+                        format!("Starting {provider} again on this chat…")
+                    }
+                    // Only that nothing runs it, which sending answers.
+                    Some(chat::ReadOnlyReason::NOT_STARTED) | None
+                        if self.sends_by_resuming_saved() =>
+                    {
+                        format!("{provider} stopped. Send a message to continue.")
+                    }
+                    Some(chat::ReadOnlyReason::NOT_STARTED) | None => {
+                        format!("{provider} stopped. The chat and your draft are kept.")
+                    }
+                    Some(reason) => chat::ReadOnlyReason::from(reason).into(),
+                },
                 primary: Some(("Resume chat", Press::ResumeSaved, enabled)),
                 secondary: None,
                 primary_labels: &[],
@@ -480,7 +491,10 @@ impl Runtime {
                     .into(),
             ));
         }
-        if self.can_send_after_idle_resume() || self.sends_by_reconnecting() {
+        if self.can_send_after_idle_resume()
+            || self.sends_by_reconnecting()
+            || self.sends_by_resuming_saved()
+        {
             return None;
         }
         if self.snapshot.read_only_reason.is_some()
@@ -533,6 +547,24 @@ impl Runtime {
             && self.followups.is_empty()
             // Reading further back in the saved conversation holds up nothing.
             && self.commands.only_reads_history()
+    }
+
+    /// Whether sending resumes this saved chat first, as its Resume chat does,
+    /// and delivers the message once its provider is up.
+    pub(super) fn sends_by_resuming_saved(&self) -> bool {
+        self.has_connected_saved_history(&self.snapshot)
+            && !self.snapshot.history_loading
+            && self.session.launch.session_id.is_some()
+            && missing_folder(&self.snapshot).is_none()
+            && !self.terminal_handoff_stopped
+            && !self.closed_elsewhere
+            && !self.is_draft()
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && self.auth_error().is_none()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && self.commands.is_idle()
     }
 
     /// Whether the pane's own line above the composer says this chat isn't

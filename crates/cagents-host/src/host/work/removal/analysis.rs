@@ -2,9 +2,11 @@
 
 use crate::digest::{DigestWriter, hex};
 use crate::{
+    git_requirement::{MINIMUM_GIT, at_least},
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
+    repository::git_read,
     worktree_content::{
         Blocker, IgnoredEntry, Inspection, Operation, Request, SNAPSHOT_REFS, Snapshot, Verdict,
     },
@@ -38,8 +40,6 @@ pub(super) enum ContentError {
     Cancelled,
 }
 
-/// What cagents itself needs; see `docs/installation.md`.
-const MINIMUM_GIT: (u32, u32) = (2, 36);
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
 /// worktree and an exact merged head do; what else landed counts as unsaved.
@@ -177,6 +177,8 @@ impl Git<'_> {
             .timeout(TIMEOUT)
             .args([
                 "-c",
+                git_read::NO_FOUND_BARE_REPOSITORY,
+                "-c",
                 "core.splitIndex=false",
                 "-c",
                 "index.sparse=false",
@@ -280,6 +282,7 @@ impl Git<'_> {
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
         let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);
         let output = self.read(arguments)?;
@@ -423,18 +426,6 @@ fn display(path: &[u8]) -> String {
 
 fn oid(output: Vec<u8>) -> String {
     display(output.trim_ascii_end())
-}
-
-fn at_least(version: &str, minimum: (u32, u32)) -> bool {
-    let mut numbers = version
-        .strip_prefix("git version ")
-        .unwrap_or(version)
-        .split(|character: char| !character.is_ascii_digit())
-        .map(str::parse::<u32>);
-    match (numbers.next(), numbers.next()) {
-        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= minimum,
-        _ => false,
-    }
 }
 
 fn blocked(path: &Path, blocker: Blocker) -> Analysis {
@@ -1062,11 +1053,14 @@ pub(super) fn record_loss(
         ])?;
         return Ok((!staged.is_empty()).then(|| "staged changes".into()));
     }
+    let [no_ext_diff, no_textconv] = git_read::PLAIN_DIFF;
     if index
         && git
             .answer([
                 directory.as_os_str(),
                 OsStr::new("diff-index"),
+                OsStr::new(no_ext_diff),
+                OsStr::new(no_textconv),
                 OsStr::new("--cached"),
                 OsStr::new("--quiet"),
                 OsStr::new("HEAD"),
