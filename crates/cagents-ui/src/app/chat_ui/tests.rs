@@ -9474,6 +9474,7 @@ fn a_limited_antigravity_chat_sends_to_the_model_chosen_next() {
     });
     assert!(runtime.reported_account_limit());
     assert!(runtime.commands.is_idle(), "nothing else holds the message");
+    assert!(app.account_to_leave(chat_runtime(&app, card)).is_none());
 
     submit(&mut app, card);
     let runtime = chat_runtime(&app, card);

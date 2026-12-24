@@ -1208,11 +1208,15 @@ impl Cagents {
 
     /// The account `runtime`'s conversation leaves with its next message once
     /// that one is out. `None` where it stays, or has nowhere to go.
-    fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
+    pub(super) fn account_to_leave(&self, runtime: &Runtime) -> Option<Account> {
         if self.chat_holds_account(runtime) {
             return None;
         }
         let launch = &runtime.session.launch;
+        // An Antigravity chat can't change accounts.
+        if launch.provider == Provider::Antigravity {
+            return None;
+        }
         self.chat_account(launch.provider, &launch.recipe)
             .and_then(|id| self.known_account(&id))
             .filter(|current| self.another_account(current))

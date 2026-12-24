@@ -1689,7 +1689,22 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    Ok(current_chat_limit(provider, &handle).map(|limit| follow_up_limit(provider, limit)))
+}
+
+/// `limit` as it bears on the next prompt. Where the account counts some
+/// models apart, the agent may have been given one that still has quota, so
+/// the limit's reset says nothing certain of that prompt.
+fn follow_up_limit(
+    provider: crate::agent::Provider,
+    limit: crate::agent_execution::directory::UsageLimit,
+) -> crate::agent_execution::directory::UsageLimit {
+    crate::agent_execution::directory::UsageLimit {
+        resets_at: limit
+            .resets_at
+            .filter(|_| !chat::failure::counts_models_apart(provider)),
+        ..limit
+    }
 }
 
 pub(super) fn current_chat_limit(
