@@ -232,7 +232,26 @@ fn commands_that_failed_to_load_are_loaded_again_from_the_palette() {
     app.commands.stale = false;
     read(&mut app, failure());
     assert_eq!(highlighted(&app).as_deref(), Some(AGAIN));
+    let enter = |app: &mut Cagents, repeat| {
+        let event = crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+            .repeat(repeat)
+            .event();
+        let palette = crate::app::held_key::Surface::Palette(app.palette.page());
+        app.input_focus.held_key.admits(&event, palette)
+    };
+    assert!(enter(&mut app, false));
     let _ = app.update_palette(super::super::Action::Submit);
+    read(&mut app, tidy());
+    assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
+    assert!(!enter(&mut app, true), "a held Enter runs nothing loaded");
+
+    // Typed for while they load, it is highlighted as they arrive.
+    app.commands.rows.clear();
+    app.commands.catalog = Catalog::Reading;
+    let _ = app.update_palette(super::super::Action::Query("/tid".into()));
+    app.refresh_palette();
+    let _ = app.update_palette(super::super::Action::Query("/tidy".into()));
+    assert_eq!(highlighted(&app), None);
     read(&mut app, tidy());
     assert_eq!(highlighted(&app).as_deref(), Some("Tidy up"));
 }

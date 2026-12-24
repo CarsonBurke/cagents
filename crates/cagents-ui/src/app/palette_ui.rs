@@ -1909,14 +1909,19 @@ impl Cagents {
         self.filter_palette();
     }
 
-    /// Shows the saved commands just read. "Load commands again" goes with
-    /// the failure it answered, so its highlight passes to the first result.
+    /// Shows the saved commands just read. The first is highlighted if none
+    /// was there to be, or if "Load commands again" was and went with the
+    /// failure it answered. An Enter still held doesn't run it.
     pub(super) fn show_read_commands(&mut self) {
         self.refresh_palette();
-        if self.palette.selected == Some(EntryIdentity::LoadCommandsAgain)
-            && self.selected_palette_index().is_none()
+        if matches!(
+            self.palette.selected,
+            None | Some(EntryIdentity::LoadCommandsAgain)
+        ) && self.selected_palette_index().is_none()
+            && !self.palette.matches.is_empty()
         {
             self.capture_first_palette_entry();
+            self.input_focus.held_key.forget();
         }
     }
 
