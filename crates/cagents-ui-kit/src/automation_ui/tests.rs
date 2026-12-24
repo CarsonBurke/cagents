@@ -2011,12 +2011,15 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         for text in [
             "This result was shortened to keep history bounded.",
             "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
-            "Cancel run",
             "Open agent",
             "Run history",
         ] {
             outline.text(text);
         }
+        assert!(
+            !outline.texts.iter().any(|(text, _)| text == "Cancel run"),
+            "a finished run has nothing left to cancel"
+        );
     }
 }
 
