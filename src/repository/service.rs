@@ -1917,7 +1917,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 // index read, even if that pathname is replaced afterward.
                 let root = fs_safety::Root::open(worktree);
                 let stages = self.index_entries(worktree, old_path, cancellation)?;
-                let worktree_side = match root {
+                let mut worktree_side = match root {
                     Ok(root) => read_worktree_side(&root, &request.path),
                     Err(error) => DiffSide::Unreadable {
                         reason: error.to_string(),
@@ -1935,8 +1935,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         worktree: worktree_side,
                     });
                 }
+                let staged = self.entry_side(worktree, stage(0), cancellation)?;
+                if let (
+                    DiffSide::Text {
+                        executable: recorded,
+                        ..
+                    },
+                    DiffSide::Text { executable, .. },
+                ) = (&staged, &mut worktree_side)
+                    && recorded != executable
+                    && !self.trusts_file_modes(worktree, cancellation)?
+                {
+                    *executable = *recorded;
+                }
                 Ok(DiffContent::Comparison {
-                    old: self.entry_side(worktree, stage(0), cancellation)?,
+                    old: staged,
                     new: worktree_side,
                     old_label: "Index".into(),
                     new_label: "Working tree".into(),
@@ -2000,6 +2013,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             ),
         }
+    }
+
+    /// Whether Git takes a file's own mode for whether it can be run. Where
+    /// the file system doesn't keep modes, it leaves that as recorded.
+    fn trusts_file_modes(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let command = self.git_read(
+            worktree,
+            ["config", "--type=bool", "--get", "core.fileMode"],
+        );
+        let output = self.run(&command, cancellation)?;
+        Ok(!output.success || output.stdout.trim_ascii() != b"false")
     }
 
     /// Index entries for exactly one path, including every conflict stage.
