@@ -56,7 +56,8 @@ pub fn waiting_fact(until_ms: Option<u64>, back: bool, now_ms: u64) -> Fact {
     const BACK: &str = "Usage is due back";
     let resets_at = until_ms.and_then(|until| i64::try_from(until.div_ceil(1_000)).ok());
     let words = match resets_at {
-        _ if back => BACK.to_owned(),
+        // To the millisecond, which is when the row is said again.
+        _ if back || until_ms.is_some_and(|until| until <= now_ms) => BACK.to_owned(),
         Some(at) => until_moment(at, now_ms).unwrap_or_else(|| BACK.to_owned()),
         None => OUT.to_owned(),
     };
