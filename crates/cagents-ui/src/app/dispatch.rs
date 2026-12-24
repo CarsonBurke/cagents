@@ -3851,6 +3851,7 @@ impl Cagents {
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3872,6 +3873,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            installs,
             start_page,
         ])
     }

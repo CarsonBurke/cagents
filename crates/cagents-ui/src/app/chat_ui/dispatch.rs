@@ -1527,7 +1527,7 @@ impl Cagents {
                     .is_some_and(|blocked| blocked.source == source)
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
                 {
-                    let text = runtime.unsent_text();
+                    let text = runtime.unsent_drafts_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
                         self.status =
@@ -1658,7 +1658,8 @@ impl Cagents {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+                    runtime.replace_draft(text_editor::Content::with_text(&text));
+                    runtime.adopt_recalled_prompt();
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -2045,7 +2046,8 @@ impl Cagents {
                         draft.push_str("\n\n");
                     }
                     draft.push_str(&retry);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&draft));
+                    runtime.replace_draft(text_editor::Content::with_text(&draft));
+                    runtime.adopt_recalled_prompt();
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,

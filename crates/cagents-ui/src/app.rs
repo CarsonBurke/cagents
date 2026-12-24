@@ -184,6 +184,7 @@ mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
 mod source_control_ui;
+mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
@@ -2047,7 +2048,6 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("account", self.account_subscription()),
-            part!("start page", self.start_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),

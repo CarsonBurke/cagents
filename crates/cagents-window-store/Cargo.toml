@@ -23,7 +23,7 @@ required-features = ["ui"]
 async-channel = { workspace = true, optional = true }
 cagents = { path = "../..", default-features = false }
 libc.workspace = true
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true

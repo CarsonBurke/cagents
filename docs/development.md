@@ -307,6 +307,18 @@ it before its lanes, so a leak fails before anything compiles, and the
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
 
+It also checks that the test commands of one graph share one compile of the
+shared library. Cargo unifies features over the packages a command selects, so
+when `cagents-host` alone turns on a feature of `libc`, `test:host` and
+`test:lib -- terminal-host` compile the library, and everything between it and
+`libc`, once each, and an edit to it again for each. The root package's `host`
+and `ui` features therefore name what the packages above them turn on in crates
+the library uses, its `test-support` feature what its own dev-dependencies do,
+and `[workspace.dependencies]` every SQLite feature. For the same reason nothing
+the root package depends on for its tests may depend on it: a contract that
+needs such a package belongs to that package. The failure names the features to
+add.
+
 Cargo lints and tests only the packages a command selects, so every workspace
 member belongs to a `check:*` task, a `test:*` task, and a check and a test
 lane that runs on `main`, on GitHub or in the main build sentinel; `tests/mise_tasks.py` fails when a member is
@@ -1364,8 +1376,8 @@ A release signs and publishes a bundle fw16 has already built and checked
 `cagents-prebuild` user service, makes those bundles. The sentinel starts the
 service, without waiting for it, before it runs a commit's tests and again at
 every tick. The service bundles the newest main commit that compiled. If that
-commit's tests fail, it looks for a passing first-parent commit of the same
-version. It skips versions already tagged on origin, as happens between a
+commit's tests or GitHub's Rust run of it fail, it looks for a passing
+first-parent commit of the same version. It skips versions already tagged on origin, as happens between a
 release and main's version bump. A request can still build an already released
 version with a passing or pending verdict. Each bundle is exactly what
 `scripts/build-release-linux` makes of the commit with the commit's own scripts,
@@ -2973,7 +2985,8 @@ Every integration test target is a binary of its own that links the workspace
 libraries, so each package keeps its contracts in one target, a directory
 whose `main.rs` declares one module per contract: `tests/shared_contracts` for
 the shared library, `crates/cagents-cli/tests/cli_contracts`,
-`crates/cagents-host/tests/host_contracts` and
+`crates/cagents-host/tests/host_contracts`,
+`crates/cagents-source-control/tests/source_control_contracts` and
 `crates/cagents-ui/tests/ui_contracts`. A shared library contract that belongs
 to some lanes says so with its own `#![cfg(...)]`, such as
 `#![cfg(feature = "host")]`, rather than with `required-features`, so each lane
@@ -3005,7 +3018,7 @@ Git implementation shared with the host lane. When changing repository
 mutations or pathspec handling, run the contract directly.
 
 ```sh
-mise run test:ui -- --test shared_contracts repository_scale_contract::
+mise run test:ui -- --test source_control_contracts repository_scale_contract::
 ```
 
 Run `mise run fmt:check` (`scripts/check-format`) after Rust edits, or

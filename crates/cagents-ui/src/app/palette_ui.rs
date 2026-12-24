@@ -644,7 +644,7 @@ impl RecentRanks {
     }
 }
 
-mod matching;
+pub(super) mod matching;
 
 #[cfg(test)]
 thread_local! {
@@ -2326,21 +2326,26 @@ impl Cagents {
     /// whether it has news. An idle pane says nothing, so the panes doing
     /// something, or waiting on the reader, stand out among the rest.
     fn palette_pane_status(&self, card: CardId) -> String {
-        use crate::agent::ActivityState;
+        use crate::agent::standing::Standing;
         let unread = self.sidebar_state.has_card_update(card);
-        let state = self
-            .sidebar_state
-            .card_activity(card)
-            .map(|activity| activity.state)
-            // One that only runs again later is idle until then.
-            .filter(|state| *state != ActivityState::Scheduled);
-        match state.and_then(|state| Some((state, state.words()?))) {
-            Some((state, words)) => {
-                let mark = if state == ActivityState::Working {
+        let standing = self
+            .card_state(card)
+            .and_then(|card| self.card_agent(card))
+            .map(|(_, standing)| standing)
+            .filter(|standing| {
+                !matches!(
+                    standing,
+                    Standing::Idle | Standing::Running | Standing::NotRunning
+                )
+            });
+        match standing {
+            Some(standing) => {
+                let mark = if matches!(standing, Standing::Working | Standing::Stopping) {
                     '●'
                 } else {
                     '◌'
                 };
+                let words = standing.words();
                 let news = if unread { " · Unread" } else { "" };
                 format!("{mark} {words}{news}")
             }

@@ -102,7 +102,7 @@ forge() {
         def check($name; $conclusion):
             {__typename: "CheckRun", name: $name, workflowName: "CI", status: "COMPLETED", conclusion: $conclusion,
              startedAt: $now, completedAt: $now, detailsUrl: "https://github.com/fixture/ci/actions/runs/1"};
-        [pr("journal"; 31; "Keep the last row of a Markdown export"; "fix/markdown-export"; {reviewDecision: "APPROVED", statusCheckRollup: [check("tests"; "SUCCESS")]}),
+        [pr("journal"; 31; "Keep the last row of a Markdown export"; "fix/markdown-export"; {fixtureReviewFiles: [{path: "fix-markdown-export.md", changeType: "ADDED", additions: 1, deletions: 0, viewerViewedState: "UNVIEWED"}], reviewDecision: "APPROVED", statusCheckRollup: [check("tests"; "SUCCESS")]}),
          pr("journal"; 28; "Search entries by tag"; "feat/tag-search"; {statusCheckRollup: [check("tests"; "FAILURE")]}),
          pr("billing-service"; 104; "Round invoices once, at the total"; "fix/invoice-rounding"; {isDraft: true}),
          pr("ferry"; 12; "Resume a ferry after a crash"; "fix/crash-on-resume"; {reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [check("tests"; "SUCCESS")]})]' \

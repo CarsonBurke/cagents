@@ -156,9 +156,9 @@ fn elapsed_stream(_: &u8) -> Pin<Box<dyn cosmic::iced::futures::Stream<Item = ()
 }
 fn stage_label(stage: WorktreeProgressStage) -> &'static str {
     match stage {
-        WorktreeProgressStage::Validating => "Validating the request",
-        WorktreeProgressStage::ResolvingBase => "Resolving the base revision",
-        WorktreeProgressStage::RunningGit => "Running git worktree add",
+        WorktreeProgressStage::Validating => "Checking the name",
+        WorktreeProgressStage::ResolvingBase => "Finding where to start",
+        WorktreeProgressStage::RunningGit => "Making the copy",
         WorktreeProgressStage::Reconciling => "Checking the result",
         WorktreeProgressStage::Finished => "Recording the outcome",
     }

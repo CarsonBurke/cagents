@@ -880,7 +880,7 @@ pub async fn search_path() -> Option<OsString> {
 /// What [`search_path`] would answer now, without waiting for the shell:
 /// this process's own `PATH` until the shell has been asked.
 pub fn current_search_path() -> Option<OsString> {
-    shell_search_path().or_else(|| std::env::var_os("PATH"))
+    shell_search_path().or_else(|| std::env::var_os("PATH").map(with_own_programs))
 }
 
 /// Whether the shell has been asked for its `PATH`, so that
@@ -924,8 +924,30 @@ async fn read_search_path() -> Option<OsString> {
     #[cfg(not(target_os = "linux"))]
     {
         let shell = crate::model::login_shell().ok()?;
-        shell_path(Path::new(&shell), SHELL_TIMEOUT).await
+        shell_path(Path::new(&shell), SHELL_TIMEOUT)
+            .await
+            .map(with_own_programs)
     }
+}
+
+/// `path`, then `~/.local/bin`, where every provider's installer puts its CLI.
+/// Some leave adding it to a shell's startup files to the person, whose agent
+/// would be installed and still not found.
+fn with_own_programs(path: OsString) -> OsString {
+    match std::env::var_os("HOME") {
+        Some(home) if Path::new(&home).is_absolute() => {
+            with_directory(path, &Path::new(&home).join(".local/bin"))
+        }
+        _ => path,
+    }
+}
+
+/// `path` with `directory` searched last, unless it already is somewhere.
+fn with_directory(path: OsString, directory: &Path) -> OsString {
+    if std::env::split_paths(&path).any(|listed| listed == directory) {
+        return path;
+    }
+    std::env::join_paths(std::env::split_paths(&path).chain([directory.to_owned()])).unwrap_or(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -935,6 +957,7 @@ async fn read_linux_search_path(
 ) -> Option<OsString> {
     tokio::task::spawn_blocking(move || {
         login_path::discovery_path(inherited.as_deref(), config_home.as_deref())
+            .map(with_own_programs)
     })
     .await
     .ok()
@@ -964,8 +987,10 @@ pub async fn launch_shell_search_path(
             daemon_config.as_deref()
         };
         if path != daemon_path.as_deref() || config != daemon_config.as_deref() {
-            return read_linux_search_path(path.map(OsStr::to_owned), config.map(OsStr::to_owned))
-                .await;
+            let path = path.map(OsStr::to_owned);
+            return read_linux_search_path(path.clone(), config.map(OsStr::to_owned))
+                .await
+                .or_else(|| path.map(with_own_programs));
         }
     }
     if refresh {
@@ -973,7 +998,7 @@ pub async fn launch_shell_search_path(
     } else {
         search_path().await;
     }
-    shell_search_path()
+    current_search_path()
 }
 
 /// The `PATH` `shell` sets up when started interactively, as a terminal
