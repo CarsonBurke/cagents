@@ -377,7 +377,7 @@ fn a_window_reading_another_pane_stays_and_offers_the_moved_one() {
     assert_eq!(app.durable.active_channel, Some(source));
     assert_eq!(app.workspace.focused(), Some(stays.id));
     // The pane by its own name, not by the channel it now leads.
-    assert_eq!(notice(&app), Some("Browser moved to Release notes"));
+    assert_eq!(notice(&app), Some("example.com moved to Release notes"));
 
     drop(app.update(Message::MovedPane(pane_follow::Action::Open)));
     assert_eq!(app.durable.active_channel, Some(destination));
@@ -489,7 +489,7 @@ fn a_window_does_not_chase_its_own_move_but_says_where_the_pane_went() {
             assert_eq!(app.durable.active_channel, Some(source));
             assert_eq!(
                 notice(&app),
-                Some("Browser moved to Release notes"),
+                Some("example.com moved to Release notes"),
                 "receipt first: {receipt_first}, answer {index}"
             );
         }
@@ -518,7 +518,7 @@ fn the_notice_outlives_the_channel_the_move_emptied() {
     retired.id = next;
     durable.active_channel = Some(next);
     app.retire_pane_follow_notice();
-    assert_eq!(notice(&app), Some("Browser moved to Release notes"));
+    assert_eq!(notice(&app), Some("example.com moved to Release notes"));
 
     // From there it goes as it would have: when the person goes elsewhere.
     Arc::make_mut(&mut app.durable).active_channel = Some(destination);
