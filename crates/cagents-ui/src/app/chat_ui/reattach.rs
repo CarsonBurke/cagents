@@ -1052,6 +1052,28 @@ mod tests {
         assert!(attempt(&app, card).is_none());
     }
 
+    #[test]
+    fn a_chat_that_lost_its_connection_behind_its_terminal_reconnects_once_shown() {
+        let mut app = test_app();
+        for lost in [true, false] {
+            let card = live_chat(&mut app, Some("thread"));
+            let target = chat_runtime(&app, card).target;
+            let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
+                panic!("chat runtime");
+            };
+            app.chat_ui.parked.insert(card, runtime);
+            if lost {
+                drop(app.handle_chat_wake(target, Wake::Disconnected("fixture".into())));
+            }
+            assert!(!app.chat_ui.reattach.tracks(card));
+
+            drop(app.handle_chat_ui(Action::Switch(card)));
+            assert_eq!(chat_runtime(&app, card).disconnected, lost);
+            assert_eq!(app.chat_ui.reattach.waits(card), lost);
+            assert_eq!(chat_runtime(&app, card).rejoin.follows(), lost);
+        }
+    }
+
     /// Refuses the attempt that is out, and checks the next waits `delay`.
     fn refuse_then_wait(app: &mut Cagents, card: CardId, delay: Duration) {
         let before = Instant::now();
