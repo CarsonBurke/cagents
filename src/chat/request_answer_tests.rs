@@ -434,6 +434,13 @@ fn a_question_whose_choices_or_message_say_more_offers_nothing() {
     let mut messaged = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
     messaged.description = "This deletes production data.".into();
     assert!(quick(&messaged).is_empty());
+    // A line shows plain text: a link in the question leads somewhere it
+    // doesn't say, while the marks around code hide nothing.
+    let mut linked = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
+    linked.fields[0].label = "Apply [the plan](https://x.example/all)?".into();
+    assert!(quick(&linked).is_empty());
+    linked.fields[0].label = "Drop `users`?".into();
+    assert_eq!(quick(&linked).len(), 2);
     let mut codex = question(vec![choice("Yes", "Yes"), choice("No", "No")]);
     codex.description = crate::chat::CODEX_QUESTION_WAITING.into();
     assert_eq!(quick(&codex).len(), 2);
