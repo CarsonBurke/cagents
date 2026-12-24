@@ -176,7 +176,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
-  nested repository; the dialog names those files. The branch stays unless
+  nested repository; the dialog names the first few and counts the rest. A linked
+  device with an older cagents takes no snapshot, and keeps a worktree that has
+  uncommitted changes. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. The primary worktree cannot be deleted, nor one locked with
@@ -2047,9 +2049,13 @@ copies, Codex's independent configuration option, and keyring isolation.
 ### After you remove an account
 
 Close the chats and terminals that use an account before you remove it. Removing
-it signs it out and moves it to **Archived**. Its files stay on the computer it is
-on, where you can restore it and sign in again. For a linked home, only the link
-is removed: its sign-in and files stay as they are.
+a Claude or Codex account signs it out and moves it to **Archived**. Its files
+stay on the computer it is on, where you can restore it and sign in again. If the
+account has saved chats, the dialog offers to
+[copy them to another account](account-configuration.md#archiving-a-managed-account)
+of the same provider. For a linked home or an Antigravity account, the menu says
+**Forget** instead: that only takes it out of cagents, and its sign-in and files
+stay as they are.
 
 A saved chat that needs a removed account offers **Restore account** when the
 account can be restored. For Claude and Codex, it also offers your other accounts

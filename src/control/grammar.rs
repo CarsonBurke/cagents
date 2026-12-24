@@ -347,7 +347,7 @@ pub enum TopCommand {
     },
     /// Message another agent.
     #[command(
-        after_help = "An agent that can take messages while it works gets the message during its turn. Others get it once the turn ends."
+        after_help = "A chat whose agent can take messages while it works gets the message during its turn. Other chats get it once they are idle. An agent in a terminal may have to read it with `cagents inbox`."
     )]
     Send(SendArgs),
     /// Message another agent and wait for its reply.
