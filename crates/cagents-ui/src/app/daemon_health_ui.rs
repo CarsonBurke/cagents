@@ -1,9 +1,15 @@
 use super::*;
-use crate::daemon_health;
+use crate::{daemon::restart::Review, daemon_health};
 
 #[derive(Clone, Debug)]
 pub enum PreparedTarget {
     Restart(Arc<crate::daemon::RestartTarget>),
+    /// The daemon of the device this window shows, which that device pins
+    /// again before it stops it.
+    DeviceRestart {
+        daemon: String,
+        review: Review,
+    },
     StartOnly,
 }
 
@@ -18,6 +24,8 @@ pub(super) struct State {
     starting_only: bool,
     generation: u64,
     target: Option<PreparedTarget>,
+    /// What the restart being confirmed or running stops on a device.
+    stops: Option<Review>,
     error: Option<String>,
     focus: usize,
     restore_keyboard_nav: Option<bool>,
@@ -48,7 +56,7 @@ impl State {
             Some(Action::Confirm {
                 generation: self.generation,
             })
-        } else if self.error.is_some() && !crate::device::is_remote() {
+        } else if self.error.is_some() {
             Some(Action::CheckAgain {
                 generation: self.generation,
             })
@@ -64,8 +72,7 @@ impl Cagents {
             Action::Open
                 if self.daemon_health_ui.health.unavailable()
                     && !self.modal_is_open()
-                    && !self.daemon_health_ui.restarting
-                    && !crate::device::is_remote() =>
+                    && !self.daemon_health_ui.restarting =>
             {
                 let state = &mut self.daemon_health_ui;
                 state.confirmation = true;
@@ -93,7 +100,12 @@ impl Cagents {
                 state.preparing = false;
                 state.focus = 0;
                 match target {
-                    Ok(target) => state.target = Some(target),
+                    Ok(target) => {
+                        if let PreparedTarget::DeviceRestart { review, .. } = &target {
+                            state.stops = Some(review.clone());
+                        }
+                        state.target = Some(target);
+                    }
                     Err(error) => {
                         state.error = Some(format!(
                             "Couldn't check the background service, so nothing was stopped.\n{error}"
@@ -108,6 +120,7 @@ impl Cagents {
                 self.daemon_health_ui.confirmation = false;
                 self.daemon_health_ui.starting_only = false;
                 self.daemon_health_ui.target = None;
+                self.daemon_health_ui.stops = None;
                 if let Some(restore) = self.daemon_health_ui.restore_keyboard_nav.take() {
                     self.core.set_keyboard_nav(restore);
                 }
@@ -128,18 +141,7 @@ impl Cagents {
                 self.daemon_health_ui.starting_only = matches!(target, PreparedTarget::StartOnly);
                 self.daemon_health_ui.restarting = true;
                 cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        if let PreparedTarget::Restart(target) = target {
-                            target.terminate().map_err(|error| error.to_string())?;
-                        }
-                        crate::terminal::ensure_daemon_ready()
-                            .map(|_| ())
-                            .map_err(|error| error.to_string())
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
-                    Message::DaemonHealthUi(Action::Finished(result))
+                    Message::DaemonHealthUi(Action::Finished(restart(target).await))
                 })
             }
             Action::Finished(result) if self.daemon_health_ui.restarting => {
@@ -183,21 +185,12 @@ impl Cagents {
         state.preparing = true;
         state.starting_only = false;
         state.target = None;
+        state.stops = None;
         state.error = None;
         state.focus = 0;
         let generation = state.generation;
         let preparation = cosmic::task::future(async move {
-            let target = tokio::task::spawn_blocking(crate::daemon::restart_target)
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| {
-                    result
-                        .map(|target| match target {
-                            Some(target) => PreparedTarget::Restart(Arc::new(target)),
-                            None => PreparedTarget::StartOnly,
-                        })
-                        .map_err(|error| error.to_string())
-                });
+            let target = prepare(crate::device::selected()).await;
             Message::DaemonHealthUi(Action::Prepared { generation, target })
         });
         Task::batch([preparation, health_focus(state, 0)])
@@ -343,23 +336,21 @@ impl Cagents {
 
     fn own_daemon_health_banner(&self) -> Option<Element<'_, Message>> {
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
-        let restart = (!crate::device::is_remote()).then(|| {
-            crate::ui_controls::button::secondary("Restart background service")
-                .instead(
-                    if self.daemon_health_ui.starting_only {
-                        "Starting…"
-                    } else {
-                        "Restarting…"
-                    },
-                    self.daemon_health_ui.restarting,
-                )
-                .on_press_maybe(
-                    (!self.daemon_health_ui.restarting && !self.modal_is_open())
-                        .then_some(Message::DaemonHealthUi(Action::Open)),
-                )
-                .into()
-        });
-        Some(health_banner(detail, alike, restart))
+        let restart = crate::ui_controls::button::secondary("Restart background service")
+            .instead(
+                if self.daemon_health_ui.starting_only {
+                    "Starting…"
+                } else {
+                    "Restarting…"
+                },
+                self.daemon_health_ui.restarting,
+            )
+            .on_press_maybe(
+                (!self.daemon_health_ui.restarting && !self.modal_is_open())
+                    .then_some(Message::DaemonHealthUi(Action::Open)),
+            )
+            .into();
+        Some(health_banner(detail, alike, Some(restart)))
     }
 
     pub(super) fn daemon_health_dialog(&self) -> Option<Element<'_, Message>> {
@@ -369,30 +360,47 @@ impl Cagents {
         }
         let start_only =
             matches!(state.target, Some(PreparedTarget::StartOnly)) || state.starting_only;
+        let device = crate::device::selected().map(|device| device.name.as_str());
         let mut rows: Vec<Element<'_, Message>> = if start_only {
             vec![
-                design::title("Start the background service?").into(),
+                design::title(match device {
+                    Some(device) => format!("Start the background service on {device}?"),
+                    None => "Start the background service?".to_owned(),
+                })
+                .into(),
                 notice_body(
                     "The background service isn't running. Starting it lets this window reconnect to your chats and terminals.",
                 ),
             ]
+        } else if let Some(device) = device {
+            let mut rows = vec![
+                design::title(format!("Restart the background service on {device}?")).into(),
+                notice_body(state.stops.as_ref().map_or_else(
+                    || device_stops_unread(device),
+                    |stops| device_stops(device, stops),
+                )),
+            ];
+            if !state.stops.as_ref().is_some_and(nothing_runs) {
+                rows.push(notice_detail(format!(
+                    "What their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
+                )));
+            }
+            rows.push(notice_detail(forced_stop(&state.health)));
+            rows
         } else {
             vec![
                 design::title("Restart the background service?").into(),
                 notice_body(
                     "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
                 ),
-                notice_detail(
-                    if matches!(state.health, daemon_health::State::Stopping { .. }) {
-                        "If it still can't stop within five seconds, it is ended anyway. A program it couldn't close may keep running."
-                    } else {
-                        "If it can't stop within five seconds, it is ended anyway."
-                    },
-                ),
+                notice_detail(forced_stop(&state.health)),
             ]
         };
         if state.preparing {
-            rows.push(notice_detail("Checking the background service…"));
+            rows.push(notice_detail(match device {
+                Some(device) => format!("Asking {device} what it runs…"),
+                None => "Checking the background service…".to_owned(),
+            }));
         }
         if state.restarting {
             rows.push(notice_detail(if state.starting_only {
@@ -453,6 +461,119 @@ impl Cagents {
             .into(),
         )
     }
+}
+
+/// The daemon a restart would stop: this computer's, pinned here, or the one
+/// `device` reports over SSH.
+async fn prepare(device: Option<&crate::device::Device>) -> Result<PreparedTarget, String> {
+    if let Some(device) = device {
+        let review = match crate::device::remote_restart::review(device).await {
+            Ok(review) => review,
+            // An older cagents can't review a restart, but one that isn't
+            // running only needs starting, which this window's bridge does.
+            Err(error) => {
+                let missing = tokio::task::spawn_blocking(|| {
+                    let window = crate::device::registry().primary();
+                    window.existing_socket_path().is_ok_and(|socket| {
+                        crate::control::ControlClient::connect(&socket).is_err()
+                    }) && window.existing_daemon_missing()
+                })
+                .await
+                .unwrap_or(false);
+                return if missing {
+                    Ok(PreparedTarget::StartOnly)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        return Ok(match review.daemon.clone() {
+            Some(daemon) => PreparedTarget::DeviceRestart { daemon, review },
+            None => PreparedTarget::StartOnly,
+        });
+    }
+    match tokio::task::spawn_blocking(crate::daemon::restart_target).await {
+        Ok(Ok(Some(target))) => Ok(PreparedTarget::Restart(Arc::new(target))),
+        Ok(Ok(None)) => Ok(PreparedTarget::StartOnly),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Stops the confirmed `target`, if any, and waits for its replacement.
+async fn restart(target: PreparedTarget) -> Result<(), String> {
+    let target = match target {
+        PreparedTarget::DeviceRestart { daemon, .. } => {
+            let device =
+                crate::device::selected().ok_or("This window no longer shows a device.")?;
+            // The device starts it again itself. Reaching it now clears the
+            // banner; when that fails, the banner already says why.
+            crate::device::remote_restart::restart(device, &daemon).await?;
+            let _ = tokio::task::spawn_blocking(|| {
+                crate::terminal::connect_ready_daemon_for_explicit_action().map(drop)
+            })
+            .await;
+            return Ok(());
+        }
+        PreparedTarget::Restart(target) => Some(target),
+        PreparedTarget::StartOnly => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Some(target) = target {
+            target.terminate().map_err(|error| error.to_string())?;
+        }
+        // On a device this starts the daemon through its bridge.
+        crate::terminal::connect_ready_daemon_for_explicit_action()
+            .map(drop)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// What happens to a daemon that doesn't stop when asked.
+fn forced_stop(health: &daemon_health::State) -> &'static str {
+    if matches!(health, daemon_health::State::Stopping { .. }) {
+        "If it still can't stop within five seconds, it is ended anyway. A program it couldn't close may keep running."
+    } else {
+        "If it can't stop within five seconds, it is ended anyway."
+    }
+}
+
+/// Whether the device counted, and found nothing a restart would stop.
+fn nothing_runs(review: &Review) -> bool {
+    review.sessions == Some(0) && review.background_subagents == Some(0)
+}
+
+/// What restarting `device`'s daemon stops, as that device counted it. Its
+/// daemon also hosts work this window doesn't show, so an unknown count says
+/// that rather than what is open here.
+fn device_stops(device: &str, review: &Review) -> String {
+    let Some(sessions) = review.sessions else {
+        return format!(
+            "{device} couldn't say what is running there. Every chat and terminal on it will close, including those opened from other windows."
+        );
+    };
+    let subagents = match review.background_subagents.unwrap_or_default() {
+        0 => String::new(),
+        1 => " and 1 background subagent".to_owned(),
+        count => format!(" and {count} background subagents"),
+    };
+    let open = crate::control::chats_and_terminals(sessions);
+    match sessions {
+        0 if subagents.is_empty() => format!("No chat or terminal is running on {device}."),
+        1 => format!("{open}{subagents} running on {device} will close."),
+        _ => format!(
+            "{open}{subagents} running on {device} will close, including those opened from other windows."
+        ),
+    }
+}
+
+/// The same, before the device has said.
+fn device_stops_unread(device: &str) -> String {
+    format!(
+        "Every chat and terminal running on {device} will close, including those opened from other windows."
+    )
 }
 
 /// What the banner says about an unavailable daemon, or nothing while it
@@ -1632,6 +1753,153 @@ mod tests {
         }
     }
 
+    fn dialog_texts(app: &Cagents) -> Vec<String> {
+        texts(app.daemon_health_dialog().expect("dialog is open"))
+    }
+
+    fn texts(mut element: Element<'_, Message>) -> Vec<String> {
+        use cosmic::iced::advanced::{
+            Layout, layout,
+            widget::{Operation, Tree},
+        };
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 900.0)),
+        );
+        let mut texts = Texts(Vec::new());
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    /// A device window restarts the device's daemon, after it says what stops
+    /// there, and never this computer's.
+    #[test]
+    fn a_device_window_reviews_a_restart_of_its_devices_daemon() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_DAEMON_RESTART";
+        const TEST: &str =
+            "app::daemon_health_ui::tests::a_device_window_reviews_a_restart_of_its_devices_daemon";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = root.path().join("runtime");
+            std::fs::create_dir(&runtime).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "build-host".into(),
+            host: "fixture-device".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("build-host")).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.daemon_health_ui.health = daemon_health::State::Unresponsive {
+            since: std::time::SystemTime::now(),
+            timeout: Duration::from_secs(5),
+        };
+        let banner = texts(app.daemon_health_banner());
+        assert!(
+            banner
+                .iter()
+                .any(|text| text == "Restart background service"),
+            "{banner:?}"
+        );
+        drop(app.update_daemon_health_ui(Action::Open));
+        assert!(app.daemon_health_ui.preparing);
+        let generation = app.daemon_health_ui.generation;
+        let review = Review {
+            daemon: Some("incarnation".into()),
+            sessions: Some(3),
+            background_subagents: Some(0),
+        };
+        drop(app.update_daemon_health_ui(Action::Prepared {
+            generation,
+            target: Ok(PreparedTarget::DeviceRestart {
+                daemon: "incarnation".into(),
+                review: review.clone(),
+            }),
+        }));
+        let stops = device_stops("build-host", &review);
+        let dialog = dialog_texts(&app);
+        for expected in [
+            "Restart the background service on build-host?",
+            stops.as_str(),
+        ] {
+            assert!(
+                dialog.iter().any(|text| text == expected),
+                "{expected}: {dialog:?}"
+            );
+        }
+        drop(app.update_daemon_health_ui(Action::Confirm { generation }));
+        assert!(app.daemon_health_ui.restarting);
+        assert!(
+            dialog_texts(&app).contains(&stops),
+            "a running restart keeps saying what it stops"
+        );
+        drop(app.update_daemon_health_ui(Action::Finished(Err("It changed.".into()))));
+        assert!(matches!(
+            app.daemon_health_ui.available_action(),
+            Some(Action::CheckAgain { .. })
+        ));
+    }
+
+    #[test]
+    fn a_device_restart_says_how_much_it_stops_or_that_it_cannot_tell() {
+        let mut review = Review {
+            daemon: Some("incarnation".into()),
+            ..Review::default()
+        };
+        assert_eq!(
+            device_stops("build-host", &review),
+            "build-host couldn't say what is running there. Every chat and terminal on it will close, including those opened from other windows."
+        );
+        review.sessions = Some(3);
+        review.background_subagents = Some(1);
+        assert_eq!(
+            device_stops("build-host", &review),
+            "3 chats and terminals and 1 background subagent running on build-host will close, including those opened from other windows."
+        );
+        review.sessions = Some(1);
+        review.background_subagents = Some(0);
+        assert_eq!(
+            device_stops("build-host", &review),
+            "1 chat or terminal running on build-host will close."
+        );
+        review.sessions = Some(0);
+        assert_eq!(
+            device_stops("build-host", &review),
+            "No chat or terminal is running on build-host."
+        );
+    }
+
     #[test]
     fn stopped_daemon_offers_start_daemon_instead_of_check_again() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -1650,34 +1918,6 @@ mod tests {
             app.daemon_health_ui.available_action(),
             Some(Action::Confirm { generation: g }) if g == generation
         ));
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let dialog_texts = |app: &Cagents| -> Vec<String> {
-            use cosmic::iced::advanced::{
-                Layout, layout,
-                widget::{Operation, Tree},
-            };
-            struct Texts(Vec<String>);
-            impl Operation for Texts {
-                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                    visit(self);
-                }
-                fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-                    self.0.push(text.to_owned());
-                }
-            }
-            let mut dialog = app.daemon_health_dialog().expect("dialog is open");
-            let mut tree = Tree::new(dialog.as_widget());
-            let node = dialog.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1200.0, 900.0)),
-            );
-            let mut texts = Texts(Vec::new());
-            dialog
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-            texts.0
-        };
         assert_eq!(
             health_action_id(&app.daemon_health_ui),
             widget::Id::new(format!("daemon-health.{generation}.start"))

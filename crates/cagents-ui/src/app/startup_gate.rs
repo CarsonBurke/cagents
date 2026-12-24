@@ -1300,11 +1300,12 @@ impl Cagents {
         let Some(context) = self.reserve_startup_inspection() else {
             return Task::none();
         };
-        inspection_task(context, crate::device::is_remote(), || {
-            // Never start a daemon merely to ask it; the panes' own
-            // attaches decide whether this window needs one.
-            let socket =
-                crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+        inspection_task(context, || {
+            // Never start a daemon merely to ask it, on this computer or on
+            // the window's device; the panes' own attaches decide whether
+            // this window needs one.
+            let socket = crate::terminal::existing_daemon_socket_path()
+                .map_err(|error| error.to_string())?;
             read_startup_state(socket)
         })
     }
@@ -1522,10 +1523,7 @@ impl Cagents {
             // The actual inspection producer still uses the real connector.
             return Some(endpoint.clone());
         }
-        if crate::device::is_remote() {
-            return None;
-        }
-        crate::terminal::ipc::daemon_socket_path().ok()
+        crate::terminal::existing_daemon_socket_path().ok()
     }
 
     /// Answer the launcher by its deadline. The window can still learn the
@@ -1599,7 +1597,7 @@ impl Cagents {
                         // Update the pane and the notice without answering the
                         // launch handshake a second time.
                         self.startup_gate.retained = true;
-                        self.startup_gate.reported_notice = Some(RETAINED_NOTICE.to_owned());
+                        self.startup_gate.reported_notice = Some(retained_text(shown_device()));
                         self.resolve_notice(NoticeKey::StartupRecovery);
                         self.report_notice(
                             retained_notice(&detail).with_key(NoticeKey::StartupRecovery),
@@ -2060,11 +2058,10 @@ fn inspect_late_restore(restore: LateRestore) -> Task<Message> {
 /// boundary. Eligibility and physical occupancy are retired independently.
 fn inspection_task(
     context: InspectionContext,
-    remote: bool,
     inspect: impl FnOnce() -> Result<Observation, String> + Send + 'static,
 ) -> Task<Message> {
     cosmic::task::future(async move {
-        let outcome = tokio::task::spawn_blocking(move || inspect_existing_daemon(remote, inspect))
+        let outcome = tokio::task::spawn_blocking(inspect)
             .await
             .map_err(|error| error.to_string())
             .and_then(|state| state);
@@ -2072,26 +2069,36 @@ fn inspection_task(
     })
 }
 
-/// Ordinary remote bridges may start their selected daemon on connection.
-/// Until an inspection-only route exists, keep that caller unavailable.
-fn inspect_existing_daemon(
-    remote: bool,
-    inspect: impl FnOnce() -> Result<Observation, String>,
-) -> Result<Observation, String> {
-    if remote {
-        return Err("Startup inspection is unavailable for this remote connection".into());
-    }
-    inspect()
+/// What the window says when its daemon, on `device` unless it is this
+/// computer's, kept its original owners after a failed restore; the daemon's
+/// own reason goes beneath it as details. The hold lasts as long as its
+/// daemon, which admits fresh work beside it and stops only once no held
+/// original owns work, so its steps end there.
+fn retained_text(device: Option<&str>) -> String {
+    let (update, there, stop) = match device {
+        Some(device) => (
+            format!("The update of {device}"),
+            " there",
+            format!("`cagents daemon stop` on {device} and reopen cagents here"),
+        ),
+        None => (
+            "The update".to_owned(),
+            "",
+            "`cagents daemon stop` and reopen cagents".to_owned(),
+        ),
+    };
+    format!(
+        "{update} couldn't reopen every saved chat and terminal, so cagents is holding them{there} as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let what is held finish, or close it, then run {stop}. The update has not been verified."
+    )
 }
 
-/// What the window says when the daemon kept its original owners after a
-/// failed restore; the daemon's own reason goes beneath it as details.
-/// The hold lasts as long as its daemon, which admits fresh work beside it
-/// and stops only once no held original owns work, so its steps end there.
-const RETAINED_NOTICE: &str = "The update couldn't reopen every saved chat and terminal, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let what is held finish, or close it, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
+/// The device this window shows, unless it is this computer.
+fn shown_device() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
+}
 
 fn retained_notice(detail: &str) -> TransientNotice {
-    TransientNotice::warning(Raised::Background, RETAINED_NOTICE)
+    TransientNotice::warning(Raised::Background, retained_text(shown_device()))
         .with_details(bounded_detail(detail))
 }
 
@@ -2124,7 +2131,8 @@ pub(super) fn update_failure(message: &str) -> UpdateFailure {
     if is_retained_report(&grouped.to_lowercase()) {
         return UpdateFailure {
             summary: "saved chats and terminals could not be fully restored".to_owned(),
-            notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),
+            notice: TransientNotice::warning(Raised::Asked, retained_text(None))
+                .with_details(grouped),
             #[cfg(test)]
             retained: true,
         };

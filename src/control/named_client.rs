@@ -81,6 +81,49 @@ impl ControlClient {
         .transpose()
     }
 
+    /// Offers a device's daemon this computer's desktop for its notices; see
+    /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
+    /// daemon that predates it, which shows them on its own desktop.
+    pub fn present_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::PresentNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::PresentNoticesReply>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::IO_TIMEOUT)
+    }
+
+    /// Asks this computer's daemon to show a device's notices on this desktop;
+    /// see [`crate::terminal_ipc::named::ShowDeviceNotices`]. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn show_device_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::ShowDeviceNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::ShowDeviceNoticesReply>, ControlError> {
+        // The daemon waits as long as a test notification for its desktop.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::notifications::TEST_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
+    /// Whose windows are in use; see
+    /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
+    /// that predates it, whose notices no other computer shows. `used` is when
+    /// someone last pressed something in the asking window, if that is news.
+    pub fn attended_side(
+        &mut self,
+        used: Option<Instant>,
+    ) -> Result<Option<crate::notifications::Side>, ControlError> {
+        Ok(self
+            .request_named_until(
+                crate::terminal_ipc::named::AttendedSide {
+                    used_ms_ago: used
+                        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                },
+                Instant::now() + super::IO_TIMEOUT,
+            )?
+            .and_then(|reply| reply.side))
+    }
+
     /// Removes the name an agent gave a pane or channel, as the person; see
     /// [`crate::terminal_ipc::named::RemoveAgentName`]. `Ok(None)` from a
     /// daemon that predates it.

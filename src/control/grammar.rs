@@ -732,6 +732,19 @@ pub enum DaemonCommand {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Stop the background service and start it again, even when it doesn't answer.
+    #[command(
+        after_help = "Says what closes and asks first. The service gets five seconds to exit before that same process is killed. \
+            A script passes the `daemon` that --check names to --confirm; one that changed since is left alone."
+    )]
+    Restart {
+        /// Report what a restart would stop, and change nothing.
+        #[arg(long, conflicts_with = "confirm")]
+        check: bool,
+        /// Restart the service --check named, without asking.
+        #[arg(long, value_name = "DAEMON")]
+        confirm: Option<String>,
+    },
     /// Print a short-lived shutdown capability for `daemon stop --confirm`.
     Preflight,
     /// Save resumable chats and terminals and stop for a full application upgrade.

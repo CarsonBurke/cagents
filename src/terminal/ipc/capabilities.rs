@@ -80,6 +80,9 @@ pub enum Capability {
     CheckoutChannel,
     ChatContinueOn,
     ChatClaudeSettings,
+    PresentNotices,
+    ShowDeviceNotices,
+    AttendedSide,
 }
 
 impl Capability {
@@ -151,6 +154,9 @@ impl Capability {
         Self::CheckoutChannel,
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
+        Self::PresentNotices,
+        Self::ShowDeviceNotices,
+        Self::AttendedSide,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -224,6 +230,9 @@ impl Capability {
             // No request: the daemon takes a chat whose execution environment
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
+            Self::PresentNotices => "notifications.presenter.v1",
+            Self::ShowDeviceNotices => "notifications.device.v1",
+            Self::AttendedSide => "notifications.attended.v1",
         }
     }
 
