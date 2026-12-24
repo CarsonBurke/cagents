@@ -8,8 +8,8 @@
 //! the totals. It also counts what made the window lay itself out again after
 //! an event, by the code that invalidated the layout. Each window also gives the work and pacing of the frames the
 //! shell presented, from the vendored runtime's frame hook. It also logs each
-//! call over [`SLOW`] as it returns, and, through [`latency_to_next_frame`],
-//! how long an input took to reach the screen. Times are
+//! call over [`SLOW`] as it returns and each frame over `SLOW_FRAME` with what
+//! filled it, and, through [`latency_to_next_frame`], how long an input took to reach the screen. Times are
 //! wall-clock time on the UI thread. A nested `update` counts towards the
 //! outermost one. Overlays lay out and draw outside the root, as do the
 //! libcosmic chrome and the renderer, so they are not counted. Without the
@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 /// A single call this long is logged as it returns.
 const SLOW: Duration = Duration::from_millis(50);
+/// A frame that took the UI thread this long is logged with what filled it.
+#[cfg(any(test, feature = "development"))]
+const SLOW_FRAME: Duration = Duration::from_millis(100);
 const WINDOW: Duration = Duration::from_secs(5);
 /// How much of a message's `Debug` output is formatted to name it.
 const LABEL_BYTES: usize = 96;
@@ -218,6 +221,8 @@ impl Drop for Scope {
 thread_local! {
     #[cfg(any(test, feature = "test-support"))]
     static FORCE_ENABLED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(any(test, feature = "development"))]
+    static FILLED: RefCell<Filled> = RefCell::new(Filled::default());
     static UPDATE_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// The outermost update's message, which names its projection.
     static UPDATE_LABEL: RefCell<Box<str>> = RefCell::new(Box::from(""));
@@ -350,6 +355,127 @@ impl fmt::Display for Stat {
     }
 }
 
+/// The UI thread's work since it last presented a frame.
+#[cfg(any(test, feature = "development"))]
+#[derive(Default)]
+struct Filled {
+    phases: HashMap<Phase, Stat>,
+    /// What the thread had used as the previous frame was presented.
+    thread: Option<ThreadUse>,
+}
+
+/// What the kernel counted of a thread so far.
+#[cfg(any(test, feature = "development"))]
+#[derive(Clone, Copy)]
+struct ThreadUse {
+    cpu: Duration,
+    /// Ready to run, waiting for a processor. Only Linux tells.
+    queued: Option<Duration>,
+    /// Page faults that read from disk.
+    disk_faults: u64,
+}
+
+#[cfg(any(test, feature = "development"))]
+impl Filled {
+    fn add(&mut self, phase: Phase, elapsed: Duration) {
+        self.phases.entry(phase).or_default().add(elapsed);
+    }
+
+    /// Starts over for the next frame. Says what filled this one if it was
+    /// slow: each phase, longest first, then the time in none of them. Work
+    /// spread over a longer `interval` need not have blocked anything. Of a
+    /// frame's time beyond the CPU's, `queued` went to other threads on a busy
+    /// machine and the rest to waiting: for a lock, the display or the disk.
+    fn finish(
+        &mut self,
+        work: Duration,
+        interval: Option<Duration>,
+        thread: Option<ThreadUse>,
+    ) -> Option<String> {
+        let phases = std::mem::take(&mut self.phases);
+        let before = std::mem::replace(&mut self.thread, thread);
+        if work < SLOW_FRAME {
+            return None;
+        }
+        let mut line = format!("ui-trace frame {:.1} ms", work.as_secs_f64() * 1e3);
+        if let Some(interval) = interval {
+            let _ = write!(line, " in {:.1} ms", interval.as_secs_f64() * 1e3);
+        }
+        if let Some((now, before)) = thread.zip(before) {
+            let cpu = now.cpu.saturating_sub(before.cpu);
+            let _ = write!(line, " cpu {:.1} ms", cpu.as_secs_f64() * 1e3);
+            if let Some((now, before)) = now.queued.zip(before.queued) {
+                let queued = now.saturating_sub(before);
+                let _ = write!(line, " queued {:.1} ms", queued.as_secs_f64() * 1e3);
+            }
+            let faults = now.disk_faults.saturating_sub(before.disk_faults);
+            if faults > 0 {
+                let _ = write!(line, " disk faults {faults}");
+            }
+        }
+        let named: Duration = phases.values().map(|stat| stat.total).sum();
+        let mut phases: Vec<_> = phases.into_iter().collect();
+        phases.sort_by_key(|(phase, stat)| (std::cmp::Reverse(stat.total), *phase));
+        for (phase, stat) in phases {
+            let _ = write!(line, " | {phase:?} {stat}");
+        }
+        let _ = write!(
+            line,
+            " | other {:.1} ms",
+            work.saturating_sub(named).as_secs_f64() * 1e3
+        );
+        Some(line)
+    }
+}
+
+/// What the calling thread has used so far.
+#[cfg(feature = "development")]
+fn thread_use() -> Option<ThreadUse> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the clock writes one timespec, which outlives the call.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    (status == 0).then(|| ThreadUse {
+        cpu: Duration::new(time.tv_sec as u64, time.tv_nsec as u32),
+        queued: queued(),
+        disk_faults: disk_faults(),
+    })
+}
+
+/// How long the calling thread was ready to run without a processor.
+#[cfg(all(feature = "development", target_os = "linux"))]
+fn queued() -> Option<Duration> {
+    // Time on a processor, time waiting for one, and turns, in nanoseconds.
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+#[cfg(all(feature = "development", not(target_os = "linux")))]
+fn queued() -> Option<Duration> {
+    None
+}
+
+#[cfg(all(feature = "development", target_os = "linux"))]
+fn disk_faults() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: the call fills the whole struct when it succeeds.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0 {
+            usage.assume_init().ru_majflt as u64
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(all(feature = "development", not(target_os = "linux")))]
+fn disk_faults() -> u64 {
+    0
+}
+
 struct Recorder {
     started: Instant,
     phases: HashMap<Phase, Stat>,
@@ -381,6 +507,11 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
             "ui-trace latency {label} {:.1} ms",
             elapsed.as_secs_f64() * 1e3
         );
+    }
+    let slow =
+        FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_use()));
+    if let Some(line) = slow {
+        eprintln!("{line}");
     }
     RECORDER.with_borrow_mut(|recorder| {
         recorder.frames.push(frame.work);
@@ -488,6 +619,8 @@ impl Recorder {
         }
         if total {
             self.phases.entry(phase).or_default().add(elapsed);
+            #[cfg(any(test, feature = "development"))]
+            FILLED.with_borrow_mut(|filled| filled.add(phase, elapsed));
         }
         if !label.is_empty() {
             self.labels.entry((phase, label)).or_default().add(elapsed);
@@ -860,6 +993,31 @@ mod tests {
         assert_eq!(
             quantiles(&mut one),
             "p50 2.50 p95 2.50 p99 2.50 max 2.50 ms"
+        );
+    }
+
+    #[test]
+    fn a_slow_frame_says_what_filled_it() {
+        let ms = Duration::from_millis;
+        let used = |cpu, queued, disk_faults| {
+            Some(ThreadUse {
+                cpu: ms(cpu),
+                queued: Some(ms(queued)),
+                disk_faults,
+            })
+        };
+        let mut filled = Filled::default();
+        filled.add(Phase::Layout, ms(30));
+        assert_eq!(filled.finish(ms(40), None, used(500, 10, 2)), None);
+        filled.add(Phase::Update, ms(20));
+        filled.add(Phase::Layout, ms(160));
+        filled.add(Phase::Layout, ms(150));
+        assert_eq!(
+            filled
+                .finish(ms(350), Some(ms(900)), used(750, 70, 5))
+                .unwrap(),
+            "ui-trace frame 350.0 ms in 900.0 ms cpu 250.0 ms queued 60.0 ms disk faults 3 | \
+             Layout 310.0 ms n=2 max 160.0 ms | Update 20.0 ms n=1 max 20.0 ms | other 20.0 ms"
         );
     }
 

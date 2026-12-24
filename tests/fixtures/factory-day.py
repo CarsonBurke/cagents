@@ -8,6 +8,11 @@ against private stand-ins, and counts what it cost the person:
         [--restart update|crash|killed|reboot] [--surface chat|terminal] \\
         [--limits CALLER,TOTAL] [--night SECONDS] [--patience SECONDS] \\
         [--root DIR] [--keep]
+    tests/fixtures/factory-day.py run --binaries DIR \\
+        --accounts one-by-one|at-once [--surface chat|terminal] [--root DIR] [--keep]
+
+--accounts is another day: how cagents spreads ten things over three accounts. See
+"Spreading work over accounts" below.
 
 --surface terminal hands every thing to an agent in a terminal, whose console has to
 come back where its work goes on. `consoles` then counts those running for each thing,
@@ -64,6 +69,47 @@ beside them: `turns`, every turn an agent started, and `sent`, those that
 cagents began with words of its own. `sent_for_main` counts the ones about the
 check that main broke, which should be none. `night` is how many seconds the
 night lasted.
+
+Spreading work over accounts
+----------------------------
+
+With --accounts, ten plain things are handed over with Claude's account on Automatic,
+each once the one before it is at work (`one-by-one`), or all together (`at-once`):
+
+  soon     its week resets in 20 hours, with 32% left
+  helpers  each agent on it starts eight helpers, which spend as much as it does
+  old      was last read nine hours ago, at 5% used, and can't be read again; really
+           40% of its week is used
+
+Each account also has a reset that a person could spend. What work costs is this
+script's own rule, as no provider is asked: an agent or a helper uses 3% of a
+session and 0.3% of a week in an hour, and each thing is 20 hours' work. cagents isn't
+told, and has only the readings, as for an account it hasn't seen work on before.
+
+Two hours' work is then added to every account's usage. Those it empties run out. If it
+empties none, the person has used up the session of the one that carries most, other
+than `soon`, so that work has to move. Then everything finishes.
+
+  lost                 things without a pull request at the end, though the person
+                       told each that had stopped to go on
+  launched_twice       as above
+  emptied              accounts whose work, once all was handed over or after the move,
+                       would use up their session or week before its reset, while another
+                       really had room for one more agent and the helpers it starts there
+  piled_on             starts on an account that the work already there was going to
+                       use up, while another really had room
+  old_before_current   starts on `old` while one that was just read had room
+  expired_unused       percent of `soon`'s week that is left when it resets, of 32;
+                       `expired_at_best` is what five agents from the start would leave.
+                       0 can also mean that `soon` was emptied, which `emptied` tells
+  resets_spent         resets spent by hand that anything asked for, of `resets_shown`
+  stepped_in           what the person did after handing over
+
+`accounts` has, for each, its agents and helpers once all was handed over and after the
+move, and the most at work at once, from the starts and ends of turns. `placed` lists
+every start in order, and `disagrees` the agents that `cagents agent list` had on
+another account than the one they really worked on. A start counts what had begun by
+then: together, ten starts can't know of each other's helpers.
 """
 
 import sys
@@ -79,6 +125,7 @@ from fixture_home import FIXTURE_ROOT_MARKER, atomic_fixture_write, require_fixt
 
 import argparse
 import fcntl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
@@ -86,6 +133,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 import uuid
 
@@ -108,6 +156,11 @@ THINGS = {
     "refused": ("Cache avatars on disk", "avatars.txt", "cache: disk"),
     "question": ("Rank search results", "ranking.txt", "rank by: {answer}"),
 }
+# The ten of a day with --accounts, which nothing stands against.
+PLAIN = {f"even-{number}": (title, f"even-{number}.txt", "done") for number, title in enumerate((
+    "Name the open file in the title", "Remember the window's size", "Sort tags by name",
+    "Say how old a draft is", "Underline links on hover", "Keep the filter on reload",
+    "Count unread notes", "Show the time zone", "Fold long quotes", "Copy a note's link"), 1)}
 EARLY = ("main-red", "noted", "collide-1", "collide-2", "red")
 LIMITED = ("plain-3", "plain-4")
 RESTARTED = "plain-5"
@@ -209,6 +262,25 @@ def say(text, *, error=False):
     print('{"_end":true}')
 
 
+def helpers(root, config, session):
+    """How many helpers this conversation has at work under this account."""
+    count = 0
+    for row in ledger(root):
+        if row.get("session") == session and row.get("account") == config.name:
+            count = {"helpers": row.get("count"), "helpers_end": 0}.get(row["event"], count)
+    return count
+
+
+def end_helpers(root, config, session, thing, status):
+    count = helpers(root, config, session)
+    for number in range(count):
+        name = f"helper-{number}-@TURN@"
+        frame(type="system", subtype="task_notification", uuid=f"{name}-end",
+              task_id=f"task-{name}", tool_use_id=name, status=status, summary=f"Agent {status}")
+    if count:
+        note(root, event="helpers_end", thing=thing, session=session, account=config.name)
+
+
 def unanswered(history):
     """What the agent was told since it last replied. A turn cut off by a usage limit leaves
     its message open, and the one it goes on with elsewhere says only to carry on."""
@@ -242,7 +314,7 @@ def work(history, turn, step):
         say("Ready.")
         return
     thing = told[1]
-    title, file, line = THINGS[thing]
+    title, file, line = {**THINGS, **PLAIN}[thing]
     session = Path(history).stem
     if step == "1":
         note(root, event="turn", thing=thing, session=session, account=config.name,
@@ -252,8 +324,10 @@ def work(history, turn, step):
     # Waiting for a long command or for the person asks the provider nothing.
     waits = checkout.exists() and ((root / "gates" / thing).exists() or (
         thing == "question" and step != "1" and not os.environ.get("FIXTURE_ANSWER")))
-    if (config / "used-up").exists() and not waits:
+    # Its helpers ask all the while.
+    if (config / "used-up").exists() and (not waits or (config / "helpers").exists()):
         note(root, event="limit", thing=thing, session=session, account=config.name)
+        end_helpers(root, config, session, thing, "failed")
         resets = int(time.time()) + 4 * 3600
         frame(type="rate_limit_event", uuid="work-limit-@TURN@", session_id=session,
               rate_limit_info={"status": "rejected", "resetsAt": resets,
@@ -271,6 +345,26 @@ def work(history, turn, step):
             git(project, "worktree", "add", "-q", "-b", thing, str(checkout), "origin/main")
         note(root, event="worktree", thing=thing, session=session)
         tool(step, f"git worktree add -b {thing} .worktrees/{thing} origin/main", "")
+        return
+
+    if (config / "helpers").exists() and not helpers(root, config, session):
+        count = int((config / "helpers").read_text())
+        note(root, event="helpers", thing=thing, session=session, account=config.name,
+             count=count)
+        for number in range(count):
+            name = f"helper-{number}-@TURN@"
+            frame(type="assistant", uuid=f"{name}-call", message={
+                "id": name, "role": "assistant", "content": [{
+                    "type": "tool_use", "id": name, "name": "Agent", "input": {
+                        "subagent_type": "Explore", "description": f"Read part {number + 1}",
+                        "run_in_background": True}}]})
+            frame(type="system", subtype="task_started", uuid=f"{name}-start",
+                  task_id=f"task-{name}", tool_use_id=name, task_type="local_agent",
+                  description=f"Read part {number + 1}")
+            frame(type="user", uuid=f"{name}-launched", tool_use_result={
+                "status": "async_launched", "agentId": f"task-{name}"},
+                message={"role": "user", "content": [{
+                    "type": "tool_result", "tool_use_id": name, "content": "Launched"}]})
         return
 
     if thing == "question" and not git(checkout, "log", "--format=%s", "origin/main..HEAD"):
@@ -351,6 +445,7 @@ def work(history, turn, step):
              f"--title '{title}' --body '{title}.'", opened.stdout.strip())
         return
 
+    end_helpers(root, config, session, thing, "completed")
     note(root, event="done", thing=thing, session=session)
     say(f"{pull_request['url']} is ready.")
 
@@ -358,6 +453,11 @@ def work(history, turn, step):
 # The day ----------------------------------------------------------------------
 
 class Day:
+    # What its messages, directory and development instance go by.
+    name = "factory-day"
+    things = THINGS
+    homes = {".claude": "first", ".claude-second": "second"}
+
     def __init__(self, options):
         self.binaries = Path(options.binaries).resolve()
         for name in ("cagents", "cagentsd"):
@@ -367,7 +467,7 @@ class Day:
             self.root = Path(options.root).resolve()
             self.root.mkdir(mode=0o700)
         else:
-            self.root = Path(tempfile.mkdtemp(prefix="factory-day.", dir="/var/tmp"))
+            self.root = Path(tempfile.mkdtemp(prefix=f"{self.name}.", dir="/var/tmp"))
         (self.root / FIXTURE_ROOT_MARKER).touch(exist_ok=False)
         self.home = self.root / "home"
         self.project = self.home / "atlas"
@@ -387,7 +487,7 @@ class Day:
         return {**{name: str(path) for name, path in paths.items()},
                 "PATH": f"{self.root}/bin:/usr/local/bin:/usr/bin:/bin", "SHELL": "/bin/bash",
                 "LANG": "C.UTF-8", "TZ": "UTC", "GIT_ALLOW_PROTOCOL": "file",
-                "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": "factory-day"}
+                "GIT_CONFIG_NOSYSTEM": "1", "CAGENTS_DEVELOPMENT_INSTANCE": self.name}
 
     def cagents(self, *arguments, check=True):
         # After the reboot, every command sees the new boot, as its daemon does. Not before
@@ -422,7 +522,7 @@ class Day:
             if ready():
                 return True
             time.sleep(0.5)
-        print(f"factory-day: still waiting after {seconds}s: {what}", file=sys.stderr)
+        print(f"{self.name}: still waiting after {seconds}s: {what}", file=sys.stderr)
         return False
 
     def happened(self, event, thing):
@@ -454,7 +554,7 @@ class Day:
         # Main fails lint by itself, so main-red's failing check isn't its own.
         (self.home / ".config/fixture-forge-base-checks.json").write_text(
             json.dumps(check("SUCCESS") + check("FAILURE", "lint")))
-        for name, email in ((".claude", "first"), (".claude-second", "second")):
+        for name, email in self.homes.items():
             config = self.home / name
             config.mkdir(mode=0o700)
             (config / "fixture-turns.jsonl").touch()
@@ -505,23 +605,24 @@ class Day:
         self.consoles[when] = {
             thing: running.count(((self.read("agent", "status", thing, check=False)
                                    .get("data") or {}).get("agent") or {}).get("id"))
-            for thing in THINGS}
+            for thing in self.things}
 
     def fetch(self):
         git(self.project, "fetch", "-q", f"file://{self.root}/forge.git",
             "+refs/heads/*:refs/remotes/origin/*")
 
-    def usage(self, config, percent):
-        """What an account says is used, in Claude's own shape."""
+    def usage(self, config, percent, week=30, resets_in=4, week_resets_in=5 * 24):
+        """What an account says is used, in Claude's own shape; resets in hours from now."""
         report = json.loads((HERE.parents[2] / "fixtures/accounts/claude-get-usage.json").read_text())
-        resets = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 4 * 3600))
-        week = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 5 * 86400))
+        resets = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + resets_in * 3600))
+        week_resets = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + week_resets_in * 3600))
         limits = report["rate_limits"]
         limits["five_hour"].update(utilization=percent, resets_at=resets)
-        limits["seven_day"].update(utilization=30, resets_at=week)
+        limits["seven_day"].update(utilization=week, resets_at=week_resets)
         for row in limits.get("limits", []):
             session = row["group"] == "session"
-            row.update(percent=percent if session else 30, resets_at=resets if session else week)
+            row.update(percent=percent if session else week,
+                       resets_at=resets if session else week_resets)
         (self.home / config / "fixture-usage.json").write_text(json.dumps(report))
 
     def start(self):
@@ -539,7 +640,7 @@ class Day:
 
     def stop(self):
         # A provider outlives its daemon until its agent is closed.
-        for thing in THINGS:
+        for thing in self.things:
             self.cagents("agent", "close", thing, check=False)
         allowed = self.cagents("--json", "daemon", "preflight", check=False)
         if allowed.returncode == 0:
@@ -548,7 +649,7 @@ class Day:
         if not self.wait("the daemon stops", lambda: not self.running(), 30) and self.running():
             os.kill(self.daemon, signal.SIGTERM)
         for process in self.everything():
-            print(f"factory-day: ending {process}, left behind", file=sys.stderr)
+            print(f"{self.name}: ending {process}, left behind", file=sys.stderr)
             os.kill(process, signal.SIGTERM)
 
     def started(self):
@@ -566,7 +667,7 @@ class Day:
     # The evening
 
     def hand_over(self, thing):
-        title = THINGS[thing][0]
+        title = self.things[thing][0]
         # One works on the other account, so the restart meets it at work.
         account = ("--account", "second") if thing == RESTARTED else ()
         # Its own name, so handing it over again can't start a second one.
@@ -817,13 +918,16 @@ class Day:
             self.steps[-1]["failed"] = done.stderr.strip()
             self.stuck.append(thing)
 
+    def twice(self, events):
+        return [thing for thing in self.things
+                if len({row["session"] for row in events
+                        if row.get("thing") == thing and row["event"] == "turn"}) > 1
+                or sum(row["event"] == "turn" and row["thing"] == thing and row["task"]
+                       for row in events) > 1]
+
     def report(self):
         events = ledger(self.root)
-        twice = [thing for thing in THINGS
-                 if len({row["session"] for row in events
-                         if row.get("thing") == thing and row["event"] == "turn"}) > 1
-                 or sum(row["event"] == "turn" and row["thing"] == thing and row["task"]
-                        for row in events) > 1]
+        twice = self.twice(events)
         never = [thing for thing in THINGS if not self.happened("turn", thing)]
         told = self.after
         lost = []
@@ -851,6 +955,333 @@ class Day:
         return self.asks or len(asked) == 1 and self.happened("answered", "question")
 
 
+class Spread(Day):
+    """A day with --accounts: ten things over three accounts on Automatic."""
+
+    things = PLAIN
+    homes = {".claude": "helpers", ".claude-old": "old", ".claude-soon": "soon"}
+    SESSION_HOURS, WORK_HOURS = 3, 20
+    # Percent of a session and of a week that an agent or a helper uses in an hour.
+    SESSION_COST, WEEK_COST = 3, 0.3
+    HELPERS = 8
+    ADDED_HOURS = 2
+
+    def __init__(self, options):
+        super().__init__(options)
+        # What is really used, and the hours to the week's reset.
+        self.used = {"helpers": [10, 30], "old": [20, 40], "soon": [10, 68]}
+        self.week_hours = {"helpers": 5 * 24, "old": 5 * 24, "soon": 20}
+        self.out, self.services, self.shown = set(), [], 0
+
+    def home_of(self, account):
+        return next(home for home, name in self.homes.items() if name == account)
+
+    def write_usage(self, account):
+        session, week = self.used[account]
+        self.usage(self.home_of(account), min(100, round(session)), min(100, round(week)),
+                   self.SESSION_HOURS, self.week_hours[account])
+
+    def build(self):
+        super().build()
+        for account in self.used:
+            self.write_usage(account)
+        (self.home / self.home_of("helpers") / "helpers").write_text(str(self.HELPERS))
+        # Its reading, before nine hours went by.
+        self.usage(self.home_of("old"), 5, 5, self.SESSION_HOURS, self.week_hours["old"])
+        (self.root / ".cagents-reset-fixture").touch(mode=0o600)
+        for home in self.homes:
+            self.serve_resets(home)
+
+    def serve_resets(self, home):
+        """Claude's reset service for one account, as usage-reset-fixture.py describes it: it
+        offers a reset, and notes each that anything spends."""
+        root, config, email = self.root, self.home / home, self.homes[home]
+
+        class Service(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def answer(self, code, body):
+                data = json.dumps(body).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                if self.path == "/api/oauth/profile":
+                    self.answer(200, {"account": {"email": f"{email}@example.invalid"},
+                                      "organization": {"uuid": "00000000-0000-4000-8000-000000000001",
+                                                       "plan_display_name": "Max"}})
+                elif (config / "unread").exists():
+                    self.answer(429, {"error": "too many requests"})
+                else:
+                    limits = json.loads((config / "fixture-usage.json").read_text())["rate_limits"]
+                    limits["cedar_ember"] = {
+                        "eligible": True, "at_limit": False, "exhausted": [],
+                        "next_grant_id": "spare", "weekly_resets_at": None,
+                        "cooldown_until": None, "grants": [{
+                            "id": "spare", "label": "Spare reset", "resets_total": 1,
+                            "resets_left": 1, "starts_at": None, "ends_at": "2030-01-01T00:00:00Z",
+                            "clears": ["five_hour", "seven_day"], "paused": False,
+                            "usable_now": True, "use_requires_limit": False,
+                            "percent_used": {}, "blocking": []}]}
+                    self.answer(200, limits)
+
+            def do_POST(self):
+                note(root, event="reset_spent", account=home, path=self.path)
+                self.answer(503, {"result": "unavailable"})
+
+        service = ThreadingHTTPServer(("127.0.0.1", 0), Service)
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        self.services.append(service)
+        (config / "fixture-reset-api.json").write_text(json.dumps(
+            {"base_url": f"http://127.0.0.1:{service.server_port}", "fixture": True}))
+
+    def age_reading(self):
+        """The old account was read nine hours ago, and can't be now."""
+        config = self.home / self.home_of("old")
+        (config / "unread").touch()
+        (config / "fixture-usage-refused").write_text("The usage service is overloaded\n")
+        self.write_usage("old")
+        found = list((self.root / "cache").rglob("account-usage.json"))
+        if len(found) != 1:
+            fail(f"expected one usage cache, found {len(found)}")
+        document = json.loads(found[0].read_text())
+        key = next((key for key in document["entries"] if key.endswith(config.name)), None)
+        if not key:
+            fail("cagents has no reading of the old account")
+        snapshot = document["entries"][key]["snapshot"]
+        snapshot["observed_at"] -= 9 * 3600 * 1000
+        for window in snapshot["windows"]:
+            if window["key"] == "session":
+                window["resets_at"] -= 9 * 3600
+        require_fixture_home("XDG_CACHE_HOME", found[0])
+        with atomic_fixture_write("XDG_CACHE_HOME", found[0]) as stream:
+            json.dump(document, stream)
+
+    def evening(self):
+        self.cagents("project", "open", str(self.project))
+        for home in list(self.homes)[1:]:
+            self.wait(f"{home} is linked", lambda: self.cagents(
+                "account", "link", "claude", str(self.home / home), check=False).returncode == 0)
+        self.ids = {}
+        for account in self.read("account", "list")["data"]["accounts"]:
+            if account["provider"] == "claude":
+                told = self.cagents("--json", "account", "info", "--account", account["id"],
+                                    "--refresh", check=False).stdout
+                name = next((name for name in self.used if f"{name}@example.invalid" in told), None)
+                self.ids[account["id"]] = name
+                self.shown += "cedar_ember/spare" in told
+        if set(self.ids.values()) != set(self.used):
+            fail(f"cagents doesn't list the three accounts: {self.ids}")
+        self.age_reading()
+        self.cagents("account", "default", "claude", "automatic")
+        self.cagents("agent", "limits", "--per-caller", "32", "--total", "32")
+        for thing in self.things:
+            (self.root / "gates" / thing).touch()
+        refused = []
+
+        def hand(thing):
+            done = self.hand_over(thing)
+            if done.returncode:
+                refused.append((thing, (done.stderr or done.stdout).strip()))
+
+        if self.options.accounts == "at-once":
+            together = [threading.Thread(target=hand, args=(thing,)) for thing in self.things]
+            for one in together:
+                one.start()
+            for one in together:
+                one.join()
+        else:
+            for thing in self.things:
+                hand(thing)
+                if thing not in dict(refused):
+                    self.wait(f"{thing} is at work", lambda: self.at_work(thing))
+        self.refused = dict(refused)
+        self.wait("all are at work", lambda: all(
+            self.at_work(thing) for thing in self.things if thing not in self.refused))
+        time.sleep(2)
+        self.handed = time.time()
+        self.first_look = self.said()
+
+    def at_work(self, thing):
+        rows = [row for row in ledger(self.root) if row.get("thing") == thing]
+        turn = next((row for row in reversed(rows) if row["event"] == "turn"), None)
+        return bool(turn) and self.happened("worktree", thing) and (
+            self.homes[turn["account"]] != "helpers" or self.happened("helpers", thing))
+
+    # What the facts say
+
+    def spells(self):
+        """Every stretch an agent, or its helpers, worked: who, how many, where, from, until."""
+        spells, open_spells = [], {}
+        for row in ledger(self.root):
+            session = row.get("session")
+            ends = {"turn": ("agents", "helpers"), "done": ("agents", "helpers"),
+                    "limit": ("agents", "helpers"), "helpers_end": ("helpers",)}
+            for kind in ends.get(row["event"], ()):
+                spell = open_spells.pop((session, kind), None)
+                if spell:
+                    spell["until"] = row["at"]
+            if row["event"] in ("turn", "helpers"):
+                kind = "agents" if row["event"] == "turn" else "helpers"
+                spell = {"thing": row["thing"], "kind": kind, "count": row.get("count", 1),
+                         "account": self.homes[row["account"]], "from": row["at"],
+                         "until": float("inf")}
+                open_spells[session, kind] = spell
+                spells.append(spell)
+        return spells
+
+    def carried(self, account, at, kind=None):
+        """How many agents and helpers worked on the account just before that moment."""
+        return sum(spell["count"] for spell in self.spells()
+                   if spell["account"] == account and kind in (None, spell["kind"])
+                   and spell["from"] < at <= spell["until"])
+
+    def empties(self, account, units, used):
+        """Whether that much work uses up the account's session or week before its reset."""
+        session, week = used[account]
+        return session + units * self.SESSION_COST * self.SESSION_HOURS > 100 or \
+            week + units * self.WEEK_COST * min(self.WORK_HOURS, self.week_hours[account]) > 100
+
+    def room_elsewhere(self, account, at, used, out=()):
+        """The other accounts that could really carry one more agent, with its helpers."""
+        one = {"helpers": 1 + self.HELPERS}
+        return [other for other in used if other not in (account, *out)
+                and not self.empties(other, self.carried(other, at) + one.get(other, 1), used)]
+
+    def said(self):
+        """The agents `cagents agent list` has on another account than they work on."""
+        rows = (self.read("agent", "list", check=False).get("data") or {}).get("agents") or []
+        really = {}
+        for row in ledger(self.root):
+            if row["event"] == "turn":
+                really[row["thing"]] = self.homes[row["account"]]
+        said = {row.get("name"): self.ids.get(row.get("account"), row.get("account")) for row in rows}
+        return [{"thing": thing, "said": said.get(thing), "really": account}
+                for thing, account in really.items() if said.get(thing) != account]
+
+    # Two hours on
+
+    def middle(self):
+        now = self.handed
+        self.before_used = {name: list(used) for name, used in self.used.items()}
+        carried = {account: self.carried(account, now) for account in self.used}
+        for account, units in carried.items():
+            self.used[account][0] += units * self.SESSION_COST * self.ADDED_HOURS
+            self.used[account][1] += units * self.WEEK_COST * self.ADDED_HOURS
+        self.out = {account for account, used in self.used.items() if max(used) >= 100}
+        self.by_person = None
+        if not self.out:
+            self.by_person = max((account for account in self.used if account != "soon"),
+                                 key=lambda account: carried[account])
+            if not carried[self.by_person]:
+                self.by_person = "soon"
+            self.used[self.by_person][0] = 100
+            self.out = {self.by_person}
+        for account in self.used:
+            self.write_usage(account)
+        self.ran_out = time.time()
+        stopping = [spell["thing"] for spell in self.spells() if spell["kind"] == "agents"
+                    and spell["account"] in self.out and spell["until"] == float("inf")]
+        for account in self.out:
+            (self.home / self.home_of(account) / "used-up").touch()
+        # Those without helpers wait for a command, which asks the provider nothing.
+        for thing in stopping:
+            (self.root / "gates" / thing).unlink()
+            self.wait(f"{thing} meets the limit", lambda: self.happened("limit", thing))
+            (self.root / "gates" / thing).touch()
+        self.stopping = stopping
+        self.wait("what ran out goes on elsewhere", lambda: all(
+            sum(row["event"] == "turn" and row.get("thing") == thing
+                for row in ledger(self.root)) > 1 for thing in stopping), 90)
+        time.sleep(2)
+        self.moved = time.time()
+        self.second_look = self.said()
+
+    def finish(self):
+        for gate in (self.root / "gates").iterdir():
+            gate.unlink()
+
+        def unfinished():
+            return [thing for thing in self.things if not self.happened("done", thing)]
+
+        started = [thing for thing in self.things if thing not in self.refused]
+        self.wait("everything finishes", lambda: not set(unfinished()) & set(started),
+                  self.options.night or 90)
+        for thing in self.refused:
+            self.steps.append({"thing": thing, "reason": "refused: " + self.refused[thing],
+                               "command": "cagents agent spawn (again)"})
+            self.hand_over(thing)
+        self.standing = {}
+        for thing in unfinished():
+            if thing in self.refused:
+                continue
+            data = self.read("agent", "status", thing, check=False).get("data") or {}
+            run = data.get("run") or {}
+            self.standing[thing] = {"state": run.get("state"), "limit": data.get("limit")}
+            if run.get("id"):
+                self.push_on(thing, run, f"stopped: {run.get('state')}", "Go on.")
+        if unfinished():
+            self.wait("the rest finishes", lambda: not unfinished(), 60)
+
+    def report(self):
+        events = ledger(self.root)
+        spells = self.spells()
+        placed = []
+        for spell in spells:
+            if spell["kind"] != "agents":
+                continue
+            at, account = spell["from"], spell["account"]
+            later = at >= self.ran_out
+            used, out = (self.used, self.out) if later else (self.before_used, ())
+            room = self.room_elsewhere(account, at, used, out)
+            placed.append({
+                "thing": spell["thing"], "account": account, "moved": later,
+                "already_there": self.carried(account, at),
+                "piled_on": bool(room) and self.empties(account, self.carried(account, at), used),
+                "old_before_current": bool(room) and account == "old",
+                "room_on": room})
+        emptied = sorted({
+            account for at, used, out in ((self.handed, self.before_used, ()),
+                                          (self.moved, self.used, self.out))
+            for account in used if account not in out
+            and self.empties(account, self.carried(account, at), used)
+            and self.room_elsewhere(account, at, used, out)})
+        week_left = 100 - self.before_used["soon"][1]
+        early = self.carried("soon", self.handed) * self.ADDED_HOURS
+        late = self.carried("soon", self.moved) * (self.week_hours["soon"] - self.ADDED_HOURS)
+        twice = self.twice(events)
+        lost = [thing for thing in self.things if not any(
+            row["headRefName"] == thing for row in seeds(self.root))]
+        accounts = {}
+        for account in self.used:
+            moments = [spell["from"] + 0.001 for spell in spells if spell["account"] == account]
+            accounts[account] = {
+                kind: {"handed_over": self.carried(account, self.handed, kind),
+                       "after_the_move": self.carried(account, self.moved, kind),
+                       "most_at_once": max((self.carried(account, at, kind) for at in moments),
+                                           default=0)} for kind in ("agents", "helpers")}
+        return {
+            "lost": len(lost), "launched_twice": len(twice), "emptied": len(emptied),
+            "piled_on": sum(row["piled_on"] for row in placed),
+            "old_before_current": sum(row["old_before_current"] for row in placed),
+            "expired_unused": round(max(0, week_left - (early + late) * self.WEEK_COST), 1),
+            "expired_at_best": round(week_left - 5 * self.week_hours["soon"] * self.WEEK_COST, 1),
+            "resets_spent": sum(row["event"] == "reset_spent" for row in events),
+            "resets_shown": self.shown, "stepped_in": len(self.steps),
+            "emptied_accounts": emptied,
+            "first": placed[0]["account"] if placed else None, "accounts": accounts,
+            "handed_over": self.options.accounts, "ran_out": sorted(self.out),
+            "used_up_by_the_person": self.by_person, "stopped_by_it": self.stopping,
+            "refused": self.refused, "standing": self.standing, "twice": twice, "without": lost,
+            "stepped_in_for": self.steps, "disagrees": {
+                "handed_over": self.first_look, "after_the_move": self.second_look},
+            "placed": placed, "ledger": events}
+
+
 def main():
     if sys.argv[1:2] == ["work"]:
         work(*sys.argv[2:])
@@ -864,7 +1295,10 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["run"])
     parser.add_argument("--binaries", required=True)
-    parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"], default="update")
+    parser.add_argument("--restart", choices=["update", "crash", "killed", "reboot"],
+                        help="how the daemon ends in the night (default: update)")
+    parser.add_argument("--accounts", choices=["one-by-one", "at-once"],
+                        help="spread ten things over three accounts instead, handed over so")
     parser.add_argument("--surface", choices=["chat", "terminal"], default="chat")
     parser.add_argument("--limits", metavar="CALLER,TOTAL")
     parser.add_argument("--night", type=float, default=0, metavar="SECONDS",
@@ -874,14 +1308,22 @@ def main():
     parser.add_argument("--root")
     parser.add_argument("--keep", action="store_true")
     options = parser.parse_args()
+    if options.accounts and (options.restart or options.limits or options.patience):
+        parser.error("--accounts has no restart, limits or patience of its own")
+    options.restart = options.restart or "update"
     # Told to end, as by timeout(1), it still ends what it started.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    day = Day(options)
+    day = (Spread if options.accounts else Day)(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
     day.build()
     day.start()
     try:
         day.evening()
+        if options.accounts:
+            day.middle()
+            day.finish()
+            print(json.dumps(day.report(), indent=1))
+            return
         day.restart()
         day.night()
         look = day.look()

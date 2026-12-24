@@ -292,7 +292,7 @@ impl Claude {
             send_queued_now: self.async_input && self.send_now_advertised,
             // Between turns Claude Code starts what it has queued by itself,
             // so only what a Stop took out of there waits for the reader.
-            queue_holds: !self.held.is_empty(),
+            queue_holds: self.holds_for_reader(),
             side_questions: self.side_questions,
             stops_schedule: self.owned_schedule,
             ..Capabilities::default()
@@ -321,6 +321,30 @@ impl Claude {
     pub(super) fn publish_held(&self, step: &mut Step) {
         step.events.push(Event::Capabilities(self.capabilities()));
         step.events.push(self.queue_listing());
+    }
+
+    /// Whether what waits does so for the reader: a Stop took it out of Claude
+    /// Code's queue, or is taking it out of there before the turn ends.
+    pub(super) fn holds_for_reader(&self) -> bool {
+        !self.held.is_empty()
+            || (self.activity.is_busy()
+                && self
+                    .submissions
+                    .values()
+                    .any(|submission| submission.hold == Some(Hold::ForReader)))
+    }
+
+    /// Says whether what waits does so for the reader, where that is no longer
+    /// what it `held` and `step` doesn't say so yet.
+    pub(super) fn publish_hold_change(&self, held: bool, step: &mut Step) {
+        let holds = self.holds_for_reader();
+        let said = step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        });
+        if said.unwrap_or(held) != holds {
+            step.events.push(Event::Capabilities(self.capabilities()));
+        }
     }
 
     /// Takes everything the reader queued out of Claude Code's queue, ahead
@@ -379,12 +403,14 @@ impl Claude {
     /// way, and what the Stop has yet to get back once it does. One it can't
     /// be given stays held, and says why.
     pub(super) fn release_held(&mut self, step: &mut Step) {
+        let held = self.holds_for_reader();
         for submission in self.submissions.values_mut() {
             if submission.hold.is_some() {
                 submission.hold = Some(Hold::Released);
             }
         }
         if self.held.is_empty() {
+            self.publish_hold_change(held, step);
             return;
         }
         for held in std::mem::take(&mut self.held) {
@@ -1103,6 +1129,12 @@ impl Claude {
         }
     }
     pub(super) fn interrupt(&mut self, by: StopBy) -> Result<Step, String> {
+        let held = self.holds_for_reader();
+        let mut step = self.request_interrupt(by)?;
+        self.publish_hold_change(held, &mut step);
+        Ok(step)
+    }
+    fn request_interrupt(&mut self, by: StopBy) -> Result<Step, String> {
         let generation = self.attention_generation;
         // Either of two attempts can confirm Stop. Further presses
         // leave room for other controls if Claude never answers.

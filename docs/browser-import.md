@@ -7,10 +7,10 @@ the desktop keyring that protects its saved logins becomes unavailable. Choose
 same flow later from **Settings → Browser & links → Logins from
 another browser**.
 
-**Scan local profiles** grants access to local profile metadata and cookie
+**Find browsers** grants access to local profile metadata and cookie
 databases. The scan lists browsers, profiles, and cookie hosts; it does not
 decrypt values. All discovered sites start selected. Deselect any site or whole
-profile before choosing **Import selected**. Selecting no sites is allowed.
+profile before choosing **Import selected**, which needs at least one site.
 When profiles contain the same cookie, the first selected profile wins.
 
 Selected cookies are installed in the in-app browser's own profile, which every
@@ -124,12 +124,12 @@ keyring name for an import attempt. Denials are also cached until the user
 retries.
 
 A value that does not decrypt is skipped and counted, and the rest of the
-profile still imports. The count appears in the result, so one cookie left over
-from an earlier keyring key doesn't block the profile. If no selected value
-decrypts, the profile reports that the keyring's key doesn't match. Unsupported
-encryption never falls back to treating ciphertext as a cookie. One example is
-`v12`, which Chromium writes only when the experimental XDG portal key provider
-encrypts.
+profile still imports. The count appears in the result, which then offers
+**Import again**, so one cookie left over from an earlier keyring key doesn't
+block the profile. If no selected value decrypts, the profile reports that the
+keyring's key doesn't match. Unsupported encryption never falls back to
+treating ciphertext as a cookie. One example is `v12`, which Chromium writes
+only when the experimental XDG portal key provider encrypts.
 
 Firefox schema versions through 17 are supported. Versions 16 and 17 store
 expiration in milliseconds; older schemas store seconds. Newer schemas are

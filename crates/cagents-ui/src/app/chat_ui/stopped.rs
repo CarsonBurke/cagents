@@ -553,7 +553,7 @@ impl Runtime {
                 self.failure_ui
                     .incidents
                     .iter()
-                    .find(|incident| incident.active_recovery)
+                    .find(|incident| incident.active_recovery && !incident.limits())
             })
             .flatten()
     }

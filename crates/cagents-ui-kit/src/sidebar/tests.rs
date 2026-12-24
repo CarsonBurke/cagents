@@ -7819,6 +7819,14 @@ fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
         back.unsent_commits().into_keys().collect::<Vec<_>>(),
         [main_key().canonical_path]
     );
+
+    // A deleted checkout takes its message along, on screen or not, and
+    // leaves the others theirs.
+    back.restore_unsent_commits(saved.clone());
+    back.forget_unsent_commit(&fix_key().canonical_path);
+    assert_eq!(back.commit_message(), "");
+    back.forget_unsent_commit(&main_key().canonical_path);
+    assert!(back.unsent_commits().is_empty());
 }
 
 #[test]

@@ -29,6 +29,7 @@ mod user_fixture;
 
 mod account_default_contract;
 mod agent_console_contract;
+mod agents_done_contract;
 mod automation_cli_contract;
 mod automation_establishment_contract;
 mod automation_precheck_contract;

@@ -1988,7 +1988,7 @@ impl Cagents {
                 self.show_resolved_worktree(active, false, DurableChange::Content, protected)
                     .1
             });
-        self.adopt_strip_cards();
+        let followed = self.adopt_strip_cards_and_follow();
         let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
             && self.has_unresolved_ownership_paths(None)
         {
@@ -1996,7 +1996,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([task, followup])
+        Task::batch([task, followed, followup])
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each

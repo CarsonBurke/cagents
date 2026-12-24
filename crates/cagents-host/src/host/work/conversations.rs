@@ -49,6 +49,7 @@ use std::{
 
 mod bases;
 mod files;
+mod saved;
 
 #[cfg(test)]
 mod tests;
@@ -180,7 +181,7 @@ impl State {
                 }
             };
             if has_lookups {
-                for reference in watched.references.keys() {
+                for (reference, _) in watched.named() {
                     keep(reference);
                 }
                 keep(&Reference::CurrentBranch { directory: None });
@@ -269,7 +270,7 @@ impl State {
             .into_values()
             .map(|(key, _)| key)
             .collect::<BTreeSet<_>>();
-            for (reference, aggregate) in ranked(watched) {
+            for (reference, aggregate) in ranked(watched).chain(watched.saved_edits()) {
                 // A bare number that means another repository's pull
                 // request, or none, asks nothing and spends no lookup.
                 let resolved = resolve(reference, facts, &self.branches);
@@ -592,6 +593,8 @@ struct Watched {
     /// Absolute directories files were edited in, with when they last were
     /// and whether only subagents edited there.
     edited: BTreeMap<PathBuf, Edit>,
+    /// The edits saved of it, once they have been read.
+    saved: Option<saved::Edits>,
     sequence: u64,
     coverage: TranscriptCoverage,
     caught_up: bool,
@@ -740,7 +743,9 @@ impl Watched {
             items: Items::default(),
             references: BTreeMap::new(),
             edited: BTreeMap::new(),
-            sequence: 0,
+            saved: None,
+            // What was saved is ranked before anything read since.
+            sequence: REFERENCES as u64,
             coverage: TranscriptCoverage::Pending,
             caught_up: false,
             revision: 0,
@@ -751,6 +756,16 @@ impl Watched {
             searches_missed: 0,
             input: InputRead::default(),
         }
+    }
+
+    /// The branches it was saved to have edited.
+    fn saved_edits(&self) -> impl Iterator<Item = (&Reference, &Aggregate)> {
+        self.saved.iter().flat_map(saved::Edits::references)
+    }
+
+    /// Everything its transcript and its saved edits point at.
+    fn named(&self) -> impl Iterator<Item = (&Reference, &Aggregate)> {
+        self.references.iter().chain(self.saved_edits())
     }
 
     /// Whether `list` says more than that Git has yet to answer again. What
@@ -953,6 +968,8 @@ struct Facts {
 #[derive(Clone)]
 struct ProjectFacts {
     id: ProjectId,
+    /// Its common Git directory.
+    git_directory: PathBuf,
     snapshot: Option<Arc<forge::Snapshot>>,
     local: Option<Arc<super::scan::Local>>,
     not_github: bool,
@@ -962,9 +979,10 @@ struct ProjectFacts {
 }
 
 impl ProjectFacts {
-    fn of(tracked: &super::Tracked) -> Self {
+    fn of(git_directory: PathBuf, tracked: &super::Tracked) -> Self {
         Self {
             id: tracked.id,
+            git_directory,
             snapshot: tracked.snapshot.clone(),
             local: tracked.local.clone(),
             not_github: matches!(tracked.forge, crate::work::Forge::NotGitHub),
@@ -1219,6 +1237,7 @@ impl Handle {
     pub(in crate::host) fn activity_changed(&self, conversation: TerminalId) {
         self.0.holders.wake(conversation);
         self.0.send_back.signal.notify();
+        self.agents_changed();
         let unlocated = self
             .0
             .conversations
@@ -1559,6 +1578,7 @@ impl Handle {
                         watched.items = Items::default();
                         watched.references.clear();
                         watched.edited.clear();
+                        watched.saved = None;
                         watched.caught_up = false;
                     }
                 }
@@ -1621,6 +1641,10 @@ impl Handle {
                 watched.apply(scanned, facts.get(conversation).and_then(Option::as_deref));
             }
         }
+        for conversation in &conversations {
+            let facts = facts.get(conversation).and_then(Option::as_deref);
+            self.read_saved_edits(host, *conversation, facts);
+        }
         let unlocated = self
             .conversations()
             .watched
@@ -1677,6 +1701,39 @@ impl Handle {
             sooner(&mut next.deadline, Instant::now() + TICK);
         }
         next
+    }
+
+    /// Reads, once, the edits saved of `conversation`, when it is known which
+    /// conversation of which project it is.
+    fn read_saved_edits(&self, host: &SharedHost, conversation: TerminalId, facts: Option<&Facts>) {
+        let Some(project) = facts
+            .and_then(|facts| facts.project.as_ref()?.git_directory.to_str())
+            .map(|directory| super::holders::on_branch(directory, ""))
+        else {
+            return;
+        };
+        let Some(id) = self
+            .conversations()
+            .watched
+            .get(&conversation)
+            .filter(|watched| watched.saved.is_none())
+            .and_then(|watched| watched.located_id.clone())
+            .filter(|id| !id.is_empty())
+        else {
+            return;
+        };
+        let Some((provider, ..)) = host.chat_presentation().locate_info(conversation) else {
+            return;
+        };
+        let Some(touches) = self.store(|store| store.edits_on(provider, &id, &project)) else {
+            return;
+        };
+        let edits = saved::Edits::of(touches, &project);
+        if let Some(watched) = self.conversations().watched.get_mut(&conversation)
+            && watched.located_id.as_deref() == Some(id.as_str())
+        {
+            watched.saved = Some(edits);
+        }
     }
 
     /// Sends each watched conversation in `conversations` its list, when it
@@ -1801,7 +1858,7 @@ impl Handle {
             if read && tracked.read(watching) {
                 self.0.forge.notify();
             }
-            Some(ProjectFacts::of(tracked))
+            Some(ProjectFacts::of(project.repository, tracked))
         });
         Some(Facts {
             directory,
@@ -2832,6 +2889,19 @@ fn assemble(
                 row.by_subagent &= aggregate.by_subagent && !*current_branch;
                 row.seen = row.seen.max(aggregate.seen);
             }
+        }
+    }
+    // What it edited in a worktree since removed or switched to another
+    // branch stays with the pull request it was for.
+    if let (Some(facts), Some(project), Some(saved)) = (facts, project, &watched.saved) {
+        unresolved |= saved.references().any(|(reference, _)| {
+            matches!(resolve(reference, facts, branches), Resolved::Branch { .. })
+        });
+        for (key, edited) in saved.made_for(project, observed, branches) {
+            let (row, _) = rows.entry(key).or_insert((edited, false));
+            row.relation = row.relation.min(edited.relation);
+            row.by_subagent &= edited.by_subagent;
+            row.seen = row.seen.max(edited.seen);
         }
     }
     // A worktree whose branch was made from a pull request it named is that

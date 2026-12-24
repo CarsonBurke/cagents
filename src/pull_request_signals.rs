@@ -229,15 +229,31 @@ fn script(
     shares: Shares,
     signals: &mut Vec<Signal>,
 ) {
-    let Some((commands, result)) = shell::simple_commands(command, depth) else {
-        if shares.owns_result {
-            let output = output.unwrap_or_default();
-            for key in pull_request_urls(output_before_metadata(output).0) {
-                signals.push(signal(key_reference(&key), Relation::Mentioned));
+    let (commands, result, looped) = match shell::simple_commands(command, depth) {
+        Some((commands, result)) => (commands, result, false),
+        None => {
+            if shares.owns_result {
+                let output = output.unwrap_or_default();
+                for key in pull_request_urls(output_before_metadata(output).0) {
+                    signals.push(signal(key_reference(&key), Relation::Mentioned));
+                }
             }
+            // A loop over words the line spells out did the same for each.
+            // Which pass printed what isn't known, and only the last one's
+            // failure shows in the line's.
+            let Some(passes) = shell::loop_passes(command, depth) else {
+                return;
+            };
+            (passes, None, true)
         }
-        return;
     };
+    // A pass that was cut short, or that was the last, can't be told.
+    let jumps = looped
+        && commands.iter().any(|command| {
+            command_words(&command.argv).first().is_some_and(|word| {
+                matches!(word.as_str(), "break" | "continue" | "exit" | "return")
+            })
+        });
     let status_known = result.is_some();
     let result = result
         .filter(|_| shares.owns_result)
@@ -248,17 +264,26 @@ fn script(
         .filter(|(_, command)| !speaks_for_itself(command))
         .map(|(index, _)| index);
     let relays = (relays.next(), relays.next());
+    // Where each subshell we are in was started from.
+    let mut outside = Vec::new();
     for (index, simple) in commands.iter().enumerate() {
+        let left = index.checked_sub(1).map_or(0, |last| commands[last].closes);
+        for _ in 0..left {
+            if let Some(before) = outside.pop() {
+                directory = before;
+            }
+        }
+        outside.extend(std::iter::repeat_n(directory.clone(), simple.opens));
         let words = command_words(&simple.argv);
         let Some((program, rest)) = words.split_first() else {
             continue;
         };
         let owns_result = result == Some(index);
         // A status speaks only for the commands that had to work for it.
-        let succeeded =
-            succeeded.filter(|worked| !worked || needed(&commands, index, output, status_known));
+        let succeeded = succeeded
+            .filter(|worked| !worked || (!jumps && needed(&commands, index, output, status_known)));
         // After `||` it may not have run.
-        let only_gh = shares.only_gh && !simple.guarded;
+        let only_gh = shares.only_gh && !simple.guarded && !looped;
         let alone = shares.alone
             && !simple.runs_hidden
             && match relays {
@@ -276,7 +301,7 @@ fn script(
                 let report = Report {
                     output: output.unwrap_or_default(),
                     alone,
-                    ran: surely_ran(&commands, index),
+                    ran: !jumps && surely_ran(&commands, index, looped),
                 };
                 git(rest, report, succeeded, &directory, signals);
             }
@@ -369,13 +394,15 @@ fn passed_on(commands: &[Simple], index: usize, output: Option<&str>) -> bool {
 }
 
 /// Whether command `index` ran whatever the commands before it printed: it
-/// waits for none but those that prepare a commit or push.
-fn surely_ran(commands: &[Simple], index: usize) -> bool {
+/// waits for none but those that prepare a commit or push. What the line's
+/// loop waits for, each of its passes does.
+fn surely_ran(commands: &[Simple], index: usize, looped: bool) -> bool {
     !commands[index].guarded
         && commands[..index]
             .iter()
             .rev()
-            .take_while(|command| command.required)
+            .take_while(|command| looped || command.required)
+            .filter(|command| command.required)
             .all(|command| {
                 !command.guarded
                     && command_words(&command.argv)
@@ -400,7 +427,7 @@ fn speaks_for_itself(command: &Simple) -> bool {
     let operands = || rest.iter().filter(|word| !word.starts_with('-'));
     match program_name(program) {
         "cd" | "pwd" | "true" | "false" | ":" | "test" | "[" | "sleep" | "wait" | "exit"
-        | "set" | "mkdir" | "touch" | "rm" | "mv" | "cp" => true,
+        | "break" | "continue" | "return" | "set" | "mkdir" | "touch" | "rm" | "mv" | "cp" => true,
         "echo" | "printf" => !rest.iter().any(|word| shell::substitutes(word)),
         "cat" if to_file => true,
         "cat" | "tail" | "head" => {

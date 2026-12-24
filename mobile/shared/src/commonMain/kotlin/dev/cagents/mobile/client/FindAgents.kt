@@ -58,7 +58,8 @@ data class AgentStates(
             session.provider.isNullOrBlank() -> null
             !session.exited && session.activity == Activity.Waiting -> AgentState.NeedsYou
             !session.exited && session.activity == Activity.Working -> AgentState.Working
-            RowMark.stateOf(session, dismissed) == RowState.Failed || session.id in stopped -> AgentState.NotFinished
+            session.id in stopped -> AgentState.NotFinished
+            RowMark.stateOf(session, dismissed).let { it == RowState.Failed || it == RowState.Limited } -> AgentState.NotFinished
             // A terminal agent whose provider doesn't say is taken to be at work, as on the desktop.
             !session.exited && session.surface == Surface.Terminal && session.activity == Activity.Unknown -> AgentState.Working
             else -> AgentState.Done

@@ -42,6 +42,16 @@ struct Seen {
     newest: Lifecycle,
 }
 
+impl Seen {
+    /// This read for a row last read at `own`, which keeps its own checks.
+    fn confirming(&self, own: Read) -> Read {
+        Read {
+            checks_at_unix_ms: own.checks_at_unix_ms,
+            ..self.read
+        }
+    }
+}
+
 /// What every surface shows alike of a pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Lifecycle {
@@ -195,7 +205,7 @@ impl Observations {
             contains_local_head: row.contains_local_head && same_head,
             checks: row.checks.filter(|_| same_head && same_phase),
             review: row.review.filter(|_| same_phase),
-            read: Some(seen.read),
+            read: Some(seen.confirming(row.read?)),
             size: row.size.filter(|_| same_head),
             mergeable: row.mergeable.filter(|_| same_head && same_phase),
             ..row.clone()
@@ -308,7 +318,7 @@ impl Observations {
             own_evidence_at
         };
         let mut shown = own.clone();
-        shown.read = Some(seen.read);
+        shown.read = Some(seen.confirming(own.read?));
         Some(ConversationPullRequest {
             observed_at_unix_ms,
             pull_request: Some(shown),
@@ -558,6 +568,7 @@ mod tests {
             assert!(seen.take_row(newest));
             let board = shown(&seen, &own);
             assert_eq!(board.checks, own.checks.filter(|_| checks));
+            assert_eq!(board.read.unwrap().checks_at_unix_ms, 1);
             assert_eq!(board.review, own.review.filter(|_| review));
             assert_eq!(board.size, own.size.filter(|_| lines));
             assert_eq!(board.mergeable, own.mergeable.filter(|_| checks));
@@ -597,7 +608,10 @@ mod tests {
                 .pull_request
                 .as_ref()
                 .and_then(|pr| pr.read),
-            later.read
+            Some(Read {
+                checks_at_unix_ms: 1,
+                ..Read::new("me", 2)
+            })
         );
         assert_eq!(extended_conversation.observed_at_unix_ms, Some(1));
         assert_eq!(extended_conversation.checks, detail);
