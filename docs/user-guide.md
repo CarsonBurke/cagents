@@ -167,6 +167,7 @@ last column.
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
+| Search the text of the worktree's files | `Ctrl+Alt+F` | `Cmd+Option+F` |
 | Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -193,6 +194,7 @@ last column.
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
 | Mark review file viewed | `Alt+V` | `Cmd+Option+V` |
 | Next / previous review file | `Alt+Down` / `Alt+Up` | `Cmd+Option+Down` / `Cmd+Option+Up` |
+| Next / previous pull request, in the list the open one was opened from | `Alt+PageDown` / `Alt+PageUp` | `Cmd+Option+Shift+PageDown` / `Cmd+Option+Shift+PageUp` |
 | Next unviewed review file | `Alt+Shift+Down` | `Cmd+Option+Shift+Down` |
 | Next / previous changed hunk in a diff | `Alt+J` / `Alt+K` | `Cmd+Option+J` / `Cmd+Option+K` |
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
@@ -357,13 +359,14 @@ closes to its rail.
   the pane's controls: a new terminal in its folder, open in your editor, show
   in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
   upstream.
-- **Source control** and **Files** share one section, titled for the view shown,
+- **Source control**, **Files** and **Search** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no chat, it opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree has only **Files**.
+  not a Git worktree has no **Source control**, and a window of another device has
+  no **Search**.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -395,12 +398,19 @@ there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
-The Source control and Files views:
+The Source control, Files and Search views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
   folder has a dot when something in it changed, or the U of a conflict in it;
   hover either to read it.
+- **Search** finds text in the worktree's files, as you type and with unsaved
+  changes included. **Down** and **Up** move through the matches from the field,
+  and the editor beside shows each; **Enter** goes to it with the match
+  selected, and **Escape** comes back to the list, your place kept. The filter
+  button chooses files by path, such as `src/**, *.rs`, and adds those that are
+  ignored or hidden, which are otherwise left out. When there are more matches
+  than are listed, or files too large to search, it says so.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and
@@ -481,7 +491,12 @@ opens that project's open PRs, including those with no local worktree. The
 **pull request pane** shows open pull requests on the left, and the selected
 one's changed files with their GitHub **viewed** marks under a header that shows
 progress and links to GitHub. To open one that has merged or closed, search for
-its number, such as `#123`, and choose **Open #123**.
+its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
+**Alt+PageUp** open the next and the previous one in the list, as it is
+filtered, from anywhere in the pane. Going back to the list returns to the row
+of the one that was open. One opened from [Candidates](#candidates) goes on to
+the next one listed there instead, whichever project it is in, and Candidates
+keeps its order meanwhile.
 
 A pull request opens on its description. Its start is shown whole, and so is a
 section of a few lines of text. A longer one is a single line, the heading and the first
@@ -494,8 +509,9 @@ shown, says so and links to GitHub.
 The box beneath a description takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
-agent** puts the text in a chat, where you send it, and **Comment on GitHub**
-posts it.
+agent**, or `Ctrl+Enter`, puts the text in a chat, where you send it, and
+**Comment on GitHub** posts it. A comment you start on a line of the diff has
+the keyboard, and `Ctrl+Enter` there does what its first button does.
 
 A pull request pane stays in the worktree or channel where you opened it.
 Worktree discovery and background GitHub refreshes update metadata without
@@ -1186,8 +1202,10 @@ opening it, select it and press **Mark as read**.
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
 its worktree when it has none. A pull request opened with `Enter` leaves the
 keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
-on to the next. `Space` selects the row, holding `Shift` selects
-as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
+on to the next. From the pull request itself, such as after a comment,
+`Alt+PageDown` opens the next one listed and `Alt+PageUp` the previous. `Space`
+selects the row, holding `Shift` selects as you move, and `Ctrl+A` selects every
+row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
 listed again. Rows keep their places while you go through them, and are put in
@@ -1233,7 +1251,8 @@ judges what removal would lose:
 
 - **Landed**: the commits and any uncommitted changes are already in the
   default branch, or the branch's merged pull request is at this exact commit.
-  Squash and rebase merges count. The branch may be deleted too.
+  Squash and rebase merges count. The branch may be deleted too, unless it is
+  the default branch, which always stays.
 - **Commits kept**: nothing uncommitted would be lost, and a branch or tag
   still holds the commits.
 - **Unsaved**: changes that are in no landing target, or commits that no

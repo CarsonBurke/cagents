@@ -1016,9 +1016,12 @@ fn the_state_says_what_the_composer_can_do() {
         text: "Also run clippy".into(),
         editable: true,
         delivery: Default::default(),
-        attachments: Vec::new(),
+        attachments: vec![chat::Attachment::file("/work/journal/notes.pdf")],
     });
     assert!(offered(&snapshot));
+    let queued = &conversation_state(&snapshot).queued[0];
+    assert_eq!(queued.text, "Also run clippy");
+    assert_eq!(queued.files, ["notes.pdf"]);
     snapshot.send_now = Some(chat::SendNow::Delivering);
     let state = conversation_state(&snapshot);
     assert_eq!(
