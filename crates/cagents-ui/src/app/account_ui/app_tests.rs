@@ -10302,3 +10302,28 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     assert!(keyboard.app.account_ui.table.link.is_none());
     assert_eq!(keyboard.focused(), Some(table::add_id()));
 }
+
+/// Pressed again, Install goes to the tab it runs in, which another project's
+/// page can't reach by focusing a pane of its own.
+#[tokio::test]
+async fn pressing_install_again_opens_the_install_wherever_it_is() {
+    use cosmic::iced::futures::StreamExt;
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.installed.insert(Provider::Claude, false);
+    drop(app.update(Message::AccountUi(Action::Install(Provider::Claude))));
+    let install = app.workspace.focused().expect("the install's terminal");
+    let sent: Vec<_> = iced::runtime::task::into_stream(app.install_agent(Provider::Claude))
+        .expect("a second press goes to the tab")
+        .collect()
+        .await;
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [iced::runtime::Action::Output(cosmic::Action::App(Message::Sidebar(
+                SidebarAction::OpenCard { card }
+            )))] if *card == install
+        ),
+        "{} messages",
+        sent.len()
+    );
+}

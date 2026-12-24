@@ -139,9 +139,9 @@ pub(super) struct State {
     /// that arrived, and so never took the keyboard from wherever the
     /// reader is: their keys, Escape and Tab included, still go there.
     popup_opened_itself: bool,
-    /// The pane the notices popup was opened for, rather than from its
-    /// control, where dismissing it returns the keyboard.
-    notices_for: Option<CardId>,
+    /// The pane the open popup was opened for, rather than from its control,
+    /// where dismissing it returns the keyboard.
+    opened_for: Option<CardId>,
     focus_index: usize,
     /// The shell's own Tab traversal, set aside while a popup owns Tab: the
     /// two would each move focus on one key press, and whichever landed last
@@ -236,7 +236,15 @@ impl State {
     pub(super) fn close(&mut self) {
         self.popup = None;
         self.popup_opened_itself = false;
-        self.notices_for = None;
+        self.opened_for = None;
+    }
+
+    /// Has `popup`, if it opened, return the keyboard to `card`, the pane it
+    /// was opened for.
+    pub(super) fn note_opened_for(&mut self, popup: Popup, card: CardId) {
+        if self.popup == Some(popup) {
+            self.opened_for = Some(card);
+        }
     }
 
     /// Closes `popup` if it is the one open.
@@ -679,13 +687,19 @@ fn command<'a>(
 }
 
 impl Cagents {
+    /// Gives the keyboard to the rename just opened, its name selected to be
+    /// typed over.
+    fn enter_rename(&mut self) -> Task<Message> {
+        let field = widget::Id::new(RENAME_INPUT);
+        self.enter_window_overlay(field.clone())
+            .chain(iced::widget::operation::select_all(field).map(cosmic::Action::App))
+    }
+
     fn dismiss_rename(&mut self) -> Task<Message> {
         if self.chrome_ui.rename.take().is_none() {
             return Task::none();
         }
-        self.workspace
-            .focused()
-            .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
+        self.leave_window_overlay()
     }
 
     /// Keep Tab traversal and global shortcuts inside the open popup.
@@ -1142,11 +1156,7 @@ impl Cagents {
                     return Task::none();
                 };
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::Rename(id) => {
                 let Some(card) = self.card_state(id) else {
@@ -1156,11 +1166,7 @@ impl Cagents {
                     RenameTarget::Pane(id),
                     self.card_display_title(card).to_owned(),
                 ));
-                iced::widget::operation::focus(widget::Id::new(RENAME_INPUT))
-                    .chain(iced::widget::operation::select_all(widget::Id::new(
-                        RENAME_INPUT,
-                    )))
-                    .map(cosmic::Action::App)
+                self.enter_rename()
             }
             Action::RenameChanged(value) => {
                 if let Some((_, draft)) = &mut self.chrome_ui.rename {
@@ -1345,15 +1351,11 @@ impl Cagents {
                     // Its own control closes it, as Escape does.
                     return self.update_chrome(Action::Dismiss(popup.opener()));
                 }
+                let task = self.open_chrome_popup(popup);
                 // Notices shown for a pane return to the pane, where the
                 // keyboard was.
-                let notices_for = match action {
-                    Action::ShowNoticesFor(card) => Some(card),
-                    _ => None,
-                };
-                let task = self.open_chrome_popup(popup);
-                if self.chrome_ui.popup == Some(popup) {
-                    self.chrome_ui.notices_for = notices_for;
+                if let Action::ShowNoticesFor(card) = action {
+                    self.chrome_ui.note_opened_for(popup, card);
                 }
                 task
             }
@@ -1364,7 +1366,7 @@ impl Cagents {
             Action::Dismiss(opener) => {
                 let opened_itself = self.chrome_ui.popup_opened_itself();
                 let popup = self.chrome_ui.popup;
-                let notices_for = self.chrome_ui.notices_for;
+                let opened_for = self.popup_opened_for();
                 self.chrome_ui.close();
                 // It never took the keyboard, so has none to give back.
                 if opened_itself {
@@ -1373,15 +1375,7 @@ impl Cagents {
                 if popup.is_none() {
                     return Task::none();
                 }
-                match notices_for {
-                    Some(card)
-                        if popup == Some(Popup::Notices)
-                            && self.workspace.shown().any(|shown| shown == card) =>
-                    {
-                        self.focus_pane_keyboard(card)
-                    }
-                    _ => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
-                }
+                self.leave_popup(opened_for, opener)
             }
             Action::Launch(kind) => {
                 self.chrome_ui.close();
@@ -1532,6 +1526,28 @@ impl Cagents {
         }
     }
 
+    /// The pane the open popup returns the keyboard to, where it was opened
+    /// for one that is still shown.
+    pub(super) fn popup_opened_for(&self) -> Option<CardId> {
+        self.chrome_ui.opened_for.filter(|card| {
+            self.quick_chat.shown_card() == Some(*card)
+                || self.workspace.shown().any(|shown| shown == *card)
+        })
+    }
+
+    /// Gives the keyboard back once a popup is dismissed: to the pane it was
+    /// opened for, else to the control `opener` it was opened from.
+    pub(super) fn leave_popup(
+        &mut self,
+        opened_for: Option<CardId>,
+        opener: widget::Id,
+    ) -> Task<Message> {
+        match opened_for {
+            Some(card) => self.focus_pane_keyboard(card),
+            None => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
+        }
+    }
+
     /// Opens chrome popup `popup` in place of any other, with the keyboard
     /// on the control it opens on.
     pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
@@ -1543,8 +1559,14 @@ impl Cagents {
         }
         // One that opened by itself becomes the reader's, keyboard and all.
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
+        // Going between an account and the list of them stays in one popup.
+        let opened_for = self
+            .chrome_ui
+            .opened_for
+            .filter(|_| self.chrome_ui.popup == Some(popup));
         self.chrome_ui.close();
         self.chrome_ui.popup = Some(popup);
+        self.chrome_ui.opened_for = opened_for;
         #[cfg(target_os = "linux")]
         let adopted = if adopted {
             self.adopt_chrome_popup_surface(popup)
@@ -1774,17 +1796,19 @@ impl Cagents {
 
     /// Where focus lands when the notices control it was on goes away: the
     /// focused pane's inspector toggle, the nearest control below the header,
-    /// or, on a page without an inspector, the pane's title.
+    /// or, on a page without an inspector, the pane's title, or, with no pane
+    /// open, the toolbar.
     fn notice_focus_fallback(&self) -> widget::Id {
-        self.workspace
-            .focused()
-            .map_or_else(widget::Id::unique, |card| {
+        self.workspace.focused().map_or_else(
+            || widget::Id::new(TOOLBAR_FOCUS_ID),
+            |card| {
                 if self.pane_has_inspector(card) {
                     card_control_id(card, "inspector.toggle")
                 } else {
                     self.card_header_widget_id(card)
                 }
-            })
+            },
+        )
     }
 
     pub(super) fn notice_control_retired(&mut self) -> Task<Message> {
@@ -2930,7 +2954,10 @@ impl Cagents {
                 "Clear the name to use the one an agent gave it.",
                 Some("Rename"),
             ),
-            (Named, true, None, _) => ("Clear the name to use its chat's name.", Some("Rename")),
+            (Named, true, None, _) => (
+                "Clear the name to use its conversation's name.",
+                Some("Rename"),
+            ),
             (Named, false, Some(_), _) => (
                 "An agent named this channel. A name you give shows instead.",
                 Some("Rename"),
@@ -2945,20 +2972,20 @@ impl Cagents {
                 Some("Use agent's name"),
             ),
             (Blank, false, Some(_), Some(_)) => (
-                "The channel takes its chat's name. An agent can name it again.",
+                "The channel takes its conversation's name. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             (Blank, false, Some(_), None) => (
-                "The channel stays unnamed until its chat names it. An agent can name it again.",
+                "The channel takes its conversation's name once it has one. An agent can name it again.",
                 Some("Remove agent's name"),
             ),
             // Nothing to clear where nobody named the channel.
             (Blank, given, None, Some(_)) => (
-                "The channel takes its chat's name.",
+                "The channel takes its conversation's name.",
                 given.then_some("Use automatic name"),
             ),
             (Blank, given, None, None) => (
-                "The channel stays unnamed until its chat names it.",
+                "The channel takes its conversation's name once it has one.",
                 given.then_some("Use automatic name"),
             ),
         };
@@ -3272,13 +3299,18 @@ impl Cagents {
             Some(note) => Cow::Owned(format!("{tip}\n{note}")),
             None => tip,
         };
+        // Down goes from the tab into its pane, as Enter does.
+        let title_control =
+            crate::interaction::focused_unclaimed_key(title_control, move |event| {
+                crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
+            });
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
         if let Some(mark) = self.slots_tab_mark(id) {
             children.insert(0, mark);
         }
-        // A pane shown in another project's channel than the one it works in
+        // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
         if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
             children.push(tooltip(

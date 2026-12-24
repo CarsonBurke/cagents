@@ -227,6 +227,7 @@ impl Cagents {
             lapse_at
         };
         let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
+        self.show_run_work();
         let browser_lapse_at = self
             .cards
             .values_mut()

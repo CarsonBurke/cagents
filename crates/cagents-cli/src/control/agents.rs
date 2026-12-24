@@ -7,7 +7,8 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface, Target,
+        ProviderExit, Reply, Run, Spec, State, Submit, Summary, Surface,
+        TAKEN_OVER_AFTER_INTERRUPTION, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
@@ -246,10 +247,12 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
 }
 
 /// A compact row for an agent, separate from the full record printed by `agent status`. `created_at` is in Unix seconds.
+/// `taken_over` is whether a person took it over after its run was interrupted.
 fn summary_row(
     summary: &Summary,
     projects: &[ModelProject],
     stopped: &[AgentLost],
+    taken_over: bool,
     detail: Detail,
 ) -> Value {
     use super::fields::{Row, seconds, word};
@@ -270,6 +273,7 @@ fn summary_row(
         .put("model", &agent.spec.model)
         .put("account", &agent.spec.account)
         .put("state", word(summary.state))
+        .put("taken_over", taken_over)
         .put("run", summary.run)
         .put("stopped", stopped_note(summary, stopped))
         .put(
@@ -510,6 +514,32 @@ fn with_second_line(lines: &str, line: &str) -> String {
         Some((head, rest)) => format!("{head}\n{line}\n{rest}"),
         None => format!("{lines}\n{line}"),
     }
+}
+
+/// Whether the run of `status` was interrupted and a person then took its
+/// agent over.
+fn taken_over(status: &ObservedStatus) -> bool {
+    status.run.state == State::Interrupted
+        && status
+            .run
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|said| said.starts_with(TAKEN_OVER_AFTER_INTERRUPTION))
+}
+
+/// Names the listed agents whose interrupted work a person may have gone on
+/// with, so their owner doesn't start it again unawares.
+fn taken_over_note(agents: &[String]) -> Option<String> {
+    let (them, their) = match agents {
+        [] => return None,
+        [_] => ("it", "its chat"),
+        _ => ("them", "their chats"),
+    };
+    Some(format!(
+        "A person took over {} and may have had {them} carry on with the interrupted work. Check {their} before starting that work again.",
+        agents.join(", ")
+    ))
 }
 
 /// How long naming an accepted run may wait on the agent list.
@@ -1271,9 +1301,28 @@ impl Session {
     /// one's usage limit and account. A listing is context for a status, so
     /// one that fails leaves the status as it was rather than failing it.
     fn members(&mut self, agents: &[AgentId]) -> Vec<Member> {
-        let Ok(Reply::Sessions(listing)) = self.call(Operation::Sessions(Scope::All)) else {
+        let Ok(Reply::Sessions(mut listing)) = self.call(Operation::Sessions(Scope::All)) else {
             return Vec::new();
         };
+        let authority = self.context.authority.clone();
+        let standings = self
+            .client()
+            .and_then(|client| client.agent_standings(authority).map_err(protocol_error));
+        match standings {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(
+                    message = error.message,
+                    "cannot read what each agent is doing"
+                );
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
         listing
             .caller
             .into_iter()
@@ -1763,11 +1812,32 @@ pub(super) fn execute_with_context(
             if unknown {
                 human = format!("{human}\n{STOPPED_UNKNOWN}");
             }
+            // The listing alone doesn't say that a person took an agent over,
+            // only the interrupted run's own status does.
+            let taken_over: Vec<AgentId> = summaries
+                .iter()
+                .filter(|summary| summary.state == State::Interrupted)
+                .map(|summary| summary.agent.id)
+                .filter(|agent| {
+                    session
+                        .call(Operation::Status(*agent))
+                        .and_then(status_reply)
+                        .is_ok_and(|status| taken_over(&status))
+                })
+                .collect();
+            let handles = Handles::among(&summaries, &[]);
+            let names: Vec<_> = taken_over.iter().map(|agent| handles.name(agent)).collect();
+            if let Some(note) = taken_over_note(&names) {
+                human.push_str(&format!("\n\n{note}"));
+            }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries
                 .iter()
-                .map(|summary| summary_row(summary, &projects, &stopped, detail))
+                .map(|summary| {
+                    let taken_over = taken_over.contains(&summary.agent.id);
+                    summary_row(summary, &projects, &stopped, taken_over, detail)
+                })
                 .collect();
             let mut data = match detail {
                 Detail::Sparse => json!({ "agents": rows }),
@@ -2651,6 +2721,10 @@ fn with_standing_once(
         return lines;
     };
     let mut standing = String::new();
+    if let Some(line) = provider_line(member) {
+        standing.push('\n');
+        standing.push_str(line);
+    }
     if let Some(limit) = &member.limit {
         standing.push_str(&format!(
             "\nStopped by a usage limit: {}",
@@ -2691,6 +2765,30 @@ fn with_standing_once(
     }
 }
 
+/// What the agent's provider is doing, where neither its run's state nor the
+/// limit said beside it tells.
+fn provider_line(member: &Member) -> Option<&'static str> {
+    use cagents::{
+        agent::standing::{Failure, Standing},
+        agent_execution::directory::Shown,
+    };
+    if member.standing == Some(Standing::NotConnected) && !member.exited {
+        return Some("The provider can't be reached. It may still be working.");
+    }
+    let run_failed = member
+        .session
+        .delegation
+        .as_ref()
+        .is_some_and(|delegation| delegation.run_state == Some(State::Failed));
+    match member.shown()? {
+        Shown::Starting => Some("The provider is starting."),
+        Shown::Stopping => Some("It was told to stop, and its turn hasn't ended yet."),
+        // One that was cut off or crashed is told of with what it lost.
+        Shown::Failed(Failure::Failed) if !run_failed => Some("Its last turn failed."),
+        _ => None,
+    }
+}
+
 /// Whether an account's standing is worth a line in a run's status: its
 /// allowance is past the warning mark, used up, or needs a new sign-in.
 /// Once one of the reading's windows has reset, its Warning or Limited
@@ -2718,6 +2816,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
 fn standing_json(data: &mut Value, member: Option<&Member>, now: u64) {
     data["limit"] = json!(member.and_then(|member| member.limit.as_ref()));
     data["account"] = json!(member.and_then(|member| member.account.as_ref()));
+    if let Some(standing) = member.and_then(|member| member.standing) {
+        data["standing"] = json!(standing.name());
+    }
     if let Some(member) = member.filter(|member| member.cold_context(now).is_some()) {
         data["cache"] = super::sessions::cache_json(member, now, super::fields::Detail::Sparse);
     }

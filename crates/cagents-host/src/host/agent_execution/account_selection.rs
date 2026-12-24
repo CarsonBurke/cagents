@@ -1196,12 +1196,18 @@ impl AccountSelection {
     }
 
     /// Whether `account` was read since `since`, in Unix milliseconds, and
-    /// was signed in then.
+    /// was signed in then. A Codex home that has moved from its login to an
+    /// API key wasn't: work held for the login shouldn't go on unasked where
+    /// each use is billed.
     pub(in crate::host) fn signed_in_since(&self, account: &Account, since: u64) -> bool {
         self.reading(account).is_some_and(|reading| {
             let snapshot = reading.snapshot();
             snapshot.observed_at > since
                 && probe::confirms_login(reading.identity(), snapshot.status)
+                && (account.provider != Provider::Codex
+                    || reading
+                        .identity()
+                        .is_some_and(|identity| identity.email.is_some()))
         })
     }
 
@@ -1784,6 +1790,36 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// An automation held for its ChatGPT login doesn't go on by itself on an
+    /// API key put in the same home, where each use is billed.
+    #[test]
+    fn a_key_is_not_the_login_held_work_waits_for() {
+        if isolated("a_key_is_not_the_login_held_work_waits_for").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let account = &accounts.default;
+        let back = || {
+            AccountSelection::installation()
+                .unwrap()
+                .signed_in_since(account, accounts.now - 1)
+        };
+        accounts.keep(account, UsageStatus::Ok, 0.0);
+        assert!(back());
+        Cache::installation()
+            .unwrap()
+            .store_account(
+                account,
+                Entry {
+                    identity: Some(crate::account::Identity::default()),
+                    snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", accounts.now + 1),
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
+        assert!(!back());
     }
 
     /// The reader's default takes new work for as long as it can, whatever

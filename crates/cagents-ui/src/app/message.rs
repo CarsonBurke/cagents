@@ -170,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
@@ -215,6 +215,11 @@ pub enum Message {
     DeviceGitHubRead {
         project_id: ProjectId,
         result: Result<crate::repository::GitHubRead, String>,
+    },
+    /// The changes and commits a device's checkouts of a project hold.
+    DeviceStatusesRead {
+        project_id: ProjectId,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
@@ -562,7 +567,7 @@ pub enum Message {
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    DeviceFileFetched(uuid::Uuid, Result<Box<file_ui::Fetched>, String>),
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
@@ -689,23 +694,31 @@ pub enum Message {
     /// Ask Linear again about the issue it had no answer about.
     RetryWorktreeIssue,
     WorktreeRefsLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
+        dialog: uuid::Uuid,
         result: Result<Box<crate::repository::WorktreeRefs>, String>,
     },
     WorktreeBaseCompared {
         copy: Box<crate::repository::LocalCopy>,
         counts: Option<(u64, u64)>,
     },
-    WorktreeSetupLoaded {
-        project_id: ProjectId,
-        repository: PathBuf,
-        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    /// The device running a creation stopped answering.
+    DeviceWorktreeLost {
+        operation: crate::model::OperationId,
+        generation: u64,
+        reason: String,
+    },
+    DeviceWorktreesListed {
+        settled: bool,
+        result: Result<Vec<crate::worktree_creation::Operation>, crate::device_service::Unanswered>,
+    },
+    WorktreeProjectLoaded {
+        dialog: uuid::Uuid,
+        result: Result<Box<crate::worktree_creation::Project>, crate::device_service::Unanswered>,
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
     WorktreeSetupTrusted {
-        project_id: ProjectId,
+        dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
@@ -838,6 +851,15 @@ pub enum Message {
     AgentAsked {
         card: CardId,
         ask: Box<pull_request_review::AgentAsk>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
         workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),

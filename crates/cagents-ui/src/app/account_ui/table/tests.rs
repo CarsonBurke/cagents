@@ -498,6 +498,24 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
 }
 
 #[test]
+fn a_figure_that_is_not_a_number_sorts_after_those_that_are() {
+    let state = State {
+        accounts: vec![
+            account_with(Provider::Claude, 1, Some((0.9, 500))),
+            account_with(Provider::Claude, 2, Some((f32::NAN, 900))),
+            account_with(Provider::Claude, 3, Some((0.2, 100))),
+        ],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    let last = rows(&state, Provider::Claude, Sort::Headroom)
+        .last()
+        .and_then(|row| row.account.registry_key())
+        .map(|key| key.as_u128());
+    assert_eq!(last, Some(2));
+}
+
+#[test]
 fn an_absent_system_account_is_not_listed_but_a_managed_one_always_is() {
     let mut state = State::default();
     let mut system = account_with(Provider::Codex, 0, None);
@@ -1176,7 +1194,9 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     let texts = texts.0;
     let count = |wanted: &str| texts.iter().filter(|text| text.as_str() == wanted).count();
     assert_eq!(
-        count("Codex CLI not found on PATH. Install it; Accounts will pick it up automatically."),
+        count(
+            "Codex isn't installed on this computer. Install runs its maker's own command in a terminal."
+        ),
         1
     );
     assert_eq!(count("Install Codex"), 1);

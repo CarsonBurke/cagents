@@ -3920,10 +3920,11 @@ impl ClientHandle {
 /// Retire replay evidence only after every durable reference owned by this GUI
 /// has been replaced and saved. This never starts a daemon or a provider process.
 /// Retrying a lost acknowledgement is harmless.
+/// Each terminal comes with the live proof saved for it, if it has one.
 /// Results correspond to the input order. A rejected terminal does not block
 /// other receipts, and a missing daemon has no in-memory receipts to retire.
 pub fn acknowledge_terminal_handoffs(
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     if terminals.is_empty() {
         return Vec::new();
@@ -3937,7 +3938,7 @@ pub fn acknowledge_terminal_handoffs(
 
 fn acknowledge_terminal_handoffs_on(
     connection: Result<crate::control::ControlClient, crate::control::ControlError>,
-    terminals: &[crate::model::TerminalSession],
+    terminals: &[(TerminalId, Option<HostSessionProof>)],
 ) -> Vec<Result<(), String>> {
     use crate::control::ControlError;
 
@@ -3956,24 +3957,24 @@ fn acknowledge_terminal_handoffs_on(
     let mut connection_failure: Option<String> = None;
     terminals
         .iter()
-        .map(|terminal| {
+        .map(|(terminal, host)| {
             // Exited descriptors have no live proof; their saved UUID retires only
             // a matching receipt and never authorizes execution.
-            if let Some(expected) = terminal.continuity.live_proof() {
+            if let Some(expected) = host {
                 if !expected.is_complete() {
                     return Err(
                         "Terminal handoff acknowledgement has an incomplete daemon proof".into(),
                     );
                 }
                 // A different, proven daemon never held this in-memory receipt.
-                if &expected != client.proof() {
+                if expected != client.proof() {
                     return Ok(());
                 }
             }
             if let Some(error) = &connection_failure {
                 return Err(error.clone());
             }
-            match client.commit_terminal_handoff(terminal.id) {
+            match client.commit_terminal_handoff(*terminal) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     // A correlated refusal leaves the stream in step. Transport

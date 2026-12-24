@@ -216,7 +216,15 @@ impl PreviewFind {
                 for (start, end) in &matches {
                     let start = starts[start.line] + start.column;
                     let end = starts[end.line] + end.column;
-                    let block = corpus.blocks.partition_point(|(_, first)| *first <= start) - 1;
+                    // A preview of nothing, or of pictures alone, has no block
+                    // for a pattern that matches empty text to fall in.
+                    let Some(block) = corpus
+                        .blocks
+                        .partition_point(|(_, first)| *first <= start)
+                        .checked_sub(1)
+                    else {
+                        continue;
+                    };
                     let (key, first) = corpus.blocks[block];
                     let total = self.total;
                     self.blocks
@@ -548,6 +556,20 @@ mod tests {
         let marks = find.marks(text_key(text), &target).unwrap();
         assert_eq!(marks.ranges, &[5..14]);
         assert_eq!(marks.current, Some(0));
+    }
+
+    #[test]
+    fn a_pattern_matching_nothing_finds_nothing_where_no_text_is_shown() {
+        let regex = FindOptions {
+            regex: true,
+            ..FindOptions::default()
+        };
+        for source in ["", "![A picture](picture.png)\n", "---\n"] {
+            let (_, find) = search(source, ".*", regex);
+            assert_eq!(find.total(), 0, "{source:?}");
+            assert!(find.error.is_none(), "{source:?}");
+        }
+        assert!(search("", "(", regex).1.error.is_some());
     }
 
     #[test]

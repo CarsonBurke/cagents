@@ -230,7 +230,11 @@ pub(super) fn problem(state: &State, account: &AccountState, now: Millis) -> Opt
         return Some(match snapshot {
             Some(snapshot) => Problem {
                 icon: Icon::Unavailable,
-                text: "Unavailable".to_owned(),
+                text: if usage.identity.is_some() {
+                    "No usage reported".to_owned()
+                } else {
+                    "Unavailable".to_owned()
+                },
                 tip: snapshot.detail.clone(),
                 remedy: None,
                 busy: false,
@@ -1588,11 +1592,22 @@ pub(super) fn menu<'a>(
             )
             .into(),
         );
+        // Codex deletes a stored key as its sign-in starts, finished or not.
+        let replaces_key = account.account.provider == Provider::Codex
+            && account
+                .usage()
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.email.is_none());
         manage.push(
             crate::ui_controls::popover_item(
                 Icon::Terminal,
                 "Sign in again",
-                "Opens a terminal to sign in from",
+                if replaces_key {
+                    "Replaces the API key or cloud login Codex uses now"
+                } else {
+                    "Opens a terminal to sign in from"
+                },
                 action(Action::SignIn(id.clone())),
             )
             .into(),
@@ -1602,7 +1617,11 @@ pub(super) fn menu<'a>(
                 crate::ui_controls::popover_item(
                     Icon::Terminal,
                     "Sign in again with a code",
-                    "Without a local browser callback",
+                    if replaces_key {
+                        "Replaces the API key or cloud login Codex uses now"
+                    } else {
+                        "Without a local browser callback"
+                    },
                     action(Action::SignInWithCode(id.clone())),
                 )
                 .into(),

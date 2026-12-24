@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from types import SimpleNamespace
@@ -563,7 +564,25 @@ sys.exit(42)
         ready = self.root / "background-ready.json"
         release = self.root / "background-release"
         result = self.root / "background-result.json"
-        code = "import json,os,shutil,subprocess,time;from pathlib import Path; wrapper=shutil.which('gh');Path(os.environ['READY']).write_text(json.dumps({'pid':os.getpid(),'wrapper':wrapper}));\nwhile not Path(os.environ['RELEASE']).exists():time.sleep(.01)\nr=subprocess.run([wrapper,*json.loads(os.environ['EXPECT_GH_ARGS'])],input=b'input bytes\\x00',capture_output=True);Path(os.environ['RESULT']).write_text(json.dumps({'code':r.returncode,'stdout':r.stdout.decode(),'stderr':r.stderr.decode()}))"
+        # The test reads each file as soon as it exists, so each appears whole.
+        code = textwrap.dedent("""
+            import json, os, shutil, subprocess, time
+            from pathlib import Path
+
+            def publish(path, value):
+                pending = Path(path + ".tmp")
+                pending.write_text(json.dumps(value))
+                os.replace(pending, path)
+
+            wrapper = shutil.which("gh")
+            publish(os.environ["READY"], {"pid": os.getpid(), "wrapper": wrapper})
+            while not Path(os.environ["RELEASE"]).exists():
+                time.sleep(.01)
+            r = subprocess.run([wrapper, *json.loads(os.environ["EXPECT_GH_ARGS"])],
+                               input=b"input bytes\\x00", capture_output=True)
+            publish(os.environ["RESULT"], {"code": r.returncode, "stdout": r.stdout.decode(),
+                                           "stderr": r.stderr.decode()})
+        """)
         launcher = "import os,subprocess;subprocess.Popen(['/usr/bin/python3','-c',os.environ['BACKGROUND_CODE']],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)"
         env = {"READY": str(ready), "RELEASE": str(release), "RESULT": str(result), "BACKGROUND_CODE": code}
         process = None

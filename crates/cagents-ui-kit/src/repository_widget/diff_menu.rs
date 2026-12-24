@@ -5,7 +5,7 @@ use crate::text_selection::document::{Document, selected_text_where};
 use cosmic::iced::Length;
 use cosmic::widget::menu::{self, Item, KeyBind, key_bind::Modifier};
 use cosmic::{Element, widget};
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 /// An entry's name, what it does, and why it can't be used, if it can't.
 pub type Entry = (&'static str, DiffTextCommand, Option<&'static str>);
@@ -74,7 +74,7 @@ pub fn text_menu<M: Clone + 'static>(
     ]);
     let mut trees = menu::items(&keys, items);
     for (index, label, refusal) in refused {
-        trees[index] = refused_entry(label, refusal);
+        trees[index] = refused_entry(label, refusal, None);
     }
     trees
 }
@@ -97,12 +97,22 @@ pub fn text_without_removed<D: Document + ?Sized>(
 }
 
 /// A greyed menu entry with the reason it can't be used beneath its name.
-fn refused_entry<M: Clone + 'static>(label: &'static str, refusal: &'static str) -> menu::Tree<M> {
+pub(crate) fn refused_entry<M: Clone + 'static>(
+    label: impl Into<Cow<'static, str>>,
+    refusal: impl Into<Cow<'static, str>>,
+    icon: Option<widget::icon::Handle>,
+) -> menu::Tree<M> {
+    let (label, refusal) = (label.into(), refusal.into());
+    let name = format!("{label}. {refusal}");
     menu::Tree::from(Element::from(
         menu::menu_button(vec![
-            // The room the menu's own entries leave for an icon.
+            // An icon takes the room the menu's own entries leave for one.
+            match icon {
+                Some(icon) => widget::icon(icon).size(14).into(),
+                None => widget::space::horizontal().width(14).into(),
+            },
             widget::space::horizontal()
-                .width(14.0 + f32::from(cosmic::theme::spacing().space_xxs))
+                .width(cosmic::theme::spacing().space_xxs)
                 .into(),
             widget::column::with_children([
                 widget::text(label).into(),
@@ -110,9 +120,11 @@ fn refused_entry<M: Clone + 'static>(label: &'static str, refusal: &'static str)
             ])
             .into(),
         ])
-        .height(Length::Fixed(48.0)),
+        // As tall as its words, since a long reason wraps.
+        .height(Length::Shrink)
+        .padding([6, 16]),
     ))
-    .named(format!("{label}. {refusal}"))
+    .named(name)
 }
 
 /// A command as the native menu takes one.

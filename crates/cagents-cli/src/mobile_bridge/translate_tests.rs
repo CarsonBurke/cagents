@@ -188,6 +188,35 @@ fn an_expired_login_says_where_to_sign_in_without_terminal_commands() {
 }
 
 #[test]
+fn a_codex_failure_is_told_without_the_code_above_its_words() {
+    use cagents::agent::Provider;
+    let words = "Your workspace is out of credits. Add credits to continue.";
+    let report =
+        chat::failure::codex_error_report(chat::failure::CodexErrorCode::UsageLimit, words.into());
+    assert_ne!(report, words);
+    let mut said = text("failed", &report);
+    assert!(chat::failure::mark_provider_error(
+        Provider::Codex,
+        &mut said
+    ));
+    // The same words from the person are theirs, whatever they begin with.
+    let mut failed = snapshot(vec![said, text("quoted", &report)]);
+    failed.error = Some(report.clone());
+    let update = Mirror::new(Provider::Codex, place(), true)
+        .update("s", &failed, true)
+        .unwrap();
+    assert_eq!(update.state.error.as_deref(), Some(words));
+    let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+        panic!("a report")
+    };
+    assert_eq!(body, words);
+    let api::ItemBody::Text { text, .. } = &update.items[1].body else {
+        panic!("a message")
+    };
+    assert_eq!(text, &report);
+}
+
+#[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let held = snapshot(vec![text("a", "Hello")]);
@@ -580,6 +609,7 @@ fn delegated_sessions_show_their_owners() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
@@ -680,6 +710,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let translated = session(&member, &mut by_directory);
     assert_eq!(
