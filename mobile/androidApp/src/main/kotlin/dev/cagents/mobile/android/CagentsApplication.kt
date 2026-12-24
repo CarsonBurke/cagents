@@ -115,9 +115,12 @@ class AppGraph(private val app: Application) {
 
     private fun follow(settings: ConnectionSettings): ComputerLink {
         val store = PushStore(app.getSharedPreferences(settings.pushFile, Context.MODE_PRIVATE))
-        return ComputerLink(app, scope, settings, hostKeys, store, agentNotifications) { name ->
-            computers.update { it.naming(settings.key, name) }
-        }
+        return ComputerLink(
+            app, scope, settings, hostKeys, store, agentNotifications,
+            onNamed = { name -> computers.update { it.naming(settings.key, name) } },
+            onReached = { host -> computers.update { it.reaching(settings.key, host) } },
+            onIntroduced = { told -> pairing.introduced(settings.key, told) },
+        )
     }
 
     /** Starts what a computer added while the app runs needs. */

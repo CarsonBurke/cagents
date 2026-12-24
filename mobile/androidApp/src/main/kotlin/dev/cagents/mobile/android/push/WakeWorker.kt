@@ -15,8 +15,6 @@ import androidx.work.workDataOf
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.data.SeenAlerts
 import dev.cagents.mobile.android.graph
-import dev.cagents.mobile.android.ssh.PhoneKey
-import dev.cagents.mobile.android.ssh.SshBridgeTransport
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.WakeCheck
 import dev.cagents.mobile.client.glance
@@ -43,11 +41,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             return Result.success()
         }
         val computer = settings.computerId
-        val transport = SshBridgeTransport(
-            phoneKey = { PhoneKey.get(applicationContext) },
-            settings = { settings },
-            hostKeys = graph.hostKeys,
-        )
+        val transport = link.transport { settings }
         val started = SystemClock.elapsedRealtime()
         val outcome = WakeCheck(
             ledger = store,
