@@ -454,6 +454,12 @@ fn only_the_stopped_restart_refusal_reads_as_stopped_by_the_update() {
     use ipc::ProtocolErrorCode;
 
     let stopped = update_restart_stopped("Codex server exited before opening its local socket");
+    assert_eq!(
+        update_restart_stopped(
+            "Provider exited with exit status: 1\nCodex server exited before opening its local socket"
+        ),
+        stopped.replace("local socket.", "local socket (exit status: 1).")
+    );
     let failure = start_failure(ipc::ProtocolError::new(
         ProtocolErrorCode::UpdateRestartStopped,
         stopped.clone(),

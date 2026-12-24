@@ -476,7 +476,14 @@ pub const UPDATE_RESTART_STOPPED: &str =
 /// The daemon's full refusal for [`UPDATE_RESTART_STOPPED`], naming the
 /// provider's own reason.
 pub fn update_restart_stopped(reason: &str) -> String {
-    let reason = reason.trim_end_matches('.');
+    // What went wrong reads better before how the agent ended than after it.
+    let ended = reason
+        .strip_prefix(failure::PROVIDER_EXITED)
+        .and_then(|report| report.split_once('\n'));
+    let reason = match ended {
+        Some((status, detail)) => format!("{} ({status})", detail.trim_end_matches('.')),
+        None => reason.trim_end_matches('.').to_owned(),
+    };
     format!("{UPDATE_RESTART_STOPPED}. {reason}. It isn't running, and nothing was resent.")
 }
 
