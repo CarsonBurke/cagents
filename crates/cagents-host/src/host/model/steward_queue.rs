@@ -404,6 +404,10 @@ impl Standing {
                 state: State::NeedsMe,
                 note,
             },
+            FiringState::Succeeded if firing.awaits_subagents() => Self::Held {
+                state: State::Running,
+                note: None,
+            },
             // That it ended is no proof that it did what it was asked, so
             // what its agent said is given as its own words.
             FiringState::Succeeded => {

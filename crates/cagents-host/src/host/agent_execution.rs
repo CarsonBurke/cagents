@@ -17,6 +17,7 @@ use crate::{
     terminal_ipc::{ClientRequest, ServerResponse},
 };
 use std::{
+    borrow::Cow,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -2645,6 +2646,39 @@ enum CutTurn {
     Stopped,
 }
 
+/// `chat`, or the pane's descriptor of it where only that names its
+/// conversation: an agent's record keeps the one it launched, which may not.
+fn named_chat<'a>(
+    registry: &SharedRegistry,
+    chat: &'a chat::Session,
+) -> Result<Cow<'a, chat::Session>, String> {
+    if chat.launch.session_id.is_some() {
+        return Ok(Cow::Borrowed(chat));
+    }
+    let pane = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_pane_descriptor(chat.id)?;
+    Ok(pane
+        .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
+        .map_or(Cow::Borrowed(chat), Cow::Owned))
+}
+
+/// What `agent` said after `run`'s own turn was over, as its provider saved
+/// it; see [`transcript::after_turn`]. It takes a while for a long
+/// conversation, so the caller holds no lock on the registry.
+pub(super) fn said_after(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: &Agent,
+    run: &Run,
+) -> Result<Option<String>, String> {
+    let (Some(chat), Some(key)) = (hosted_chat(agent), run.provider_key.as_deref()) else {
+        return Ok(None);
+    };
+    transcript::after_turn(host, &named_chat(registry, chat)?, key)
+}
+
 /// Reads the turn `run` was cut off in from the conversation its provider
 /// saved, unless it was read before or the run wasn't cut off. Where the
 /// provider completed it, as when its process outlived the daemon, the run
@@ -2667,18 +2701,9 @@ fn settle_cut_turn(
         let Some(key) = uncounted else {
             return Ok(false);
         };
-        // An agent's record keeps the descriptor it launched, which may not
-        // name the conversation; the pane that shows it does.
-        let pane = match chat.launch.session_id {
-            Some(_) => None,
-            None => locked().chat_pane_descriptor(chat.id)?,
-        };
-        let chat = pane
-            .as_ref()
-            .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
-            .unwrap_or(chat);
+        let chat = named_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
-        let Some(saved) = transcript::turn(host, chat, &key)? else {
+        let Some(saved) = transcript::turn(host, &chat, &key)? else {
             return Ok(false);
         };
         if saved.answered && turn != CutTurn::Stopped {

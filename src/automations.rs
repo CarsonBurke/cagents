@@ -26,6 +26,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -1318,6 +1322,17 @@ impl Firing {
     /// automation, accepted with no run, until it can have one.
     pub fn awaits_start(&self) -> bool {
         self.state == FiringState::Accepted && self.run.is_none()
+    }
+
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
     }
 
     /// Why this firing waits, where it does for something other than its turn:

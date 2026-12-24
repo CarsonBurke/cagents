@@ -167,6 +167,67 @@ fn reply<'a>(items: impl Iterator<Item = &'a Item>) -> String {
     reply
 }
 
+/// What `chat`'s agent said once the turn of the run key `key` was over, as it
+/// was told what the subagents it had left at work found; see [`later_reply`].
+/// Only Claude tells its agent in turns of their own.
+pub(super) fn after_turn(
+    host: &SharedHost,
+    chat: &chat::Session,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(prompt) = key.strip_prefix("claude:") else {
+        return Ok(None);
+    };
+    let source = source(host, chat.id, false, Some(&chat.launch))?;
+    let Some(items) = source.read_claude(|history| after_prompt(history, prompt))? else {
+        return Ok(None);
+    };
+    let recognizer = super::mailbox::recognizer(host, chat.id);
+    Ok(later_reply(&items, |item| {
+        crate::chat::internal_prompt(item).is_some()
+            || recognizer
+                .as_ref()
+                .is_some_and(|seal| seal.recognized(item).is_some())
+    }))
+}
+
+/// The replies in `items`, which follow a run's prompt, as one text: the last
+/// one, then the earlier ones, newest first. The last may only add to a fuller
+/// report before it, so none is left out. A reply ends where something was
+/// `delivered` to the agent.
+///
+/// `None` if the agent said nothing after the first delivery, or a person
+/// wrote to it, whom it may have answered instead.
+fn later_reply(items: &[Item], delivered: impl Fn(&Item) -> bool) -> Option<String> {
+    let mut turns = vec![Vec::new()];
+    for item in items {
+        if matches!(item.content, ItemContent::Delivery { .. }) || delivered(item) {
+            turns.push(Vec::new());
+        } else if item.role == Role::User
+            && matches!(
+                item.content,
+                ItemContent::Text { .. } | ItemContent::Image { .. }
+            )
+        {
+            return None;
+        } else if let Some(turn) = turns.last_mut() {
+            turn.push(item);
+        }
+    }
+    let mut replies = turns
+        .into_iter()
+        .enumerate()
+        .map(|(turn, items)| (turn, reply(items.into_iter())))
+        .filter(|(_, reply)| !reply.trim().is_empty())
+        .rev();
+    let (_, mut said) = replies.next().filter(|(turn, _)| *turn > 0)?;
+    for (at, (_, earlier)) in replies.enumerate() {
+        said.push_str(if at == 0 { "\n\nEarlier:\n\n" } else { "\n\n" });
+        said.push_str(&earlier);
+    }
+    Some(said)
+}
+
 /// The items after the message `prompt` of a Claude conversation, oldest
 /// first, or `None` if it isn't there.
 fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<Item>>, String> {
@@ -182,7 +243,7 @@ fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<It
                 after.reverse();
                 return Ok(Some(after));
             }
-            if seen.insert(item.id.clone()) && item.role == Role::Assistant {
+            if seen.insert(item.id.clone()) {
                 after.push(item.clone());
             }
         }
@@ -1698,6 +1759,75 @@ mod tests {
         };
         assert_eq!(turn("second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("secon"), None);
+    }
+
+    #[test]
+    fn what_followed_a_runs_turn_puts_the_last_reply_first() {
+        let item = |id: &str, role, content| Item {
+            id: id.into(),
+            role,
+            content,
+            started_at: None,
+            at: None,
+        };
+        let text = |id: &str, role, text: &str| {
+            let content = ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Phase::Final,
+            };
+            item(id, role, content)
+        };
+        let said = |id: &str, words: &str| text(id, Role::Assistant, words);
+        let notice = |id: &str| {
+            let content = ItemContent::Delivery {
+                kind: chat::DeliveryKind::Notice,
+                from: String::new(),
+                sender: "task".into(),
+                summary: "Agent \"Review\" finished".into(),
+                body: String::new(),
+            };
+            item(id, Role::User, content)
+        };
+        let later = |items: &[Item]| later_reply(items, |item| item.id == "mail");
+        let started = said("m1", "I started two agents.");
+
+        assert_eq!(later(std::slice::from_ref(&started)), None);
+        assert_eq!(later(&[started.clone(), notice("n1")]), None, "silent");
+        assert_eq!(
+            later(&[
+                started.clone(),
+                notice("n1"),
+                said("m2", "Two bugs: A and B."),
+                notice("n2"),
+                said("m3", "The second agent agrees."),
+                notice("n3"),
+            ])
+            .as_deref(),
+            Some(
+                "The second agent agrees.\n\nEarlier:\n\nTwo bugs: A and B.\n\nI started two agents."
+            )
+        );
+        assert_eq!(
+            later(&[
+                started.clone(),
+                text("mail", Role::User, "From another agent"),
+                said("m2", "Noted."),
+            ])
+            .as_deref(),
+            Some("Noted.\n\nEarlier:\n\nI started two agents.")
+        );
+        assert_eq!(
+            later(&[
+                started,
+                notice("n1"),
+                said("m2", "Two bugs."),
+                text("theirs", Role::User, "Fix them"),
+                said("m3", "Fixed."),
+            ]),
+            None,
+            "a person's exchange isn't what the run said"
+        );
     }
 
     fn saved_message(id: &str, text: &str) -> String {

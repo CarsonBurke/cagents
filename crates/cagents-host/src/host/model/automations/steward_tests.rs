@@ -519,6 +519,19 @@ mod steward {
         let said = "When its run ended, its agent said: “Waiting for the checks before I merge.”";
         assert_eq!(queue.entry("a").note.as_deref(), Some(said));
 
+        // Nor does it, while its subagents may have its agent say more.
+        queue
+            .registry
+            .automation_awaits_subagents(claim.firing.id, queue.now)
+            .unwrap();
+        let entry = queue.entry("a");
+        assert_eq!((entry.state, entry.note), (State::Running, None));
+        queue
+            .registry
+            .automation_said_last(claim.firing.id, "Merged it.".into(), queue.now)
+            .unwrap();
+        let said = "When its run ended, its agent said: “Merged it.”";
+
         queue
             .registry
             .automation_left_running(claim.firing.id, &["gh pr checks".into()], queue.now)
