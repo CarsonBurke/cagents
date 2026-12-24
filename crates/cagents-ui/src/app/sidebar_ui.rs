@@ -682,7 +682,7 @@ impl Cagents {
                 else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "This project isn't connected to a GitHub repository you're signed in to.",
+                        self.github_missing(project_id),
                     ));
                     return ControlFlow::Break(Task::none());
                 };
