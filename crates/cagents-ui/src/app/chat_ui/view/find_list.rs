@@ -94,9 +94,12 @@ impl Runtime {
             .filter_map(|index| {
                 let hit = whole.listed(index)?;
                 let button = self.find_row(hit, current == Some(index), columns, &calendar);
-                Some(listbox::option_of(
+                // The field's arrow keys go through the rows, so Tab passes
+                // them.
+                Some(listbox::walked_option_of(
                     button,
                     current == Some(index),
+                    false,
                     index,
                     whole.len(),
                 ))
