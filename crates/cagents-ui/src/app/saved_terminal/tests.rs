@@ -406,6 +406,7 @@ fn a_daemon_that_answers_again_is_asked_about_its_unchecked_saved_terminals() {
     assert!(matches!(entry.disposition, Disposition::Pending));
     assert_ne!(entry.request, request);
 
+    let (mut app, card, source) = fixture();
     let request = pending(&mut app, card, &source);
     drop(app.update_saved_terminal(complete(card, source, request, Ok(None))));
     drop(app.recheck_unavailable_saved_terminals());

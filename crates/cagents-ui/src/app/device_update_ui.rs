@@ -200,7 +200,7 @@ impl Cagents {
             return Task::none();
         }
         release.older = None;
-        Task::future(read_release()).and_then(|version| {
+        cosmic::iced::Task::future(read_release()).and_then(|version| {
             Task::done(cosmic::Action::App(Message::DeviceUpdate(Action::Behind(
                 version,
             ))))

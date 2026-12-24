@@ -471,10 +471,22 @@ async fn prepare(device: Option<&crate::device::Device>) -> Result<PreparedTarge
             Ok(review) => review,
             // An older cagents can't review a restart, but one that isn't
             // running only needs starting, which this window's bridge does.
-            Err(_) if crate::device::existing_daemon_missing() => {
-                return Ok(PreparedTarget::StartOnly);
+            Err(error) => {
+                let missing = tokio::task::spawn_blocking(|| {
+                    crate::device::existing_socket_path().is_ok_and(|socket| {
+                        socket.is_some_and(|socket| {
+                            crate::control::ControlClient::connect(&socket).is_err()
+                        })
+                    }) && crate::device::existing_daemon_missing()
+                })
+                .await
+                .unwrap_or(false);
+                return if missing {
+                    Ok(PreparedTarget::StartOnly)
+                } else {
+                    Err(error)
+                };
             }
-            Err(error) => return Err(error),
         };
         return Ok(match review.daemon.clone() {
             Some(daemon) => PreparedTarget::DeviceRestart { daemon, review },
@@ -531,7 +543,7 @@ fn forced_stop(health: &daemon_health::State) -> &'static str {
 
 /// Whether the device counted, and found nothing a restart would stop.
 fn nothing_runs(review: &Review) -> bool {
-    review.sessions == Some(0) && review.background_subagents.unwrap_or_default() == 0
+    review.sessions == Some(0) && review.background_subagents == Some(0)
 }
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
