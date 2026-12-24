@@ -536,21 +536,6 @@ pub(super) fn matches_pane_retry_owner(
         && state.historical_chat_retirements.get(&hosted.id) != Some(&original)
 }
 
-/// A start whose helper ended must not keep its conversation from being
-/// resumed. One that is still changing hands settles itself.
-fn release_ended_startup(host: &SharedHost, source: &Session) -> Result<(), ProtocolError> {
-    let _claim = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.native_actor_startups.contains_key(&source.id)
-            || state.chat_spawning.contains_key(&source.id)
-        {
-            return Ok(());
-        }
-        capacity::Reservation::closing(host, &mut state, source)?
-    };
-    retained_actor::release_ended_startup(host, source.id).map_err(retryable_unavailable)
-}
-
 pub(super) fn prepare_resume(
     host: &SharedHost,
     source: Session,
@@ -598,7 +583,7 @@ pub(super) fn prepare_resume(
     if let Some(session) = capacity::prepare_saved_history(host, &source)? {
         return Ok(session);
     }
-    release_ended_startup(host, &source)?;
+    retained_actor::release_ended_startups(host, &source, false).map_err(retryable_unavailable)?;
     if hosted_retry {
         // The alias authorizes attachment or exact failed-start cleanup.
         // It never creates a successor from an unacknowledged launch.

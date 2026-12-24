@@ -431,6 +431,9 @@ pub(super) fn what_holds_after_startup(
             || state.chat_handoffs.contains_key(&session.id)
             || state.native_actor_startups.values().any(|startup| {
                 (startup.source.id == session.id || startup.requested.id == session.id)
+                    // One whose helper was killed after its installation has
+                    // nothing more to report. What it left is read below.
+                    && !(startup.failed_close.is_some() && startup.context.startup_killed())
                     && settled_startup.is_none_or(|settled| {
                         !Arc::ptr_eq(&startup.context, &settled.startup.context)
                     })

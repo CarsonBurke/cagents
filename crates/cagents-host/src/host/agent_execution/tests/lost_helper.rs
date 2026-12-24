@@ -262,8 +262,91 @@ fn an_agent_goes_on_once_its_conversation_can_be_opened() {
     assert_eq!(prompts(&work.root), 3, "it carries on once");
 }
 
-/// The helper that reopened the conversation is killed too, before its
-/// provider was ready. Nothing was sent to it, so the same run goes on.
+/// The running helper other than `not`, whether or not its agent is bound to it.
+fn other_helper(
+    not: Option<&crate::daemon::holder_registry::Record>,
+) -> crate::daemon::holder_registry::Record {
+    use crate::daemon::holder_registry as registry;
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let mut found = None;
+    eventually(
+        || {
+            found = registry::observe_account_owners(registry::Kind::Native, &boot)
+                .unwrap()
+                .into_iter()
+                .find(|record| {
+                    not.is_none_or(|not| not.holder != record.holder) && record.holder.is_current()
+                });
+            found.is_some()
+        },
+        "the helper has no record",
+    );
+    found.unwrap()
+}
+
+/// No start, chat or census entry of a killed helper outlives it. `chat`: the
+/// conversation that goes on, if one does.
+fn assert_nothing_held(host: &SharedHost, chat: Option<TerminalId>) {
+    {
+        let state = host.lock().unwrap();
+        assert!(state.native_actor_startups.is_empty());
+        let chats: Vec<_> = state.chats.keys().copied().collect();
+        assert_eq!(chats, Vec::from_iter(chat));
+    }
+    let registry = registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    let pending = registry
+        .native_actor_ownerships(None, 64)
+        .unwrap()
+        .into_iter()
+        .filter(|ownership| ownership.is_pending())
+        .count();
+    assert_eq!(pending, 0);
+}
+
+impl AtWork {
+    /// The run went on once, in a conversation that can be closed.
+    fn assert_went_on(&self) {
+        let ended = settled(&self.host, self.run);
+        assert_eq!(ended.state, State::Succeeded, "{ended:?}");
+        assert_eq!(prompts(&self.root), 3, "it carries on once");
+        let chat = resume::session_of(&self.host, self.agent).id;
+        assert_nothing_held(&self.host, Some(chat));
+        process(
+            &self.host,
+            Authority::default(),
+            Operation::Close(self.agent),
+        )
+        .unwrap();
+        assert_nothing_held(&self.host, None);
+    }
+}
+
+/// The helper that reopened the conversation is killed too, before it was
+/// installed. Nothing was sent to it, so the same run goes on.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_agent_goes_on_when_the_helper_that_reopens_it_is_killed() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    arrived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    work.owner = other_helper(Some(&work.owner));
+    work.lose_helper();
+    release.send(()).unwrap();
+    work.assert_went_on();
+}
+
+/// As above, once it was installed but before its provider was ready.
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -273,8 +356,6 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
     if isolated_retained() {
         return;
     }
-    use crate::daemon::holder_registry as registry;
-
     let mut work = AtWork::new();
     std::fs::write(work.root.join("hold-start-once"), "").unwrap();
     work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
@@ -283,23 +364,55 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
         || work.root.join("start-held").exists(),
         "its conversation was never opened again",
     );
-    // The agent isn't bound to it before its provider is ready, so what names
-    // it is the record it wrote.
-    let boot = crate::daemon::read_boot_id().unwrap();
-    let mut reopened = None;
+    let reopened = other_helper(Some(&work.owner));
     eventually(
         || {
-            reopened = registry::observe_account_owners(registry::Kind::Native, &boot)
-                .unwrap()
-                .into_iter()
-                .find(|record| record.holder != work.owner.holder && record.holder.is_current());
-            reopened.is_some()
+            work.host.lock().unwrap().chats.values().any(|chat| {
+                chat.handle()
+                    .actor_identity()
+                    .is_some_and(|identity| identity.record == reopened)
+            })
         },
-        "the helper that reopens the conversation has no record",
+        "the reopened conversation was never installed",
     );
-    work.owner = reopened.unwrap();
+    work.owner = reopened;
     work.lose_helper();
-    let ended = settled(&work.host, work.run);
-    assert_eq!(ended.state, State::Succeeded, "{ended:?}");
-    assert_eq!(prompts(&work.root), 3, "it carries on once");
+    work.assert_went_on();
+}
+
+/// The first helper of a new agent is killed before it was installed.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_new_agent_whose_helper_is_killed_can_be_closed() {
+    if isolated_retained() {
+        return;
+    }
+    let (host, request, _) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    arrived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    let helper = other_helper(None);
+    unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) };
+    eventually(
+        || !helper.holder.is_current() && !helper.root.is_current(),
+        "the helper never exited",
+    );
+    release.send(()).unwrap();
+    let ended = settled(&host, accepted.run.id);
+    assert_ne!(ended.state, State::Succeeded, "{ended:?}");
+    process(
+        &host,
+        Authority::default(),
+        Operation::Close(accepted.agent.id),
+    )
+    .unwrap();
+    assert_nothing_held(&host, None);
 }

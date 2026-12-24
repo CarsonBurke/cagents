@@ -286,7 +286,7 @@ fn close_retained_inner(
                 // The owner ended without a receipt and left nothing to
                 // adopt. The resident, if any, is removed below.
                 _ => {
-                    super::retained_actor::release_ended_startup(host, source.id)?;
+                    super::retained_actor::release_ended_startups(host, source, true)?;
                     return super::settle_lost_execution_after_startup(
                         host,
                         source,

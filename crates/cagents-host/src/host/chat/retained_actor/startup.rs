@@ -90,10 +90,19 @@ pub(in crate::host) mod startup_install_fixture {
     use crate::host::chat::TerminalId;
     use std::sync::{Mutex, mpsc};
 
-    type Gate = (TerminalId, mpsc::SyncSender<()>, mpsc::Receiver<()>);
+    type Gate = (Option<TerminalId>, mpsc::SyncSender<()>, mpsc::Receiver<()>);
     static PAUSE: Mutex<Option<Gate>> = Mutex::new(None);
 
     pub(in crate::host) fn arm(id: TerminalId) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        arm_for(Some(id))
+    }
+
+    /// Pauses the next startup, whatever ID it gets.
+    pub(in crate::host) fn arm_next() -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        arm_for(None)
+    }
+
+    fn arm_for(id: Option<TerminalId>) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
         let (arrived, waiting) = mpsc::sync_channel(1);
         let (release, resumed) = mpsc::sync_channel(1);
         let mut pause = PAUSE.lock().unwrap();
@@ -106,7 +115,7 @@ pub(in crate::host) mod startup_install_fixture {
         let mut pause = PAUSE.lock().unwrap();
         if pause
             .as_ref()
-            .is_some_and(|(expected, _, _)| *expected == id)
+            .is_some_and(|(expected, _, _)| expected.is_none_or(|expected| expected == id))
         {
             let (_, arrived, resumed) = pause.take().unwrap();
             drop(pause);
@@ -191,10 +200,13 @@ pub(super) fn settle_startup_for_exit(
     };
 
     startup.context.request_startup_cancel();
-    let killed =
-        matches!(phase, ExitStartup::Waiting) && settle_killed_startup(host, &startup.context)?;
-    if !killed
-        && matches!(phase, ExitStartup::Waiting)
+    if matches!(phase, ExitStartup::Waiting)
+        && settle_killed_startup(host, &startup.context)? != KilledStartup::Unsettled
+    {
+        // The next daemon settles the chat of one that was installed.
+        *phase = ExitStartup::Retired;
+    }
+    if matches!(phase, ExitStartup::Waiting)
         && let Some(identity) = startup.context.retained_startup_identity()
         && !clear_uninstalled_startup(host, &startup.context)?
     {
@@ -222,9 +234,7 @@ pub(super) fn settle_startup_for_exit(
         )?;
         *phase = ExitStartup::Retired;
     }
-    let settled = if killed {
-        true
-    } else if matches!(phase, ExitStartup::Retired) {
+    let settled = if matches!(phase, ExitStartup::Retired) {
         startup.context.startup_reaped()
     } else {
         startup.context.settle_cancelled_startup(false)
@@ -269,73 +279,101 @@ pub(super) fn clear_uninstalled_startup(
     Ok(true)
 }
 
-/// Settles a startup whose helper was killed before it could say how it ended.
-/// Nothing more will report that, so without this it would hold its
-/// conversation until the daemon ends. The helper's census entry stays pending
-/// until its installation is recorded, which precedes any input, so once
-/// neither it nor its provider runs there is nothing of it to retire.
+/// What is left of a startup whose helper was killed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KilledStartup {
+    /// It wasn't killed, or something of it still runs.
+    Unsettled,
+    /// Nothing of it runs, and nothing was ever sent to it.
+    Uninstalled,
+    /// Nothing of it runs. It was installed, so its chat settles as any chat
+    /// whose helper died does.
+    Installed,
+}
+
+/// Settles a startup whose helper was killed. Nothing more will report how it
+/// ended, so without this it would hold its conversation until the daemon
+/// ends. A helper's census entry is pending until its installation is
+/// recorded, which precedes any input, so once neither it nor its provider
+/// runs a pending entry has nothing to retire.
 ///
-/// The caller holds the conversation's reservation. False when this startup
-/// ended otherwise, was recorded as installed, or something of it still runs.
+/// The caller holds the conversation's reservation, or its daemon is exiting.
 pub(super) fn settle_killed_startup(
     host: &SharedHost,
     context: &chat::protocol::ExecutionContext,
-) -> Result<bool, String> {
-    if !context.startup_reaped() || context.startup_ended_uninstalled() {
-        return Ok(false);
+) -> Result<KilledStartup, String> {
+    if !context.startup_killed() {
+        return Ok(KilledStartup::Unsettled);
     }
-    let (Some(identity), Some(source)) = (
-        context.retained_startup_identity(),
-        context.startup_census_source(),
-    ) else {
-        return Ok(false);
+    let Some(identity) = context.retained_startup_identity() else {
+        return Ok(KilledStartup::Unsettled);
     };
-    let registry = crate::host::agent_execution::registry(host)?;
-    let pending = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .native_actor_ownership(identity.instance)?
-        .is_some_and(|ownership| ownership.is_pending());
-    if !pending {
-        return Ok(false);
-    }
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .clone();
     if !Handle::inspect_abandoned_actor(&identity.record, &proof)? {
-        return Ok(false);
+        return Ok(KilledStartup::Unsettled);
     }
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .forget_uninstalled_native_actor(&identity, &source)?;
-    Ok(true)
+    let registry = crate::host::agent_execution::registry(host)?;
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(ownership) = registry.native_actor_ownership(identity.instance)? else {
+        return Ok(KilledStartup::Uninstalled);
+    };
+    if !ownership.is_pending() {
+        return Ok(KilledStartup::Installed);
+    }
+    let source = ownership.source().clone();
+    registry.forget_uninstalled_native_actor(&identity, &source)?;
+    Ok(KilledStartup::Uninstalled)
 }
 
-/// Releases a conversation from a start whose helper ended or was killed
-/// before its installation, for a Resume or a Close of it. The caller holds
-/// the conversation's reservation.
-pub(in crate::host::chat) fn release_ended_startup(
+/// Releases a conversation from starts whose helper ended or was killed before
+/// its installation, for a Resume or a Close of it. Each start of a resumed
+/// conversation has an ID of its own, so they are found by the conversation
+/// too. One that is still changing hands settles itself.
+///
+/// `reserved`: the caller already holds the reservation of `source`.
+pub(in crate::host) fn release_ended_startups(
     host: &SharedHost,
-    id: TerminalId,
+    source: &Session,
+    reserved: bool,
 ) -> Result<(), String> {
-    let pending = {
+    let starts: Vec<_> = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
             .native_actor_startups
-            .get(&id)
-            .filter(|pending| {
-                !pending.local && pending.failed_close.is_none() && !state.chats.contains_key(&id)
+            .iter()
+            .filter(|(id, pending)| {
+                !pending.local
+                    && pending.failed_close.is_none()
+                    && !state.chats.contains_key(id)
+                    && (**id == source.id
+                        || same_conversation(&pending.source.launch, &source.launch))
             })
-            .cloned()
+            .map(|(_, pending)| pending.clone())
+            .collect()
     };
-    if let Some(pending) = pending
-        && (settle_killed_startup(host, &pending.context)?
-            || clear_uninstalled_startup(host, &pending.context)?)
-    {
-        forget_startup(host, &pending.source, &pending.context);
+    for pending in starts {
+        let id = pending.source.id;
+        let _claim = if reserved && id == source.id {
+            None
+        } else {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.chat_spawning.contains_key(&id) || state.chats.contains_key(&id) {
+                continue;
+            }
+            Some(
+                super::super::capacity::Reservation::closing(host, &mut state, &pending.source)
+                    .map_err(|error| error.message)?,
+            )
+        };
+        if settle_killed_startup(host, &pending.context)? == KilledStartup::Uninstalled
+            || clear_uninstalled_startup(host, &pending.context)?
+        {
+            forget_startup(host, &pending.source, &pending.context);
+        }
     }
     Ok(())
 }
@@ -344,7 +382,15 @@ pub(in crate::host) fn reconcile_startup_cleanup(
     host: &SharedHost,
     context: &chat::protocol::ExecutionContext,
 ) -> Result<chat::protocol::LaunchOutcome, String> {
-    let outcome = context.reconcile_cleanup()?;
+    let outcome = match context.reconcile_cleanup() {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return match settle_killed_startup(host, context)? {
+                KilledStartup::Uninstalled => Ok(chat::protocol::LaunchOutcome::TeardownProved),
+                KilledStartup::Unsettled | KilledStartup::Installed => Err(error),
+            };
+        }
+    };
     clear_uninstalled_startup(host, context)?;
     Ok(outcome)
 }

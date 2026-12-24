@@ -1376,6 +1376,15 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
             })
     }
 
+    fn startup_killed(&self) -> bool {
+        self.0
+            .startup
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|startup| startup.owner.startup_killed())
+    }
+
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
         let owner = self
             .cancel_startup()

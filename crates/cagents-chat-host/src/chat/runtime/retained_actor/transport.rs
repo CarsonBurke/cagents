@@ -782,6 +782,11 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
             .map(|progress| progress.outcome)
     }
 
+    fn startup_killed(&self) -> bool {
+        let progress = self.progress.lock().unwrap_or_else(|p| p.into_inner());
+        progress.reaped && progress.exit.is_none()
+    }
+
     fn cleanup(&self) -> Result<chat::protocol::LaunchOutcome, String> {
         self.cancel();
         let deadline = Instant::now() + Duration::from_secs(40);
@@ -789,6 +794,9 @@ impl chat::protocol::LaunchCleanup for StartupOwner {
         while progress.outcome == chat::protocol::LaunchOutcome::Uncertain {
             if progress.ordinary_exit {
                 return Err("Daemon shutdown is waiting for the original retained helper".into());
+            }
+            if progress.reaped {
+                return Err("The retained helper was killed while it started".into());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {

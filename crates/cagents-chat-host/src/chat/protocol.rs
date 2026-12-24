@@ -253,6 +253,11 @@ pub trait LaunchCleanup: Send + Sync {
     fn startup_reaped(&self) -> bool {
         false
     }
+
+    /// The process owning the startup was reaped without saying how it ended.
+    fn startup_killed(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Default)]
@@ -450,6 +455,17 @@ impl ExecutionContext {
             .owner
             .as_ref()
             .is_some_and(|owner| owner.startup_reaped())
+    }
+
+    /// The startup's own process was reaped without the exit by which it says
+    /// how it ended. No further report of it can come.
+    pub fn startup_killed(&self) -> bool {
+        self.ownership
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.startup_killed())
     }
 
     pub fn remember_startup_census(
