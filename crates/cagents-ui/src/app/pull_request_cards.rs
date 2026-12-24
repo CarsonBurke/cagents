@@ -911,17 +911,20 @@ mod tests {
         assert!(pane(&app, card).runtime.find_is_open());
         assert_eq!(app.focused_repository_card_with_find(), Some(card));
 
-        // Behind the description there is no strip for Escape to close.
-        send(&mut app, Action::ShowDescription(7));
-        assert_eq!(app.focused_repository_card_with_find(), None);
-        assert_eq!(app.focused_findable_repository_card(), None);
-
-        send(
-            &mut app,
-            Action::SelectFile(RepoPath::parse("a.rs").unwrap()),
+        // It goes along to the next file, until Escape closes it.
+        send(&mut app, Action::NextFile);
+        assert_eq!(app.focused_repository_card_with_find(), Some(card));
+        assert_eq!(
+            app.card_keyboard_focus(card),
+            repository_widget::find_focus_id(card)
         );
         drop(app.update(Message::Repository(RepositoryAction::CloseFind { card })));
         assert_eq!(app.focused_repository_card_with_find(), None);
+
+        // The description has no strip for Escape to close.
+        send(&mut app, Action::ShowDescription(7));
+        assert_eq!(app.focused_repository_card_with_find(), None);
+        assert_eq!(app.focused_findable_repository_card(), None);
     }
 
     /// Beside its files a narrow card has no room to read, so they make way for

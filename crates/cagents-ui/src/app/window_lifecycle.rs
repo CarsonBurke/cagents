@@ -508,8 +508,8 @@ impl Cagents {
         self.file_on_screen(card)?.find_available().then_some(card)
     }
 
-    /// The file `card` shows. A pull request's page keeps its last file
-    /// behind the description, where nothing can be found in it.
+    /// The file `card` shows, if it isn't a pull request's description or
+    /// list.
     fn file_on_screen(&self, card: CardId) -> Option<&RepositoryRuntime> {
         match self.cards.get(&card)? {
             CardRuntime::Repository(runtime) => Some(runtime),
