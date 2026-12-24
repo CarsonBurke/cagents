@@ -175,7 +175,7 @@ fn a_recorded_approval_title_cannot_keep_credentials_outside_its_headline() {
     );
     assert_eq!(
         crate::automations::prompts::summary(&approval),
-        "run --token [redacted]"
+        "Use a tool, described as \u{201c}run --token [redacted]\u{201d}"
     );
 
     approval.title = format!("{} TOKEN=fixture-secret", "x".repeat(SCANNED_BYTES));
@@ -212,7 +212,7 @@ fn other_arguments_read_as_the_one_that_names_the_target() {
     );
     assert_eq!(
         summary(&fetch).as_deref(),
-        Some("WebFetch: https://example.com/docs")
+        Some("WebFetch: https://example.com/docs (also prompt: Summarize the docs)")
     );
     let glob = request(
         RequestKind::Approval,
@@ -225,7 +225,10 @@ fn other_arguments_read_as_the_one_that_names_the_target() {
         "Claude: Read",
         "```text\nfile_path: /work/shop/README.md\nlimit: 40\n```",
     );
-    assert_eq!(summary(&read).as_deref(), Some("Read: README.md"));
+    assert_eq!(
+        summary(&read).as_deref(),
+        Some("Read: README.md (asks for more)")
+    );
     // A value on the lines after its key, and a secret never read.
     let tool = request(
         RequestKind::Approval,
@@ -234,14 +237,19 @@ fn other_arguments_read_as_the_one_that_names_the_target() {
     );
     assert_eq!(
         summary(&tool).as_deref(),
-        Some("mcp__mail__send: ops@example.com")
+        Some(
+            "mcp__mail__send: ops@example.com (also body: Deploy finished. \u{2026}, asks for more)"
+        )
     );
     let nested = request(
         RequestKind::Approval,
         "Claude: Tool",
         "```text\nauth_token: abc\noptions:\n  - verbose\n```",
     );
-    assert_eq!(summary(&nested).as_deref(), Some("Tool: verbose"));
+    assert_eq!(
+        summary(&nested).as_deref(),
+        Some("Tool: verbose (asks for more)")
+    );
 }
 
 #[test]

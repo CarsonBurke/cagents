@@ -795,7 +795,9 @@ fn called(
             let rest: Vec<_> = target
                 .rest
                 .iter()
-                .filter(|(_, value)| !files.contains(&relative(value, directory)))
+                .filter(|(_, value)| {
+                    !files.contains(&relative(value, directory)) && !is_folder(value, directory)
+                })
                 .collect();
             unknown = !rest.is_empty();
             let left = also(rest.into_iter(), &mut besides);
@@ -1223,7 +1225,11 @@ fn read_text(request: &Request, directory: Option<&Path>) -> Read {
                 return acts_on("", 0);
             };
             let mut read = acts_on(&relative(&target.text, directory), 0);
-            if also(target.rest.iter(), &mut read.besides) || target.unsaid {
+            let rest = target
+                .rest
+                .iter()
+                .filter(|(_, value)| !is_folder(value, directory));
+            if also(rest, &mut read.besides) || target.unsaid {
                 read.besides.push(ASKS_FOR_MORE.into());
             }
             read
@@ -1450,6 +1456,11 @@ fn looks_like_path(line: &str) -> bool {
     !line.is_empty()
         && !line.contains(char::is_whitespace)
         && (line.contains('/') || line.contains('.'))
+}
+
+/// Whether an argument only names the session's own folder.
+fn is_folder(value: &str, directory: Option<&Path>) -> bool {
+    directory.is_some_and(|directory| Path::new(value) == directory)
 }
 
 /// `path` relative to `directory` when it lies inside it.
