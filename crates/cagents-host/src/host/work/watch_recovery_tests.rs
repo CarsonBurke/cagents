@@ -184,6 +184,11 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
     git(&root, &["config", "user.email", "watch@example.invalid"]);
     std::fs::write(root.join("README"), "tracked\n").unwrap();
     git(&root, &["add", "README"]);
+    // A submodule keeps a checkout counted as unwatched although its files
+    // are, because nothing watches inside the submodule.
+    let submodule = format!("160000,{},submodule", "1".repeat(40));
+    git(&root, &["update-index", "--add", "--cacheinfo", &submodule]);
+    std::fs::create_dir(root.join("submodule")).unwrap();
     git(&root, &["commit", "-qm", "fixture"]);
     let [idle, staged, committed] = ["idle", "staged", "committed"].map(|name| {
         let path = directory.path().join(name);
@@ -220,7 +225,7 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
             .all(|worktree| worktree.dirty.as_ref().unwrap().paths == 0)
     );
 
-    // Only the project's own checkout has its files watched.
+    // The board asks for the files of the project's own checkout only.
     for path in [&root, &idle, &staged] {
         std::fs::write(path.join("README"), "edited before registration\n").unwrap();
     }
@@ -230,7 +235,11 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
         &["commit", "-q", "--allow-empty", "-m", "moved"],
     );
     scanner.configure(&handle);
-    coverage(&mut scanner, &handle, project, true);
+    coverage(&mut scanner, &handle, project, false);
+    assert_eq!(
+        handle.shared().projects[&repository].unwatched,
+        Some(before.iter().map(|worktree| worktree.id).collect())
+    );
     let rescan = |scanner: &mut Scanner| {
         handle
             .shared()
@@ -244,11 +253,10 @@ fn the_first_registration_rereads_only_worktrees_that_may_have_moved_since_the_s
     let after = paths.map(|path| read(path));
     let dirty = |worktree: &scan::Worktree| worktree.dirty.as_ref().unwrap().paths;
     assert_eq!(after.each_ref().map(dirty), [1, 0, 1, 0]);
-    assert_ne!(
-        after[3].head.as_ref().unwrap().oid,
-        before[3].head.as_ref().unwrap().oid
-    );
-    assert_eq!(after[1].status_read_at, before[1].status_read_at);
+    let read_again: Vec<_> = std::iter::zip(&before, &after)
+        .map(|(before, after)| after.status_read_at > before.status_read_at)
+        .collect();
+    assert_eq!(read_again, [true, false, true, true]);
 
     // The board reads what it can't have seen once someone looks at it.
     assert!(handle.shared().read_stale(Instant::now() + SHOWN_STALE));

@@ -2693,16 +2693,20 @@ impl Scanner {
                 let mut change = change.clone();
                 change.coverage = None;
                 change.error = None;
-                // The first registration names every worktree, all just read
-                // by the first scan. An edit in one whose files are not
-                // watched goes unseen a moment later too, so only a moved
-                // index, `HEAD` or configuration, which the rescan compares,
-                // is worth a second read of each.
+                // The first registration names every worktree, but the first
+                // scan has read them. An edit in one whose files the plan
+                // doesn't ask to watch goes unseen a moment later too, so
+                // only a moved index, `HEAD` or configuration, which the
+                // rescan compares, is worth reading it again for.
                 if first
-                    && change.rescan
-                    && let Some(unwatched) = &tracked.unwatched
+                    && tracked.unwatched.is_some()
+                    && let Some(plan) = tracked.local.as_ref().and_then(|local| local.plan.as_ref())
                 {
-                    change.worktrees.retain(|id| !unwatched.contains(id));
+                    for worktree in &plan.worktrees {
+                        if worktree.interest() == git_watch::Interest::Metadata {
+                            change.worktrees.remove(&worktree.id);
+                        }
+                    }
                 }
                 tracked
                     .pending
