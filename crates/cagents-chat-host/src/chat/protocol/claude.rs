@@ -1666,6 +1666,11 @@ struct Claude {
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
+    /// Why Claude Code makes its request again, until that is answered.
+    trying_again: Option<String>,
+    /// How much of the running compaction's summary is written, as Claude Code
+    /// last said.
+    compacted: Option<u64>,
     /// The running main turn received content this version cannot show.
     turn_unsupported_content: bool,
     /// The running main turn produced something the transcript can show.
@@ -3763,7 +3768,7 @@ impl Claude {
             }
             // Auxiliary session frames are not transcript data. Each one used
             // to reach the transcript as a system item holding the raw JSON of
-            // the frame, so a session with hooks, a retry or a background task
+            // the frame, so a session with hooks or a background task
             // narrated its own plumbing at the reader - and the surface pinned
             // the newest of them above the conversation as though it were the
             // chat's subtitle. A failure still reaches the reader through the
@@ -3774,11 +3779,11 @@ impl Claude {
             | "hook_started"
             | "hook_progress"
             | "hook_response"
-            | "api_retry"
             // A side question's progress; its answer is the control response.
             | "control_request_progress"
             | "vcs_state_changed"
             | "elicitation_complete" => {}
+            "api_retry" => self.try_again(frame, step),
             "thinking_tokens" => step.thinking_progress = true,
             other => self.warn_unknown("system", other),
         }

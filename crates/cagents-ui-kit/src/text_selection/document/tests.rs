@@ -319,3 +319,34 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
     assert_eq!(above.row, 1, "no line of the row is passed over");
     assert!(above >= starts[starts.len() - 2] && above.byte < long.len());
 }
+
+#[test]
+fn each_platforms_own_keys_move_the_caret() {
+    use keyboard::Modifiers as Held;
+    for (key, held, macos, linux) in [
+        (
+            Named::ArrowLeft,
+            Held::empty(),
+            Some(Motion::Left),
+            Some(Motion::Left),
+        ),
+        (Named::ArrowLeft, Held::ALT, Some(Motion::WordLeft), None),
+        (
+            Named::ArrowRight,
+            Held::ALT | Held::SHIFT,
+            Some(Motion::WordRight),
+            None,
+        ),
+        (Named::ArrowRight, Held::LOGO, Some(Motion::LineEnd), None),
+        (Named::ArrowUp, Held::LOGO, Some(Motion::First), None),
+        (Named::ArrowDown, Held::LOGO, Some(Motion::Last), None),
+        (Named::ArrowLeft, Held::LOGO | Held::CTRL, None, None),
+        (Named::ArrowLeft, Held::CTRL, None, Some(Motion::WordLeft)),
+        (Named::Home, Held::CTRL, None, Some(Motion::First)),
+        (Named::ArrowUp, Held::CTRL, None, None),
+    ] {
+        let read = |mac| Motion::from_key_on(&keyboard::Key::Named(key), held, mac);
+        assert_eq!(read(true), macos, "{key:?} {held:?} on macOS");
+        assert_eq!(read(false), linux, "{key:?} {held:?} on Linux");
+    }
+}

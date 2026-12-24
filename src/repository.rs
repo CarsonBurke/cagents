@@ -84,6 +84,7 @@ use std::{
 };
 
 mod complete_inventory;
+mod created_base;
 mod default_branch;
 pub use default_branch::is_ref_of_branch;
 mod discard_checkout;
@@ -943,6 +944,9 @@ pub struct StatusSnapshot {
     /// This read deliberately skipped untracked files; zero is not authoritative.
     #[serde(default)]
     pub untracked_omitted: bool,
+    /// They were asked for, and there are too many to list.
+    #[serde(default)]
+    pub untracked_overflow: bool,
     pub head: HeadState,
     pub tracking: TrackingState,
     pub dirty: DirtyState,
@@ -976,7 +980,14 @@ impl StatusSnapshot {
 /// without recursively walking their descendants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTreeEntry {
+    /// For a run of folders that [`build_change_tree`] put on one row, the
+    /// outermost: it has a row however far the run reaches as changes come and
+    /// go.
     pub path: RepoPath,
+    /// The innermost folder of that run, or `path` again.
+    pub innermost: RepoPath,
+    /// What the row says: its own name, or the run of folders it stands for.
+    pub label: String,
     /// Number of ancestors, for indentation in a flat virtualized list.
     pub depth: usize,
     pub directory: bool,
@@ -994,6 +1005,21 @@ pub fn build_file_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
     build_file_tree_with_directories(paths, &[])
 }
 
+/// The tree of a list of changes: [`build_file_tree`], but a folder that holds
+/// nothing except one other folder shares that folder's row. A change deep in
+/// a repository then takes one folder row rather than one for every level.
+pub fn build_change_tree(paths: &[RepoPath]) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(paths.len());
+    emit_file_tree(
+        &file_tree(paths, &[]),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Joined,
+        &mut rows,
+    );
+    rows
+}
+
 /// Same tree as [`build_file_tree`], plus directory-only leaves that have no
 /// files listed yet. Used by shallow folder listings so collapsed trees can
 /// show a folder before its children have been read.
@@ -1001,6 +1027,18 @@ pub fn build_file_tree_with_directories(
     files: &[RepoPath],
     directories: &[RepoPath],
 ) -> Vec<FileTreeEntry> {
+    let mut rows = Vec::with_capacity(files.len() + directories.len());
+    emit_file_tree(
+        &file_tree(files, directories),
+        &mut Vec::new(),
+        0,
+        FolderRuns::Separate,
+        &mut rows,
+    );
+    rows
+}
+
+fn file_tree(files: &[RepoPath], directories: &[RepoPath]) -> FileTreeNode {
     let mut root = FileTreeNode::default();
     for path in files {
         let mut node = &mut root;
@@ -1018,9 +1056,7 @@ pub fn build_file_tree_with_directories(
             node = node.children.entry(component.to_vec()).or_default();
         }
     }
-    let mut rows = Vec::with_capacity(files.len() + directories.len());
-    emit_file_tree(&root, &mut Vec::new(), 0, &mut rows);
-    rows
+    root
 }
 
 /// How a file browser orders names: ASCII letters without regard to case, and
@@ -1063,36 +1099,63 @@ pub fn natural_name_order(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
     }
 }
 
+/// Whether folders that hold only one another each take a row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderRuns {
+    Separate,
+    Joined,
+}
+
 fn emit_file_tree(
     node: &FileTreeNode,
     prefix: &mut Vec<u8>,
     depth: usize,
+    runs: FolderRuns,
     rows: &mut Vec<FileTreeEntry>,
 ) {
     let mut children: Vec<_> = node.children.iter().collect();
     children.sort_unstable_by(|(left, _), (right, _)| natural_name_order(left, right));
     for directory in [true, false] {
-        for &(name, child) in children
-            .iter()
-            .filter(|(_, child)| if directory { !child.file } else { child.file })
-        {
+        // A file replaced by a folder of its name, both in one list of
+        // changes, is both: a row for the file and a folder for the rest.
+        for &(name, mut child) in children.iter().filter(|(_, child)| {
+            if directory {
+                !child.file || !child.children.is_empty()
+            } else {
+                child.file
+            }
+        }) {
             let restore = prefix.len();
             if !prefix.is_empty() {
                 prefix.push(b'/');
             }
+            let start = prefix.len();
             prefix.extend_from_slice(name);
             // Every component came from an already validated `RepoPath`, so a
             // rejection here is impossible; skipping rather than panicking
             // keeps a future validation change from taking the tree down.
-            if let Ok(path) = RepoPath::from_bytes(prefix) {
+            let path = RepoPath::from_bytes(prefix);
+            if directory && runs == FolderRuns::Joined {
+                while child.children.len() == 1
+                    && let Some((name, only)) = child.children.first_key_value()
+                    && !only.file
+                {
+                    prefix.push(b'/');
+                    prefix.extend_from_slice(name);
+                    child = only;
+                }
+            }
+            if let (Ok(path), Ok(innermost)) = (path, RepoPath::from_bytes(prefix)) {
                 rows.push(FileTreeEntry {
                     path,
+                    innermost,
+                    label: String::from_utf8_lossy(&prefix[start..]).into_owned(),
                     depth,
                     directory,
                 });
             }
             if directory {
-                emit_file_tree(child, prefix, depth + 1, rows);
+                emit_file_tree(child, prefix, depth + 1, runs, rows);
             }
             prefix.truncate(restore);
         }
@@ -1298,6 +1361,10 @@ pub struct RepositorySnapshot {
     /// brings them back.
     #[serde(default)]
     pub upstream_replaced: u64,
+    /// What the checked-out branch was started from, where that says more
+    /// about its changes than the default branch does.
+    #[serde(default)]
+    pub created_base: Option<ValidatedRefName>,
 }
 
 impl RepositorySnapshot {
@@ -1311,29 +1378,48 @@ impl RepositorySnapshot {
             .map(|head| &head.target)
     }
 
-    /// The branch comparison base to open with, or `None` when nothing
-    /// resolves.
+    /// The branch comparison base to open with: what the branch was started
+    /// from, or [`Self::default_branch_base`].
+    #[must_use]
+    pub fn comparison_base(&self) -> Option<&ValidatedRefName> {
+        self.created_base
+            .as_ref()
+            .or_else(|| self.default_branch_base())
+    }
+
+    /// The default branch to compare with, or `None` when nothing resolves.
     ///
     /// The upstream's symbolic remote HEAD is tried first, then
     /// `refs/remotes/origin/HEAD`. A name is never guessed: without a
     /// resolvable symbolic HEAD the caller must show the ref selector.
     #[must_use]
     pub fn default_branch_base(&self) -> Option<&ValidatedRefName> {
-        let upstream_remote = self
+        let upstream = self
             .local_refs
             .iter()
             .find(|record| record.head)
-            .and_then(|record| record.upstream.as_ref())
-            .and_then(|upstream| {
-                self.remote_refs
-                    .iter()
-                    .find(|record| record.name == *upstream)
-                    .map(|record| record.remote.as_str())
-            });
-        upstream_remote
-            .and_then(|remote| self.remote_head(remote))
-            .or_else(|| self.remote_head("origin"))
+            .and_then(|record| record.upstream.as_ref());
+        default_base(upstream, &self.remote_refs, &self.remote_heads)
     }
+}
+
+/// [`RepositorySnapshot::default_branch_base`] for a branch whose upstream is
+/// `upstream`.
+fn default_base<'a>(
+    upstream: Option<&ValidatedRefName>,
+    remote_refs: &[RemoteRefRecord],
+    remote_heads: &'a [RemoteHead],
+) -> Option<&'a ValidatedRefName> {
+    let head_of = |remote: &str| {
+        remote_heads
+            .iter()
+            .find(|head| head.remote == remote)
+            .map(|head| &head.target)
+    };
+    upstream
+        .and_then(|upstream| remote_refs.iter().find(|record| record.name == *upstream))
+        .and_then(|record| head_of(&record.remote))
+        .or_else(|| head_of("origin"))
 }
 
 /// A multi-step Git operation that stopped part-way and is waiting for the
@@ -2451,13 +2537,15 @@ pub struct WorktreeInput {
     pub operation_id: OperationId,
 }
 
-/// The branch a worktree request names: the input itself, or the branch a
-/// Linear issue URL implies. Pure, so a form can check it as the user types;
-/// what the repository already holds is settled by `resolve_worktree_request`.
+/// The branch a worktree request names: the input itself, with hyphens for
+/// the spaces Git refuses, or the branch a Linear issue URL implies. Pure, so
+/// a form can check it as the user types; what the repository already holds is
+/// settled by `resolve_worktree_request`.
 pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     let input = input.trim();
     if !input.contains("://") {
-        return ValidatedBranchName::parse(input).map(String::from);
+        let name = input.split_whitespace().collect::<Vec<_>>().join("-");
+        return ValidatedBranchName::parse(&name).map(String::from);
     }
     let url = url::Url::parse(input)
         .map_err(|_| ValidationError::InvalidBranch("Enter a branch or Linear issue URL".into()))?;

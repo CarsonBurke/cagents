@@ -642,8 +642,18 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
+                // Projects tend to sit side by side; the first one opened
+                // comes from somewhere under home.
+                let beside = (!crate::device::is_remote())
+                    .then(|| self.sidebar_model.projects.last())
+                    .flatten()
+                    .and_then(|project| project.folder().parent())
+                    .map(std::path::Path::to_owned);
                 cosmic::task::future(async {
-                let dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
+                    dialog = dialog.directory(start);
+                }
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
                         .url()
@@ -2507,11 +2517,30 @@ impl Cagents {
                 Task::none()
             }
             Message::WorktreeBranchChanged(value) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.edit(WorktreeField::Branch, value);
-                }
-                self.compare_worktree_base()
+                let issue = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.edit_branch(value));
+                Task::batch([issue, self.compare_worktree_base()])
             }
+            Message::WorktreeIssueAnswered { typed, answer } => match answer {
+                Some(answer) => self.finish_worktree_issue(&typed, *answer),
+                None => Task::none(),
+            },
+            Message::DeclineWorktreeIssue => {
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, WorktreeDialog::decline_issue);
+                Task::batch([focus, self.compare_worktree_base()])
+            }
+            Message::RetryWorktreeIssue => self
+                .dialogs
+                .worktree
+                .as_mut()
+                .map_or_else(Task::none, WorktreeDialog::ask_linear_again),
             Message::WorktreeBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.worktree {
                     dialog.edit(WorktreeField::Base, value);
