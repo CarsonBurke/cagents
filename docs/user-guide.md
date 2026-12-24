@@ -2561,10 +2561,13 @@ across native and CLI views automatically.
   Client Protocol server, `agy acp`, which cagents always runs with telemetry
   off. A terminal offers **Switch to chat** only once its command names its
   conversation, as `agy --conversation ID` does, since `agy` reports no other
-  sign of which conversation it is in. Antigravity has no accounts of its own
+  sign of which conversation it is in. On macOS such a terminal can't switch,
+  as cagents can't confirm there that `agy` is still in that conversation.
+  Antigravity has no accounts of its own
   in cagents: chats use the Google sign-in `agy` keeps in `~/.gemini`, and
   **Sign in** in the Accounts pane runs `agy acp --login`.
-- **Muse** uses the same stop-and-resume handoff. Before returning to the
+- **Muse** uses the same stop-and-resume handoff, except on macOS, where its
+  terminal can't switch for the same reason as Antigravity's. Before returning to the
   terminal, choose a permission mode in chat that Muse's terminal also has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
