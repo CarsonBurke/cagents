@@ -75,8 +75,8 @@ pub enum Action {
     Failed(String),
 }
 
-/// Unavailable receipts retain the existing historical fallback. A permission
-/// refusal instead explains why this window cannot read the notice.
+/// Why the pause a notice is about couldn't be read: it is no longer kept, or
+/// this window may not read it, which the refusal explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleReadError {
     Unavailable,
@@ -956,7 +956,7 @@ impl Cagents {
     /// list marks the paused ones. The daemon retires the first once the
     /// automation is edited, enabled or removed, and opening the automation in
     /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
-    /// Opening a historical receipt doesn't. It retires a failed run once a
+    /// It retires a failed run once a
     /// later one of the same work ends, and seeing the run listed or opening
     /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {

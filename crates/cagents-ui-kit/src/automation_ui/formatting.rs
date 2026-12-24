@@ -227,15 +227,24 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
 pub(super) struct PauseCause {
     pub(super) id: Uuid,
     pub(super) updated_ms: u64,
-    pub(super) cause: Option<crate::automations::LifecycleCause>,
+    pub(super) pause: Option<SystemPause>,
 }
 
-/// The cause with which the system paused an automation last, of `events`
-/// newest first.
-pub(super) fn system_pause_cause(
+/// With what the system paused an automation, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SystemPause {
+    pub(super) cause: crate::automations::LifecycleCause,
+    pub(super) occurred_ms: u64,
+}
+
+/// The system's last pause of an automation, of `events` newest first.
+pub(super) fn last_system_pause(
     events: &[crate::automations::LifecycleEvent],
-) -> Option<crate::automations::LifecycleCause> {
-    crate::automations::system_pause(events.iter().cloned()).map(|event| event.cause)
+) -> Option<SystemPause> {
+    crate::automations::system_pause(events.iter().cloned()).map(|event| SystemPause {
+        cause: event.cause,
+        occurred_ms: event.occurred_ms,
+    })
 }
 
 pub(super) fn progress_label(pending: Pending) -> &'static str {

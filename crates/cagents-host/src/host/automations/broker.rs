@@ -587,8 +587,7 @@ impl Handle {
         automation
             .and_then(|(mut automation, identity)| {
                 let definition = &mut automation.definition;
-                if let Err((why, problem)) = service::validate_target(host, definition, &identity)
-                    .map_err(|why| (why, StartProblem::Folder))
+                if let Err((why, problem)) = service::target_to_start(host, definition, &identity)
                     .and_then(|_| {
                         agent_execution::selected_account(&definition.agent)
                             .map_err(|why| (why, StartProblem::Account))
@@ -693,8 +692,7 @@ impl Handle {
             .startable()
             .map_err(|error| (error, StartProblem::Permission))
             .and_then(|()| {
-                service::validate_target(host, &claim.definition, &claim.target_identity)
-                    .map_err(|error| (error, StartProblem::Folder))
+                service::target_to_start(host, &claim.definition, &claim.target_identity)
             })
             .and_then(|directory| {
                 agent_execution::selected_account(&claim.definition.agent)
@@ -1412,12 +1410,14 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(firing.automation)?;
-        if let Err(error) = service::validate_target(host, &automation.definition, &identity) {
+        if let Err((error, problem)) =
+            service::target_to_start(host, &automation.definition, &identity)
+        {
             self.0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, Some(StartProblem::Folder))?;
+                .fail_automation_start(firing.id, error, now, Some(problem))?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;
@@ -1498,16 +1498,15 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(firing.automation)?;
-        match service::validate_target(host, &automation.definition, &identity) {
+        match service::target_to_start(host, &automation.definition, &identity) {
             Ok((directory, _)) => self.settle_dispatch(
                 firing.id,
                 dispatch_run(host, &automation.definition, accepted, directory),
                 now,
             ),
-            Err(error) => {
+            Err((error, problem)) => {
                 // As in `launch`, one answering prompts tries again later.
-                let pause =
-                    (!automation.definition.when.answers_prompts()).then_some(StartProblem::Folder);
+                let pause = (!automation.definition.when.answers_prompts()).then_some(problem);
                 self.0
                     .registry
                     .lock()

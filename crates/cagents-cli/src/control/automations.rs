@@ -399,7 +399,9 @@ fn detail_human(
 ) -> String {
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
     lines.extend(firing.describe_account(ToString::to_string));
-    lines.extend(firing.skip.as_ref().map(|skip| skip.why().to_owned()));
+    // One skipped for a run that asked something says so in its diagnostic.
+    let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
+    lines.extend(skip.map(|skip| skip.why().to_owned()));
     lines.extend(firing.diagnostic.clone());
     if let Some(result) = result {
         if !result.text.is_empty() {
@@ -793,6 +795,20 @@ mod tests {
         assert_eq!(
             detail_human(&firing, None, 120_000),
             format!("{id}\n{diagnostic}")
+        );
+        // Skipped for a run that asked something, it gives only that reason.
+        let waited = Firing {
+            state: FiringState::Skipped,
+            skip: Some(cagents::automations::SkipReason::Overlap),
+            diagnostic: Some(cagents::automations::WAITED_FOR_ANSWER.into()),
+            ..firing.clone()
+        };
+        assert_eq!(
+            detail_human(&waited, None, 120_000)
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            [cagents::automations::WAITED_FOR_ANSWER]
         );
         let distinct = ResultSummary {
             text: "Partial result".into(),

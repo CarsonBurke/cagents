@@ -64,8 +64,9 @@ pub(super) fn record(
 
 /// Why the system paused automation `id`, which is off, and what to do about
 /// it. None where its owner paused it, where what is wrong now isn't what
-/// paused it, or where its definition changed since the run that couldn't
-/// start. What it was `blocked` over is done with once no run is `held` either.
+/// paused it, where a run has started since, or where its definition changed
+/// since the run that couldn't start. What it was `blocked` over is done with
+/// once no run is `held` either.
 pub(super) fn why_paused(
     db: &Connection,
     id: Uuid,
@@ -102,6 +103,9 @@ pub(super) fn why_paused(
     let Some(pause) = pause else {
         return Ok(None);
     };
+    if !blocked && ran_since(db, &pause)? {
+        return Ok(None);
+    }
     let why = match (blocked, pause.cause.blocks()) {
         (true, false) => None,
         (false, true) if held => None,
@@ -115,6 +119,21 @@ pub(super) fn why_paused(
         _ => pause.cause.why_paused(None),
     };
     Ok(why.map(str::to_owned))
+}
+
+/// Whether a run accepted after `pause`, as one started by hand, got to work.
+fn ran_since(db: &Connection, pause: &LifecycleEvent) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE automation=?1 AND created_ms>?2
+         AND json_extract(record,'$.started_ms') IS NOT NULL)",
+    )
+    .and_then(|mut query| {
+        query.query_row(
+            params![pause.automation.to_string(), pause.occurred_ms],
+            |row| row.get(0),
+        )
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// What kept the run named by `pause` from starting, itself None for a run

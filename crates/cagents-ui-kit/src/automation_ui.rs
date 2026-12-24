@@ -1610,6 +1610,27 @@ fn blocking_run(automation: &Automation) -> Option<Uuid> {
     run.filter(|_| automation.blocked.is_some())
 }
 
+/// Why `automation`, which the system last paused with `pause`, is paused or
+/// blocked, and what to do.
+fn paused_reason(automation: &Automation, pause: Option<SystemPause>) -> Option<&str> {
+    use crate::automations::LifecycleCause;
+    let blocked = automation.blocked.as_deref();
+    let why = automation.paused_because.as_deref();
+    if why.is_some() && why == LifecycleCause::ReleaseBlocked.why_paused(None) {
+        // The block has the particulars, such as what keeps the chat open.
+        return blocked.or(why);
+    }
+    // What it is blocked over is in the daemon's words, for a pause that none
+    // of its receipts explain. A daemon from before it said why is spoken for
+    // while nothing changed since the pause.
+    why.or(blocked).or_else(|| {
+        pause
+            .filter(|pause| !pause.cause.blocks() && pause.occurred_ms >= automation.updated_ms)?
+            .cause
+            .why_paused(None)
+    })
+}
+
 /// Why `automation`, paused by `cause`, can't be run by hand or removed yet,
 /// and what to do.
 fn held_reason(
@@ -2971,19 +2992,19 @@ impl State {
     /// when it is current, otherwise from the receipts read for the purpose.
     /// Nothing when it is enabled, the user paused it, or the receipts don't
     /// reach back to the pause.
-    fn pause_cause(&self) -> Option<crate::automations::LifecycleCause> {
+    fn system_pause(&self) -> Option<SystemPause> {
         let selected = self
             .selected
             .as_ref()
             .filter(|selected| !selected.enabled)?;
         match self.current_lifecycle() {
-            Some(events) => system_pause_cause(events),
+            Some(events) => last_system_pause(events),
             None => {
                 self.pause_cause
                     .filter(|read| {
                         read.id == selected.id && read.updated_ms == selected.updated_ms
                     })?
-                    .cause
+                    .pause
             }
         }
     }
@@ -3122,11 +3143,11 @@ impl State {
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
                 // the Lifecycle list can still be read on request.
-                let cause = match result {
+                let pause = match result {
                     Ok(Response::Audit(page))
                         if page.events.iter().all(|event| event.automation == id) =>
                     {
-                        system_pause_cause(&page.events)
+                        last_system_pause(&page.events)
                     }
                     _ => None,
                 };
@@ -3138,7 +3159,7 @@ impl State {
                     self.pause_cause = Some(PauseCause {
                         id,
                         updated_ms,
-                        cause,
+                        pause,
                     });
                 }
                 return self.read_list_beside();
@@ -4778,15 +4799,10 @@ impl State {
                                 },
                             },
                         ));
-                        let cause = self.pause_cause();
+                        let pause = self.system_pause();
+                        let cause = pause.map(|pause| pause.cause);
                         let held = held_reason(selected, cause);
-                        // What it is blocked over is in the daemon's words, for
-                        // a pause that none of its receipts explain.
-                        if let Some(why) = selected
-                            .paused_because
-                            .as_deref()
-                            .or(selected.blocked.as_deref())
-                        {
+                        if let Some(why) = paused_reason(selected, pause) {
                             about = about.push(crate::design::body(why));
                         }
                         // It may be far down the history.

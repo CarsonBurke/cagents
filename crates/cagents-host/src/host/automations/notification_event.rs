@@ -7,7 +7,7 @@ use crate::{
 
 pub(super) fn build(registry: &Registry, entry: &Entry) -> Result<Event, String> {
     // A removed/unavailable definition must not hold the oldest receipt at the
-    // head of delivery. Its exact historical identity still opens as history.
+    // head of delivery: its notice then goes without a name.
     let name = registry
         .automation(entry.event().automation)
         .ok()

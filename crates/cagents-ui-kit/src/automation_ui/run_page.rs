@@ -104,7 +104,7 @@ impl State {
         if let Some(skip) = firing
             .skip
             .as_ref()
-            .filter(|_| firing.state == FiringState::Skipped)
+            .filter(|_| firing.state == FiringState::Skipped && !firing.awaited_answer())
         {
             reasons.push(crate::design::body(skip.why()).into());
         }
@@ -125,10 +125,17 @@ impl State {
                 .as_ref()
                 .filter(|selected| blocking_run(selected) == Some(firing.id))
                 .and_then(|selected| selected.blocked.as_deref());
+            // A run cut off holds its automation, unless that carries on
+            // without it or the chat is the person's now.
+            let cut_off = firing.state == FiringState::Interrupted
+                && !run.chat_detached
+                && !run.definition.when.outlives_interruption();
             reasons.push(
-                crate::design::body(stuck.unwrap_or(
-                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
-                ))
+                crate::design::body(stuck.unwrap_or(if cut_off {
+                    "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again."
+                } else {
+                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why."
+                }))
                 .into(),
             );
         }

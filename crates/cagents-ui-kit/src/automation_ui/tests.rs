@@ -2268,7 +2268,7 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
         "{:?}",
         buttons(&history, 900.0)
     );
-    let state = State {
+    let mut state = State {
         run: Some(detail),
         ..Default::default()
     };
@@ -2276,6 +2276,79 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
     outline.text(why);
     let facts = |part: &str| outline.texts.iter().any(|(text, _)| text.contains(part));
     assert!(facts("Scheduled for ") && !facts("Started ") && !facts("Ended "));
+
+    // Skipped for a run that asked something, it says that instead.
+    let waited = crate::automations::WAITED_FOR_ANSWER;
+    state.run.as_mut().unwrap().firing.diagnostic = Some(waited.into());
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text(waited);
+    assert!(outline.texts.iter().all(|(text, _)| text != why));
+}
+
+/// A run cut off leaves its automation paused, which its own page says however
+/// it was opened.
+#[test]
+fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
+    let closing = "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.";
+    let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
+    let mut detail = diagnostic_run(None, None);
+    detail.firing.state = crate::automations::FiringState::Interrupted;
+    detail.firing.release_pending = true;
+    let says = |detail: &RunDetail, text: &str| {
+        let state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(shown, _)| shown == text)
+    };
+    assert!(says(&detail, paused) && !says(&detail, closing));
+    // The person's own chat now, it doesn't stop the automation.
+    detail.chat_detached = true;
+    assert!(!says(&detail, paused) && says(&detail, closing));
+}
+
+#[test]
+fn a_paused_page_prefers_what_says_more_and_speaks_for_an_older_daemon() {
+    use crate::automations::LifecycleCause;
+    let mut automation = automation();
+    automation.updated_ms = 300;
+    let fixed = LifecycleCause::ReleaseBlocked.why_paused(None);
+    automation.paused_because = fixed.map(str::to_owned);
+    assert_eq!(paused_reason(&automation, None), fixed);
+    let particular = "You took over this chat. End it, then enable the automation again.";
+    automation.blocked = Some(particular.into());
+    assert_eq!(paused_reason(&automation, None), Some(particular));
+    // Any other pause says the same everywhere.
+    let interrupted = LifecycleCause::RunInterrupted.why_paused(None);
+    automation.paused_because = interrupted.map(str::to_owned);
+    assert_eq!(paused_reason(&automation, None), interrupted);
+
+    automation.paused_because = None;
+    automation.blocked = None;
+    let mut pause = SystemPause {
+        cause: LifecycleCause::ProjectClosed,
+        occurred_ms: 300,
+    };
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        LifecycleCause::ProjectClosed.why_paused(None)
+    );
+    pause.occurred_ms = 200;
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        None,
+        "changed since"
+    );
+    pause.occurred_ms = 300;
+    pause.cause = LifecycleCause::RunInterrupted;
+    assert_eq!(
+        paused_reason(&automation, Some(pause)),
+        None,
+        "no longer blocked"
+    );
 }
 
 /// One of the steward queue works in its item's worktree, which its page
@@ -4158,7 +4231,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         }
     );
     assert!(state.pending.unwrap().1.background_read());
-    assert_eq!(state.pause_cause(), None);
+    assert_eq!(state.system_pause(), None);
     let said = Outline::of(&state, 900.0, 700.0)
         .texts
         .iter()
@@ -4180,7 +4253,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         })),
     );
     assert!(state.pending.is_none(), "read once");
-    assert_eq!(state.pause_cause(), Some(LifecycleCause::ProjectClosed));
+    assert_eq!(
+        state.system_pause().map(|pause| pause.cause),
+        Some(LifecycleCause::ProjectClosed)
+    );
     assert!(
         state.lifecycle.is_none(),
         "the Lifecycle list stays as the user left it"
@@ -4192,7 +4268,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
 
     // Paused again since: the new pause is read.
     state.selected.as_mut().unwrap().updated_ms = 400;
-    assert_eq!(state.pause_cause(), None);
+    assert_eq!(state.system_pause(), None);
     let Some(Effect::Request { sequence, .. }) = state.read_pause_cause() else {
         panic!("the new pause is read");
     };
@@ -4208,7 +4284,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
             earlier_events_unavailable: false,
         })),
     );
-    assert_eq!(state.pause_cause(), Some(LifecycleCause::RunInterrupted));
+    assert_eq!(
+        state.system_pause().map(|pause| pause.cause),
+        Some(LifecycleCause::RunInterrupted)
+    );
 
     // A pause the user made needs no reason given, and Lifecycle
     // receipts the user loaded that reach it are read from directly.
@@ -4221,7 +4300,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         next: None,
         earlier_events_unavailable: false,
     });
-    assert_eq!(state.pause_cause(), None);
+    assert_eq!(state.system_pause(), None);
     assert!(state.read_pause_cause().is_none(), "already loaded");
 
     // A read that fails names no cause, and isn't repeated
@@ -4240,7 +4319,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         state.error.is_none(),
         "a reason it couldn't give is no error"
     );
-    assert_eq!(state.pause_cause(), None);
+    assert_eq!(state.system_pause(), None);
     assert!(state.read_pause_cause().is_none());
 }
 
@@ -4267,6 +4346,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
             })
             .collect()
     };
+    let last_cause = |events: &[LifecycleEvent]| last_system_pause(events).map(|pause| pause.cause);
     for cause in [
         Cause::ProjectClosed,
         Cause::ProjectUnavailable,
@@ -4278,7 +4358,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
     ] {
         assert!(cause.why_paused(None).is_some(), "{cause:?}");
         assert_eq!(
-            system_pause_cause(&events(&[
+            last_cause(&events(&[
                 (Cause::ReleaseRecovered, false),
                 (Cause::Edited, false),
                 (cause, false),
@@ -4289,26 +4369,27 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
     }
     for user in [Cause::Disabled, Cause::Created] {
         assert_eq!(
-            system_pause_cause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
+            last_cause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
             None,
             "{user:?}"
         );
         assert_eq!(
-            system_pause_cause(&events(&[(Cause::Moved, false), (user, false)])),
+            last_cause(&events(&[(Cause::Moved, false), (user, false)])),
             None,
             "moving while off never implies a system pause after {user:?}"
         );
     }
     assert_eq!(
-        system_pause_cause(&events(&[
+        last_cause(&events(&[
             (Cause::Moved, false),
             (Cause::ProjectClosed, false),
+            (Cause::Enabled, true),
         ])),
         Some(Cause::ProjectClosed),
         "moving while off preserves an earlier system pause cause"
     );
     assert_eq!(
-        system_pause_cause(&events(&[
+        last_cause(&events(&[
             (Cause::Edited, false),
             (Cause::Enabled, true),
             (Cause::ProjectClosed, false),
@@ -4316,7 +4397,20 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         None,
         "enabled since"
     );
-    assert_eq!(system_pause_cause(&[]), None);
+    assert_eq!(last_cause(&[]), None);
+    for owner in [Cause::Created, Cause::Disabled, Cause::Edited] {
+        for cause in [Cause::ProjectClosed, Cause::StartPaused] {
+            let mut stretch = events(&[(cause, false), (owner, false), (Cause::Enabled, true)]);
+            assert_eq!(
+                last_cause(&stretch),
+                None,
+                "{owner:?} had it off before {cause:?}"
+            );
+            // Blocked, it can't be enabled whoever turned it off.
+            stretch[0].blocked = true;
+            assert_eq!(last_cause(&stretch), Some(cause));
+        }
+    }
 }
 
 #[test]

@@ -373,6 +373,21 @@ impl Registry {
     }
 }
 
+/// Whether `firing`, once cut off, stops its automation until the person has
+/// seen to its agent. A run answering prompts only reads, and nothing it says
+/// is used once it ended this way; one of the steward queue leaves it to its
+/// item, which then needs the person and holds nobody else up. The agent of
+/// either is closed instead, and the automation goes on.
+pub(super) fn interruption_pauses(db: &Connection, firing: &Firing) -> Result<bool, String> {
+    if let Some(agent) = firing.agent
+        && automation_chat_detached(db, agent)?
+    {
+        return Ok(false);
+    }
+    let definition = read_definition(db, firing.automation, firing.revision)?;
+    Ok(!definition.when.outlives_interruption())
+}
+
 fn automation_chat_detached(db: &Connection, agent: crate::model::AgentId) -> Result<bool, String> {
     db.prepare_cached("SELECT EXISTS(SELECT 1 FROM automation_detached_agents WHERE agent=?1)")
         .and_then(|mut query| query.query_row([agent.to_string()], |row| row.get(0)))
@@ -1033,6 +1048,7 @@ impl Registry {
         firing.stopped_by = pause.filter(|_| automation.execution_revision == firing.revision);
         automation.release(firing.id);
         automation.updated_ms = now_ms;
+        let was_enabled = automation.enabled;
         if firing.stopped_by.is_some() {
             automation.enabled = false;
             automation.next = None;
@@ -1048,12 +1064,14 @@ impl Registry {
                 LifecycleCause::StartPaused,
                 Some(firing.id),
             )?;
-            automation_notifications::queue(
-                &tx,
-                &automation,
-                LifecycleCause::StartPaused,
-                Some(firing.id),
-            )?;
+            if was_enabled {
+                automation_notifications::queue(
+                    &tx,
+                    &automation,
+                    LifecycleCause::StartPaused,
+                    Some(firing.id),
+                )?;
+            }
         }
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|e| e.to_string())?;
@@ -1195,6 +1213,7 @@ impl Registry {
         firing.finished_ms = Some(now_ms);
         firing.diagnostic = Some(diagnostic.clone());
         automation.blocked = Some(diagnostic);
+        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1206,12 +1225,14 @@ impl Registry {
             LifecycleCause::PrecheckInterrupted,
             Some(firing.id),
         )?;
-        automation_notifications::queue(
-            &tx,
-            &automation,
-            LifecycleCause::PrecheckInterrupted,
-            Some(firing.id),
-        )?;
+        if was_enabled {
+            automation_notifications::queue(
+                &tx,
+                &automation,
+                LifecycleCause::PrecheckInterrupted,
+                Some(firing.id),
+            )?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1413,6 +1434,14 @@ impl Registry {
         {
             return Ok(());
         }
+        // That the run was cut off, with its agent maybe still at work, is why
+        // its chat stays open, and what there is to see to.
+        if firing.state == FiringState::Interrupted
+            && automation.blocked.is_some()
+            && !automation.enabled
+        {
+            return Ok(());
+        }
         let mut diagnostic = diagnostic;
         crate::agent_execution::truncate(
             &mut diagnostic,
@@ -1421,9 +1450,9 @@ impl Registry {
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled {
             return Ok(());
         }
-        // One blocked already, by a run nobody knows the outcome of or by this
-        // in other words, has told the reader.
-        let told = automation.blocked.replace(diagnostic).is_some();
+        automation.blocked = Some(diagnostic);
+        // One off already, by this in other words or by its owner, stays so.
+        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1434,7 +1463,7 @@ impl Registry {
             LifecycleCause::ReleaseBlocked,
             Some(firing.id),
         )?;
-        if !told {
+        if was_enabled {
             automation_notifications::queue(
                 &tx,
                 &automation,
@@ -1950,16 +1979,8 @@ impl Registry {
             .result
             .diagnostic
             .or_else(|| waited.then(|| SLOT_WAITED.to_owned()));
-        // What a run answering prompts did needs no looking into: it only
-        // reads, and nothing it says is used once it ended this way. One of
-        // the steward queue leaves that to its item, which then needs the
-        // person and holds nobody else up. The agent of either is closed
-        // instead, and the automation goes on.
-        let interrupted_owned = state == FiringState::Interrupted
-            && !automation_chat_detached(&tx, run.agent)?
-            && !read_definition(&tx, automation.id, firing.revision)?
-                .when
-                .outlives_interruption();
+        let interrupted_owned =
+            state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
             automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
             automation.enabled = false;
@@ -2002,18 +2023,25 @@ impl Registry {
     }
 
     /// Adds to `automation`, read for a reply, why the system paused it.
-    pub(crate) fn explain_pause(&self, automation: &mut Automation) -> Result<(), String> {
+    pub(crate) fn explain_pause(&self, automation: &mut Automation) {
         automation.paused_because = if automation.enabled {
             None
         } else {
-            automation_audit::why_paused(
-                &self.db,
+            self.why_paused(
                 automation.id,
                 automation.blocked.is_some(),
                 automation.active_firing.is_some(),
-            )?
+            )
         };
-        Ok(())
+    }
+
+    /// As [`automation_audit::why_paused`]. A receipt that can't be read leaves
+    /// the reason out, and hides neither the automation nor those listed with it.
+    fn why_paused(&self, id: Uuid, blocked: bool, held: bool) -> Option<String> {
+        automation_audit::why_paused(&self.db, id, blocked, held).unwrap_or_else(|error| {
+            tracing::warn!(%id, %error, "cannot tell why an automation is paused");
+            None
+        })
     }
 
     pub(crate) fn automation_for_start(
@@ -2061,12 +2089,11 @@ impl Registry {
                 .map(str::to_owned);
         }
         if !summary.enabled {
-            summary.paused_because = automation_audit::why_paused(
-                &self.db,
+            summary.paused_because = self.why_paused(
                 summary.id,
                 summary.blocked.is_some(),
                 summary.active_firing.is_some(),
-            )?;
+            );
         }
         Ok(summary)
     }
@@ -3156,6 +3183,7 @@ impl Registry {
             stopped_by: None,
         };
         let definition = automation.definition.clone();
+        let was_enabled = automation.enabled;
         if !project_open {
             firing.state = FiringState::Failed;
             firing.finished_ms = Some(now_ms);
@@ -3229,12 +3257,14 @@ impl Registry {
                 LifecycleCause::ProjectUnavailable,
                 Some(firing.id),
             )?;
-            automation_notifications::queue(
-                &tx,
-                &automation,
-                LifecycleCause::ProjectUnavailable,
-                Some(firing.id),
-            )?;
+            if was_enabled {
+                automation_notifications::queue(
+                    &tx,
+                    &automation,
+                    LifecycleCause::ProjectUnavailable,
+                    Some(firing.id),
+                )?;
+            }
         }
         history::prune(
             &tx,
@@ -3350,6 +3380,7 @@ impl Registry {
                 limits,
             )?
         };
+        let was_enabled = automation.enabled;
         if !firing.state.is_active() {
             firing.finished_ms = Some(now_ms);
             automation.release(firing.id);
@@ -3369,12 +3400,14 @@ impl Registry {
                 LifecycleCause::PrecheckPaused,
                 Some(firing.id),
             )?;
-            automation_notifications::queue(
-                &tx,
-                &automation,
-                LifecycleCause::PrecheckPaused,
-                Some(firing.id),
-            )?;
+            if was_enabled {
+                automation_notifications::queue(
+                    &tx,
+                    &automation,
+                    LifecycleCause::PrecheckPaused,
+                    Some(firing.id),
+                )?;
+            }
         }
         history::prune(
             &tx,
@@ -4012,6 +4045,7 @@ fn refuse_start(
     firing.stopped_by = pause.filter(|_| automation.execution_revision == firing.revision);
     automation.release(firing.id);
     if firing.stopped_by.is_some() {
+        let was_enabled = automation.enabled;
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -4021,12 +4055,14 @@ fn refuse_start(
         write_firing(tx, firing)?;
         write_automation(tx, automation)?;
         automation_audit::record(tx, automation, LifecycleCause::StartPaused, Some(firing.id))?;
-        automation_notifications::queue(
-            tx,
-            automation,
-            LifecycleCause::StartPaused,
-            Some(firing.id),
-        )?;
+        if was_enabled {
+            automation_notifications::queue(
+                tx,
+                automation,
+                LifecycleCause::StartPaused,
+                Some(firing.id),
+            )?;
+        }
     }
     Ok(())
 }

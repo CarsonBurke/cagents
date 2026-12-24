@@ -1461,8 +1461,11 @@ execution settings.
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row under **Automations**, in the notification,
 and in `cagents automation list` and `cagents automation show`. The notification
-opens the automation. Once whatever stopped it is over, the page says that
-nothing holds it up any more, and **Enable…** carries on.
+opens the automation. If a run was cut off or its agent never started, the run's
+own notification says that the automation is paused. Once a stuck run is seen to,
+the page says that nothing holds the automation up any more, and **Enable…**
+carries on. The reason goes away once a later run gets to work. An automation
+that was off already isn't reported as paused.
 
 ### Where an automation's runs appear
 
@@ -1555,7 +1558,8 @@ and pauses the automation, also with a notification.
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it. Its page says
-which of the two to check under **Edit**.
+which of the two to check. After a folder was moved or replaced, save the
+automation again under **Edit** before you enable it.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project

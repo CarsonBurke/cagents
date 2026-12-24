@@ -221,7 +221,7 @@ impl StartProblem {
     fn why_paused(self) -> &'static str {
         match self {
             Self::Folder => {
-                "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit, then enable the automation again."
+                "cagents couldn't use its folder: it may have been moved, deleted or replaced. Check it under Edit and save it again, then enable the automation."
             }
             Self::Account => {
                 "cagents couldn't use its account. Check the account under Edit, then enable the automation again."
@@ -253,10 +253,15 @@ pub const WAITED_FOR_ANSWER: &str = "The run before it was waiting for your answ
 
 /// The receipt with which the system paused the automation last, of `events`
 /// newest first; `None` when its owner paused it, or enabled it again since.
+/// One its owner had already turned off, or never enabled, is the system's only
+/// while it is blocked, which keeps it from being enabled.
 pub fn system_pause(events: impl IntoIterator<Item = LifecycleEvent>) -> Option<LifecycleEvent> {
-    events
+    let mut off = events
         .into_iter()
         .take_while(|event| !event.enabled)
+        .peekable();
+    let blocked = off.peek().is_some_and(|newest| newest.blocked);
+    let pause = off
         .find(|event| {
             event.cause.why_paused(None).is_some()
                 || matches!(
@@ -264,7 +269,17 @@ pub fn system_pause(events: impl IntoIterator<Item = LifecycleEvent>) -> Option<
                     LifecycleCause::Created | LifecycleCause::Disabled
                 )
         })
-        .filter(|event| event.cause.why_paused(None).is_some())
+        .filter(|event| event.cause.why_paused(None).is_some())?;
+    if blocked {
+        return Some(pause);
+    }
+    // The oldest receipt since it last ran is what turned it off.
+    let turned_off = off.last().map_or(pause.cause, |event| event.cause);
+    let by_owner = matches!(
+        turned_off,
+        LifecycleCause::Created | LifecycleCause::Disabled | LifecycleCause::Edited
+    );
+    (!by_owner).then_some(pause)
 }
 
 impl LifecycleCause {
@@ -306,7 +321,7 @@ impl LifecycleCause {
                 "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
             }
             Self::ReleaseBlocked => {
-                "cagents couldn't close its last run's chat. End that chat, then enable the automation again."
+                "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
             }
             Self::Created
             | Self::Edited
