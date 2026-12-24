@@ -12,6 +12,8 @@ const CANNOT_CHECK_OUT: &str = "can't check a pull request out for another compu
 fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswered> {
     let (within, cannot) = match request {
         Request::Project { .. }
+        | Request::Branches { .. }
+        | Request::Compare { .. }
         | Request::Trust { .. }
         | Request::Start { .. }
         | Request::Cancel { .. } => (Duration::from_secs(45), CANNOT_CREATE),
@@ -61,6 +63,48 @@ pub fn load_project(
     )? {
         Reply::Project(project) => Ok(*project),
         reply => unexpected(reply),
+    }
+}
+
+/// The branches `repository` has, as last fetched.
+pub fn load_branches(
+    repository: &Path,
+    cancel: &CancellationToken,
+) -> Result<WorktreeRefs, String> {
+    if !crate::device::is_remote() {
+        return branches(repository, cancel);
+    }
+    match ask(
+        &Request::Branches {
+            repository: repository.to_owned(),
+        },
+        cancel,
+    )? {
+        Reply::Branches(branches) => Ok(*branches),
+        reply => unexpected(reply).map_err(String::from),
+    }
+}
+
+/// How far `commit` is ahead of and behind `with`.
+pub fn compare_commits(
+    repository: &Path,
+    commit: &Oid,
+    with: &Oid,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), String> {
+    if !crate::device::is_remote() {
+        return compare(repository, commit, with, cancel);
+    }
+    match ask(
+        &Request::Compare {
+            repository: repository.to_owned(),
+            commit: commit.clone(),
+            with: with.clone(),
+        },
+        cancel,
+    )? {
+        Reply::Compared { ahead, behind } => Ok((ahead, behind)),
+        reply => unexpected(reply).map_err(String::from),
     }
 }
 

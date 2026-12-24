@@ -16,9 +16,10 @@ use crate::{
     model::OperationId,
     pull_request_checkout::{self as pull_request, CheckoutTarget, PreparedCheckout},
     repository::{
-        CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan,
+        CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan, Oid,
         PrWorktreeCreationConsent, RepositoryError, RepositoryService, ValidationError,
         VerifiedPrCheckout, WorktreeInput, WorktreeOperationReport, WorktreeProgressStage,
+        WorktreeRefs,
     },
     worktree_setup::{self, SetupPlan, SetupPreparation},
 };
@@ -36,6 +37,17 @@ pub enum Request {
     /// typed. Changes nothing.
     Project {
         repository: PathBuf,
+    },
+    /// The branches the dialog says what a request would create from. Asks no
+    /// remote, and changes nothing.
+    Branches {
+        repository: PathBuf,
+    },
+    /// How far one commit of a repository is from another.
+    Compare {
+        repository: PathBuf,
+        commit: Oid,
+        with: Oid,
     },
     /// Records that a person approved this exact setup plan.
     Trust {
@@ -88,6 +100,8 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Reply {
     Project(Box<Project>),
+    Branches(Box<WorktreeRefs>),
+    Compared { ahead: u64, behind: u64 },
     Trusted,
     Resolved(Result<Box<CreateWorktreeRequest>, Refusal>),
     Progress(Progress),
@@ -194,6 +208,8 @@ impl Request {
     pub fn changes(&self) -> bool {
         match self {
             Self::Project { .. }
+            | Self::Branches { .. }
+            | Self::Compare { .. }
             | Self::Resolve { .. }
             | Self::Follow { .. }
             | Self::Operations { .. } => false,
@@ -233,6 +249,24 @@ pub fn project(
         managed_directory,
         setup: setup(repository, cancel),
     }
+}
+
+pub fn branches(repository: &Path, cancel: &CancellationToken) -> Result<WorktreeRefs, String> {
+    RepositoryService::system("git")
+        .worktree_refs(repository, cancel)
+        .map_err(|error| error.to_string())
+}
+
+/// How many commits `commit` has that `with` lacks, and the other way around.
+pub fn compare(
+    repository: &Path,
+    commit: &Oid,
+    with: &Oid,
+    cancel: &CancellationToken,
+) -> Result<(u64, u64), String> {
+    RepositoryService::system("git")
+        .ahead_behind(repository, commit, with, cancel)
+        .map_err(|error| error.to_string())
 }
 
 fn setup(repository: &Path, cancel: &CancellationToken) -> Result<Option<Setup>, String> {

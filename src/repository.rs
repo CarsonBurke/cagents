@@ -1162,7 +1162,7 @@ pub struct RemoteHead {
 }
 
 /// Everything one `for-each-ref` walk yields.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RefListing {
     pub local: Vec<LocalRefRecord>,
     pub remote: Vec<RemoteRefRecord>,
