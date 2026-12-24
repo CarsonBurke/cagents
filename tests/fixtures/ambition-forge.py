@@ -38,8 +38,8 @@ BARE = ROOT / "forge.git"
 SLUG = "octo-org/purse"
 ADDRESS = f"https://github.com/{SLUG}"
 LOGIN = "fixture"
-PULLS, ISSUES, RUNS, BASE = (CONFIG / f"fixture-forge-{name}.json"
-                             for name in ("prs", "issues", "runs", "base-checks"))
+PULLS, ISSUES, RUNS, BASE, HISTORY = (CONFIG / f"fixture-forge-{name}.json" for name in (
+    "prs", "issues", "runs", "base-checks", "base-commits"))
 SOURCE = {"cagentsd", "cagents", "cagents-ui"}
 
 
@@ -86,9 +86,23 @@ def change(path):
             json.dump(rows, stream)
 
 
-def rollup(status, conclusion="", run=0):
+def rollup(status, conclusion="", run=0, started=None):
     return [{"__typename": "CheckRun", "name": "test", "status": status, "conclusion": conclusion,
-             "workflowName": "CI", "detailsUrl": f"{ADDRESS}/actions/runs/{run}/job/{run}"}]
+             "workflowName": "CI", "detailsUrl": f"{ADDRESS}/actions/runs/{run}/job/{run}", "startedAt": started}]
+
+
+def publish_main():
+    """Main's last commits, each with its own checks and the pull request it came from."""
+    with change(HISTORY) as history:
+        runs = {row["headSha"]: row for row in load(RUNS) if row["event"] == "push"}
+        landed = {row["mergeCommit"]["oid"]: row["number"] for row in load(PULLS) if row.get("mergeCommit")}
+        history[:] = [{"oid": oid, "associatedPullRequests": [landed[oid]] if oid in landed else [],
+                       "statusCheckRollup": rollup(run["status"].upper(), run["conclusion"].upper(),
+                                                   run["databaseId"], run["createdAt"]) if run else []}
+                      for oid in git("log", "--first-parent", "-20", "--format=%H", "main").splitlines()
+                      for run in [runs.get(oid)]]
+        with atomic_fixture_write("AMBITION_ROOT", BASE) as stream:
+            json.dump(history[0]["statusCheckRollup"], stream)
 
 
 def merged_tree(head):
@@ -124,8 +138,7 @@ def begin(sha, kind, name, title):
                      "status": "in_progress", "conclusion": "", "createdAt": now(),
                      "url": f"{ADDRESS}/actions/runs/{number}"})
     if kind == "push":
-        with change(BASE) as checks:
-            checks[:] = rollup("IN_PROGRESS", run=number)
+        publish_main()
     subprocess.Popen([sys.executable, "-I", str(HERE), "check", str(number)], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return number
@@ -157,11 +170,9 @@ def check(number):
         for row in runs:
             if row["databaseId"] == number:
                 row.update(status="completed", conclusion=conclusion)
-    done = rollup("COMPLETED", conclusion.upper(), number)
+    done = rollup("COMPLETED", conclusion.upper(), number, run["createdAt"])
     if run["event"] == "push":
-        if git("rev-parse", "main") == sha:
-            with change(BASE) as checks:
-                checks[:] = done
+        publish_main()
     else:
         with change(PULLS) as pulls:
             for pull in pulls:
