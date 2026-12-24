@@ -1377,7 +1377,7 @@ const CLAUDE_SETTINGS: &[&str] = &[
 /// which its telemetry reads.
 ///
 /// A daemon from before these were known refuses a chat whose execution
-/// environment names one, so a client sends them only in the chat's recipe.
+/// environment names one. One that takes them offers `ChatClaudeSettings`.
 #[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn documented_claude_setting(provider: Provider, name: &str) -> bool {
     provider == Provider::Claude && (CLAUDE_SETTINGS.contains(&name) || name.starts_with("OTEL_"))
