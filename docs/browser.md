@@ -228,8 +228,11 @@ Chromium's subprocesses.
     into the person's own. While they are over the pane, the page hears that
     a file is, so it can show where it takes one; on the drop the UI hands
     the host their paths, the files enter the page anew, with their kinds,
-    and drop a moment later, and the page gets their contents as in any
-    browser. Dropped where the page takes none, they don't open in its
+    which lets its renderer read them, and drop once the page says it takes
+    them there. A page has half a second to say so: one that shows where it
+    takes files only when it hears of some needs a few frames. The page gets
+    their contents as in any browser, unless it was hidden, left or asked
+    something meanwhile. Dropped where the page takes none, they don't open in its
     place, as Chromium would have them do. An agent's page takes none, even
     while the person controls it; its file dialog still opens. The pointer shows
     whether a drop would land, but no image of what is dragged follows it.

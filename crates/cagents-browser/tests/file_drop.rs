@@ -51,6 +51,7 @@ const HIDDEN_AREA: &str = "<title>page</title><style>* { margin: 0 }\
     });\
     zone.addEventListener('drop', (event) => {\
       event.preventDefault();\
+      zone.hidden = true;\
       document.title = `dropped ${event.dataTransfer.files[0].name}`;\
     });\
     </script>";
@@ -147,6 +148,9 @@ fn a_page_hears_of_files_while_they_are_over_it() {
     host.until(titled("left"));
     over(Some((100.0, 50.0)));
     host.until(titled("over Files 0"));
+    drop_at(&host, 50.0, &[&file]);
+    host.until(titled("dropped one.txt"));
+    // A drop that comes before the page heard that files are over it.
     drop_at(&host, 50.0, &[&file]);
     host.until(titled("dropped one.txt"));
 }
