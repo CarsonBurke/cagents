@@ -632,21 +632,8 @@ impl Cagents {
                 if prepared.skipped {
                     return Task::none();
                 }
-                if !prepared.copied.is_empty() || !prepared.skipped_paths.is_empty() {
-                    let copied = prepared.copied.len();
-                    let skipped = prepared.skipped_paths.len();
-                    let summary = if skipped > 0 {
-                        format!(
-                            "Worktree setup copied {copied} file(s) and skipped {skipped} existing or excluded path(s)."
-                        )
-                    } else {
-                        format!("Worktree setup copied {copied} file(s).")
-                    };
-                    self.status = Some(if skipped > 0 {
-                        TransientNotice::warning(Raised::Asked, summary)
-                    } else {
-                        TransientNotice::success(Raised::Asked, summary)
-                    });
+                if let Some(notice) = worktree_setup_notice(&prepared) {
+                    self.status = Some(notice);
                 }
                 if let Some(command) = prepared.command {
                     return self
@@ -1242,6 +1229,39 @@ pub(super) fn worktree_setup_launch_recipe(
     }
 }
 
+/// What setup did besides starting its terminal, when it did anything or
+/// held its commands back.
+fn worktree_setup_notice(
+    prepared: &crate::worktree_setup::SetupPreparation,
+) -> Option<TransientNotice> {
+    let copied = prepared.copied.len();
+    let skipped = prepared.skipped_paths.len();
+    let mut message = Vec::new();
+    if copied > 0 || skipped > 0 {
+        let mut summary = format!(
+            "Worktree setup copied {copied} {}",
+            if copied == 1 { "file" } else { "files" }
+        );
+        if skipped > 0 {
+            summary.push_str(&format!(" and left out {skipped}"));
+        }
+        summary.push('.');
+        message.push(summary);
+    }
+    if prepared.trust_required {
+        message.push("Its setup commands didn't run because you haven't trusted them.".to_owned());
+    }
+    if message.is_empty() {
+        return None;
+    }
+    let message = message.join(" ");
+    Some(if skipped > 0 || prepared.trust_required {
+        TransientNotice::warning(Raised::Asked, message)
+    } else {
+        TransientNotice::success(Raised::Asked, message)
+    })
+}
+
 fn worktree_setup_summary(plan: &crate::worktree_setup::SetupPlan) -> String {
     let mut parts = Vec::new();
     if !plan.copy.is_empty() {
@@ -1347,11 +1367,15 @@ fn worktree_setup_section<'a>(
             let status_note: Element<'a, Message> = if *skip {
                 design::caption("Skipped for this worktree.").into()
             } else if plan.requires_trust() && !trusted {
-                widget::text::caption("Commands are not trusted yet.")
-                    .size(design::TEXT_CAPTION)
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
+                widget::text::caption(if plan.copy.is_empty() {
+                    "Commands don't run until you trust them."
+                } else {
+                    "Commands don't run until you trust them. Files are copied either way."
+                })
+                .size(design::TEXT_CAPTION)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .into()
             } else if plan.requires_trust() {
                 widget::text::caption("Trusted — runs in a setup terminal after creation.")
                     .size(design::TEXT_CAPTION)
@@ -1361,10 +1385,8 @@ fn worktree_setup_section<'a>(
             } else {
                 design::caption("Copies files automatically after creation.").into()
             };
-            let mut action_row: Vec<Element<'a, Message>> = vec![
-                status_note,
-                iced::widget::Space::new().width(Length::Fill).into(),
-            ];
+            let mut action_row: Vec<Element<'a, Message>> =
+                vec![widget::container(status_note).width(Length::Fill).into()];
             if !skip && plan.requires_trust() && !trusted {
                 action_row.push(
                     crate::ui_controls::button::secondary("Trust commands")
@@ -2770,6 +2792,30 @@ mod tests {
             }
         ));
         assert!(fixture.app.worktree_dialog_view().is_some());
+    }
+
+    /// Untrusted commands start no terminal, and the notice says they were
+    /// held back beside what was copied.
+    #[test]
+    fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
+        let mut app = fixture().app;
+        let prepared = crate::worktree_setup::SetupPreparation {
+            copied: vec![".env".into()],
+            trust_required: true,
+            ..Default::default()
+        };
+        let terminals = app.cards.len();
+        drop(app.update(Message::WorktreeSetupPrepared {
+            worktree: "/tmp/worktree".into(),
+            result: Ok(Box::new(prepared)),
+        }));
+        assert_eq!(app.cards.len(), terminals);
+        let notice = &app.notices.entries.back().expect("a notice").notice;
+        assert_eq!(
+            notice.message,
+            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
+        );
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
     }
 
     #[test]
