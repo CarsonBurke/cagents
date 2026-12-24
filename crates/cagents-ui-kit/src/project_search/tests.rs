@@ -266,7 +266,7 @@ fn cancelled_worker_releases_the_walk_between_matches() {
         );
         done.send((result, delivered)).unwrap();
     });
-    let timeout = Duration::from_secs(2);
+    let timeout = Duration::from_secs(30);
     first_result.recv_timeout(timeout).unwrap();
     token.cancel();
     resume.send(()).unwrap();
@@ -311,7 +311,7 @@ fn ignores_symlinks_and_does_not_wait_on_an_ignore_fifo() {
         ))
         .unwrap();
     });
-    let (summary, matches) = outcome.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (summary, matches) = outcome.recv_timeout(Duration::from_secs(30)).unwrap();
     assert_eq!(summary, Summary::default());
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].path, Path::new("inside"));

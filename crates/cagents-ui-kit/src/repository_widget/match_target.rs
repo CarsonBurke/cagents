@@ -44,6 +44,8 @@ pub enum MatchMiss {
     Moved,
     /// A save or a comparison with the file on disk holds the view.
     Busy,
+    /// The file is shown as something other than its text, such as a picture.
+    NotText,
 }
 
 impl MatchTarget {
@@ -135,7 +137,17 @@ impl RepositoryRuntime {
     pub(super) fn land_pending_match(&mut self, card: CardId) -> Option<Task<RepositoryAction>> {
         let (path, target, focus) = self.pending_match.take()?;
         if !self.has_open_file(&path) {
-            return None;
+            // Moving through the matches passes over it without a word.
+            let shown = focus
+                && self.committed_selection.is_none()
+                && self.selected_path() == Some(path.as_path())
+                && !matches!(self.document, DocumentState::Loading { .. });
+            return shown.then(|| {
+                cosmic::Task::done(RepositoryAction::MatchMissed {
+                    card,
+                    miss: MatchMiss::NotText,
+                })
+            });
         }
         // As for a line asked of a loading file: nothing is mounted yet, so
         // the surface that shows the source is simply chosen.

@@ -289,6 +289,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
                 after(SETTLE, card, Action::Settled(settle)),
             ]),
+            Effect::Rewind => iced::widget::scrollable::scroll_to(
+                project_search_ui::list_id(&scope(card)),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(0.0),
+                },
+            )
+            .map(cosmic::Action::App),
+            Effect::Field => focus_field(card, false),
             Effect::Show { index, focus } => self.show_file_match(card, index, focus),
         }
     }
@@ -499,6 +508,9 @@ impl Cagents {
                 }
                 MatchMiss::Busy => {
                     format!("{name} is being saved or compared. Try again in a moment.")
+                }
+                MatchMiss::NotText => {
+                    format!("{name} isn’t shown as text here, so its match isn’t either.")
                 }
             },
         ));

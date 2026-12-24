@@ -65,6 +65,9 @@ pub enum Action {
         view: f32,
     },
     Step(isize),
+    /// The same with the keyboard in the list, which the field takes back:
+    /// the row that has it is no longer the one chosen.
+    Walk(isize),
     /// The match the reader stepped to is still the one chosen.
     Settled(u64),
     /// Go to the chosen match, or the first.
@@ -96,6 +99,10 @@ pub enum Effect {
     /// Scroll the list to this offset, and answer with [`Action::Settled`]
     /// in a moment.
     Reveal { offset: f32, settle: u64 },
+    /// Scroll the list back to its start.
+    Rewind,
+    /// Put the keyboard in the field, with its text as it was.
+    Field,
     /// Show the match without leaving the field, or go to it.
     Show { index: usize, focus: bool },
 }
@@ -346,10 +353,18 @@ impl State {
                 vec![Effect::Search(ticket)]
             }
             Action::Found(ticket, found) => {
-                if ticket == self.ticket {
-                    self.take(found);
+                if ticket != self.ticket {
+                    return Vec::new();
                 }
-                Vec::new()
+                // The list on screen keeps its place whatever it holds, so
+                // it is told where another search's matches begin.
+                let replaces = self.stale && !self.rows.is_empty();
+                self.take(found);
+                if replaces {
+                    vec![Effect::Rewind]
+                } else {
+                    Vec::new()
+                }
             }
             Action::Finished(ticket, result) => {
                 if ticket != self.ticket {
@@ -392,6 +407,11 @@ impl State {
                     offset,
                     settle: self.step,
                 }]
+            }
+            Action::Walk(by) => {
+                let mut effects = self.update(Action::Step(by));
+                effects.push(Effect::Field);
+                effects
             }
             Action::Settled(step) => match self.chosen {
                 Some(index) if step == self.step => {
@@ -822,7 +842,10 @@ impl State {
             {
                 return Some(Action::Field { select: false });
             }
-            step_key(event)
+            match step_key(event)? {
+                Action::Step(by) => Some(Action::Walk(by)),
+                action => Some(action),
+            }
         })
     }
 
@@ -974,8 +997,14 @@ mod tests {
         assert!(state.update(Action::Due(old)).is_empty());
         let ticket = state.ticket;
         assert_eq!(state.update(Action::Due(ticket)), [Effect::Search(ticket)]);
-        state.update(Action::Found(ticket, vec![found("b.rs", 3)]));
+        assert_eq!(
+            state.update(Action::Found(ticket, vec![found("b.rs", 3)])),
+            [Effect::Rewind],
+            "the list starts over with them"
+        );
         assert_eq!(state.matches, [found("b.rs", 3)]);
+        let more = state.update(Action::Found(ticket, vec![found("c.rs", 3)]));
+        assert!(more.is_empty(), "and stays where it is as more come");
         assert_eq!(state.update(Action::Query(String::new())), [Effect::Stop]);
         assert!(state.rows.is_empty() && state.status().is_none());
     }
@@ -1022,6 +1051,11 @@ mod tests {
         assert_eq!(step(&mut state, -1), 1);
         state.update(Action::Fold("a.rs".into()));
         assert_eq!(step(&mut state, 1), 3);
+        // From the list, the keyboard goes back to the field, whose Enter
+        // is for the match now chosen.
+        let walked = state.update(Action::Walk(-1));
+        assert_eq!(walked.last(), Some(&Effect::Field));
+        state.update(Action::Step(1));
         // Only the last of several steps shows its match.
         let last = state.step;
         assert!(state.update(Action::Settled(0)).is_empty());
