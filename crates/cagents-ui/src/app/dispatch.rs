@@ -1426,7 +1426,8 @@ impl Cagents {
                         Task::none()
                     };
                     let drafts = self.new_chat_defaults_changed(&new_chats);
-                    return Task::batch([candidates, accounts, drafts]);
+                    let trust = self.settle_project_trust(None);
+                    return Task::batch([candidates, accounts, drafts, trust]);
                 }
                 Task::none()
             }

@@ -17,8 +17,11 @@ pub(in crate::app) struct Question {
     provider: Provider,
     /// What trusting the project turns on, each in a few words.
     brings: Vec<String>,
-    /// The save that carries the answer, and what the settings held before.
-    saving: Option<(u64, Option<bool>)>,
+    /// The draft's revision when its message was sent, to send it unchanged
+    /// once another chat's answer settles this.
+    revision: u64,
+    /// The save that carries the answer.
+    saving: Option<u64>,
 }
 
 impl Question {
@@ -27,6 +30,7 @@ impl Question {
         launch: &chat::Launch,
         projects: &[crate::workspace_model::ModelProject],
         settings: &AppSettings,
+        revision: u64,
     ) -> Option<Self> {
         let recipe = &launch.recipe;
         let home = recipe.environment.get("HOME").map(Path::new);
@@ -40,6 +44,7 @@ impl Question {
             directory: recipe.working_directory.clone(),
             provider: launch.provider,
             brings,
+            revision,
             saving: None,
         })
     }
@@ -85,11 +90,13 @@ impl Cagents {
         runtime.draft_permission.checking_start = Some(pending.attempt);
         Ok(cosmic::task::future(async move {
             let launch = pending.candidate.launch.clone();
-            let question =
-                tokio::task::spawn_blocking(move || Question::of(&launch, &projects, &settings))
-                    .await
-                    // The chat still says what is off once it started.
-                    .unwrap_or_default();
+            let revision = pending.revision;
+            let question = tokio::task::spawn_blocking(move || {
+                Question::of(&launch, &projects, &settings, revision)
+            })
+            .await
+            // The chat still says what is off once it started.
+            .unwrap_or_default();
             action(Action::ProjectTrustChecked(Box::new(Checked {
                 checkpoint: pending,
                 question,
@@ -141,14 +148,14 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let before = self.settings.project_trust.insert(key, trusted);
+        self.settings.project_trust.insert(key, trusted);
         let save = self.save_settings_task(false);
         let generation = self.settings_persistence.save_generation;
         if let Some(question) = self
             .chat_card_runtime_mut(target)
             .and_then(|runtime| runtime.project_trust.as_mut())
         {
-            question.saving = Some((generation, before));
+            question.saving = Some(generation);
         }
         save
     }
@@ -160,40 +167,25 @@ impl Cagents {
         generation: u64,
         saved: bool,
     ) -> Task<Message> {
-        let waiting: Vec<_> = self
-            .cards
-            .values()
-            .filter_map(|card| match card {
-                CardRuntime::Chat(runtime) => {
-                    let question = runtime.project_trust.as_ref()?;
-                    let (save, before) = question.saving?;
-                    // A failed save settles only its own answer; one that
-                    // succeeded holds every answer before it too.
-                    (save == generation || (saved && save < generation))
-                        .then(|| (runtime.target, question.key(), before))
-                }
-                _ => None,
-            })
+        if saved {
+            return self.settle_project_trust(Some(generation));
+        }
+        let failed: Vec<_> = self
+            .project_trust_questions()
+            .filter(|(_, question)| question.saving == Some(generation))
+            .map(|(target, question)| (target, question.key()))
             .collect();
         let mut tasks = Vec::new();
-        for (target, key, before) in waiting {
-            let Some(runtime) = self.chat_card_runtime_mut(target) else {
-                continue;
-            };
-            if saved {
-                let asked = runtime.project_trust.take();
-                if runtime.choosing()
-                    && asked.is_some_and(|question| question.asks_about(&runtime.session.launch))
-                {
-                    tasks.push(self.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-                }
-                continue;
-            }
-            if let Some(question) = runtime.project_trust.as_mut() {
+        for (target, key) in failed {
+            if let Some(question) = self
+                .chat_card_runtime_mut(target)
+                .and_then(|runtime| runtime.project_trust.as_mut())
+            {
                 question.saving = None;
             }
-            match before {
-                Some(answer) => self.settings.project_trust.insert(key, answer),
+            // What is on disk, not what an earlier failed answer left here.
+            match self.settings_persistence.base.project_trust.get(&key) {
+                Some(answer) => self.settings.project_trust.insert(key, *answer),
                 None => self.settings.project_trust.remove(&key),
             };
             tasks.push(self.decline_send(
@@ -203,6 +195,70 @@ impl Cagents {
             ));
         }
         Task::batch(tasks)
+    }
+
+    /// Lets go of every question the settings on disk now answer, given in
+    /// this chat, another one, the settings or another window. A message is
+    /// sent as it was when the person sent it; one changed since waits for
+    /// them. `generation` is the save of this window's that landed, if one
+    /// did.
+    pub(in crate::app) fn settle_project_trust(
+        &mut self,
+        generation: Option<u64>,
+    ) -> Task<Message> {
+        let base = &self.settings_persistence.base;
+        let settled: Vec<_> = self
+            .project_trust_questions()
+            .filter(|(_, question)| {
+                question.saving.map_or_else(
+                    || base.trusts_project(&question.project).is_some(),
+                    // A later save holds every answer before it too.
+                    |save| generation.is_some_and(|landed| save <= landed),
+                )
+            })
+            .map(|(target, _)| target)
+            .collect();
+        let mut tasks = Vec::new();
+        for target in settled {
+            let Some(runtime) = self.chat_card_runtime_mut(target) else {
+                continue;
+            };
+            let Some(question) = runtime.project_trust.take() else {
+                continue;
+            };
+            if runtime.choosing()
+                && question.asks_about(&runtime.session.launch)
+                && (question.saving.is_some() || question.revision == runtime.revision)
+            {
+                tasks.push(self.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn project_trust_questions(&self) -> impl Iterator<Item = (Target, &Question)> {
+        self.cards.values().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some((runtime.target, runtime.project_trust.as_ref()?)),
+            _ => None,
+        })
+    }
+
+    /// The projects the person added, with whether their chats trust each.
+    pub(in crate::app) fn project_trust_answers(&self) -> Vec<cagents_ui_settings::ProjectAnswer> {
+        let mut answers: Vec<_> = self
+            .workspace_model
+            .projects
+            .iter()
+            .map(|project| cagents_ui_settings::ProjectAnswer {
+                project: project.repository.to_string_lossy().into_owned(),
+                name: project.name.clone(),
+                trusted: self.settings.trusts_project(&project.repository) == Some(true),
+            })
+            .collect();
+        answers.sort_by(|a, b| {
+            (a.name.to_lowercase(), &a.project).cmp(&(b.name.to_lowercase(), &b.project))
+        });
+        answers
     }
 
     /// The card that asks draft `runtime`'s question, where its agent's other
@@ -215,7 +271,7 @@ impl Cagents {
     }
 
     /// What the sidebar calls the project recorded under `project`.
-    pub(in crate::app) fn project_trust_name(&self, project: &Path) -> String {
+    fn project_trust_name(&self, project: &Path) -> String {
         let listed = self
             .workspace_model
             .projects
@@ -262,8 +318,9 @@ impl Question {
             widget::column::with_children(vec![
                 heading.into(),
                 design::body(format!(
-                    "It brings its own {}. Trust it only if you trust who wrote it.",
-                    listed(&self.brings)
+                    "It brings {}, which can let {} run commands without asking you. Trust it only if you trust who wrote it.",
+                    listed(&self.brings),
+                    self.provider.label()
                 ))
                 .into(),
                 design::caption(format!(

@@ -205,6 +205,54 @@ async fn an_answer_that_cannot_be_saved_sends_nothing_and_asks_again() {
     assert!(fixture.starting());
 }
 
+/// Another window's answer, or this window's setting, settles the question.
+#[tokio::test]
+async fn an_answer_given_elsewhere_sends_the_message_unless_it_changed_since() {
+    for changed in [false, true] {
+        let mut fixture = Fixture::new(true).await;
+        fixture.send().await;
+        assert!(fixture.asks());
+        drop(fixture.app.settle_project_trust(None));
+        assert!(fixture.asks(), "nothing was answered yet");
+        if changed {
+            let runtime = fixture.app.chat_runtime_mut(fixture.target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text("half a th"));
+            runtime.revision += 1;
+        }
+        let key = fixture.checkout.repository.to_string_lossy().into_owned();
+        fixture
+            .app
+            .settings
+            .project_trust
+            .insert(key.clone(), false);
+        Arc::make_mut(&mut fixture.app.settings_persistence.base)
+            .project_trust
+            .insert(key, false);
+        let sending = fixture.app.settle_project_trust(None);
+        assert!(!fixture.asks());
+        assert_eq!(!messages(sending).await.is_empty(), !changed);
+    }
+}
+
+/// A second press before the first answer is kept changes nothing.
+#[tokio::test]
+async fn the_first_answer_pressed_is_the_one_kept() {
+    let mut fixture = Fixture::new(true).await;
+    fixture.send().await;
+    let first = fixture
+        .app
+        .handle_chat_ui(Action::AnswerProjectTrust(fixture.target, false));
+    drop(
+        fixture
+            .app
+            .handle_chat_ui(Action::AnswerProjectTrust(fixture.target, true)),
+    );
+    for message in messages(first).await {
+        drop(fixture.app.update(message));
+    }
+    assert_eq!(fixture.saved_answer(), Some(false));
+}
+
 #[tokio::test]
 async fn a_draft_moved_to_another_folder_no_longer_asks() {
     let mut fixture = Fixture::new(true).await;

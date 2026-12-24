@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::{
-    agent_execution::{Origin, permission},
+    agent_execution::Origin,
     chat::{
         DeliveryKind, Item, ItemContent, Role,
         protocol::{Adapter, ProcessSpec, TransportSpec},
@@ -51,16 +51,41 @@ fn apply_with(
         return None;
     }
     let launch = &session.launch;
-    let (projects, agent) = {
-        let registry = super::super::agent_execution::registry(host).ok()?;
+    let provider = launch.provider;
+    let read = || {
+        let registry = super::super::agent_execution::registry(host).map_err(|e| e.to_string())?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        (registry.projects(), registry.agent_of_session(session.id))
+        let agent = registry.agent_of_session(session.id);
+        Ok::<_, String>((registry.projects().map_err(|e| e.to_string())?, agent))
     };
-    let projects = projects
-        .inspect_err(|error| tracing::warn!(%error, "Cannot read projects to trust one"))
-        .ok()?;
+    let (projects, agent) = match read() {
+        Ok(read) => read,
+        Err(error) => {
+            tracing::warn!(%error, "Cannot read projects to trust one");
+            // Left unsaid, Codex could record the folder as trusted.
+            if provider == Provider::Codex
+                && let Some(untrusted) =
+                    project_trust::codex_undecided(&launch.recipe, &spec.working_directory)
+            {
+                adapter.trust_project(untrusted);
+            }
+            return None;
+        }
+    };
     let home = spec.environment.get("HOME").map(Path::new);
     let place = Place::of(&spec.working_directory, &projects, home)?;
+    let settings = settings();
+    let unread = settings.is_none();
+    let decision = project_trust::decide(
+        provider,
+        &launch.recipe,
+        &place,
+        // Settings that can't be read may say no.
+        &settings.unwrap_or_else(|| AppSettings {
+            trust_projects_in_chats: false,
+            ..AppSettings::default()
+        }),
+    );
     // An agent that has to ask may write the rules a project brings. Handing
     // them to an agent it starts would let that one do what it can't.
     let started_by_agent = match agent {
@@ -68,16 +93,10 @@ fn apply_with(
         Ok(None) => managed,
         Err(_) => true,
     };
-    if started_by_agent
-        && permission::Ceiling::conversation(launch.provider, None, &launch.recipe).tier()
-            != permission::Tier::Full
-    {
-        return None;
-    }
-    match project_trust::decide(launch.provider, &launch.recipe, &place, &settings()?) {
-        Decision::ProvidersOwn => None,
-        Decision::Trust => {
-            match launch.provider {
+    match decision {
+        Decision::ProvidersOwn => return None,
+        Decision::Trust if !started_by_agent => {
+            match provider {
                 Provider::Claude => {
                     project_trust::trust_claude(&mut spec.arguments, &launch.recipe, &place);
                 }
@@ -89,29 +108,43 @@ fn apply_with(
                 }
                 _ => adapter.trust_project(project_trust::codex_config(&place, true)),
             }
-            None
+            return None;
         }
-        Decision::Refuse | Decision::Ask => {
-            adapter.trust_project(project_trust::codex_config(&place, false));
-            let off = project_trust::brings(launch.provider, &launch.recipe, &place);
-            (!off.is_empty()).then(|| Item {
-                id: NOTICE.into(),
-                role: Role::System,
-                content: ItemContent::Delivery {
-                    kind: DeliveryKind::Notice,
-                    from: String::new(),
-                    sender: String::new(),
-                    summary: "This project isn’t trusted".into(),
-                    body: format!(
-                        "This chat started without what it brings: {}. You can trust it in Settings, under Projects. A new chat then has it.",
-                        off.join(", ")
-                    ),
-                },
-                started_at: None,
-                at: None,
-            })
-        }
+        Decision::Trust | Decision::Refuse | Decision::Ask => {}
     }
+    if provider == Provider::Codex {
+        adapter.trust_project(project_trust::codex_config(&place, false));
+    }
+    let off = project_trust::brings(provider, &launch.recipe, &place);
+    if off.is_empty() {
+        return None;
+    }
+    let remedy = if started_by_agent {
+        format!(
+            "An agent started this chat, which doesn’t trust the project for it. To have these in such chats, trust the project in {} itself.",
+            provider.label()
+        )
+    } else if unread {
+        "Your settings couldn’t be read, so they are off.".into()
+    } else {
+        "You can trust the project in Settings, under Projects. A new chat then has them.".into()
+    };
+    Some(Item {
+        id: NOTICE.into(),
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "This project isn’t trusted".into(),
+            body: format!(
+                "This chat started without what the project brings: {}. {remedy}",
+                off.join(", ")
+            ),
+        },
+        started_at: None,
+        at: None,
+    })
 }
 
 #[cfg(test)]

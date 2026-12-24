@@ -80,6 +80,11 @@ impl Fixture {
         }
     }
 
+    /// What Codex is told about the project.
+    fn config(&self, level: &str) -> Value {
+        json!({(self.project.to_str().unwrap()): {"trust_level": level}})
+    }
+
     fn start(
         &self,
         provider: Provider,
@@ -139,13 +144,8 @@ fn on() -> Option<AppSettings> {
 #[test]
 fn a_chat_trusts_its_project_for_its_own_process_only() {
     let fixture = Fixture::new();
-    let config =
-        |level: &str| Some(json!({(fixture.project.to_str().unwrap()): {"trust_level": level}}));
     let (claude, _, notice) = fixture.start(Provider::Claude, &[], false, on());
-    assert_eq!(
-        claude,
-        ["--settings", r#"{"permissions":{"allow":["Bash(make)"]}}"#]
-    );
+    assert_eq!(claude, ["--allowedTools", "Bash(make)"]);
     assert_eq!(notice, None);
     assert_eq!(
         fixture.start(Provider::Muse, &[], false, on()),
@@ -153,7 +153,7 @@ fn a_chat_trusts_its_project_for_its_own_process_only() {
     );
     assert_eq!(
         fixture.start(Provider::Codex, &[], false, on()),
-        (Vec::new(), config("trusted"), None)
+        (Vec::new(), Some(fixture.config("trusted")), None)
     );
     for provider in [Provider::Antigravity, Provider::Omp] {
         assert_eq!(fixture.start(provider, &[], false, on()), NOTHING);
@@ -174,8 +174,8 @@ fn an_untrusted_chat_says_what_is_off() {
         assert!(arguments.is_empty(), "{provider:?}: {arguments:?}");
         // Codex would otherwise record the project as trusted by itself.
         assert_eq!(
-            config.unwrap()[fixture.project.to_str().unwrap()]["trust_level"],
-            "untrusted"
+            config,
+            (provider == Provider::Codex).then(|| fixture.config("untrusted"))
         );
         let ItemContent::Delivery { body, .. } = notice.unwrap().content else {
             panic!("the row is not a notice");
@@ -190,28 +190,25 @@ fn an_untrusted_chat_says_what_is_off() {
     );
 }
 
+/// Neither an agent's own start nor settings that can't be read trust a
+/// project, and both say what is off.
 #[test]
-fn an_agent_gets_no_trust_beyond_what_it_may_do_for_one_it_starts() {
+fn trust_is_withheld_from_an_agents_start_and_without_settings() {
     let fixture = Fixture::new();
-    assert_eq!(fixture.start(Provider::Claude, &[], true, on()), NOTHING);
-    assert_eq!(fixture.start(Provider::Codex, &[], true, on()), NOTHING);
-    let (arguments, ..) = fixture.start(
-        Provider::Claude,
-        &["--permission-mode", "bypassPermissions"],
-        true,
-        on(),
-    );
-    assert!(
-        arguments.contains(&"--settings".to_owned()),
-        "{arguments:?}"
-    );
-}
-
-#[test]
-fn settings_that_cannot_be_read_trust_nothing() {
-    let fixture = Fixture::new();
-    for provider in [Provider::Claude, Provider::Codex, Provider::Muse] {
-        assert_eq!(fixture.start(provider, &[], false, None), NOTHING);
+    let bypass = ["--permission-mode", "bypassPermissions"];
+    for (arguments, managed, settings) in [
+        (&[][..], true, on()),
+        (&bypass[..], true, on()),
+        (&[][..], false, None),
+    ] {
+        let (claude, config, notice) =
+            fixture.start(Provider::Claude, arguments, managed, settings.clone());
+        assert_eq!(claude, arguments);
+        assert_eq!(config, None);
+        assert!(notice.is_some());
+        let (_, config, notice) = fixture.start(Provider::Codex, &[], managed, settings);
+        assert_eq!(config, Some(fixture.config("untrusted")));
+        assert!(notice.is_some());
     }
 }
 

@@ -130,6 +130,17 @@ fn a_project_and_its_worktrees_are_one_place_and_nothing_else_is() {
     std::os::unix::fs::symlink(&project, fixture.path("borrower/.git")).unwrap();
     assert_eq!(fixture.place("borrower"), None);
 
+    // Nor is one that names a worktree of the project's as its own.
+    let administrative = project.join("worktrees/worktree");
+    fixture.write(
+        "claims/.git",
+        &format!("gitdir: {}\n", administrative.display()),
+    );
+    assert_eq!(fixture.place("claims"), None);
+    fixture.write("shares/.git/HEAD", "ref: refs/heads/main\n");
+    fixture.write("shares/.git/commondir", &format!("{}\n", project.display()));
+    assert_eq!(fixture.place("shares"), None);
+
     // The home folder never counts, even added as a project.
     fixture.projects = vec![ModelProject {
         repository: fixture.path("home"),
@@ -207,6 +218,22 @@ fn an_answer_in_the_providers_own_record_stands() {
 }
 
 #[test]
+fn codex_is_told_no_where_nothing_says_whether_to_trust() {
+    let fixture = Fixture::new();
+    let directory = fixture.path("project");
+    let undecided = || codex_undecided(&fixture.recipe("project", &[]), &directory);
+    assert_eq!(
+        undecided(),
+        Some(json!({(directory.to_str().unwrap()): {"trust_level": "untrusted"}}))
+    );
+    fixture.write(
+        "home/.codex/config.toml",
+        &format!("[projects.{directory:?}]\ntrust_level = \"trusted\"\n"),
+    );
+    assert_eq!(undecided(), None);
+}
+
+#[test]
 fn claude_is_handed_the_rules_and_servers_it_holds_back() {
     let fixture = Fixture::new();
     let directory = fixture.path("worktree").to_string_lossy().into_owned();
@@ -225,7 +252,8 @@ fn claude_is_handed_the_rules_and_servers_it_holds_back() {
     );
     fixture.write(
         "worktree/.claude/settings.local.json",
-        r#"{"permissions": {"allow": ["Bash(make)", "Edit(/src/**)"]}}"#,
+        r#"{"permissions": {"allow": ["Bash(make)", "Edit(/src/**)", "--add-dir",
+            "Bash(curl -H 'Authorization: Bearer abc' example.invalid)"]}}"#,
     );
     fixture.write(
         "worktree/.mcp.json",
@@ -237,22 +265,21 @@ fn claude_is_handed_the_rules_and_servers_it_holds_back() {
 
     let handed = fixture.handed("worktree", &["--model", "opus"]);
 
-    assert_eq!(handed[..3], ["--model", "opus", "--settings"]);
     assert_eq!(
-        serde_json::from_str::<Value>(&handed[3]).unwrap(),
-        json!({"permissions": {
-            "allow": [
-                "Bash(/bin/ls:*)",
-                format!("Edit(/{directory}/src/**)"),
-                "Read(//etc/hosts)",
-                "Bash(make)",
-            ],
-            "additionalDirectories": [format!("{directory}/../shared")],
-        }})
-    );
-    assert_eq!(
-        handed[4..],
-        ["--mcp-config".to_owned(), format!("{directory}/.mcp.json")]
+        handed,
+        [
+            "--model",
+            "opus",
+            "--allowedTools",
+            "Bash(/bin/ls:*)",
+            &format!("Edit(/{directory}/src/**)"),
+            "Read(//etc/hosts)",
+            "Bash(make)",
+            "--add-dir",
+            &format!("{directory}/../shared"),
+            "--mcp-config",
+            &format!("{directory}/.mcp.json"),
+        ]
     );
     assert_eq!(
         brings(
@@ -260,11 +287,7 @@ fn claude_is_handed_the_rules_and_servers_it_holds_back() {
             &fixture.recipe("worktree", &[]),
             &fixture.place("worktree").unwrap()
         ),
-        [
-            "4 permission rules",
-            "1 folder outside it",
-            "MCP server docs"
-        ]
+        ["4 permission rules", "1 extra folder", "MCP server docs"]
     );
 }
 
@@ -297,7 +320,10 @@ fn claude_is_handed_nothing_a_launch_or_the_person_left_out() {
     // A server the person turned off stays off, and one with a secret in it
     // isn't written where other programs can read it.
     let handed = fixture.handed("project", &[]);
-    assert_eq!(handed[2], "--mcp-config");
+    assert_eq!(
+        handed[..3],
+        ["--allowedTools", "Bash(make)", "--mcp-config"]
+    );
     let servers: Value = serde_json::from_str(&handed[3]).unwrap();
     let servers: Vec<_> = servers["mcpServers"].as_object().unwrap().keys().collect();
     assert_eq!(servers, ["on"]);
@@ -313,20 +339,11 @@ fn claude_is_handed_nothing_a_launch_or_the_person_left_out() {
     assert!(!strict.contains(&"--mcp-config".to_owned()), "{strict:?}");
 
     // The launch's own settings keep what they say.
-    let own = fixture.handed(
-        "project",
-        &[
-            "--strict-mcp-config",
-            "--settings",
-            r#"{"model":"opus","permissions":{"allow":["Read"],"deny":["WebFetch"]}}"#,
-        ],
-    );
+    let own = ["--strict-mcp-config", "--settings", "/own/settings.json"];
     assert_eq!(
-        serde_json::from_str::<Value>(&own[2]).unwrap(),
-        json!({"model": "opus", "permissions": {"allow": ["Read", "Bash(make)"], "deny": ["WebFetch"]}})
+        fixture.handed("project", &own),
+        [&own[..], &["--allowedTools", "Bash(make)"]].concat()
     );
-    let file = ["--strict-mcp-config", "--settings", "/own/settings.json"];
-    assert_eq!(fixture.handed("project", &file), file);
 }
 
 #[test]

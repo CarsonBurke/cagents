@@ -73,7 +73,7 @@ pub struct DefaultChoice {
     pub selected: bool,
 }
 
-/// Whether chats trust one project, as the person answered.
+/// Whether new chats trust one project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectAnswer {
     /// The project, as the settings keep it.
@@ -428,7 +428,7 @@ fn trust_settings<'a>(
     let mut settings = vec![
         toggle(
             SettingsField::TrustProjectsInChats,
-            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. Terminals always ask themselves.",
+            "Uses the permission rules, tools and settings a project brings. When off, a chat asks first. In a terminal, the provider asks you itself.",
             draft.trust_projects_in_chats,
         )
         .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
@@ -449,7 +449,7 @@ fn trust_settings<'a>(
         settings.push(
             setting_field(
                 "Trusted projects",
-                "What you chose for each, from its next chat.",
+                "New chats leave out what a project you turn off brings.",
                 widget::column::with_children(switches)
                     .spacing(space::S)
                     .into(),
@@ -583,7 +583,7 @@ pub struct SettingsContext<'a> {
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
-    /// The projects the person chose to trust or not.
+    /// The projects the person added.
     pub project_trust: Vec<ProjectAnswer>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
@@ -832,7 +832,7 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     setting_field(
                         "Reset all settings",
-                        "Your chats, channels and accounts stay.",
+                        "Your chats, channels and accounts stay. Chats trust your projects again.",
                         ui_controls::button::destructive("Reset…")
                             .name("Reset all settings")
                             .id(widget::Id::new("settings.reset"))

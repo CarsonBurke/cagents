@@ -1196,7 +1196,6 @@ impl Cagents {
             return Some((SendRefusal::StaleComposer, changed.into()));
         }
         self.attachments_elsewhere_refusal(checkpoint.target.card, &checkpoint.attachments)
-            .map(|(reason, note)| (reason, note.into()))
     }
 
     /// Says beside composer `target` why its message was not sent: a Send that

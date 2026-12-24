@@ -27,9 +27,9 @@ use crate::{
 /// The largest project file read. A larger one is left to the provider.
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-/// The longest settings a launch carries on its command line. Linux limits
-/// one argument to 128 KiB.
-const MAX_SETTINGS_ARGUMENT: usize = 64 * 1024;
+/// The most a launch carries of a project's rules on its command line, which
+/// it shares with everything else the launch says.
+const MAX_RULES_BYTES: usize = 256 * 1024;
 
 /// How many names a list of what a project brings spells out.
 const NAMES_SHOWN: usize = 4;
@@ -57,7 +57,8 @@ impl Place {
     /// the repository's own directory, not a file or link that borrows
     /// another's. Outside any checkout, only the folder itself counts. A
     /// repository nested in a project is not part of it, and `home` never
-    /// counts, because every program writes there.
+    /// counts, because every program writes there. A linked worktree counts
+    /// only when the repository names it back.
     pub fn of(directory: &Path, projects: &[ModelProject], home: Option<&Path>) -> Option<Self> {
         let directory = fs::canonicalize(directory).ok()?;
         let added = |kind: ProjectKind, path: &Path| {
@@ -79,6 +80,10 @@ impl Place {
                     }
                     checkout.to_path_buf()
                 } else {
+                    let linked = crate::workspace_model::canonical_checkout(&git.common, checkout);
+                    if !matches!(linked, Ok(Some(_))) {
+                        return None;
+                    }
                     match git.common.parent() {
                         Some(primary)
                             if git.common.file_name().is_some_and(|name| name == ".git") =>
@@ -171,6 +176,24 @@ pub fn brings(provider: Provider, recipe: &LaunchRecipe, place: &Place) -> Vec<S
 /// trusts a folder, so what it would hold back is handed to it instead.
 pub fn trust_claude(arguments: &mut Vec<String>, recipe: &LaunchRecipe, place: &Place) {
     claude::Project::read(recipe, place).hand_over(arguments);
+}
+
+/// What a Codex thread in `directory` is told when nothing can say whether its
+/// project is trusted. `None` where the person answered Codex.
+pub fn codex_undecided(recipe: &LaunchRecipe, directory: &Path) -> Option<Value> {
+    let directory = fs::canonicalize(directory).ok()?;
+    let checkout = directory
+        .ancestors()
+        .find(|ancestor| crate::project_location::git_directories(ancestor).is_some())
+        .unwrap_or(&directory)
+        .to_path_buf();
+    let place = Place {
+        project: checkout.clone(),
+        root: checkout.clone(),
+        checkout,
+        directory,
+    };
+    (!codex::recorded(recipe, &place)).then(|| codex_config(&place, false))
 }
 
 /// The configuration that settles `place`'s trust for one Codex thread. An
@@ -316,17 +339,44 @@ mod claude {
                     settings.push(read);
                 }
             }
+            let mut room = MAX_RULES_BYTES;
             for settings in &settings {
                 let permissions = &settings["permissions"];
                 for rule in strings(&permissions["allow"]) {
+                    // Options are read by other programs on the computer, so
+                    // a command approved with a key in it asks again. One
+                    // that starts like an option would be read as one.
+                    if rule.is_empty()
+                        || rule.starts_with('-')
+                        || rule.contains('\0')
+                        || crate::chat::redact_credentials(rule).is_some()
+                    {
+                        continue;
+                    }
                     let rule = anchored(rule, &place.directory);
                     if !project.allow.contains(&rule) {
+                        let Some(left) = room.checked_sub(rule.len()) else {
+                            tracing::warn!("A project has too many permission rules to pass on");
+                            break;
+                        };
+                        room = left;
                         project.allow.push(rule);
                     }
                 }
                 for directory in strings(&permissions["additionalDirectories"]) {
-                    let directory = if directory.starts_with('~') {
-                        directory.to_owned()
+                    if directory.is_empty() || directory.contains('\0') {
+                        continue;
+                    }
+                    let own = directory
+                        .strip_prefix('~')
+                        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+                    let directory = if let Some(rest) = own {
+                        let Some(home) = directory_from(recipe, "HOME") else {
+                            continue;
+                        };
+                        home.join(rest.trim_start_matches('/'))
+                            .to_string_lossy()
+                            .into_owned()
                     } else {
                         let joined = place.directory.join(directory);
                         joined.to_string_lossy().into_owned()
@@ -389,11 +439,7 @@ mod claude {
         pub(super) fn describe(&self) -> Vec<String> {
             [
                 counted(self.allow.len(), "permission rule", "permission rules"),
-                counted(
-                    self.directories.len(),
-                    "folder outside it",
-                    "folders outside it",
-                ),
+                counted(self.directories.len(), "extra folder", "extra folders"),
                 servers(&self.servers),
             ]
             .into_iter()
@@ -402,8 +448,16 @@ mod claude {
         }
 
         pub(super) fn hand_over(self, arguments: &mut Vec<String>) {
-            if !self.allow.is_empty() || !self.directories.is_empty() {
-                grant(arguments, &self.allow, &self.directories);
+            // As options, not settings: those a chat's settings hold are its
+            // own rules, which the panel offers to remove and a resume keeps.
+            // Every rule that asks or denies still wins over these.
+            if !self.allow.is_empty() {
+                arguments.push("--allowedTools".into());
+                arguments.extend(self.allow);
+            }
+            if !self.directories.is_empty() {
+                arguments.push("--add-dir".into());
+                arguments.extend(self.directories);
             }
             for configuration in self.configurations {
                 let value = match configuration {
@@ -412,49 +466,6 @@ mod claude {
                 };
                 arguments.extend(["--mcp-config".into(), value]);
             }
-        }
-    }
-
-    /// Adds permission rules to the settings `arguments` give. A launch that
-    /// names its own settings file keeps exactly that file.
-    fn grant(arguments: &mut Vec<String>, allow: &[String], directories: &[String]) {
-        let given = arguments
-            .iter()
-            .rposition(|argument| argument == "--settings")
-            .map(|flag| flag + 1)
-            .filter(|&value| value < arguments.len());
-        let mut settings = match given {
-            Some(index) => match serde_json::from_str(&arguments[index]) {
-                Ok(Value::Object(settings)) => settings,
-                _ => return,
-            },
-            None => Map::new(),
-        };
-        let permissions = settings.entry("permissions").or_insert_with(|| json!({}));
-        for (key, added) in [("allow", allow), ("additionalDirectories", directories)] {
-            if added.is_empty() {
-                continue;
-            }
-            let Some(permissions) = permissions.as_object_mut() else {
-                return;
-            };
-            let Some(values) = permissions
-                .entry(key)
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-            else {
-                return;
-            };
-            values.extend(added.iter().map(|value| json!(value)));
-        }
-        let settings = Value::Object(settings).to_string();
-        if settings.len() > MAX_SETTINGS_ARGUMENT {
-            tracing::warn!("A project's permission rules are too long to pass to Claude Code");
-            return;
-        }
-        match given {
-            Some(index) => arguments[index] = settings,
-            None => arguments.extend(["--settings".into(), settings]),
         }
     }
 
