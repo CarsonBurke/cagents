@@ -26,6 +26,7 @@ thread_local! {
     static CARD_LOOKUP_SCANS: Cell<usize> = const { Cell::new(0) };
     static PERSISTS: Cell<usize> = const { Cell::new(0) };
     static SOURCE_CONTROL_REBINDS: Cell<usize> = const { Cell::new(0) };
+    static GIT_INTEREST_REFRESHES: Cell<usize> = const { Cell::new(0) };
     static SETTINGS_CAPTURES: Cell<usize> = const { Cell::new(0) };
     static CAPTURED_SIDEBAR: std::cell::RefCell<Option<crate::sidebar::SidebarView>> =
         const { std::cell::RefCell::new(None) };
@@ -85,6 +86,12 @@ pub(super) fn record_source_control_rebind() {
     }
     SOURCE_CONTROL_REBINDS.set(SOURCE_CONTROL_REBINDS.get() + 1);
 }
+pub(super) fn record_git_interest_refresh() {
+    if super::projection_oracle::verifying() {
+        return;
+    }
+    GIT_INTEREST_REFRESHES.set(GIT_INTEREST_REFRESHES.get() + 1);
+}
 pub(super) fn record_settings_capture() {
     if super::projection_oracle::verifying() {
         return;
@@ -104,6 +111,10 @@ pub(super) fn captured_sidebar_view() -> Option<crate::sidebar::SidebarView> {
 /// How many times this thread has rebound source control to the focus.
 pub(super) fn source_control_rebinds() -> usize {
     SOURCE_CONTROL_REBINDS.get()
+}
+/// How many times this thread has told local Git which checkouts are in use.
+pub(super) fn git_interest_refreshes() -> usize {
+    GIT_INTEREST_REFRESHES.get()
 }
 /// How many settings saves this thread has captured, whether or not the
 /// window could write them.

@@ -22,6 +22,15 @@ pub(super) enum SweepElapsed {
     Due,
 }
 
+/// What happened to the strip that [`Cagents::follow_strip`] follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StripChange {
+    /// Its focus, camera or panes moved.
+    Moved,
+    /// Another took its place, as for another channel or worktree.
+    Replaced,
+}
+
 impl SweepState {
     pub(super) fn arm(&mut self, deadline: Instant) -> u64 {
         self.deadline = Some(deadline);
@@ -176,8 +185,26 @@ impl Cagents {
         }
     }
 
+    /// Follows the strip after its focus or camera moved.
     pub(super) fn apply_viewport(
         &mut self,
+        update: ViewportUpdate,
+        synchronize_scroll: bool,
+        durable_change: DurableChange,
+    ) -> Task<Message> {
+        self.follow_strip(
+            StripChange::Moved,
+            update,
+            synchronize_scroll,
+            durable_change,
+        )
+    }
+
+    /// Follows the strip after it moved, or after another replaced it, which
+    /// always binds source control to what the new one shows.
+    pub(super) fn follow_strip(
+        &mut self,
+        strip: StripChange,
         update: ViewportUpdate,
         synchronize_scroll: bool,
         durable_change: DurableChange,
@@ -215,8 +242,22 @@ impl Cagents {
         let mut tasks = Vec::new();
         if inspector_source_changed {
             self.sync_pull_request_inspector();
+        }
+        // Before the settings are flushed below, which save the worktree the
+        // window is bound to, and before the handler goes on to act on it.
+        if inspector_source_changed || strip == StripChange::Replaced {
             tasks.push(self.rebind_source_control());
-            tasks.push(self.refresh_git_interest());
+        }
+        if inspector_source_changed {
+            if self.dispatching > 0 && (focus_changed || strip == StripChange::Replaced) {
+                // Git is told once, by the projection, of the binding the
+                // update settles on. Nothing before then needs it.
+                self.owe_projection(OwedProjection::full());
+            } else {
+                // A camera move owes no projection of the binding, and
+                // outside an update none follows.
+                tasks.push(self.refresh_git_interest());
+            }
         }
         // A pane the pointer only passed over is not read.
         if focus_changed {

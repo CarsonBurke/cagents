@@ -898,6 +898,8 @@ impl Cagents {
     /// open pane, in a channel or not, and the selected row. Cheap when
     /// nothing moved, as after most projections.
     pub(super) fn refresh_git_interest(&mut self) -> Task<Message> {
+        #[cfg(test)]
+        terminal_output_tests::record_git_interest_refresh();
         let index = &self.worktree_paths;
         let mut work = BTreeMap::new();
         for card in self

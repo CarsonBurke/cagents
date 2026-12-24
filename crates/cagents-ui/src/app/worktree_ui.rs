@@ -2577,7 +2577,7 @@ impl Cagents {
         let width = self.workspace.viewport_width();
         // Hide before replacing the strip: its former widgets no longer get a
         // chance to send native-surface visibility updates after unmounting.
-        // The warm chat budget waits for `apply_viewport` below, once the
+        // The warm chat budget waits for `follow_strip` below, once the
         // panes this scope shows are visible again and so not candidates.
         self.apply_workspace_surface_visibility(false);
         self.workspace_view_generation = self.workspace_view_generation.wrapping_add(1);
@@ -2620,7 +2620,8 @@ impl Cagents {
                 })
             })
             .collect();
-        let viewport = self.apply_viewport(
+        let viewport = self.follow_strip(
+            lifecycle_reconcile::StripChange::Replaced,
             ViewportUpdate {
                 offset_changed: true,
                 transitions,
@@ -2634,11 +2635,10 @@ impl Cagents {
         // slots regardless: a visible card takes one from the hidden card
         // seen longest ago when the budget is full.
         let residency = self.lifecycle_sweep();
-        let source_control = self.rebind_source_control();
         // Closed panes whose conversation stopped while this strip was not
         // shown go now that it is.
         let returns_to_remove = self.remove_returned_chats();
-        Task::batch([viewport, residency, source_control, returns_to_remove])
+        Task::batch([viewport, residency, returns_to_remove])
     }
 
     /// Where a new terminal or conversation opens: the focused terminal's

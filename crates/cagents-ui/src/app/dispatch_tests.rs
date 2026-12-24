@@ -1,7 +1,7 @@
 //! One input, one projection: a shortcut or palette command that acts by
 //! way of another message dispatches that message within its own update,
 //! held to the same gates, rather than running a whole update of its own.
-use super::terminal_output_tests::projections;
+use super::terminal_output_tests::{git_interest_refreshes, projections, source_control_rebinds};
 use super::tests::KeyPress;
 use super::*;
 use crate::workspace::FocusDirection;
@@ -483,6 +483,129 @@ fn owed_projections_merge_to_what_both_need() {
         assert_eq!(first.clone().merge(second.clone()), merged, "{label}");
         assert_eq!(second.merge(first), merged, "{label} reversed");
     }
+}
+
+/// Updates `app` with `message`, and answers how many times that bound source
+/// control and told local Git which checkouts are in use.
+fn bindings_of(app: &mut Cagents, message: Message) -> (usize, usize) {
+    let before = (source_control_rebinds(), git_interest_refreshes());
+    drop(app.update(message));
+    (
+        source_control_rebinds() - before.0,
+        git_interest_refreshes() - before.1,
+    )
+}
+
+/// The worktree the window's source control is bound to.
+fn bound_worktree(app: &Cagents) -> Option<&Path> {
+    app.sidebar_state
+        .active_worktree()
+        .map(|key| key.canonical_path.as_path())
+}
+
+/// Two panes wide enough to dock their inspectors, with `open` ones open.
+fn inspected_app(open: impl Fn(&Cagents) -> Vec<CardId>) -> (Cagents, CardId, CardId) {
+    let (mut app, first, second) = two_pane_app();
+    drop(app.workspace.resize_viewport(1600.0));
+    for card in open(&app) {
+        app.open_pane_inspector_now(card);
+    }
+    // Opened outside an update, which would have projected this.
+    app.owed_projection = None;
+    drop(app.project_workspace(true));
+    assert_eq!(app.pane_inspectors.source_control(), Some(first));
+    (app, first, second)
+}
+
+/// Changing tab moves the inspector with the focus. Source control is bound
+/// as the focus moves, for what the handler does next, and by the projection;
+/// Git is told of the new checkout only by the projection.
+#[test]
+fn a_tab_change_binds_the_inspector_and_tells_git_once() {
+    let (mut app, first, second) =
+        inspected_app(|app| app.durable.cards.iter().map(|card| card.id).collect());
+    for (command, card, worktree) in [
+        (Command::FocusPane2, second, "/repo/feature"),
+        (Command::FocusPane1, first, "/repo"),
+    ] {
+        assert_eq!(
+            bindings_of(&mut app, Message::RunCommand(command)),
+            (2, 1),
+            "{command:?}"
+        );
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(app.pane_inspectors.source_control(), Some(card));
+        assert_eq!(bound_worktree(&app), Some(Path::new(worktree)));
+        projection_oracle::assert_projected(&mut app);
+    }
+}
+
+/// Opening a channel replaces the strip, which binds source control once, and
+/// the projection binds it again; with the pane drawing the inspector changing
+/// too, that is still all, and Git is told once.
+#[test]
+fn a_channel_switch_binds_the_strip_once_and_tells_git_once() {
+    for inspected in [false, true] {
+        let (mut app, _, second) = if inspected {
+            inspected_app(|app| app.durable.cards.iter().map(|card| card.id).collect())
+        } else {
+            two_pane_app()
+        };
+        drop(app.update(Message::RunCommand(Command::FocusPane2)));
+        assert_eq!(app.workspace.focused(), Some(second));
+        let channel = app.durable.channels[0].id;
+        let card = app.durable.channels[0].cards[0];
+        assert_eq!(
+            bindings_of(
+                &mut app,
+                Message::Sidebar(SidebarAction::OpenChannel {
+                    channel_id: channel
+                })
+            ),
+            (2, 1),
+            "inspected: {inspected}"
+        );
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(
+            app.pane_inspectors.source_control(),
+            inspected.then_some(card)
+        );
+        assert_eq!(bound_worktree(&app), Some(Path::new("/repo")));
+        projection_oracle::assert_projected(&mut app);
+    }
+}
+
+/// Showing a strip outside an update, as startup does, leaves source control
+/// bound to it: what follows reads the binding before anything is projected.
+#[test]
+fn a_strip_shown_outside_an_update_is_bound_at_once() {
+    let (mut app, _, _) = two_pane_app();
+    drop(app.update(Message::RunCommand(Command::FocusPane2)));
+    assert_eq!(bound_worktree(&app), Some(Path::new("/repo/feature")));
+    let channel = app.durable.channels[0].id;
+    let (projected, rebinds) = (projections(), source_control_rebinds());
+    drop(app.navigate_to_channel(channel));
+    assert_eq!(projections(), projected);
+    assert_eq!(source_control_rebinds() - rebinds, 1);
+    assert_eq!(bound_worktree(&app), Some(Path::new("/repo")));
+    assert!(app.owed_projection.is_none());
+}
+
+/// A narrower window closes an inspector its pane no longer has room for.
+/// That is a camera move, whose update projects no binding, so the move
+/// itself binds source control and tells Git.
+#[test]
+fn a_camera_move_that_closes_the_inspector_still_binds_and_tells_git() {
+    let (mut app, first, _) = inspected_app(|app| vec![app.durable.cards[0].id]);
+    let resized = Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(400.0),
+    };
+    assert_eq!(bindings_of(&mut app, resized), (1, 1));
+    assert_eq!(app.workspace.focused(), Some(first));
+    assert_eq!(app.pane_inspectors.source_control(), None);
+    projection_oracle::assert_projected(&mut app);
 }
 
 /// A message a handler dispatches within its update counts for attention as
