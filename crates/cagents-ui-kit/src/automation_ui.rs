@@ -5371,7 +5371,7 @@ impl State {
                 .filter(|_| self.confirmation.is_none())
                 .and_then(|draft| draft.refusal(self.error.as_deref()))
                 .map_or_else(
-                    || widget::space::vertical().height(0.0).into(),
+                    || widget::Space::new().into(),
                     |refusal| {
                         Element::from(
                             widget::scrollable(
