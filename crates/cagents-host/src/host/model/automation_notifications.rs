@@ -227,8 +227,9 @@ pub(super) fn queue(
     }
     // Accepted provider runs already have AgentRun attention, which says how
     // the run ended. Never duplicate it or change its lifecycle ownership.
-    // That its session can't be released is said nowhere else.
-    for id in [firing, automation.active_firing].into_iter().flatten() {
+    // That its session can't be released is said nowhere else. Another run
+    // still under way says nothing of why `firing` stopped the automation.
+    if let Some(id) = firing.or(automation.active_firing) {
         let (owner, run): (String, Option<String>) = tx
             .query_row(
                 "SELECT automation,run_id FROM automation_firings WHERE id=?1",

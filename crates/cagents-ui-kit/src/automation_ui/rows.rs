@@ -359,11 +359,15 @@ fn run_outcome(firing: &Firing) -> Option<String> {
             skip.why().into()
         });
     }
-    // One that finished may still carry a note on how it started.
+    // One that finished may carry a note on how it started, which says nothing
+    // of what came of it. What was cut short as its chat closed does.
     let why = firing
         .diagnostic
         .as_deref()
-        .filter(|_| firing.state != FiringState::Succeeded)
+        .filter(|why| {
+            firing.state != FiringState::Succeeded
+                || why.starts_with(crate::automations::STOPPED_WITH_IT)
+        })
         .map(|why| crate::notifications::presentation::line(why, 240))
         .filter(|why| !why.is_empty());
     why.or_else(|| firing.said.clone())

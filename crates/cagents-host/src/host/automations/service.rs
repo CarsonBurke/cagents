@@ -508,7 +508,7 @@ fn retire_reuse_under_control(
     )? {
         agent_execution::Reconciliation::Closed => Ok(()),
         agent_execution::Reconciliation::Idle => Err("The provider did not confirm its close".into()),
-        agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
+        agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
         agent_execution::Reconciliation::UserOwned => Err("Interactive work owns this provider. Close it before changing or removing the automation.".into()),
     }
 }
@@ -545,6 +545,8 @@ pub(in crate::host) struct ReuseRetirement {
     pub(in crate::host) next: Option<u64>,
     /// An agent's provider was still settling; try again shortly.
     pub(in crate::host) settling: bool,
+    /// An agent's subagents are still at work, or being stopped.
+    pub(in crate::host) held: bool,
     /// The agents whose provider couldn't be stopped, and why. They stay
     /// their automation's, to try again.
     pub(in crate::host) failed: Vec<(crate::model::AgentId, String)>,
@@ -578,6 +580,7 @@ pub(in crate::host) fn retire_expired_reuse(
             agent_execution::AutomationRelease::Fresh,
         ) {
             Ok(Reconciliation::Closed | Reconciliation::Idle) => {
+                host.execution().none_left_at_work(run.id);
                 if let Err(error) = registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -586,6 +589,7 @@ pub(in crate::host) fn retire_expired_reuse(
                     done.failed.push((run.agent, error));
                 }
             }
+            Ok(Reconciliation::LeftAtWork) => done.held = true,
             Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
                 done.settling = true;
             }

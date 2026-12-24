@@ -137,7 +137,7 @@ impl State {
                 crate::design::body(stuck.unwrap_or(if cut_off {
                     "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again."
                 } else {
-                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why."
+                    "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open."
                 }))
                 .into(),
             );

@@ -77,7 +77,7 @@ pub(crate) struct Names {
 
 impl Names {
     pub(crate) fn note(&mut self, line: &[u8], id: &str, cwd: &Path) {
-        let contains = |needle: &[u8]| line.windows(needle.len()).any(|part| part == needle);
+        let contains = |needle: &[u8]| memchr::memmem::find(line, needle).is_some();
         let title = [
             b"\"customTitle\"".as_slice(),
             b"\"aiTitle\"",
