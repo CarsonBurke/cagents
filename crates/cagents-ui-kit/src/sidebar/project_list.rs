@@ -2073,7 +2073,7 @@ fn request_rows(
         ..AttentionSummary::default()
     };
     requests.iter().map(move |request| {
-        let glyph = child_glyph(Icon::Alarm, GlyphTone::Full, compact);
+        let glyph = child_glyph(Icon::Alarm, GlyphTone::Ink(RowInk::Full), compact);
         let content = if compact {
             grid.rail(glyph, rail::Badges::attention(waiting))
         } else {
