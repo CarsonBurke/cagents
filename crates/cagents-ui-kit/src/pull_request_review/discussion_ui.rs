@@ -976,7 +976,10 @@ impl State {
                             composer.range = self.range.clone();
                             self.cache_dirty = true;
                             self.discussion.drafts_saved = false;
-                            self.notice = Some("Draft re-anchored to the current head. Check its line before posting.".into());
+                            self.notice = Some(
+                                "Found its line in the latest changes. Check it before posting."
+                                    .into(),
+                            );
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -1130,7 +1133,7 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(old, new)| old.merge_base != new.merge_base))
                 {
-                    self.notice = Some("The draft's diff changed. Re-anchor it to the current head, or select its new line in the gutter.".into());
+                    self.notice = Some("The changes under this draft have moved. Choose Find its line again, or pick the new line beside the code.".into());
                     return ActionTask::none();
                 }
                 if !single
@@ -2376,9 +2379,9 @@ impl State {
                         .is_none_or(|(a, b)| a.merge_base != b.merge_base)
             });
             if stale {
-                rows.push(design::caption("The draft is kept, but its diff changed. Re-anchor it automatically, or pick a new line in the gutter.").into());
+                rows.push(design::caption("The draft is kept, but the changes under it have moved. Pick the new line beside the code, or let cagents look for it.").into());
                 rows.push(
-                    crate::ui_controls::button::secondary("Re-anchor to current head")
+                    crate::ui_controls::button::secondary("Find its line again")
                         .on_press_maybe(enabled.then_some(Action::Reanchor))
                         .into(),
                 );

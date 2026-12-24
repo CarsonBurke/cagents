@@ -335,7 +335,7 @@ pub(super) fn view(
         .flatten();
     let verification = runtime.auth_verification_detail();
     let open_accounts = || {
-        crate::ui_controls::button::secondary("Open accounts")
+        crate::ui_controls::button::secondary("Open Accounts")
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
             .into()
     };
@@ -433,7 +433,7 @@ pub(super) fn view(
             accounts = elsewhere.list(target);
         }
         if let Some(detail) = recovery.login_change {
-            captions.push(format!("{detail} Open accounts to explicitly accept that login, or sign in to the expected account before resuming."));
+            captions.push(format!("{detail} Open Accounts to accept that login, or sign in to the expected account before resuming."));
             controls.push(open_accounts());
         }
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
