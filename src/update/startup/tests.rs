@@ -181,7 +181,7 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
     ] {
         let locked = projected(phase.clone(), LockState::Free, LockState::Held);
         assert!(!locked.can_open() && !locked.finished());
-        assert_eq!(locked.heading(), "Waiting for another update");
+        assert_eq!(locked.heading(), "Checking on the update");
         let unknown = projected(phase, LockState::Unknown, LockState::Unknown);
         assert!(!unknown.can_open() && !unknown.finished());
     }
@@ -205,6 +205,11 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
     // While its helper is still exiting, there is no recovery to wait for.
     refused.helper_lock = LockState::Held;
     assert_eq!(refused.heading(), "The update was not installed");
+    // Nor is there an update left that would open cagents.
+    for phase in [UpdatePhase::Failed, UpdatePhase::Cancelled] {
+        let ending = projected(phase, LockState::Held, LockState::Held);
+        assert!(ending.explanation().contains("still finishing"));
+    }
 }
 
 #[test]
@@ -331,15 +336,11 @@ fn awaiting_approval_and_idle_blockers_use_counts_without_session_names_or_capab
     snapshot.job.as_mut().unwrap().waiting = 2;
     assert!(snapshot.explanation().contains("2 chats"));
     snapshot.job.as_mut().unwrap().blocked = 1;
-    assert!(
-        snapshot
-            .explanation()
-            .contains("existing window needs attention")
-    );
+    assert!(snapshot.explanation().contains("needs your attention"));
     snapshot.job.as_mut().unwrap().blocked = 0;
     snapshot.job.as_mut().unwrap().waiting = 0;
     snapshot.job.as_mut().unwrap().phase = UpdatePhase::AwaitingConfirmation;
-    assert!(snapshot.explanation().contains("cannot approve"));
+    assert!(snapshot.explanation().contains("waits for your answer"));
 }
 
 #[test]

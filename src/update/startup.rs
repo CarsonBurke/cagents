@@ -129,7 +129,7 @@ impl Snapshot {
             };
         }
         if self.helper_lock != LockState::Held {
-            return "Waiting for another update";
+            return "Checking on the update";
         }
         match self.job.as_ref().map(|job| &job.phase) {
             Some(UpdatePhase::Starting) => "Preparing the update",
@@ -144,7 +144,7 @@ impl Snapshot {
             Some(UpdatePhase::Failed) if self.job.as_ref().is_some_and(|job| job.refused) => {
                 "The update was not installed"
             }
-            Some(UpdatePhase::Failed) => "Putting things back after a failed update",
+            Some(UpdatePhase::Failed) => "The update did not complete",
             Some(UpdatePhase::Cancelled) => "Cancelling the update",
             _ => "Checking update progress",
         }
@@ -168,10 +168,13 @@ impl Snapshot {
             return "Couldn't read how far the update is. This window keeps checking. You can also go to a cagents window that is already open.".into();
         };
         if self.helper_lock != LockState::Held {
-            return "Another update or installation seems to be running. This window keeps checking and starts nothing itself.".into();
+            return "Something still holds the installation, such as another update. This window keeps checking and starts nothing itself.".into();
+        }
+        if job.phase.is_terminal() && job.phase != UpdatePhase::Complete {
+            return "The updater is still finishing. You can open cagents once it has.".into();
         }
         if job.blocked > 0 {
-            return "A cagents window that is open has unsaved work or a question for you. Answer it there and the update goes on.".into();
+            return "Something needs your attention before the update can go on. A cagents window that is already open shows what.".into();
         }
         if job.waiting > 0 {
             return format!(
