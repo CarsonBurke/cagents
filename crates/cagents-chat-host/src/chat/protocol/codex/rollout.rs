@@ -1203,7 +1203,9 @@ impl RawCall {
                     Some("interacted") => {
                         matches!(name.as_str(), "send_message" | "followup_task")
                     }
-                    Some("interrupted") => name == "interrupt_agent",
+                    Some("interrupted") => {
+                        matches!(name.as_str(), "interrupt_agent" | "stop_agent")
+                    }
                     _ => false,
                 })
             || (kind == Recorded::McpToolCall
@@ -1408,11 +1410,11 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 ///
 /// A SubAgentActivity item also supersedes the call it records: spawn_agent
 /// for one of kind "started", send_message or followup_task for "interacted"
-/// and interrupt_agent for "interrupted".
+/// and interrupt_agent or stop_agent for "interrupted".
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
-/// Every other name, including update_plan and sleep, has no superseding kind. Keeping an unknown call twice is safer
-/// than hiding work that no item describes.
+/// Every other name, including update_plan and sleep, has no superseding
+/// kind. Keeping an unknown call twice is safer than hiding work that no item describes.
 fn superseded_by(raw_name: &str) -> Option<Recorded> {
     match raw_name {
         "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" | "exec"
@@ -2536,6 +2538,9 @@ mod tests {
                 r#"{"target":"gone","message":"gAAAA"}"#,
             ),
             returned("d", "agent with id gone not found"),
+            call("e", "stop_agent", r#"{"target":"review"}"#),
+            activity("e", "interrupted"),
+            returned("e", ""),
             // Another server's tool of the same name is not Codex's.
             json!({"type":"response_item","payload":{"type":"function_call","namespace":"mcp__mail","name":"send_message","arguments":"{}"}}),
         ]);
@@ -2559,6 +2564,7 @@ mod tests {
                 step("wait", "", ToolStatus::Succeeded),
                 step("interruptAgent", "", ToolStatus::Succeeded),
                 step("followupTask", "", ToolStatus::Failed),
+                step("interruptAgent", "", ToolStatus::Succeeded),
                 step("send_message", "{}", ToolStatus::Succeeded),
             ]
         );

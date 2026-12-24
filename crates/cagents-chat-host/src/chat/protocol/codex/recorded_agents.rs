@@ -58,6 +58,8 @@ pub(super) fn call(
         "spawn_agent" | "send_input" | "close_agent" | "resume_agent" | "send_message"
         | "followup_task" | "interrupt_agent" | "list_agents" => camel(name),
         "wait_agent" => "wait".into(),
+        // The third version's name for it.
+        "stop_agent" => "interruptAgent".into(),
         // Code mode has a `wait` of its own, for a cell that yielded.
         "wait" if arguments["ids"].is_array() || arguments["targets"].is_array() => "wait".into(),
         _ => return None,
@@ -70,7 +72,10 @@ pub(super) fn call(
     // Codex's second multi-agent version addresses agents by path, and has
     // the model encrypt what it tells them.
     let by_path = arguments["task_name"].is_string()
-        || matches!(name, "send_message" | "followup_task" | "interrupt_agent");
+        || matches!(
+            name,
+            "send_message" | "followup_task" | "interrupt_agent" | "stop_agent"
+        );
     let mut states = Map::new();
     if name == "spawn_agent" {
         let path = replied["task_name"]
@@ -85,8 +90,15 @@ pub(super) fn call(
             states.insert(agent.to_owned(), started);
         }
     }
-    for (agent, status) in replied["status"].as_object().into_iter().flatten() {
-        states.insert(agent.clone(), state(status));
+    // A wait answers with a status for each agent, a resume with its one's.
+    if name == "resume_agent" {
+        if let Some(agent) = arguments["id"].as_str() {
+            states.insert(agent.to_owned(), state(&replied["status"]));
+        }
+    } else {
+        for (agent, status) in replied["status"].as_object().into_iter().flatten() {
+            states.insert(agent.clone(), state(status));
+        }
     }
     for agent in [&arguments["target"], &arguments["id"]]
         .into_iter()
@@ -104,15 +116,30 @@ pub(super) fn call(
         }
     }
 
-    // Codex answers a call that failed with its reason alone.
-    let reason = returned
+    // Codex answers a call that failed with its reason alone, and one that
+    // was cut short with its turn by saying so.
+    let refused = returned
         .map(str::trim)
         .filter(|text| reply.is_none() && !text.is_empty());
+    let stopped = refused.is_some_and(|text| {
+        text == "aborted"
+            || text.starts_with("aborted by user")
+            || text.starts_with("aborted before ")
+    });
+    let reason = refused.filter(|_| !stopped);
     let unnamed = states.is_empty();
     if let Some(reason) = reason {
-        for state in states.values_mut() {
-            state["status"] = "errored".into();
-            state["message"] = reason.into();
+        if tool == "wait" {
+            // An agent's message is what it answered the wait with, and none
+            // of them said this.
+            if let Some(state) = states.values_mut().next() {
+                state["waitError"] = reason.into();
+            }
+        } else {
+            for state in states.values_mut() {
+                state["status"] = "errored".into();
+                state["message"] = reason.into();
+            }
         }
     }
     let prompt = (!by_path)
@@ -129,7 +156,13 @@ pub(super) fn call(
     let mut read = read(json!({
         "type": "collabAgentToolCall",
         "tool": tool,
-        "status": if reason.is_some() { "failed" } else { "completed" },
+        "status": if stopped {
+            "interrupted"
+        } else if reason.is_some() {
+            "failed"
+        } else {
+            "completed"
+        },
         "prompt": prompt,
         "agentsStates": states,
     }))?;
@@ -297,6 +330,44 @@ mod tests {
             closed.outcome.agent_error.as_deref(),
             Some("agent with id thread-a not found")
         );
+        // A wait's failure is its own, not what an agent answered it with.
+        let wait = |returned| {
+            told(call("wait_agent", r#"{"targets":["thread-a"]}"#, Some(returned)).unwrap())
+        };
+        let (failed, status) = wait("agent with id thread-a not found");
+        assert_eq!(status, ToolStatus::Failed);
+        assert_eq!(failed.subagents, ["thread-a"]);
+        assert!(failed.outcome.messages.is_empty());
+        assert_eq!(
+            failed.outcome.agent_error.as_deref(),
+            Some("agent with id thread-a not found")
+        );
+        // Stop cuts a wait short, which is no failure and no answer.
+        for aborted in [
+            "aborted by user after 3.1s",
+            "aborted before dispatch",
+            "aborted",
+        ] {
+            let (stopped, status) = wait(aborted);
+            assert_eq!(status, ToolStatus::Stopped);
+            assert_eq!(stopped.subagents, ["thread-a"]);
+            assert!(stopped.outcome.messages.is_empty());
+            assert_eq!(stopped.outcome.agent_error, None);
+        }
+        // A resumed agent's status is its own, not a map of agents.
+        let (resumed, _) = told(
+            call(
+                "resume_agent",
+                r#"{"id":"thread-a"}"#,
+                Some(r#"{"status":{"completed":"Done."}}"#),
+            )
+            .unwrap(),
+        );
+        assert_eq!(resumed.subagents, ["thread-a"]);
+        // An agent that stops itself leaves only the call.
+        let (stopped, _) =
+            told(call("stop_agent", r#"{"target":"/root/review_docs"}"#, Some("")).unwrap());
+        assert!(matches!(stopped.kind, Kind::Act(Act::Interrupt { .. })));
         let limit = "collab spawn failed: agent thread limit reached";
         let refused = call("spawn_agent", r#"{"message":"More"}"#, Some(limit)).unwrap();
         assert!(
