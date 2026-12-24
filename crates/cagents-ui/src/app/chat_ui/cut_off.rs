@@ -34,7 +34,7 @@ impl CutOff {
         let stopped = if self.crashed {
             "You stopped unexpectedly."
         } else {
-            "You were cut off, because cagents or this computer stopped."
+            "You were cut off."
         };
         let commands = self
             .commands
@@ -66,6 +66,7 @@ impl Runtime {
             && self.settled()
             && self.composer_available(false)
             // One press sends, so not while the chat is still opening.
+            && self.connected()
             && self.composer_submit_available()
             && !self.snapshot.history_loading
             && !self.goes_on_after_limit()

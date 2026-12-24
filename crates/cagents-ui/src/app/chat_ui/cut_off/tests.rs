@@ -141,6 +141,9 @@ fn a_cut_off_chat_offers_to_go_on_once_it_is_open() {
         snapshot.items = vec![presentation_text("answer", "It is running.")];
     });
     assert!(offers(&app, card));
+
+    chat_runtime_mut(&mut app, card).connection = Connection::Connecting;
+    assert!(!offers(&app, card));
 }
 
 /// A chat that runs again by itself still says so, with the way to what is
