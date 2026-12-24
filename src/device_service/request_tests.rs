@@ -616,7 +616,7 @@ fn handshake_refusal_and_proof_mismatch_never_authenticate_dispatch_or_retry() {
             Authority::session("fixture-handshake-scope".into()),
             false,
             denied(),
-            "PermissionDenied",
+            "The fixture refused this scope",
         ),
         (
             Authority::default(),
