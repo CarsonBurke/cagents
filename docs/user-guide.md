@@ -1391,9 +1391,10 @@ A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
 1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
 busy with other work asks once a minute until it is free. So does a run refused
-before it was given an agent, whatever the reason: it starts by itself once it
-can, or ends when you cancel it. If the same reason holds for a minute, you get
-one notification.
+before it was given an agent: it starts by itself once it can, or ends when you
+cancel it. If the same reason holds for a minute, you get one notification. A
+run that never could start, such as one whose instructions are too long, fails
+and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new

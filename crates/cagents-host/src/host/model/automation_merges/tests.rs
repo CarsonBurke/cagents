@@ -478,3 +478,32 @@ fn a_merge_whose_run_is_refused_is_tried_again_and_runs_once() {
     assert_eq!(runs, 1);
     assert!(prompt.ends_with(&merged.input()), "{prompt}");
 }
+
+/// No later try could send a prompt that is too long, so the automation says
+/// so and stops, rather than keep the merges after this one waiting.
+#[test]
+fn a_merge_that_makes_the_prompt_too_long_pauses_with_a_notice() {
+    let (mut registry, _directory, target) = fixture();
+    let mut definition = on_merges(target.clone());
+    definition.prompt = "x".repeat(crate::agent_execution::MAX_PROMPT_BYTES);
+    let automation = registry
+        .create_automation(definition, 100, identity())
+        .unwrap();
+    registry
+        .set_event_automation_enabled(automation.id, automation.revision, true, true, 500)
+        .unwrap();
+    let merged = merge(&target.repository, 7);
+    let refused = claim(&mut registry, automation.id, &merged, 1_000).unwrap();
+    assert_eq!(refused.state, crate::automations::FiringState::Failed);
+    assert!(refused.diagnostic.unwrap().contains("at most"));
+    let saved = registry.automation(automation.id).unwrap();
+    assert!(!saved.enabled);
+    assert_eq!(saved.active_firing, None);
+    let notices = registry.pending_automation_notifications(10).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].event().cause,
+        crate::automations::LifecycleCause::StartPaused
+    );
+    assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+}

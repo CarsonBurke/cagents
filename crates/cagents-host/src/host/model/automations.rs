@@ -3363,6 +3363,13 @@ fn accept_firing(
         prompt,
         idempotency_key: key.to_owned(),
     };
+    // One that no later try could change, a prompt too long with what its
+    // event said for one, isn't tried again.
+    if let Err(why) = request.validate() {
+        let pause = !definition.when.answers_prompts();
+        refuse_start(tx, automation, firing, why, pause, now_ms)?;
+        return Ok(None);
+    }
     // Failure must leave a useful firing record without leaving a half-created
     // agent/channel. Acceptance's normal caller rolls back its whole tx; here
     // a savepoint keeps that same guarantee inside the firing transaction.
