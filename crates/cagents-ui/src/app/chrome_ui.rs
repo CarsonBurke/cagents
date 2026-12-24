@@ -139,9 +139,9 @@ pub(super) struct State {
     /// that arrived, and so never took the keyboard from wherever the
     /// reader is: their keys, Escape and Tab included, still go there.
     popup_opened_itself: bool,
-    /// The pane the notices popup was opened for, rather than from its
-    /// control, where dismissing it returns the keyboard.
-    notices_for: Option<CardId>,
+    /// The pane the open popup was opened for, rather than from its control,
+    /// where dismissing it returns the keyboard.
+    opened_for: Option<CardId>,
     focus_index: usize,
     /// The shell's own Tab traversal, set aside while a popup owns Tab: the
     /// two would each move focus on one key press, and whichever landed last
@@ -236,7 +236,15 @@ impl State {
     pub(super) fn close(&mut self) {
         self.popup = None;
         self.popup_opened_itself = false;
-        self.notices_for = None;
+        self.opened_for = None;
+    }
+
+    /// Has `popup`, if it opened, return the keyboard to `card`, the pane it
+    /// was opened for.
+    pub(super) fn note_opened_for(&mut self, popup: Popup, card: CardId) {
+        if self.popup == Some(popup) {
+            self.opened_for = Some(card);
+        }
     }
 
     /// Closes `popup` if it is the one open.
@@ -1339,15 +1347,11 @@ impl Cagents {
                     // Its own control closes it, as Escape does.
                     return self.update_chrome(Action::Dismiss(popup.opener()));
                 }
+                let task = self.open_chrome_popup(popup);
                 // Notices shown for a pane return to the pane, where the
                 // keyboard was.
-                let notices_for = match action {
-                    Action::ShowNoticesFor(card) => Some(card),
-                    _ => None,
-                };
-                let task = self.open_chrome_popup(popup);
-                if self.chrome_ui.popup == Some(popup) {
-                    self.chrome_ui.notices_for = notices_for;
+                if let Action::ShowNoticesFor(card) = action {
+                    self.chrome_ui.note_opened_for(popup, card);
                 }
                 task
             }
@@ -1358,7 +1362,7 @@ impl Cagents {
             Action::Dismiss(opener) => {
                 let opened_itself = self.chrome_ui.popup_opened_itself();
                 let popup = self.chrome_ui.popup;
-                let notices_for = self.chrome_ui.notices_for;
+                let opened_for = self.popup_opened_for();
                 self.chrome_ui.close();
                 // It never took the keyboard, so has none to give back.
                 if opened_itself {
@@ -1367,15 +1371,7 @@ impl Cagents {
                 if popup.is_none() {
                     return Task::none();
                 }
-                match notices_for {
-                    Some(card)
-                        if popup == Some(Popup::Notices)
-                            && self.workspace.shown().any(|shown| shown == card) =>
-                    {
-                        self.focus_pane_keyboard(card)
-                    }
-                    _ => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
-                }
+                self.leave_popup(opened_for, opener)
             }
             Action::Launch(kind) => {
                 self.chrome_ui.close();
@@ -1526,6 +1522,28 @@ impl Cagents {
         }
     }
 
+    /// The pane the open popup returns the keyboard to, where it was opened
+    /// for one that is still shown.
+    pub(super) fn popup_opened_for(&self) -> Option<CardId> {
+        self.chrome_ui.opened_for.filter(|card| {
+            self.quick_chat.shown_card() == Some(*card)
+                || self.workspace.shown().any(|shown| shown == *card)
+        })
+    }
+
+    /// Gives the keyboard back once a popup is dismissed: to the pane it was
+    /// opened for, else to the control `opener` it was opened from.
+    pub(super) fn leave_popup(
+        &mut self,
+        opened_for: Option<CardId>,
+        opener: widget::Id,
+    ) -> Task<Message> {
+        match opened_for {
+            Some(card) => self.focus_pane_keyboard(card),
+            None => crate::ui_controls::return_focus(opener).map(cosmic::Action::App),
+        }
+    }
+
     /// Opens chrome popup `popup` in place of any other, with the keyboard
     /// on the control it opens on.
     pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
@@ -1537,8 +1555,14 @@ impl Cagents {
         }
         // One that opened by itself becomes the reader's, keyboard and all.
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
+        // Going between an account and the list of them stays in one popup.
+        let opened_for = self
+            .chrome_ui
+            .opened_for
+            .filter(|_| self.chrome_ui.popup == Some(popup));
         self.chrome_ui.close();
         self.chrome_ui.popup = Some(popup);
+        self.chrome_ui.opened_for = opened_for;
         #[cfg(target_os = "linux")]
         let adopted = if adopted {
             self.adopt_chrome_popup_surface(popup)

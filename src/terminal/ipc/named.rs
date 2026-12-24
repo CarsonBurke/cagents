@@ -3006,6 +3006,7 @@ mod tests {
             last_state: None,
             waiting: None,
             blocked: None,
+            paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
             builtin: None,
