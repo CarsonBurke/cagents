@@ -738,7 +738,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     /**
      * Where a chat not asked for in any one project starts: the project the
      * phone last started one in, unless it was closed since. Null before
-     * that; see [AppViewModel.projectLastWorkedIn].
+     * that; see [AppViewModel.projectToBeginIn].
      */
     internal fun projectToStartIn(): String? =
         startedIn.read(settings.value.computerId)?.takeIf { last -> remote.value.projects.orEmpty().any { it.id == last } }

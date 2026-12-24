@@ -1,5 +1,6 @@
 package dev.cagents.mobile.android.ui
 
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.WorkOptions
@@ -74,26 +75,29 @@ class StartOptionsTest {
 
     private fun project(id: String) = Project(id, id.substringAfterLast('/'))
 
-    private fun session(project: String?, at: Long?, name: String? = null) = Session("s$at", project = name, projectId = project, activeAt = at)
+    private fun session(project: String?, activity: Activity = Activity.Idle, name: String? = null, exited: Boolean = false) =
+        Session("s", project = name, projectId = project, activity = activity, exited = exited)
 
     @Test
-    fun aFirstChatStartsInTheProjectWorkedInLastOnAnyComputer() {
-        val desk = OpenWork("desk", listOf(project("shop"), project("blog")), listOf(session("shop", 50), session("blog", 40), session("closed", 90)))
-        val laptop = OpenWork("laptop", listOf(project("notes"), project("site")), listOf(session("notes", 60), session(null, 95), session("site", null)))
-        assertEquals(PlacedProject("laptop", "notes"), projectLastWorkedIn(listOf(desk, laptop)))
-        assertEquals(PlacedProject("desk", "shop"), projectLastWorkedIn(listOf(desk)))
-        // By the phone's time, not that of a computer whose clock runs ahead.
-        val ahead = OpenWork("laptop", laptop.projects, laptop.sessions, clockAhead = 30)
-        assertEquals(PlacedProject("desk", "shop"), projectLastWorkedIn(listOf(desk, ahead)))
+    fun aFirstChatStartsWhereAnAgentIsAtWork() {
+        val desk = OpenWork("desk", listOf(project("site"), project("shop"), project("blog")), listOf(session("closed", Activity.Working), session("shop"), session("blog", Activity.Waiting)))
+        val laptop = OpenWork("laptop", listOf(project("notes")), listOf(session("notes", Activity.Working)))
+        // Of two alike, the computer used last has it.
+        assertEquals(PlacedProject("desk", "blog"), projectToBeginIn(listOf(laptop, desk), "desk"))
+        assertEquals(PlacedProject("laptop", "notes"), projectToBeginIn(listOf(desk, laptop), "laptop"))
+        val quiet = OpenWork("desk", desk.projects, listOf(session("shop"), session("blog", Activity.Working, exited = true)))
+        assertEquals(PlacedProject("laptop", "notes"), projectToBeginIn(listOf(quiet, laptop), "desk"))
+        assertEquals(PlacedProject("desk", "shop"), projectToBeginIn(listOf(quiet), "desk"))
         // An older computer says only its project's name.
-        assertEquals(PlacedProject("old", "/work/shop"), projectLastWorkedIn(listOf(OpenWork("old", listOf(project("/work/shop"), project("blog")), listOf(session(null, 5, "shop"))))))
+        val old = OpenWork("old", listOf(project("blog"), project("/work/shop")), listOf(session(null, name = "shop")))
+        assertEquals(PlacedProject("old", "/work/shop"), projectToBeginIn(listOf(old), "old"))
     }
 
     @Test
-    fun withNothingWorkedInOnlyAnOnlyProjectIsTakenForGranted() {
-        assertEquals(PlacedProject("desk", "shop"), projectLastWorkedIn(listOf(OpenWork("desk", listOf(project("shop")), emptyList()))))
-        assertNull(projectLastWorkedIn(listOf(OpenWork("desk", listOf(project("shop"), project("blog")), emptyList()))))
-        assertNull(projectLastWorkedIn(listOf(OpenWork("desk", listOf(project("shop")), emptyList()), OpenWork("laptop", listOf(project("shop")), emptyList()))))
-        assertNull(projectLastWorkedIn(emptyList()))
+    fun withNoChatsAFirstOneStartsInTheFirstProject() {
+        val desk = OpenWork("desk", listOf(project("shop"), project("blog")), emptyList())
+        assertEquals(PlacedProject("desk", "shop"), projectToBeginIn(listOf(OpenWork("laptop", listOf(project("notes")), emptyList()), desk), "desk"))
+        assertEquals(PlacedProject("desk", "shop"), projectToBeginIn(listOf(OpenWork("laptop", emptyList(), emptyList()), desk), "laptop"))
+        assertNull(projectToBeginIn(emptyList(), "desk"))
     }
 }

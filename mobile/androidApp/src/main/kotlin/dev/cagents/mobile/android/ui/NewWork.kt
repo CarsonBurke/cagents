@@ -105,6 +105,7 @@ import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.startAttachmentsHint
 import dev.cagents.mobile.client.startChoicesHint
 import dev.cagents.mobile.client.worktreeBranch
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
@@ -174,25 +175,30 @@ internal data class PendingStart(
 /** A project on the computer that has it. */
 internal data class PlacedProject(val computer: String, val project: String)
 
-/** What a computer that can start a chat has open, for [projectLastWorkedIn]. */
-internal class OpenWork(val computer: String, val projects: List<Project>, val sessions: List<Session>, val clockAhead: Long = 0)
+/** What a computer that can start a chat has open, for [projectToBeginIn]. */
+internal class OpenWork(val computer: String, val projects: List<Project>, val sessions: List<Session>)
 
 /**
- * Where a first chat starts, before the phone has started one: the project
- * with the latest activity on any of [computers], or the only one there is.
- * Otherwise null, for the person to choose.
+ * Where a first chat starts, before the phone has started one: a project
+ * with an agent at work or waiting for the person, else one with any chat,
+ * else any. Of several alike, [first]'s comes before those of the other
+ * [computers]. Null when none has a project.
  */
-internal fun projectLastWorkedIn(computers: List<OpenWork>): PlacedProject? =
-    computers.flatMap { on ->
+internal fun projectToBeginIn(computers: List<OpenWork>, first: String): PlacedProject? {
+    val inOrder = computers.sortedByDescending { it.computer == first }
+    val used = inOrder.flatMap { on ->
         on.sessions.mapNotNull { session ->
-            val at = session.activeAt ?: return@mapNotNull null
             // Older computers name the project without its ID.
             val project = session.projectId?.let { id -> on.projects.firstOrNull { it.id == id } }
                 ?: on.projects.singleOrNull { session.projectId == null && it.name == session.project }
-            project?.let { PlacedProject(on.computer, it.id) to at - on.clockAhead }
+            project?.let { PlacedProject(on.computer, it.id) to (!session.exited && session.activity in atWork) }
         }
-    }.maxByOrNull { (_, at) -> at }?.first
-        ?: computers.flatMap { on -> on.projects.map { PlacedProject(on.computer, it.id) } }.singleOrNull()
+    }
+    return (used.firstOrNull { (_, busy) -> busy } ?: used.firstOrNull())?.first
+        ?: inOrder.firstNotNullOfOrNull { on -> on.projects.firstOrNull()?.let { PlacedProject(on.computer, it.id) } }
+}
+
+private val atWork = setOf(Activity.Working, Activity.Waiting)
 
 /** Where an agent would work, whose options were asked for: a project's main checkout, or its [worktree]. */
 internal data class OptionsPlace(val project: String, val worktree: String?)
@@ -1224,12 +1230,12 @@ internal fun NewChatSheet(
             if (suggested != null) return@LaunchedEffect
             val run = vm.newWork(target)
             snapshotFlow { run.restored }.first { it }
-            val place = app.projectLastWorkedIn()
+            val place = app.projectToBeginIn(target.computer)
             if (place != null && place.computer != target.computer && run.untouched) {
                 app.startOn(target, place.computer, place.project)?.let(latestChange)
             } else {
                 // What is written stays on its computer, whose projects may still be on their way.
-                suggested = app.standings.map { app.projectLastWorkedIn(only = target.computer) }.first { it != null }?.project
+                suggested = app.standings.map { app.projectToBeginIn(target.computer, alone = true) }.first { it != null }?.project
             }
         }
     }
