@@ -1127,9 +1127,7 @@ impl Runtime {
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
-            _ if self.checks_restored_prompts() => {
-                queued("checking whether the agent already has this")
-            }
+            _ if self.checks_restored_prompts() => queued("checking what was sent"),
             _ if self.provider_stopped()
                 && !self.silently_parked()
                 && !self.goes_on_after_limit()

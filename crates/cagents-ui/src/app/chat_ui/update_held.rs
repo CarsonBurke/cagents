@@ -315,6 +315,8 @@ impl Runtime {
     pub(super) fn checks_restored_prompts(&self) -> bool {
         self.restored_wait.is_some()
             && !self.snapshot.busy
+            && !self.disconnected
+            && !self.provider_stopped()
             && self
                 .followups
                 .iter()
