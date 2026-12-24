@@ -1762,7 +1762,14 @@ impl Cagents {
                     return Task::none();
                 };
                 match row.pull_request() {
-                    Some(pr) => self.open_clicked_link(pr.url.clone()),
+                    Some(pr) => {
+                        let (number, url) = (pr.number, pr.url.clone());
+                        self.dispatch(Message::Sidebar(SidebarAction::OpenPullRequest {
+                            project_id,
+                            number,
+                            url,
+                        }))
+                    }
                     None => {
                         let worktree = Some(row.path.clone());
                         self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {
