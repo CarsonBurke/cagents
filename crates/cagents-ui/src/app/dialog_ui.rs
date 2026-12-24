@@ -272,12 +272,20 @@ pub(super) mod tests {
         let (mut messages, _) = key_control(element, id, key_press(keyboard::key::Named::Enter));
         // Moving focus has a native editor queue this, whatever key follows.
         messages.retain(|message| {
-            !matches!(
-                message,
-                Message::MergePullRequest(crate::app::merge_pull_request::Action::Body(
-                    iced::widget::text_editor::Action::ClearSelection
-                ))
-            )
+            use crate::pull_request_review::{
+                Action as Review, discussion_ui::Action as Discussion,
+            };
+            use iced::widget::text_editor::Action::ClearSelection;
+            !match message {
+                Message::MergePullRequest(crate::app::merge_pull_request::Action::Body(edit)) => {
+                    matches!(edit, ClearSelection)
+                }
+                Message::PullRequestReview {
+                    action: Review::Discussion(Discussion::Fenced { action, .. }),
+                    ..
+                } => matches!(**action, Discussion::CommentBox(ClearSelection)),
+                _ => false,
+            }
         });
         assert_eq!(
             messages.len(),
