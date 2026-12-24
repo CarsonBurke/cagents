@@ -5020,7 +5020,7 @@ fn shutdown_bypasses_a_saturated_input_queue_and_coalesced_wake() {
             worker: joins::JoinOwner::empty(Arc::clone(&worker.published)),
         }),
     };
-    assert!(handle.inner.commands.is_full());
+    assert_eq!(handle.inner.commands.queue.len(), 1);
     let _ = handle.inner.published.capture_tx.try_send(());
     handle.request_shutdown();
     worker.run();
@@ -6397,14 +6397,7 @@ fn transcript_writer_rejects_file_and_directory_symlinks() {
 }
 
 #[test]
-fn command_and_pty_channels_are_bounded() {
-    let (commands, _receiver) = command_channel(1);
-    commands.try_send(Command::Hide).unwrap();
-    assert!(matches!(
-        commands.try_send(Command::Reveal),
-        Err(TrySendError::Full(_))
-    ));
-
+fn the_pty_channel_is_bounded() {
     let (pty, _receiver) = crossbeam_channel::bounded(1);
     pty.try_send(PtyMessage::Bytes(vec![1])).unwrap();
     assert!(matches!(
@@ -7683,4 +7676,54 @@ fn only_a_provider_terminal_credits_cagents_in_its_commits() {
         shell.get_env(ENVIRONMENT),
         Some(OsStr::new("'commit.gpgsign=false'"))
     );
+}
+
+/// A worker that ends with a request still queued, as one whose program just
+/// died can, answers it by dropping it. An update would wait on it forever.
+#[test]
+fn a_handover_queued_as_its_worker_ends_is_refused() {
+    let requests: [fn(&TerminalHandle) -> Result<(), String>; 2] =
+        [TerminalHandle::preserve_for_restart, |handle| {
+            handle.carry(PathBuf::from("/nowhere")).map(drop)
+        }];
+    for request in requests {
+        let (handle, inbox) = idle_handle();
+        let (answer, answered) = crossbeam_channel::bounded(1);
+        let caller = handle.clone();
+        thread::spawn(move || answer.send(request(&caller)));
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while inbox.is_empty() {
+            assert!(Instant::now() < deadline, "the request was never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(inbox);
+        let answer = answered.recv_timeout(crate::test_timing::EVENTUALLY);
+        assert!(answer.expect("the caller still waits").is_err());
+        assert_eq!(handle.command_budget().used(), 0);
+    }
+}
+
+#[test]
+fn a_terminal_whose_startup_is_unresolved_refuses_a_handover() {
+    let (handle, inbox) = idle_handle();
+    let published = &handle.inner.published;
+    published.startup_unresolved.store(true, Ordering::Release);
+    assert!(handle.preserve_for_restart().is_err());
+    assert!(inbox.is_empty());
+}
+
+/// A terminal whose worker reads nothing, and the commands sent to it.
+fn idle_handle() -> (TerminalHandle, Receiver<Command>) {
+    let (commands, inbox) = command_channel(1);
+    let (_, events) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let handle = TerminalHandle {
+        inner: Arc::new(HandleInner {
+            commands,
+            events,
+            published: published.clone(),
+            worker: joins::JoinOwner::empty(published),
+        }),
+    };
+    (handle, inbox)
 }
