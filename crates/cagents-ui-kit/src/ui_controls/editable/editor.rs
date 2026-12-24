@@ -226,11 +226,20 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         self.inner = self.inner.wrapping(wrapping);
         self
     }
+    /// What a key does while this editor has the keyboard.
+    ///
+    /// The native editor asks for every key pressed in the window, whichever
+    /// control has the keyboard, so an answer to one would send or close what
+    /// is written here for a key meant elsewhere.
     pub fn key_binding(
         mut self,
         binding: impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Message>> + 'a,
     ) -> Self {
-        self.inner = self.inner.key_binding(binding);
+        self.inner = self.inner.key_binding(move |press| {
+            matches!(press.status, text_editor::Status::Focused { .. })
+                .then(|| binding(press))
+                .flatten()
+        });
         self
     }
     pub fn style(
@@ -586,12 +595,25 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        self.inner.operate(
-            &mut tree.children[0],
-            editor_layout(layout),
-            renderer,
-            operation,
-        );
+        if self.on_action.is_some() {
+            self.inner.operate(
+                &mut tree.children[0],
+                editor_layout(layout),
+                renderer,
+                operation,
+            );
+        } else {
+            operation.focusable(
+                self.id.as_ref(),
+                editor_layout(layout).bounds(),
+                &mut Lender {
+                    editor: tree.children[0]
+                        .state
+                        .downcast_mut::<text_editor::State<PlainText>>(),
+                    lent: &tree.state.downcast_ref::<EditorState>().lent_focus,
+                },
+            );
+        }
         if !self.read_only {
             operation.custom(
                 self.id.as_ref(),
@@ -1007,6 +1029,27 @@ fn accessible_char_to_raw_byte(
     position_to_byte(ending, extra).map(|offset| raw.len() + offset)
 }
 
+/// A disabled editor as a focus operation meets it. One that moves the
+/// keyboard to another control, such as a shortcut to another pane, ends the
+/// loan of its focus: taking it back would put the keyboard in two places.
+struct Lender<'a> {
+    editor: &'a mut text_editor::State<PlainText>,
+    lent: &'a Cell<bool>,
+}
+
+impl cosmic::iced::advanced::widget::operation::Focusable for Lender<'_> {
+    fn is_focused(&self) -> bool {
+        self.editor.is_focused()
+    }
+    fn focus(&mut self) {
+        cosmic::iced::advanced::widget::operation::Focusable::focus(self.editor);
+    }
+    fn unfocus(&mut self) {
+        self.editor.clear_focus();
+        self.lent.set(false);
+    }
+}
+
 impl<Message> TextEditor<'_, Message> {
     /// Clears the native editor's focus when nothing can be done with it,
     /// remembering it was lent, and returns whether it held any.
@@ -1403,6 +1446,55 @@ mod tests {
         }
         assert!(messages.is_empty(), "{messages:?}");
     }
+    /// A key pressed while the keyboard is elsewhere does nothing here.
+    #[test]
+    fn only_the_editor_with_the_keyboard_answers_a_key() {
+        use cosmic::iced::advanced::widget::operation::Focusable;
+        use cosmic::iced::keyboard;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let content = text_editor::Content::with_text("Rename the flag");
+        let mut editor = TextEditor::new("Feedback", &content)
+            .on_action(|_| "edited")
+            .key_binding(|_| Some(text_editor::Binding::Custom("sent")));
+        let mut tree = Tree::new(&editor as &dyn Widget<&str, Theme, Renderer>);
+        let node = editor.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 180.0)),
+        );
+        let key = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let press = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        });
+        for (focused, answered) in [(false, &[] as &[&str]), (true, &["sent"])] {
+            if focused {
+                tree.children[0]
+                    .state
+                    .downcast_mut::<text_editor::State<PlainText>>()
+                    .focus();
+            }
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            editor.update(
+                &mut tree,
+                &press,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Layout::new(&node).bounds(),
+            );
+            assert_eq!(shell.is_event_captured(), focused);
+            assert_eq!(messages, answered);
+        }
+    }
 
     /// A focused editor that stops taking any action, such as a message box
     /// whose conversation stops taking messages, lets its focus go at the
@@ -1523,5 +1615,34 @@ mod tests {
             !focused(&tree),
             "a click elsewhere keeps the focus where it went"
         );
+
+        // So has one whose shortcut took the keyboard to another control.
+        for (target, returns) in [(id.clone(), true), (Id::new("test.form.other"), false)] {
+            let mut enabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .on_action(Message::Edit);
+            enabled.operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focusable::focus(id.clone()),
+            );
+            let mut disabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .read_only();
+            step(&mut disabled, &mut tree, &redraw);
+            disabled.operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut focusable::focus(target),
+            );
+            assert!(!focused(&tree));
+            let mut enabled = TextEditor::new("Message", &content)
+                .id(id.clone())
+                .on_action(Message::Edit);
+            step(&mut enabled, &mut tree, &redraw);
+            assert_eq!(focused(&tree), returns);
+        }
     }
 }

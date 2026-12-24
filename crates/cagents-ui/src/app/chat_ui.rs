@@ -4227,24 +4227,6 @@ pub(super) enum IdleResumeAction {
     Command(Command),
 }
 
-fn command_wakes_parked_chat(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Prompt { .. }
-            | Command::Slash { .. }
-            | Command::Compact
-            | Command::Branch { .. }
-            | Command::ListBranches
-            | Command::SetModel { .. }
-            | Command::SetFastMode { .. }
-            | Command::SetPermissionMode { .. }
-            | Command::RefreshPermissions
-            | Command::UpdatePermissionSettings { .. }
-            | Command::DismissPermissionDenial { .. }
-            | Command::SetInterruptMode { .. }
-    )
-}
-
 /// The open model picker. Each opening starts afresh: the query typed last
 /// time and the provider browsed then are not what the reader looks for now.
 #[derive(Debug, Default)]

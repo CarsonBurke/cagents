@@ -569,6 +569,41 @@ fn a_file_is_one_patch_from_the_commits_or_of_everything_uncommitted() {
     }
 }
 
+/// Elsewhere a file can't have such a name.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_committed_file_whose_name_is_not_utf_8_is_read_and_not_said_to_be_empty() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let mut computer = Computer::new();
+    let base = computer.oid("feature");
+    let write = |computer: &Computer, name: &[u8], text: &str| {
+        std::fs::write(computer.root().join(OsStr::from_bytes(name)), text).unwrap();
+    };
+    write(&computer, b"caf\xe9", "one\n");
+    write(&computer, b"twin\xe8", "a\n");
+    write(&computer, b"twin\xe9", "b\n");
+    git(computer.root(), &["add", "."]);
+    git(computer.root(), &["commit", "--quiet", "-m", "Add them"]);
+    let item = computer.item();
+    let range = format!("{base}..{}", computer.oid("feature"));
+
+    let listed = computer.changes(&item, Some(range.clone())).files;
+    assert_eq!(listed[0].path, "caf\u{fffd}");
+    let mut read = |path: &str| computer.file(&item, path, None, Some(range.clone()), None);
+    assert_eq!(text(&read("caf\u{fffd}").unwrap()), "@@ -0,0 +1,1 @@\n+one\n");
+    // Which of two it is can't be told, nor what a name not listed is.
+    assert_eq!(
+        read("twin\u{fffd}").unwrap_err().code,
+        api::ErrorCode::Unavailable
+    );
+    assert_eq!(
+        read("tea\u{fffd}").unwrap_err().code,
+        api::ErrorCode::NotFound
+    );
+    assert_eq!(text(&read("tea").unwrap()), "This file is no longer there.");
+}
+
 #[test]
 fn a_long_patch_is_read_in_pages_until_it_changes() {
     let mut computer = Computer::new();

@@ -4090,6 +4090,7 @@ impl Cagents {
         self.sidebar_state
             .set_channel_selected(self.durable.active_channel.is_some());
         self.sync_failures();
+        self.mark_usage_waits();
         self.refresh_attention_projection();
         let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;
@@ -4242,8 +4243,9 @@ impl Cagents {
                     {
                         chats += 1;
                     }
-                    unfinished.extend(self.notification_ui.unfinished.fact(card));
-                    unfinished.extend(window_facts.get(&card.id));
+                    let window = window_facts.get(&card.id);
+                    unfinished.extend(self.notification_ui.unfinished.fact_beside(card, window));
+                    unfinished.extend(window);
                     backgrounds.extend(state.card_background(*id));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
@@ -4474,15 +4476,17 @@ impl Cagents {
             }
         }
         self.sidebar_state.set_row_schedules(row_schedules);
-        self.channel_ui.row_schedule_changes_at = changes_at;
+        self.channel_ui.row_schedule_changes_at = changes_at
+            .into_iter()
+            .chain(self.waiting_facts_change_at(now))
+            .min();
         let window_facts = self.window_facts();
         let unfinished = self
             .sidebar_state
             .chat_rows(
                 &self.durable,
                 &self.sidebar_model.projects,
-                self.unfinished_cards()
-                    .chain(window_facts.iter().map(|(card, fact)| (*card, fact))),
+                self.row_facts(&window_facts),
             )
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))

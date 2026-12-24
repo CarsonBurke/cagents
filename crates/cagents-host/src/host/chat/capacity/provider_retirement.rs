@@ -1431,6 +1431,106 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
+        use crate::{
+            control::{ControlClient, ControlError},
+            terminal_ipc::{MobileWatch, ServerMessage},
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let (watching, opening) = (17, 18);
+        let topic = MobileWatch::Conversation(source.id);
+        let attach = |client| {
+            crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatAttach {
+                    session: source.clone(),
+                },
+            )
+            .unwrap();
+            host.lock().unwrap().watch_mobile(client, topic)
+        };
+        let phone = host.lock().unwrap().register_client(watching);
+        attach(watching).unwrap();
+
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the followed chat's provider did not park",
+        );
+        phone.close_after_drain();
+        assert!(
+            !std::iter::from_fn(|| phone.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic: ended } if ended == topic
+            )),
+            "letting the idle provider go ended the phone's watch"
+        );
+        let _later = host.lock().unwrap().register_client(opening);
+        attach(opening).expect("a parked chat can be opened on the phone");
+
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = Arc::clone(&host);
+        let server =
+            std::thread::spawn(move || crate::host::client::serve_fixture_user(peer, 19, shared));
+        let mut control = ControlClient::from_stream(stream).unwrap();
+        let ended = |answer: Result<_, ControlError>| {
+            matches!(
+                answer,
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    ..
+                })
+            )
+        };
+        assert!(ended(control.hosted_chat(TerminalId::new(), true)));
+        let found = control.hosted_chat(source.id, false).unwrap().unwrap();
+        assert_eq!(found.id, source.id);
+        assert!(
+            handle.provider_parked(),
+            "finding a chat must not resume it"
+        );
+
+        let resumed = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_eq!(
+            resumed.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        let running = host.lock().unwrap().chats[&resumed.id].handle();
+        assert!(running.is_ready() && running.provider_running());
+        assert_ne!(resumed.id, source.id);
+        assert!(ended(control.hosted_chat(source.id, false)));
+        // Asked again, it answers with what already runs.
+        let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
+        assert_eq!(again.id, resumed.id);
+        for (file, lines) in [("spawns", 2), ("prompts", 1)] {
+            assert_eq!(
+                std::fs::read_to_string(path.parent().unwrap().join(file))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                lines,
+                "{file}"
+            );
+        }
+        drop(control);
+        server.join().unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;

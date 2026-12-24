@@ -813,14 +813,46 @@ impl<'a, R: Repository> Reader<'a, R> {
         from: Option<&str>,
         range: Range,
     ) -> Result<Sides, api::Error> {
-        let named =
-            |path| RepoPath::parse(path).map_err(|_| bad_request("Name the file as it is listed."));
+        let lossy = |name: &str| name.contains(char::REPLACEMENT_CHARACTER);
+        let (path, from) = if lossy(path) || from.is_some_and(lossy) {
+            self.listed(path, from, &range)?
+        } else {
+            let named = |path| {
+                RepoPath::parse(path).map_err(|_| bad_request("Name the file as it is listed."))
+            };
+            (named(path)?, from.map(named).transpose()?)
+        };
         let basis = DiffBasis::CommitToParent {
             oid: range.head,
             parent: Some(range.base),
         };
-        self.diff(basis, named(path)?, from.map(named).transpose()?)
-            .map(Sides::from)
+        self.diff(basis, path, from).map(Sides::from)
+    }
+
+    /// The file the commits of `range` changed that the phone lists as
+    /// `path`, renamed from `from`: a name that isn't UTF-8 is listed with
+    /// what stands in for the rest, which Git knows no file by.
+    fn listed(
+        &mut self,
+        path: &str,
+        from: Option<&str>,
+        range: &Range,
+    ) -> Result<(RepoPath, Option<RepoPath>), api::Error> {
+        let mut listed = self
+            .range(object(&range.base), object(&range.head))?
+            .into_iter()
+            .flat_map(|range| range.entries)
+            .filter(|entry| {
+                entry.path.display() == path
+                    && renamed_from(entry.kind, entry.old_path.as_ref()).as_deref() == from
+            });
+        match (listed.next(), listed.next()) {
+            (Some(entry), None) => Ok((entry.path, entry.old_path.filter(|_| from.is_some()))),
+            (Some(_), Some(_)) => Err(unavailable(
+                "More than one changed file is listed by this name. Read it on the computer.",
+            )),
+            (None, _) => Err(not_found("These commits don't change this file.")),
+        }
     }
 
     /// What is uncommitted in the file, staged or not, as one change.
@@ -1058,6 +1090,7 @@ impl Sides {
         let patch = unified(&old, &new, "", MAX_COMPARED_BYTES);
         if patch.is_empty() {
             return Err(match (&self.old, &self.new) {
+                (DiffSide::Absent, DiffSide::Absent) => "This file is no longer there.".into(),
                 (DiffSide::Absent, _) | (_, DiffSide::Absent) => "This file is empty.".into(),
                 _ => "No line of this file changed.".into(),
             });

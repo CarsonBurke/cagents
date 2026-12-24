@@ -296,48 +296,32 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum TopCommand {
-    /// Generate a shell completion script without contacting services.
-    Completions {
-        /// Shell whose completion script should be generated.
-        #[arg(value_enum)]
-        shell: clap_complete::Shell,
+    // Help lists them in this order: what a person starts with, agents and what
+    // they do, then accounts, connections and upkeep.
+    /// Open cagents, or show the window that is already open.
+    Ui {
+        /// Open another durable window slot instead of activating a running UI.
+        #[arg(long, conflicts_with = "window")]
+        new_window: bool,
+        /// Reopen or activate a named window slot.
+        #[arg(long, value_parser = parse_window_slot)]
+        window: Option<String>,
+        /// Copy initial navigation from this same-device client window.
+        #[arg(long, value_parser = parse_window_slot, requires = "new_window")]
+        source: Option<String>,
+        /// The calling window shows a startup failure itself.
+        #[arg(long, hide = true)]
+        caller_reports_startup_failure: bool,
     },
-    /// Read bounded private diagnostics without starting services.
-    Diagnostics,
-    /// Read and update Linear tickets, or link a ticket to this Git worktree.
-    Linear(LinearCommand),
-    /// Link this computer to saved devices and choose whether agents here may use them.
-    Device {
+    /// Manage the projects every window shares.
+    Project {
         #[command(subcommand)]
-        command: devices::DeviceCommand,
+        command: ProjectCommand,
     },
-    /// Set up optional phone notifications for agent attention.
-    Mobile {
+    /// Manage the channels every window shares.
+    Channel {
         #[command(subcommand)]
-        command: mobile_notify::MobileCommand,
-    },
-    /// Read GitHub status through a shared local cache.
-    Gh {
-        #[command(subcommand)]
-        command: GhCommand,
-    },
-    /// Show this chat or terminal and the ones related to it.
-    #[command(after_help = "Lists its parent and agents, and peers in its channel or worktree.")]
-    Whoami(sessions::FieldsArgs),
-    /// See each account’s plan and remaining usage, and the calling agent’s context.
-    Account {
-        #[command(subcommand)]
-        command: AccountCommand,
-    },
-    /// Show what agents used, by project or by model.
-    #[command(
-        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
-    )]
-    Usage(UsageArgs),
-    /// Inspect and update the provider CLIs the background service uses.
-    Provider {
-        #[command(subcommand)]
-        command: ProviderCommand,
+        command: ChannelCommand,
     },
     /// List live chats and agents in terminals in this project, or your
     /// channel's with --channel.
@@ -346,36 +330,39 @@ pub enum TopCommand {
         after_help = "Shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
+    /// Show this chat or terminal and the ones related to it.
+    #[command(after_help = "Lists its parent and agents, and peers in its channel or worktree.")]
+    Whoami(sessions::FieldsArgs),
     /// Read a chat, newest last.
     #[command(
         visible_alias = "history",
         after_help = "Shows its messages, tool calls and compactions."
     )]
     Transcript(TranscriptArgs),
-    /// Reopen chats whose agent stopped.
-    #[command(
-        after_help = "With no SESSION or scope, or with --list, lists what can be resumed and why each stopped, without resuming anything. Each resumes as its pane's Resume would in the app: the exact saved chat, in its original directory and on its original account. It then waits idle for its next message. With --device, resumes that computer's chats, as after a reboot with no one logged in."
-    )]
-    Resume(ResumeArgs),
-    /// Inspect native resident capacity and explicitly release completed handles.
-    Chat {
+    /// Start, message, inspect, wait for, and close owned provider agents.
+    Agent {
         #[command(subcommand)]
-        command: ChatCommand,
+        command: AgentCommand,
     },
     /// Message another agent.
     #[command(after_help = "A live chat receives the message once it is idle.")]
     Send(SendArgs),
-    /// Compact one or more live chats.
-    #[command(
-        after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
-    )]
-    Compact(compact::CompactArgs),
     /// Message another agent and wait for its reply.
     Ask(AskArgs),
     /// Answer a message you received.
     Reply(ReplyArgs),
     /// Read the messages left for you.
     Inbox(InboxArgs),
+    /// Reopen chats whose agent stopped.
+    #[command(
+        after_help = "With no SESSION or scope, or with --list, lists what can be resumed and why each stopped, without resuming anything. Each resumes as its pane's Resume would in the app: the exact saved chat, in its original directory and on its original account. It then waits idle for its next message. With --device, resumes that computer's chats, as after a reboot with no one logged in."
+    )]
+    Resume(ResumeArgs),
+    /// Compact one or more live chats.
+    #[command(
+        after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
+    )]
+    Compact(compact::CompactArgs),
     /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "`cagents work show 123` says how pull request 123 stands and which chat holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
@@ -403,45 +390,10 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CommandCommand,
     },
-    /// Start, message, inspect, wait for, and close owned provider agents.
-    Agent {
-        #[command(subcommand)]
-        command: AgentCommand,
-    },
-    /// Launch the native cagents UI and return immediately.
-    Ui {
-        /// Open another durable window slot instead of activating a running UI.
-        #[arg(long, conflicts_with = "window")]
-        new_window: bool,
-        /// Reopen or activate a named window slot.
-        #[arg(long, value_parser = parse_window_slot)]
-        window: Option<String>,
-        /// Copy initial navigation from this same-device client window.
-        #[arg(long, value_parser = parse_window_slot, requires = "new_window")]
-        source: Option<String>,
-        /// The calling window shows a startup failure itself.
-        #[arg(long, hide = true)]
-        caller_reports_startup_failure: bool,
-    },
-    /// Manage the background service, which keeps chats and terminals running.
-    Daemon {
-        #[command(subcommand)]
-        command: DaemonCommand,
-    },
     /// Manage terminals the background service runs.
     Terminal {
         #[command(subcommand)]
         command: TerminalCommand,
-    },
-    /// Manage the projects every window shares.
-    Project {
-        #[command(subcommand)]
-        command: ProjectCommand,
-    },
-    /// Manage the channels every window shares.
-    Channel {
-        #[command(subcommand)]
-        command: ChannelCommand,
     },
     /// Name the panes every window shares.
     #[command(
@@ -466,6 +418,56 @@ pub enum TopCommand {
     Artifact {
         #[command(subcommand)]
         command: ArtifactCommand,
+    },
+    /// See each account’s plan and remaining usage, and the calling agent’s context.
+    Account {
+        #[command(subcommand)]
+        command: AccountCommand,
+    },
+    /// Show what agents used, by project or by model.
+    #[command(
+        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
+    )]
+    Usage(UsageArgs),
+    /// Inspect and update the provider CLIs the background service uses.
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
+    /// Read and update Linear tickets, or link a ticket to this Git worktree.
+    Linear(LinearCommand),
+    /// Read GitHub status through a shared local cache.
+    Gh {
+        #[command(subcommand)]
+        command: GhCommand,
+    },
+    /// Link this computer to saved devices and choose whether agents here may use them.
+    Device {
+        #[command(subcommand)]
+        command: devices::DeviceCommand,
+    },
+    /// Set up optional phone notifications for agent attention.
+    Mobile {
+        #[command(subcommand)]
+        command: mobile_notify::MobileCommand,
+    },
+    /// Inspect native resident capacity and explicitly release completed handles.
+    Chat {
+        #[command(subcommand)]
+        command: ChatCommand,
+    },
+    /// Manage the background service, which keeps chats and terminals running.
+    Daemon {
+        #[command(subcommand)]
+        command: DaemonCommand,
+    },
+    /// Read bounded private diagnostics without starting services.
+    Diagnostics,
+    /// Generate a shell completion script without contacting services.
+    Completions {
+        /// Shell whose completion script should be generated.
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
     },
     /// Run the detached updater started by an explicit application Update action.
     #[command(hide = true)]
