@@ -5254,6 +5254,21 @@ pub mod test_support {
         }
     }
 
+    /// The reply that shows the automation being opened, under `id`.
+    pub fn shown(state: &State, id: Uuid) -> Action {
+        let Some((sequence, Pending::Show { id: asked })) = state.pending else {
+            panic!("an automation is being opened");
+        };
+        assert_eq!(asked, id);
+        Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Automation(Box::new(Automation {
+                id,
+                ..automation()
+            })))),
+        }
+    }
+
     pub fn automation() -> Automation {
         Automation {
             id: Uuid::new_v4(),
