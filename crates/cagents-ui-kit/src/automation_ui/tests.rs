@@ -2974,6 +2974,20 @@ fn a_new_automation_shows_what_when_and_where_first() {
     for label in hidden {
         assert!(shown(&state, label), "{label}");
     }
+
+    // The daemon may refuse what is under it, such as the account.
+    state.update(Action::ToggleAdvanced);
+    state.update(Action::Prompt(text_editor::Action::Edit(
+        text_editor::Edit::Insert('x'),
+    )));
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Save) else {
+        panic!("the draft should save: {:?}", state.error);
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err("The account is signed out".into())),
+    });
+    assert!(state.draft.as_ref().unwrap().advanced);
 }
 
 /// A choice under "Show more settings" is open when the automation is edited,

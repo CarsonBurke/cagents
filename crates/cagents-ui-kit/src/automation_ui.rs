@@ -2800,6 +2800,13 @@ impl State {
                     // open, so a poll's success must not erase why it did not.
                     let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
+                    // The daemon doesn't say which field it refused, and the
+                    // visible ones passed here: show the rest beside it.
+                    if matches!(pending, Pending::Save)
+                        && let Some(draft) = &mut self.draft
+                    {
+                        draft.advanced = true;
+                    }
                     // An open automation that can't be read may have been
                     // removed elsewhere, which the list beside it shows.
                     // Its error stays until the list says it was removed.
