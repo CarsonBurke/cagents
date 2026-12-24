@@ -335,9 +335,9 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three. Before it lands, a change needs to
-compile once in the lane it mainly changes; [`main`'s runs](#rust-lanes-in-ci)
-cover the rest. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. A reviewed change
+[lands without them](#landing-a-pull-request); [`main`'s runs](#rust-lanes-in-ci)
+compile and test it. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -403,7 +403,7 @@ artifacts in the same slot if Cargo still finds them fresh. A focused
 `test:lib` run can select different dependency features, including
 `test-support`, and compile a different shared-library harness.
 
-Run the affected checks once on the final head before review. A library built
+When you check a lane yourself, check what ships too. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
 #3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
 passing test run with Clippy on the lane's library, binaries and examples. Add
@@ -1337,8 +1337,7 @@ sentinel's last report. Other successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the
-baseline to its new tip. This detects failures after merge; it does not replace
-checking an up-to-date branch before merge.
+baseline to its new tip.
 
 The offline regression uses disposable Git history and stand-ins for the gate
 and GitHub: `python3 -I -B tests/main_build_sentinel.py -v`. It does not compile
@@ -2698,10 +2697,11 @@ state with another program's. The artifact described below has a log for each pa
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
-and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
-newest queued run, so it tests everything that landed since the last. A failure
-therefore belongs to one of the commits after the last run that passed.
+reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
+time, even and odd by number, so one compiles what landed while the other tests,
+and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
+newest queued run of each kind, so it tests everything that landed before it. A
+failure therefore belongs to one of the commits after the last run that passed.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -3309,15 +3309,19 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Land a PR once its reviewer agrees with the concept and the overall
-implementation. Smaller findings can follow in another PR. There is no CI to
-wait for: `main` is built and tested [after it lands](#watching-main-after-merges).
+Land a PR once an independent reviewer approves its exact final head, having read
+its Rust as the compiler would. Smaller findings can follow in another PR. There
+is no CI to wait for and no build to make: `main` is compiled and tested
+[after it lands](#watching-main-after-merges), and the author follows up there.
+Compile first, with one narrow check or test, only a data migration, a change that
+deletes or rewrites a person's data, one to a permission or security boundary, or
+one to shutdown or update.
 
 ```sh
-scripts/land-pr 1234 -R CarsonBurke/cagents
+scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
 
-When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
@@ -3963,8 +3967,8 @@ scripts/native-evidence stop
   build slot and target as `mise run dev` does, so what you already built for
   the change is reused while that slot is free; the three executables then go from here to the task,
   sent as differences from the task's previous ones. Any other revision builds
-  in a shared slot on the host. Capture the before side at the start of the
-  work, while the tip you capture it from is still among the six.
+  in a shared slot on the host. Take each side from one of those six commits
+  where one will do, and it compiles nothing.
 - **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a

@@ -24,6 +24,7 @@ pub fn installed() -> Vec<Editor> {
         })
         .unwrap_or_default();
     let data = desktop_directories();
+    let applications = application_directories();
     let mut editors: Vec<Editor> = Vec::new();
     for (id, name, binaries, desktops, fallback_icon) in [
         (
@@ -76,7 +77,8 @@ pub fn installed() -> Vec<Editor> {
                 path.metadata().is_ok_and(|metadata| {
                     metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
                 })
-            });
+            })
+            .or_else(|| in_application(&applications, id));
         let executable = executable.or_else(|| {
             if id != "ceditor" {
                 return None;
@@ -110,6 +112,47 @@ pub fn installed() -> Vec<Editor> {
         });
     }
     editors
+}
+
+/// How `editor` draws beside its name. macOS has no icon theme to name one
+/// from, so an editor there has the glyph for opening a file.
+pub fn icon(editor: &SidebarEditor) -> cosmic::widget::icon::Handle {
+    if Path::new(&editor.icon).is_absolute() {
+        cosmic::widget::icon::from_path(PathBuf::from(&editor.icon))
+    } else if cfg!(target_os = "macos") {
+        crate::ui_controls::Icon::OpenFile.handle()
+    } else {
+        cosmic::widget::icon::from_name(editor.icon.as_str()).handle()
+    }
+}
+
+/// Where macOS keeps applications; elsewhere there is no such place.
+fn application_directories() -> Vec<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join("Applications"))
+        .into_iter()
+        .chain(["/Applications".into()])
+        .collect()
+}
+
+/// The command line the editor `id` carries inside its macOS application. An
+/// editor puts it on `PATH` only when asked to, so most never have.
+fn in_application(applications: &[PathBuf], id: &str) -> Option<PathBuf> {
+    let command = match id {
+        "code" => "Visual Studio Code.app/Contents/Resources/app/bin/code",
+        "codium" => "VSCodium.app/Contents/Resources/app/bin/codium",
+        "cursor" => "Cursor.app/Contents/Resources/app/bin/cursor",
+        "zed" => "Zed.app/Contents/MacOS/cli",
+        "sublime" => "Sublime Text.app/Contents/SharedSupport/bin/subl",
+        _ => return None,
+    };
+    applications
+        .iter()
+        .map(|directory| directory.join(command))
+        .find(|path| path.is_file())
 }
 
 /// Where desktop entries are, the person's own first.
@@ -298,6 +341,23 @@ mod tests {
     use super::*;
 
     const PATH: &str = "/work/src/main.rs";
+
+    #[test]
+    fn an_editor_never_put_on_path_is_found_in_its_application() {
+        let root = tempfile::tempdir().unwrap();
+        let mine = root.path().join("mine");
+        let shared = root.path().join("shared");
+        let code = "Visual Studio Code.app/Contents/Resources/app/bin/code";
+        for directory in [&mine, &shared] {
+            let command = directory.join(code);
+            fs::create_dir_all(command.parent().unwrap()).unwrap();
+            fs::write(command, "").unwrap();
+        }
+        let applications = [mine.clone(), shared];
+        assert_eq!(in_application(&applications, "code"), Some(mine.join(code)));
+        assert_eq!(in_application(&applications, "zed"), None);
+        assert_eq!(in_application(&applications, "ceditor"), None);
+    }
 
     fn argv(id: &str, path: &str, caret: Option<Caret>) -> Vec<String> {
         arguments(id, Path::new(path), caret)

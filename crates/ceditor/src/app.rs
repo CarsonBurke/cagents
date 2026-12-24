@@ -4,13 +4,13 @@ use cagents::{
     process::ProcessExecutor,
     repository::{
         CancellationToken, CommitOutcome, CommitRequest, DiffBasis, Discarded, MutationFailure,
-        MutationOutcome, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
+        MutationOutcome, Oid, OperationKind, PathSelection, PushOutcome, PushRequest, RepoPath,
         RepositoryError, RepositoryId, RepositoryService, RepositorySnapshot, SavedDiscard,
         StageRequest, UnstageRequest,
     },
     settings::{self, AppSettings, AppTheme},
 };
-use cagents_source_control::{HistoryMutations, Index, upstream};
+use cagents_source_control::{CommitAll, HistoryMutations, Index, commit_all, upstream};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,
@@ -626,6 +626,8 @@ pub enum Message {
     Discarded(CardId, Vec<RepoPath>, Result<Discarded, String>),
     /// Undoing the discard this names finished.
     DiscardUndone(CardId, SavedDiscard, Result<Discarded, String>),
+    /// The last commit's message, for a tab's draft that is to amend it.
+    AmendedMessageRead(CardId, SidebarAction),
     Committed(CardId, String, Result<CommitOutcome, String>),
     Pushed(CardId, Result<PushOutcome, String>),
     FileNameChanged(String),

@@ -2945,6 +2945,14 @@ impl Cagents {
                             _ => (!self.device_ui.dirty()).then(|| SAVED_ON_DEVICE.to_owned()),
                         };
                     }
+                    // It would wait behind the change that waits for space.
+                    Ok(Reply::Project { .. }) if self.shared_views.disk_full => {
+                        read.queued_browse = queued_browse;
+                        return self.device_project_pick_refused(
+                            read,
+                            crate::terminal_ipc::DISK_FULL.into(),
+                        );
+                    }
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
                         // outlives the metadata folder's name the key yields.
@@ -3646,21 +3654,23 @@ impl Cagents {
                 let (icon, detail, relay_note, relay_tip) = if name == "local" {
                     (Icon::Display, None, None, None)
                 } else {
+                    // A device named after its host is not told so twice.
                     let host = self
                         .device_ui
-                        .device_hosts
-                        .get(name)
-                        .map_or("SSH device", String::as_str);
+                        .host(name)
+                        .or(Some("SSH device"))
+                        .filter(|host| *host != label);
                     let relay_state = self.device_ui.relay_statuses.get(name);
                     let relay_note = relay_state.map(relay_state_caption);
                     let relay_tip = relay_state.and_then(relay_state_detail);
                     // Place relay state before the SSH host so long hostnames
                     // fade on the right without clipping the live link state.
-                    let detail = match relay_note {
-                        Some(note) => format!("{note} · {host}"),
-                        None => host.to_owned(),
+                    let detail = match (relay_note, host) {
+                        (Some(note), Some(host)) => Some(format!("{note} · {host}")),
+                        (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
+                        (None, None) => None,
                     };
-                    (Icon::Server, Some(detail), relay_note, relay_tip)
+                    (Icon::Server, detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.

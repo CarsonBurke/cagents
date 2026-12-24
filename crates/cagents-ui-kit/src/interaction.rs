@@ -133,15 +133,26 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
-/// The text a key press types, or `None` for a chord with Ctrl, Alt or
-/// Super, a control key, or a blank: Space presses the focused row.
+/// Whether `modifiers` make a key press a chord rather than typing: Ctrl, Alt
+/// or Super on Linux, and Ctrl or Cmd on macOS, where Option types characters,
+/// such as `@` or `[` on a German keyboard.
+pub fn is_chord(modifiers: cosmic::iced::keyboard::Modifiers) -> bool {
+    chord_held(modifiers, cfg!(target_os = "macos"))
+}
+
+fn chord_held(modifiers: cosmic::iced::keyboard::Modifiers, macos: bool) -> bool {
+    modifiers.control() || modifiers.logo() || (modifiers.alt() && !macos)
+}
+
+/// The text a key press types, or `None` for a chord ([`is_chord`]), a
+/// control key, or a blank: Space presses the focused row.
 pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
     match event {
         cosmic::iced::keyboard::Event::KeyPressed {
             text: Some(text),
             modifiers,
             ..
-        } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+        } if !is_chord(*modifiers)
             && !text.chars().any(char::is_control)
             && !text.trim().is_empty() =>
         {
@@ -517,24 +528,32 @@ impl Operation for ListFocus {
     }
 }
 
-/// Keys that move focus between controls. A tooltip that follows focus
-/// watches for them while it has none, to tell a key's focus from a click's.
-pub(crate) fn moves_focus(key: &cosmic::iced::keyboard::Key) -> bool {
-    use cosmic::iced::keyboard::{Key, key::Named};
-    matches!(
-        key,
-        Key::Named(
-            Named::Tab
-                | Named::ArrowUp
-                | Named::ArrowDown
-                | Named::ArrowLeft
-                | Named::ArrowRight
-                | Named::Home
-                | Named::End
-                | Named::PageUp
-                | Named::PageDown
+/// Whether `event` presses a key that moves focus between controls. A
+/// tooltip that follows focus watches for them while it has none, to tell a
+/// key's focus from a click's. With Ctrl, Alt or Super held such a key is a
+/// shortcut: it can open or switch to a pane, which then gives focus to a
+/// control the person didn't move to. A release doesn't count: the shortcut's
+/// key can be let go after its modifier.
+pub(crate) fn moves_focus(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{Event as Keyboard, Key, key::Named};
+    let Event::Keyboard(Keyboard::KeyPressed { key, modifiers, .. }) = event else {
+        return false;
+    };
+    !(modifiers.control() || modifiers.alt() || modifiers.logo())
+        && matches!(
+            key,
+            Key::Named(
+                Named::Tab
+                    | Named::ArrowUp
+                    | Named::ArrowDown
+                    | Named::ArrowLeft
+                    | Named::ArrowRight
+                    | Named::Home
+                    | Named::End
+                    | Named::PageUp
+                    | Named::PageDown
+            )
         )
-    )
 }
 
 struct MoveListFocus {
@@ -1750,9 +1769,7 @@ fn is_typed_text(event: &Event) -> bool {
             modifiers,
             ..
         }) if character.as_str() != " "
-            && !modifiers.control()
-            && !modifiers.alt()
-            && !modifiers.logo()
+            && !is_chord(*modifiers)
     )
 }
 
@@ -3287,9 +3304,9 @@ impl FocusTracker {
     fn asks(&self, event: &Event) -> bool {
         match event {
             Event::Keyboard(
-                cosmic::iced::keyboard::Event::KeyPressed { key, .. }
-                | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
-            ) => self.focused || moves_focus(key),
+                cosmic::iced::keyboard::Event::KeyPressed { .. }
+                | cosmic::iced::keyboard::Event::KeyReleased { .. },
+            ) => self.focused || moves_focus(event),
             Event::Window(window::Event::RedrawRequested(at)) => {
                 self.settling(*at) || matches!(self.tip, FocusTip::Since(_))
             }
@@ -3318,9 +3335,7 @@ impl FocusTracker {
         use cosmic::iced::keyboard::{Event as Keyboard, Key, key::Named};
         let before = self.tip;
         match event {
-            Event::Keyboard(
-                Keyboard::KeyPressed { key, .. } | Keyboard::KeyReleased { key, .. },
-            ) if moves_focus(key) => {
+            _ if moves_focus(event) => {
                 self.key_at = Some(now);
             }
             Event::Keyboard(Keyboard::KeyPressed { key, .. }) => {

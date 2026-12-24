@@ -338,3 +338,11 @@ backport when the pinned dependency builds interfaces per frame.
 
 The warning about repeated layout invalidation names the code that asked for the
 last one; see "What invalidated a layout" in `vendor/iced-core/README.cagents.md`.
+
+## Command chords type nothing on macOS
+
+AppKit reports the letter of a Command chord as the event's characters, and the
+conversion passed it on as typed text, so a chord no shortcut claimed typed its
+letter into a focused `TextEditor`. `conversion::types_text` drops the text of
+a key pressed with Command there. Text composed with Option is kept. Remove
+this when the pinned dependency does the same.

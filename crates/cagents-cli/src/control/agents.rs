@@ -1106,7 +1106,7 @@ impl Session {
                 AppError::new(
                     "handle",
                     format!(
-                        "This agent has no interrupted run to acknowledge that starts with {given}; `{} agent list` shows where it stands",
+                        "This agent has no interrupted run to acknowledge that starts with {given}; `{} agent list` shows where it stands. To retry with an --idempotency-key, give the whole run ID",
                         super::format::program()
                     ),
                 )
@@ -2129,7 +2129,7 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     if !refused(&error) {
         error.message = format!(
             "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-            error.message
+            error.message.trim_end_matches('.')
         );
     }
     with_detail(&mut error, "idempotency_key", json!(key));
@@ -2173,7 +2173,7 @@ fn ended_run(error: &AppError) -> bool {
 }
 
 /// How a follow-up's acceptance line reports whether dispatch started or waits.
-fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
+fn start_phrase(start: &cagents::agent_execution::Start, run: &Run, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
@@ -2185,6 +2185,9 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
         {
             "; a cagents update holds it, unsent, until the update ends, then it starts".into()
         }
+        Start::Queued { behind: None } if waits_for_slot(start, run) => {
+            "; no agent slot is free for you, so it waits, unsent, and starts once one is".into()
+        }
         Start::Queued { behind } => {
             let ahead = match behind {
                 Some(run) => format!("run {}", handles.name(*run)),
@@ -2193,6 +2196,33 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
             format!("; it waits, unsent, until {ahead} ends, then starts")
         }
     }
+}
+
+/// Whether an accepted follow-up waits for an agent slot, so nothing of its
+/// agent's is what it waits for.
+fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
+    use cagents::agent_execution::{Start, WAITS_FOR_SLOT};
+    *start == Start::Queued { behind: None }
+        && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
+}
+
+/// What shows and frees the slots a follow-up waits for. An interrupted run
+/// keeps its slot until its owner says so, so waiting frees none of those.
+fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
+    let mut steps = vec![(
+        format!("{program} agent list"),
+        "shows your agents and their runs",
+    )];
+    if summaries
+        .iter()
+        .any(|summary| summary.state == State::Interrupted)
+    {
+        steps.push((
+            format!("{program} agent close --interrupted"),
+            "closes your interrupted agents, which keep their slots until then",
+        ));
+    }
+    steps
 }
 
 /// Reports an acceptance, after waiting on its run when asked to. A
@@ -2299,7 +2329,7 @@ fn acceptance(
         handles.name(accepted.run.id)
     );
     if let Some(start) = &start {
-        human.push_str(&start_phrase(start, handles));
+        human.push_str(&start_phrase(start, &accepted.run, handles));
     }
     let mut steps = run_steps(
         &program,
@@ -2313,9 +2343,27 @@ fn acceptance(
             "waits for this prompt, whatever waits behind it",
         ));
     }
+    let waits = super::human_output()
+        && start
+            .as_ref()
+            .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    if waits {
+        // Without the list the first step still shows it.
+        steps.extend(slot_steps(
+            &program,
+            session.summaries().unwrap_or_default(),
+        ));
+        if interrupts {
+            human.push_str(". Nothing was stopped");
+        }
+    }
     if !steps.is_empty() {
         human.push('\n');
         human.push_str(&super::format::hint(&steps));
+    }
+    if wait.wait && waits {
+        // The wait's own output replaces this once the run has ended.
+        eprintln!("{human}");
     }
     let mut data = json!({
         "agent": accepted.agent,

@@ -386,6 +386,27 @@ pub struct SavedSnapshot {
     pub worktree: Option<PathBuf>,
 }
 
+/// Makes the worktree that `snapshot` was taken from again, where it was, with
+/// the unsaved work the snapshot keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    /// The project as [`SavedSnapshot::project`] names it, or any checkout of
+    /// its repository.
+    pub project: PathBuf,
+    /// The snapshot's full ref name.
+    pub snapshot: String,
+}
+
+/// The answer to [`Restore`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restored {
+    pub path: PathBuf,
+    /// The branch it is on, which was made again if it was gone.
+    pub branch: Option<String>,
+    /// Why it isn't on the branch it was on.
+    pub note: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Board<S> {
     pub generated_at_unix_ms: u64,

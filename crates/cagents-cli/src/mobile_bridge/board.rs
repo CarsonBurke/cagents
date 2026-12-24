@@ -216,8 +216,17 @@ fn next(item: &Item, holders: &Holders, now_unix_ms: u64) -> Option<api::NextSte
         .pull_request
         .as_ref()
         .and_then(|pull_request| holders.sent_back(&item.project, pull_request.number));
-    let holder = holders.of(&item.project, &item.key);
-    let step = next_step(item, holder, sent_back, now_unix_ms)?;
+    let step = |holder| next_step(item, holder, sent_back, now_unix_ms);
+    let mut next = step(holders.still_on(&item.project, &item.key, now_unix_ms));
+    if let Some(NextStep::NeedsYou(
+        Need::ChangesRequested | Need::Conflicts | Need::ChecksFailed(_),
+    )) = next
+        && let Some(going @ NextStep::UnderWay(_)) = step(holders.of(&item.project, &item.key))
+    {
+        // An agent that went on is given these once it rests.
+        next = Some(going);
+    }
+    let step = next?;
     Some(api::NextStep {
         group: match step {
             NextStep::NeedsYou(_) => api::NextStepGroup::NeedsYou,
@@ -783,6 +792,12 @@ impl<'a, R: Repository> Reader<'a, R> {
             .into_snapshot()
             .map_err(unexpected)?;
         match read {
+            // The phone commits everything, and would leave these out.
+            SnapshotRead::Changed { snapshot, .. } if snapshot.status.untracked_overflow => {
+                Err(unavailable(
+                    "This worktree has too many untracked files to list. Go on at the computer.",
+                ))
+            }
             SnapshotRead::Changed { snapshot, .. } => Ok(*snapshot),
             SnapshotRead::Unchanged => Err(unavailable("The worktree wasn't read.")),
         }

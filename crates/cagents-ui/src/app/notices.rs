@@ -117,6 +117,9 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Saving this window's changes, for which the daemon's disk has no room.
+    /// The first one saved withdraws it.
+    DiskFull,
     /// Reading the settings file, which holds something cagents can't use. A
     /// later read of it mended withdraws this.
     SettingsFile,
