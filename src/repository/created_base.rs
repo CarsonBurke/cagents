@@ -33,12 +33,33 @@ impl RepositorySnapshot {
             )
             .find_map(|(name, oid)| (name == reference).then_some(oid))
     }
+
+    /// The remote branch the local branch `reference` is a copy of: the one
+    /// it tracks or, as when it was deleted here, the one with its name.
+    fn remote_copy(&self, reference: &ValidatedRefName) -> Option<&ValidatedRefName> {
+        let name = reference.as_str().strip_prefix("refs/heads/")?;
+        self.local_refs
+            .iter()
+            .find(|record| record.name == *reference)
+            .and_then(|record| record.upstream.as_ref())
+            .or_else(|| {
+                let mut named = self
+                    .remote_refs
+                    .iter()
+                    .filter(|record| record.branch == name)
+                    .collect::<Vec<_>>();
+                // `origin` first, as everywhere else.
+                named.sort_by_key(|record| record.remote != "origin");
+                named.first().map(|record| &record.name)
+            })
+    }
 }
 
 impl<E: ProcessExecutor> RepositoryService<E> {
-    /// Notes what the new branch of `request` was started from, unless
-    /// comparing with the default branch says as much: it was started there,
-    /// at a commit rather than a branch, or at its own remote branch.
+    /// Notes what the new branch of `request` was started from, unless the
+    /// branch view compares with that anyway: it was started from the default
+    /// branch, from a commit rather than a branch, or from its own remote
+    /// branch.
     #[cfg(feature = "ui")]
     pub(super) fn record_base(
         &self,
@@ -46,49 +67,68 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         lease: &fs::File,
         cancellation: &CancellationToken,
     ) -> Result<(), RepositoryError> {
+        let key = format!("branch.{}.{VARIABLE}", request.branch.as_str());
+        let base = self.base_to_record(request, cancellation)?;
+        let mut note = self.git_mutation(
+            &request.repository,
+            match &base {
+                Some(base) => vec!["config", "--local", "--replace-all", &key, base],
+                // A branch of this name may have left one, when something
+                // other than `git branch` deleted it.
+                None => vec!["config", "--local", "--unset-all", &key],
+            },
+        );
+        note.inherited_lease = Some(inherited_worktree_lease(lease)?);
+        let output = self.run(&note, cancellation)?;
+        // Git's exit status for a variable that isn't set.
+        if output.success || (base.is_none() && output.exit_code == Some(5)) {
+            Ok(())
+        } else {
+            Err(git_failure(&note, output).into())
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    fn base_to_record(
+        &self,
+        request: &CreateWorktreeRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
         let base = match &request.base {
             BaseRevision::LocalBranch(branch) => branch.full_ref(),
             BaseRevision::RemoteRef(reference) => reference.clone(),
-            BaseRevision::ObjectId(_) => return Ok(()),
+            BaseRevision::ObjectId(_) => return Ok(None),
         };
         if is_ref_of_branch(&base, request.branch.as_str()) {
-            return Ok(());
+            return Ok(None);
         }
-        let default = self.default_branch_ref(&request.repository, cancellation)?;
-        if default.is_some_and(|default| {
-            default == base
+        let refs = self.ref_listing(&request.repository, cancellation)?;
+        let upstream = request
+            .track
+            .then(|| ValidatedRefName::parse(base.clone()).ok())
+            .flatten();
+        let default = default_base(upstream.as_ref(), &refs.remote, &refs.remote_heads);
+        let compared_anyway = default.is_some_and(|default| {
+            default.as_str() == base
                 || matches!(&request.base, BaseRevision::LocalBranch(branch)
-                    if is_ref_of_branch(&default, branch.as_str()))
-        }) {
-            return Ok(());
-        }
-        let mut note = self.git_mutation(
-            &request.repository,
-            [
-                "config",
-                "--local",
-                &format!("branch.{}.{VARIABLE}", request.branch.as_str()),
-                &base,
-            ],
-        );
-        note.inherited_lease = Some(inherited_worktree_lease(lease)?);
-        self.run_checked(&note, cancellation)?;
-        Ok(())
+                    if is_ref_of_branch(default.as_str(), branch.as_str()))
+        });
+        Ok((!compared_anyway).then_some(base))
     }
 
     /// What the checked-out branch is best compared with when `recorded` is
     /// what it was started from, or `None` for the default branch.
     ///
     /// The branch that shares the latest commit with it counts, so that only
-    /// its own changes show. That is the recorded one until its work arrives
+    /// its own changes show. That is the recorded one until later work arrives
     /// by another way: `release` was pulled into the worktree and the local
     /// `release` is older, or a stacked branch moved on to `main` once the one
-    /// beneath it was merged there.
+    /// beneath it was merged there, squashed or not.
     pub(super) fn created_base(
         &self,
         worktree: &Path,
         snapshot: &RepositorySnapshot,
-        recorded: ValidatedRefName,
+        recorded: &ValidatedRefName,
         cancellation: &CancellationToken,
     ) -> Result<Option<ValidatedRefName>, RepositoryError> {
         let HeadState::Branch { oid: head, .. } = &snapshot.status.head else {
@@ -97,35 +137,78 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let Ok(head) = Oid::parse_object(head.clone()) else {
             return Ok(None);
         };
-        let shared = |reference: &ValidatedRefName| match snapshot.tip(reference) {
-            Some(tip) => self.merge_base(worktree, tip, &head, cancellation),
-            None => Ok(None),
-        };
-        let Some(mut latest) = shared(&recorded)? else {
-            return Ok(None);
-        };
-        let upstream = snapshot
-            .local_refs
-            .iter()
-            .find(|record| record.name == recorded)
-            .and_then(|record| record.upstream.as_ref());
         let default = snapshot.default_branch_base();
-        let mut best = &recorded;
-        for other in [upstream, default].into_iter().flatten() {
-            let Some(commit) = shared(other)? else {
+        let mut best: Option<(&ValidatedRefName, Oid)> = None;
+        let mut tips = Vec::new();
+        for reference in [Some(recorded), snapshot.remote_copy(recorded), default]
+            .into_iter()
+            .flatten()
+        {
+            let Some(tip) = snapshot.tip(reference) else {
                 continue;
             };
-            if commit != latest
-                && self
-                    .merge_base(worktree, &latest, &commit, cancellation)?
-                    .as_ref()
-                    == Some(&latest)
-            {
-                latest = commit;
-                best = other;
+            // One at a commit already looked at shares no more than that did.
+            if tips.contains(&tip) {
+                continue;
+            }
+            tips.push(tip);
+            let Some(shared) = self.merge_base(worktree, tip, &head, cancellation)? else {
+                continue;
+            };
+            let later = match &best {
+                None => true,
+                Some((_, latest)) => self.is_later(worktree, &shared, latest, cancellation)?,
+            };
+            if later {
+                best = Some((reference, shared));
             }
         }
-        Ok((Some(best) != default).then(|| best.clone()))
+        Ok(best
+            .map(|(reference, _)| reference)
+            .filter(|reference| Some(*reference) != default)
+            .cloned())
+    }
+
+    /// Whether `commit` came after `other`: it builds on it or, where neither
+    /// builds on the other, was committed later.
+    fn is_later(
+        &self,
+        worktree: &Path,
+        commit: &Oid,
+        other: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        if commit == other {
+            return Ok(false);
+        }
+        let both = self.merge_base(worktree, other, commit, cancellation)?;
+        if both.as_ref() == Some(other) {
+            return Ok(true);
+        }
+        if both.as_ref() == Some(commit) {
+            return Ok(false);
+        }
+        let output = self.run_checked(
+            &self
+                .git_read(
+                    worktree,
+                    [
+                        "log",
+                        "--no-walk=unsorted",
+                        "--no-show-signature",
+                        "--format=%ct",
+                        commit.as_str(),
+                        other.as_str(),
+                    ],
+                )
+                .env("GIT_NO_LAZY_FETCH", "1"),
+            cancellation,
+        )?;
+        let times = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|time| time.parse::<i64>().unwrap_or_default())
+            .collect::<Vec<_>>();
+        Ok(matches!(times[..], [commit, other] if commit > other))
     }
 }
 

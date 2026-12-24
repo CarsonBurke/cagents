@@ -1106,7 +1106,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             snapshot.created_base = match self.created_base(
                 worktree,
                 &snapshot,
-                recorded,
+                &recorded,
                 cancellation,
             ) {
                 Ok(base) => base,
@@ -1445,7 +1445,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Where the history of two commits parted, if they have any in common.
-    fn merge_base(
+    pub(super) fn merge_base(
         &self,
         worktree: &Path,
         base: &Oid,

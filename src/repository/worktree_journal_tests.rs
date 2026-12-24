@@ -1198,6 +1198,11 @@ fn a_new_branch_is_compared_with_what_it_was_started_from() {
     let there = worktree.to_str().unwrap().to_owned();
     assert_eq!(base(), "refs/heads/release/1.2");
 
+    // The remote's copy stands in for a local base that was deleted.
+    fixture.git(&["branch", "-D", "release/1.2"]);
+    assert_eq!(base(), "refs/remotes/origin/release/1.2");
+    fixture.git(&["branch", "--track", "release/1.2", "origin/release/1.2"]);
+
     // Renaming the branch keeps the note.
     fixture.git(&["branch", "-m", "fix/notes", "fix/release-notes"]);
     assert_eq!(base(), "refs/heads/release/1.2");
@@ -1218,6 +1223,78 @@ fn a_new_branch_is_compared_with_what_it_was_started_from() {
 
     // A base that is gone leaves the default branch.
     fixture.git(&["branch", "-D", "release/1.2"]);
+    fixture.git(&["update-ref", "-d", "refs/remotes/origin/release/1.2"]);
+    assert_eq!(base(), "refs/remotes/origin/main");
+}
+
+/// Squashing leaves the stacked branch's base with commits `main` never gets.
+#[test]
+fn a_stacked_branch_moves_on_to_main_once_its_base_was_squashed_there() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    fixture.git(&["remote", "set-head", "origin", "main"]);
+    // Commits a second apart, however fast this runs.
+    let commit = |directory: &Path, time: u32, file: &str| {
+        fs::write(directory.join(file), file).unwrap();
+        for arguments in [vec!["add", file], vec!["commit", "-q", "-m", file]] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(directory)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(arguments)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(
+                    "GIT_COMMITTER_DATE",
+                    format!("{} +0000", 2_000_000_000 + time),
+                )
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+    };
+    let repository = fixture.request.repository.clone();
+    fixture.git(&["switch", "-c", "beneath", "origin/main"]);
+    commit(&repository, 1, "beneath.txt");
+    fixture.git(&["switch", "main"]);
+    let mut input = fixture.input("stacked");
+    input.base = "beneath".into();
+    fixture.resolve(input);
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    let worktree = fixture.request.destination.clone();
+    let base = || {
+        fixture
+            .service
+            .snapshot(&worktree, &CancellationToken::new())
+            .unwrap()
+            .comparison_base()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    };
+    commit(&worktree, 2, "stacked.txt");
+    assert_eq!(base(), "refs/heads/beneath");
+
+    commit(&remote.request.repository, 3, "beneath.txt");
+    commit(&remote.request.repository, 4, "other.txt");
+    fixture.git(&["fetch", "origin"]);
+    assert_eq!(base(), "refs/heads/beneath");
+    let there = worktree.to_str().unwrap();
+    fixture.git(&["-C", there, "merge", "--no-edit", "origin/main"]);
     assert_eq!(base(), "refs/remotes/origin/main");
 }
 
@@ -1230,6 +1307,8 @@ fn a_branch_started_from_the_default_branch_is_compared_with_it() {
     fixture.add_remote("origin", &remote);
     fixture.git(&["fetch", "origin"]);
     fixture.git(&["remote", "set-head", "origin", "main"]);
+    // Left by a branch of the same name that lost its ref only.
+    fixture.git(&["config", "branch.one.cagents-base", "refs/heads/elsewhere"]);
     for (branch, base) in [
         ("one", "main"),
         ("two", "origin/main"),
