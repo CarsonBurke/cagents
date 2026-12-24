@@ -478,9 +478,10 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
             HeadState::Unborn { branch: None } | HeadState::Unknown => return Ok(None),
         };
         let head = self.repository.symbolic_head(worktree, cancellation)?;
-        let now = head
-            .as_ref()
-            .map(|head| head.as_str().trim_start_matches("refs/heads/"));
+        let now = head.as_ref().map(|head| {
+            let name = head.as_str();
+            name.strip_prefix("refs/heads/").unwrap_or(name)
+        });
         if now == shown.map(String::as_str) {
             return Ok(None);
         }
