@@ -117,7 +117,7 @@ pub use pull_request_state::{
     unpulled_glyph, unpushed_glyph,
 };
 pub use reserved::{reserved, reserving};
-pub use responsive::responsive;
+pub use responsive::{responsive, responsive_reading};
 pub use segmented::{
     Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,
     segmented_track_style,

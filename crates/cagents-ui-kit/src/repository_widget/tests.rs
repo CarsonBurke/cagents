@@ -5408,6 +5408,30 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
     dispatch_gutter(&mut runtime, &mut review, action).await;
     assert!(review.has_annotation(path, None, Some(1), false));
 
+    // Discussions read the clock and code highlighted meanwhile, so a page
+    // showing one is built at each layout, and one without is kept.
+    let renderer = <cosmic::Renderer as iced::advanced::renderer::Headless>::new(
+        Font::MONOSPACE,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    )
+    .await
+    .expect("a headless renderer");
+    for (review, builds) in [(Some(&review), 3), (None, 1)] {
+        let model = runtime.diff_model().expect("a text comparison");
+        let mut element = diff_model_view(card, &runtime, model, "Base", "Head", review);
+        let mut tree = Tree::new(element.as_widget());
+        let before = view::DIFF_PAGES_BUILT.get();
+        for _ in 0..3 {
+            element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 600.0)),
+            );
+        }
+        assert_eq!(view::DIFF_PAGES_BUILT.get() - before, builds);
+    }
+
     // The line stays on screen for its draft when its change is hidden.
     // The review says where its discussions are as it opens files.
     drop(review.apply_repository_effects(card, &mut runtime));
@@ -5892,7 +5916,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
                 &seen,
                 &rows,
                 &visible,
-                viewport,
+                viewport.height,
                 20.0,
                 0.0,
                 300.0,
@@ -6053,7 +6077,7 @@ fn diff_scroll_observer_policy_preserves_existing_seen_before_scroll_or_from_und
             &seen,
             &rows,
             &visible,
-            viewport,
+            viewport.height,
             20.0,
             120.0,
             300.0,
@@ -6128,7 +6152,7 @@ fn diff_scroll_observer_policy_does_not_clear_anchor_on_non_scroll_after_program
             &seen,
             &rows,
             &visible,
-            viewport,
+            viewport.height,
             20.0,
             0.0,
             300.0,
@@ -6265,7 +6289,14 @@ fn diff_scroll_observer_policy_resets_relayout_dedup_when_mounted_window_shifts(
         Element::new(DiffScrollObserver {
             content: scrollable.into(),
             policy: Some(DiffScrollPolicy::new(
-                &seen, &rows, &visible, viewport, 20.0, 0.0, 300.0, None,
+                &seen,
+                &rows,
+                &visible,
+                viewport.height,
+                20.0,
+                0.0,
+                300.0,
+                None,
             )),
         })
     };

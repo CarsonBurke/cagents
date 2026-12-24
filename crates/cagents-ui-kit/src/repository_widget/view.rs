@@ -2349,6 +2349,77 @@ enum DiffChild {
     Rail,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How many pages of diff rows this thread has built.
+    pub(super) static DIFF_PAGES_BUILT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Everything a page of diff rows is built from that can change before the
+/// application's next view. A page is kept from one layout to the next while
+/// this stays equal, so whatever else its rows come to read that isn't fixed
+/// for the view's life has to be added here.
+///
+/// The comparison, its rows, folds, wrapping, measured discussions, find
+/// matches and typography are plain borrows of the runtime, which only the
+/// application can change, and then it makes a new view. The selection isn't
+/// here because it is read as the rows are drawn.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DiffMount {
+    /// The application's theme, for every colour and which highlighting.
+    pub(super) theme: cosmic::Theme,
+    /// The interface font, which a fold's label takes as it is built.
+    pub(super) font: Font,
+    pub(super) code_width: f32,
+    pub(super) horizontal: f32,
+    pub(super) viewport_height: f32,
+    pub(super) visible: VisibleRows,
+    pub(super) cards: Option<Unsettled>,
+}
+
+/// Review discussions on the page. Their cards read the clock for a comment's
+/// age and a shared cache for highlighted code, so a page showing them equals
+/// no other and is built at every layout.
+#[derive(Debug, Clone)]
+pub(super) struct Unsettled;
+
+impl PartialEq for Unsettled {
+    fn eq(&self, _: &Self) -> bool {
+        false
+    }
+}
+
+impl DiffMount {
+    /// What to mount of `rows` in `size`, scrolled to `viewport` and
+    /// `horizontal`.
+    fn read(
+        size: iced::Size,
+        geometry: DiffScrollGeometry,
+        code_width: f32,
+        rows: &RowOffsets,
+        mut viewport: ListViewport,
+        horizontal: f32,
+    ) -> Self {
+        if size.height.is_finite() && size.height > 0.0 {
+            viewport.height = size.height;
+        }
+        if viewport.height.is_finite() && viewport.height > 0.0 {
+            let max_offset =
+                (rows.total_height() + crate::design::SCROLLBAR_GUTTER - viewport.height).max(0.0);
+            viewport.offset = viewport.offset.clamp(0.0, max_offset);
+        }
+        Self {
+            theme: cosmic::theme::active(),
+            font: cosmic::font::default(),
+            code_width,
+            horizontal: horizontal.clamp(0.0, geometry.overflow(code_width)),
+            viewport_height: viewport.height,
+            visible: visible_diff_rows(rows, viewport),
+            cards: None,
+        }
+    }
+}
+
 /// The buffer against the newer file on disk, read-only, in the comparison
 /// layout the reader chose for diffs: lines only on disk are removed, lines
 /// only in the buffer are added.
@@ -2383,27 +2454,34 @@ pub(super) fn disk_comparison_view<'a>(
     ])
     .spacing(space::M)
     .padding([space::XS, space::M]);
-    let rows = crate::ui_controls::responsive(move |size| {
-        let typography = runtime.diff_typography();
-        let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-        let code_width = typography.code_width(model);
+    let typography = runtime.diff_typography();
+    let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
+    let rows = layout.rows(mode);
+    let read = move |size: iced::Size| {
+        DiffMount::read(
+            size,
+            DiffScrollGeometry::new(size.width, gutter, mode),
+            typography.code_width(model),
+            rows,
+            comparison.live_viewport(),
+            comparison.live_horizontal(),
+        )
+    };
+    let rows = crate::ui_controls::responsive_reading(read, move |size, mount| {
+        #[cfg(test)]
+        DIFF_PAGES_BUILT.set(DIFF_PAGES_BUILT.get() + 1);
+        let &DiffMount {
+            code_width,
+            horizontal,
+            viewport_height,
+            visible,
+            ..
+        } = mount;
         let geometry = DiffScrollGeometry::new(size.width, gutter, mode);
         let viewport_width = geometry.viewport_width;
         let overflow = geometry.overflow(code_width);
-        let horizontal = comparison.live_horizontal().clamp(0.0, overflow);
         let drawn = DrawnCode::one_line(code_width, horizontal);
-        let rows = layout.rows(mode);
-        let mut viewport = comparison.live_viewport();
-        if size.height.is_finite() && size.height > 0.0 {
-            viewport.height = size.height;
-        }
-        if viewport.height.is_finite() && viewport.height > 0.0 {
-            let max_offset =
-                (rows.total_height() + crate::design::SCROLLBAR_GUTTER - viewport.height).max(0.0);
-            viewport.offset = viewport.offset.clamp(0.0, max_offset);
-        }
-        let visible = visible_diff_rows(rows, viewport);
-        let palette = DiffPalette::new(&cosmic::theme::active());
+        let palette = DiffPalette::new(&mount.theme);
         let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
             Vec::with_capacity(visible.end - visible.start + 3);
         if visible.top_space > 0.0 {
@@ -2475,7 +2553,7 @@ pub(super) fn disk_comparison_view<'a>(
                 &comparison.scroll_seen,
                 rows,
                 &visible,
-                viewport,
+                viewport_height,
                 typography.line_height,
                 horizontal,
                 overflow,
@@ -3515,48 +3593,66 @@ pub(super) fn diff_model_view<'a>(
     let rows: Element<'a, RepositoryAction> = if unchanged {
         no_changes_view(card, runtime, model, old_label, new_label)
     } else {
-        crate::ui_controls::responsive(move |size| {
+        let mode = runtime.diff_mode;
+        let typography = runtime.diff_typography();
+        let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
+        let layout = runtime
+            .diff_layout()
+            .expect("rendered comparison owns its row layout");
+        // Until the lines are measured they are drawn whole.
+        let wrapped = layout.wrapped(mode);
+        let rows = layout.rows(mode);
+        let folded = layout.folded(mode);
+        let context = review.and_then(|review| {
+            let path = runtime.selected.as_ref()?.path.to_str()?;
+            Some(DiffReviewContext::new(card, runtime, review, path, model))
+        });
+        let read = move |size: iced::Size| {
+            let mut mount = DiffMount::read(
+                size,
+                DiffScrollGeometry::new(size.width, gutter, mode),
+                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width),
+                rows,
+                runtime.live_diff_viewport(),
+                runtime.live_diff_horizontal(),
+            );
+            if size.height.is_finite() && size.height > 0.0 {
+                runtime.diff_viewport_height.set(size.height);
+            }
+            let shows_cards = context.is_some_and(|ctx| {
+                ctx.has_leading_annotation()
+                    || (mount.visible.start..mount.visible.end).any(|index| {
+                        let DisplayRow::Code(row) = folded.row(index) else {
+                            return false;
+                        };
+                        let (old, new) = diff_row_lines(model, mode, row);
+                        ctx.has_annotation(old, new)
+                    })
+            });
+            mount.cards = shows_cards.then_some(Unsettled);
+            mount
+        };
+        crate::ui_controls::responsive_reading(read, move |size, mount| {
+            #[cfg(test)]
+            DIFF_PAGES_BUILT.set(DIFF_PAGES_BUILT.get() + 1);
             // One native two-axis scrollable owns both coordinates. The canvas
             // counter-translates the fixed gutters/center; only code moves in X.
-            let typography = runtime.diff_typography();
-            let gutter = typography.gutter_width(model.row_count(DiffMode::Inline));
-            let geometry = DiffScrollGeometry::new(size.width, gutter, runtime.diff_mode);
+            let &DiffMount {
+                code_width,
+                horizontal,
+                viewport_height,
+                visible,
+                ..
+            } = mount;
+            let geometry = DiffScrollGeometry::new(size.width, gutter, mode);
             // A hunk's buttons lie over the end of its first row, and a
             // wrapped line can't be scrolled out from under them.
             let available = geometry.code_viewport
                 - 2.0 * DIFF_ROW_PADDING
                 - hunk_controls_width(runtime.hunk_offers());
-            // Until the lines are measured they are drawn whole.
-            let wrapped = runtime
-                .diff_layout()
-                .and_then(|layout| layout.wrapped(runtime.diff_mode));
-            let code_width =
-                wrapped.map_or_else(|| typography.code_width(model), |wrapped| wrapped.width);
             let viewport_width = geometry.viewport_width;
             let overflow = geometry.overflow(code_width);
-            let horizontal = runtime.live_diff_horizontal().clamp(0.0, overflow);
-            let layout = runtime
-                .diff_layout()
-                .expect("rendered comparison owns its row layout");
-            let rows = layout.rows(runtime.diff_mode);
-            let folded = layout.folded(runtime.diff_mode);
-            let mut viewport = runtime.live_diff_viewport();
-            if size.height.is_finite() && size.height > 0.0 {
-                runtime.diff_viewport_height.set(size.height);
-                viewport.height = size.height;
-            }
-            if viewport.height.is_finite() && viewport.height > 0.0 {
-                let max_offset = (rows.total_height() + crate::design::SCROLLBAR_GUTTER
-                    - viewport.height)
-                    .max(0.0);
-                viewport.offset = viewport.offset.clamp(0.0, max_offset);
-            }
-            let visible = visible_diff_rows(rows, viewport);
-            let palette = DiffPalette::new(&cosmic::theme::active());
-            let context = review.and_then(|review| {
-                let path = runtime.selected.as_ref()?.path.to_str()?;
-                Some(DiffReviewContext::new(card, runtime, review, path, model))
-            });
+            let palette = DiffPalette::new(&mount.theme);
             // Only mounted rows and the sparse set of previously measured
             // annotations are inspected; large unchanged files stay virtual.
             let retained: BTreeMap<usize, f32> = rows
@@ -3567,7 +3663,7 @@ pub(super) fn diff_model_view<'a>(
                         return false;
                     };
                     context.is_some_and(|ctx| {
-                        let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                        let (old, new) = diff_row_lines(model, mode, row);
                         ctx.has_annotation(old, new)
                     })
                 })
@@ -3592,8 +3688,8 @@ pub(super) fn diff_model_view<'a>(
                     DisplayRow::Fold { fold, rows: hidden } => {
                         let discussions = context.map_or(0, |ctx| {
                             let (first, last) = (
-                                diff_row_lines(model, runtime.diff_mode, hidden.start),
-                                diff_row_lines(model, runtime.diff_mode, hidden.end - 1),
+                                diff_row_lines(model, mode, hidden.start),
+                                diff_row_lines(model, mode, hidden.end - 1),
                             );
                             let [first_old, first_new] = ctx.lines(first.0, first.1);
                             let [last_old, last_new] = ctx.lines(last.0, last.1);
@@ -3627,13 +3723,13 @@ pub(super) fn diff_model_view<'a>(
                         continue;
                     }
                 };
-                let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
+                let (old, new) = diff_row_lines(model, mode, row);
                 let drawn = DrawnCode {
                     width: code_width,
                     horizontal,
                     wrapped: wrapped.map(|_| rows.lines(index)),
                 };
-                let code = match runtime.diff_mode {
+                let code = match mode {
                     DiffMode::Inline => inline_diff_row_with_review(
                         model,
                         &model.inline_rows[row],
@@ -3656,7 +3752,7 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 };
                 let hunk = model
-                    .change_starts(runtime.diff_mode)
+                    .change_starts(mode)
                     .binary_search(&row)
                     .ok()
                     .and_then(|hunk| model.hunk_ref(hunk));
@@ -3673,7 +3769,7 @@ pub(super) fn diff_model_view<'a>(
                     } else {
                         code
                     };
-                children.push((DiffChild::Code(runtime.diff_mode, row), code));
+                children.push((DiffChild::Code(mode, row), code));
             }
             if visible.bottom_space > 0.0 {
                 children.push((
@@ -3701,7 +3797,7 @@ pub(super) fn diff_model_view<'a>(
                     content: column,
                     identity: runtime.current_identity(card, PathBuf::from(ctx.path)),
                     basis: runtime.diff_basis.clone(),
-                    mode: runtime.diff_mode,
+                    mode,
                     layout_revision: runtime.diff_layout_revision,
                     review_revision: ctx.review.annotation_revision(),
                     expected_leading: rows.leading_height(),
@@ -3731,7 +3827,7 @@ pub(super) fn diff_model_view<'a>(
                 .width(Length::Fill)
                 .into();
             let change_offsets: Vec<f32> = model
-                .change_starts(runtime.diff_mode)
+                .change_starts(mode)
                 .iter()
                 .map(|row| rows.offset(folded.display(*row)))
                 .collect();
@@ -3742,7 +3838,7 @@ pub(super) fn diff_model_view<'a>(
                         &runtime.diff_scroll_seen,
                         rows,
                         &visible,
-                        viewport,
+                        viewport_height,
                         typography.line_height,
                         horizontal,
                         overflow,
@@ -3766,12 +3862,7 @@ pub(super) fn diff_model_view<'a>(
                 std::rc::Rc::new(runtime),
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
-                diff_selection::columns(
-                    runtime.diff_mode,
-                    viewport_width,
-                    gutter,
-                    geometry.code_viewport,
-                ),
+                diff_selection::columns(mode, viewport_width, gutter, geometry.code_viewport),
                 move |key| runtime.diff_text_key(card, key),
             );
             crate::interaction::context_menu_lazy(body, move || runtime.diff_text_menu(card))
@@ -4733,7 +4824,7 @@ impl<'a> DiffScrollPolicy<'a> {
         seen: &'a Cell<Option<DiffScrollSeen>>,
         rows: &RowOffsets,
         visible: &VisibleRows,
-        viewport: ListViewport,
+        viewport_height: f32,
         line_height: f32,
         mounted_horizontal: f32,
         max_horizontal: f32,
@@ -4741,8 +4832,8 @@ impl<'a> DiffScrollPolicy<'a> {
     ) -> Self {
         let total_rows = rows.len();
         let all_mounted = visible.start == 0 && visible.end >= total_rows;
-        let mounted_height = if viewport.height.is_finite() && viewport.height > 0.0 {
-            viewport.height
+        let mounted_height = if viewport_height.is_finite() && viewport_height > 0.0 {
+            viewport_height
         } else {
             INITIAL_VIEWPORT_HEIGHT
         };
