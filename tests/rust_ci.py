@@ -861,6 +861,7 @@ class WarmStart(unittest.TestCase):
         root = self.scratch / f"run-{self.now}"
         subprocess.run(["git", "clone", "-q", str(self.origin), str(root)], check=True)
         said = warm.start(root, root / "target", self.scratch / "rust-ci/warm.json", "ui", self, renews=renews)
+        self.assertEqual((root / "target/tmp").is_dir(), said.startswith("starting from"), said)
         for name in builds:
             output = root / "target/debug" / name
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -868,7 +869,6 @@ class WarmStart(unittest.TestCase):
             os.utime(output, ns=(self.now + 5, self.now + 5))
         # Cargo makes this once, and tests put files there.
         self.assertEqual(list(root.glob("target/tmp/*")), [])
-        self.assertEqual((root / "target/tmp").is_dir(), (root / "target").is_dir())
         (root / "target/tmp").mkdir(parents=True, exist_ok=True)
         (root / "target/tmp/scratch").write_text("")
         self.runs.append(self.scratch / f"kept-{self.now}")
