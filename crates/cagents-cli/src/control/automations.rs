@@ -332,6 +332,11 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     }
                     detail.push_str(diagnostic);
                 }
+                if detail.is_empty()
+                    && let Some(said) = &run.said
+                {
+                    detail.push_str(said);
+                }
                 if run.release_pending {
                     if !detail.is_empty() {
                         detail.push_str("; ");
@@ -691,6 +696,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -729,6 +735,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -827,6 +834,7 @@ mod tests {
             diagnostic: Some("Try later".into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let page = HistoryPage {
             firings: vec![firing],

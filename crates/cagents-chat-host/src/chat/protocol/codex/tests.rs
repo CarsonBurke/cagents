@@ -11943,7 +11943,7 @@ fn a_file_change_approval_shows_the_patch_it_asks_about() {
         ),
         "Codex also asks to write anywhere in the folder it names, until this chat closes.\n\
          A new file here replaces any file already at its path.\n\
-         Requested root: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
+         Asks to write in: /work\n/work/a.rs\n/work/b.rs\n/work/d.rs\n\n```diff\n\
          /work/a.rs\n@@ -1 +1 @@\n-old\n+new\n\
          /work/b.rs (new file)\n@@ -0,0 +1,1 @@\n+added\n\
          /work/c.rs \u{2192} /work/d.rs\n```"
@@ -11997,7 +11997,11 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
         assert!(choice.description.contains(says), "{choice:?}");
     }
     let more = asked(files, json!({"environmentId":"remote","runsAfter":"make"}));
-    for said in ["environment: remote", "runsAfter: make"] {
+    for said in [
+        "environment: remote",
+        "runsAfter: make",
+        "Codex also sent something this version of cagents doesn\u{2019}t know.",
+    ] {
         assert!(more.description.contains(said), "{}", more.description);
     }
     assert_eq!(more.subject.unwrap().details.len(), 2);
@@ -12122,7 +12126,7 @@ fn a_file_change_approval_that_names_no_change_says_so_in_words() {
     assert!(request.main_answer().is_none());
     let root = asks_to_change(json!([]), json!({"grantRoot":"/work"}));
     assert!(root.description.contains(says), "{}", root.description);
-    assert!(root.description.contains("Requested root: /work"));
+    assert!(root.description.contains("Asks to write in: /work"));
 }
 
 #[test]
@@ -12149,6 +12153,17 @@ fn a_file_change_too_large_to_show_says_so() {
     assert_eq!(
         file_change_asked(&mut codex, "thread-exact", &item, json!({})),
         "/work/a.rs\n\n```diff\n/work/a.rs: its patch is too large to show here\n```"
+    );
+}
+
+#[test]
+fn a_file_change_without_a_line_to_show_says_so() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":""}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &item, json!({})),
+        "/work/a.rs\n\n```diff\n/work/a.rs: its change can\u{2019}t be shown as lines\n```"
     );
 }
 
@@ -12271,7 +12286,9 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         elsewhere.description
     );
     assert!(
-        unknown.description.ends_with("\nsandbox: none"),
+        unknown.description.ends_with(
+            "\nsandbox: none\nCodex also sent something this version of cagents doesn\u{2019}t know."
+        ),
         "{}",
         unknown.description
     );
@@ -12715,4 +12732,46 @@ fn a_lost_thread_leaves_no_command_running() {
     assert!(codex.snapshot.left_running.is_empty());
     assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
+}
+
+#[test]
+fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join(".codex");
+    let mut launch = Launch {
+        provider: crate::agent::Provider::Codex,
+        session_id: None,
+        recipe: crate::model::LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "codex".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                ("HOME".into(), directory.path().to_str().unwrap().into()),
+                ("CODEX_HOME".into(), home.to_str().unwrap().into()),
+            ]),
+        },
+        draft_model: None,
+    };
+    let refused = create(&launch).err().unwrap();
+    assert!(crate::chat::requires_sign_in(
+        crate::agent::Provider::Codex,
+        &refused
+    ));
+    assert!(!refused.contains(home.to_str().unwrap()), "{refused}");
+
+    // A linked account's folder may be on a disk that isn't mounted.
+    let linked = directory.path().join("disk/codex");
+    let mut elsewhere = launch.clone();
+    elsewhere
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), linked.to_str().unwrap().into());
+    let missing = create(&elsewhere).err().unwrap();
+    assert!(missing.contains(linked.to_str().unwrap()), "{missing}");
+
+    // A saved chat's folder went missing, which signing in may not bring back.
+    launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());
+    let missing = create(&launch).err().unwrap();
+    assert!(missing.contains(home.to_str().unwrap()), "{missing}");
 }

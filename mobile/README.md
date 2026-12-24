@@ -64,7 +64,9 @@ What it does:
 - **Messages.** The message box is the same in a new chat and in one under
   way: the message with its photos and files, and beneath it **+**, the
   model, dictation and Send. While a turn runs, send while it works or when
-  it's done, or stop the turn. **+** attaches photos and files where the chat
+  it's done, or stop the turn. A message shows in the chat as soon as you
+  send it, as "Sending" until the computer has it, and comes back to the
+  message box if it can't be sent. **+** attaches photos and files where the chat
   takes them, and has its commands and permissions.
 - **Sharing.** Share text or files from another app to cagents and choose the
   chat they go to. They join the message you are writing there;
@@ -189,7 +191,7 @@ by hand instead**:
    fingerprint and the command that prints it on the computer, such as
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` for an Ed25519 key.
    Compare the two before trusting it. A later change of key is refused until
-   you forget the old one in Settings. For a paired computer, pair again from
+   you forget the old one under **Address and key** in its settings. For a paired computer, pair again from
    the computer instead.
 
 The phone and the computer must reach each other: on the same network, or
