@@ -422,8 +422,12 @@ class Comparison(unittest.TestCase):
         for receipt in ('issued', 'current'):
             after['recovery'][receipt]['outcome'].pop('chats', None)
         self.assertIsNotNone(records.verified_recovery(before, after))
-        after['recovery']['current']['outcome']['chats'] = 0
-        self.assertIsNone(records.verified_recovery(before, after))
+        for receipt in ('issued', 'current'):
+            for chats in (0, None):
+                with self.subTest(only=receipt, chats=chats):
+                    candidate = copy.deepcopy(after)
+                    candidate['recovery'][receipt]['outcome']['chats'] = chats
+                    self.assertIsNone(records.verified_recovery(before, candidate))
 
     def test_verified_pause_does_not_accept_foreign_history_in_original_pane(self):
         before, after = self.paused_replacement()

@@ -1190,7 +1190,7 @@ def verified_recovery(before: dict, after: dict) -> dict | None:
                    for field in ("host_session_id","boot_id","host_incarnation"))
             or outcome.get("serving") != after.get("serving")
             or outcome["serving"].get("boot_id") != issued_proof["boot_id"]
-            or not fewer_chats_hosted(outcome.get("chats"), issued_outcome.get("chats"))
+            or not fewer_chats_hosted(outcome.get("chats", ...), issued_outcome.get("chats", ...))
             or settled(issued_outcome) != settled(outcome)):
         return None
     return outcome
