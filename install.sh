@@ -1767,6 +1767,10 @@ if [ "$PREPARED_FAST_VERIFIED" -eq 0 ]; then
         || fail 'could not name the verified update coordinator'
     chmod 0700 "$CANDIDATE_COORDINATOR" "$CANDIDATE_INSPECTOR"
 fi
+# The kernel denies execute access to every file on a noexec mount, whatever
+# its mode. Say so here: each check below would call it a missing feature.
+[ -x "$CANDIDATE_COORDINATOR" ] \
+    || fail "programs can't run from $TEMP_ROOT on this computer. Set TMPDIR to a folder they can run from, for example with export TMPDIR=\"\$HOME\" in a terminal, then install again from that terminal; installation was not changed"
 supports_install_guard() {
     [ -x "$1" ] \
         && installer_tool "$1" coordinate-install --help >/dev/null 2>&1 \

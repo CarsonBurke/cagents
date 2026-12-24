@@ -371,7 +371,9 @@ It never uses `sudo` and refuses to run as root. It puts each version in its own
 folder under `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install/` (or
 `--prefix PATH`), points `current` at it, adds the application menu entries, and
 links `cagents` and `ceditor` into `~/.local/bin`. If something else is already at
-those links, it refuses rather than replace it. `sh install.sh --help` lists every
+those links, it refuses rather than replace it. It runs a program from the release
+before it installs anything, so if programs can't run from `/tmp` on your computer, set
+`TMPDIR` to a folder where they can, such as `export TMPDIR="$HOME"`. `sh install.sh --help` lists every
 option.
 
 It starts `cagentsd`, the background service, and starts it again at each graphical
