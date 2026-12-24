@@ -139,6 +139,11 @@ impl Handle {
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
     }
+    /// [`Self::fixture_waiting_remote`] on `requests`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
+        Self(Owner::Remote(RemoteActor::asking_fixture(requests)))
+    }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
     #[cfg(any(test, feature = "test-support"))]

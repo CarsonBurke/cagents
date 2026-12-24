@@ -1558,6 +1558,45 @@ mod startup_retryability_tests {
     }
 
     #[test]
+    fn a_question_is_announced_again_after_the_sandbox_approval_that_took_its_notice() {
+        use crate::chat::{Request, RequestKind};
+        use crate::host::sandbox_approvals::notify_chat_changed;
+        use crate::notifications::RequestType;
+
+        let root = crate::fixture_tempdir().unwrap();
+        let question = Request {
+            id: "question".into(),
+            title: "Which one?".into(),
+            description: String::new(),
+            kind: RequestKind::Question,
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+        let (host, target, queued) =
+            attention_target(root.path(), Handle::fixture_asking_remote(vec![question]));
+        let chat = target.source.id;
+        let approvals = host.services().sandbox_approvals();
+        let approval = begin_sandbox_approval(&host, chat);
+        notify_chat_changed(&host, chat, Some(&approval));
+        let asked = |event: &crate::notifications::Event| {
+            event.content.as_ref().and_then(|content| content.request)
+        };
+        let [taken] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(asked(&taken), Some(RequestType::Approval));
+
+        approvals.finish_wait(chat, &approval);
+        notify_chat_changed(&host, chat, None);
+        let [again] = <[_; 1]>::try_from(queued()).unwrap();
+        assert_eq!(again.evidence.kind, crate::notifications::Kind::Waiting);
+        assert_eq!(asked(&again), Some(RequestType::Question));
+
+        // Nothing more is said of it, however often the chat changes.
+        notify_chat_changed(&host, chat, None);
+        assert_eq!(queued(), [again]);
+    }
+
+    #[test]
     fn a_request_answered_before_it_was_announced_leaves_a_sandbox_approvals_notice() {
         let root = crate::fixture_tempdir().unwrap();
         let (host, target, queued) = attention_target(root.path(), Handle::fixture_ended_remote());

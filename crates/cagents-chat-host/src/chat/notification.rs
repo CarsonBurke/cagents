@@ -206,6 +206,16 @@ pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
     Some(hex(&digest.finalize()))
 }
 
+/// What a notice calls a request of this `kind`.
+pub fn request_type(kind: RequestKind) -> RequestType {
+    match kind {
+        RequestKind::Approval => RequestType::Approval,
+        RequestKind::Plan => RequestType::Plan,
+        RequestKind::Question => RequestType::Question,
+        RequestKind::Consent => RequestType::Consent,
+    }
+}
+
 /// Compose notification content from resident metadata, without paging the transcript.
 pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
     let mut content = Content {
@@ -218,12 +228,7 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
     if kind == Kind::Waiting
         && let Some(request) = crate::chat::leading_request(&state.requests)
     {
-        content.request = Some(match request.kind {
-            RequestKind::Approval => RequestType::Approval,
-            RequestKind::Plan => RequestType::Plan,
-            RequestKind::Question => RequestType::Question,
-            RequestKind::Consent => RequestType::Consent,
-        });
+        content.request = Some(request_type(request.kind));
         // Public question prompts are useful; field initial/answer
         // values and all secret fields stay out of the excerpt.
         content.preview = public_question_preview(request)
