@@ -1309,7 +1309,11 @@ impl Cagents {
         {
             self.retain_local_pane(card_id);
         }
-        self.register_channel_card(card_id);
+        match beside {
+            // The window's workspace shows panes of several channels.
+            Some((source, _)) if self.slots_shown() => self.file_beside(card_id, source),
+            _ => self.register_channel_card(card_id),
+        }
         let initial_title = self.card_display_title(&card).to_owned();
         let update = self
             .workspace

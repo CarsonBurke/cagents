@@ -84,6 +84,9 @@ pub enum Action {
     /// Points a draft at another account of its provider.
     ChooseAccount(Target, AccountId),
     NewChatOnAvailableAccount(Target),
+    /// Moves a draft storage won't start here to a new chat like this one,
+    /// unsent.
+    MoveDraftToNewChat(Target),
     RecoverAccount(CardId, AccountId),
     /// Asks the device to list a conversation's account again: its home is
     /// still there, but the account list lost it.
@@ -917,6 +920,7 @@ impl Action {
             Self::DraftModel(..) => "DraftModel",
             Self::ChooseAccount(..) => "ChooseAccount",
             Self::NewChatOnAvailableAccount(..) => "NewChatOnAvailableAccount",
+            Self::MoveDraftToNewChat(..) => "MoveDraftToNewChat",
             Self::RecoverAccount(..) => "RecoverAccount",
             Self::RestoreAccount(..) => "RestoreAccount",
             Self::AccountRestored(..) => "AccountRestored",
@@ -1391,6 +1395,7 @@ impl Action {
             Self::DraftModel(target, _, _)
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
+            | Self::MoveDraftToNewChat(target)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)
