@@ -335,6 +335,10 @@ internal fun WorkItem.stepText(): String? =
 internal val WorkItem.stepNeedsYou: Boolean
     get() = nextStep?.let { it.group == NextStepGroup.NeedsYou } ?: (sentBack?.needsYou == true)
 
+/** Whether [stepText] already says that some of it is not pushed. */
+internal val WorkItem.stepSaysUnpushed: Boolean
+    get() = stepText()?.contains("pushed") == true
+
 /** Where what nothing has touched for a while is folded. */
 @Composable
 private fun OlderRow(count: Int, all: Boolean, open: Boolean, onToggle: () -> Unit) {
@@ -417,7 +421,7 @@ private fun WorkRow(
             }
             // Work of one commit is often named by it.
             item.summary?.takeIf { it != item.title }?.let {
-                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             item.stepText()?.let {
                 Text(
@@ -449,18 +453,21 @@ internal data class WorkFact(val text: String, val tone: Tone = Tone.Quiet, val 
 
 /**
  * What a row says beneath its words, what is wrong first: then what GitHub
- * waits for, [project], and how much it changes.
+ * waits for, what is on the computer alone, [project], and how much it
+ * changes. A narrow phone cuts off the end, so the least comes last.
  */
 internal fun workFacts(item: WorkItem, project: String?): List<WorkFact> = buildList {
     val pullRequest = item.pullRequest
     if (pullRequest != null) addAll(pullRequestFacts(pullRequest, item.nextStep?.group == NextStepGroup.ReadyToMerge))
+    if (item.uncommitted > 0) add(WorkFact("${item.uncommitted} not committed", spoken = "${count(item.uncommitted.toLong(), "file")} not committed"))
+    if (item.unpushed && !item.stepSaysUnpushed) add(WorkFact("Not all pushed"))
     project?.takeIf { it.isNotBlank() }?.let { add(WorkFact(it)) }
     item.size?.let { size ->
-        lineCounts(size)?.let { add(WorkFact(it, spoken = "${size.addedLines} lines added, ${size.removedLines} removed")) }
-        if (size.files > 0) add(WorkFact(count(size.files, "file")))
+        val lines = lineCounts(size)
+        if (lines != null) add(WorkFact(lines, spoken = "${size.addedLines} lines added, ${size.removedLines} removed"))
+        // A mode or a picture changes no line.
+        else if (size.files > 0) add(WorkFact(count(size.files, "file")))
     }
-    if (item.uncommitted > 0) add(WorkFact("${item.uncommitted} not committed", spoken = "${count(item.uncommitted.toLong(), "file")} not committed"))
-    if (item.unpushed) add(WorkFact("Not all pushed"))
 }
 
 /** [ready] to merge, it also says which assurances it lacks: neither holds it back. */
