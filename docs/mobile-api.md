@@ -641,7 +641,17 @@ its `kind` (`approval`, `question` or `consent`, as for a pending request)
 and `summary`: plain text without line breaks, at most 160 characters, cut
 with an ellipsis. It is the question asked, with `(+N more)` when there are
 others, the tool and what it acts on (`Bash: cargo test`,
-`Edit src/invoice.rs`), or a plan's first line. Show it where the person
+`Edit src/invoice.rs`), or a plan's first line. An approval's starts with
+what the call does, read from its input and never from the agent's account
+of it; a script shows its first line that does something, then an ellipsis.
+What it asks beyond that follows in brackets
+(`Run: rm -rf build (in /srv/other)`,
+`Write anywhere in / (changes 1 file now)`): `folder may differ` where only
+the folder a command runs in is unknown, `asks for more` where it takes
+more words. Where the call doesn't tell what it does, the agent's own words
+may follow, quoted (`Run a command, described as “npm test” (asks for
+more)`). Give an approval's `summary` the lines it needs, since its end says
+what else is asked. Show it where the person
 decides what to open first; the conversation's `requests` carry the whole
 request. A terminal agent has none.
 
@@ -678,10 +688,12 @@ down:
   one that also stops the agent's turn. An approval without both offers
   neither. Only an approval the daemon reads from the call itself can show
   whole: a command Codex asks to run as written in the session's own
-  directory, a command Claude Code asks to run as written in its shell,
-  whose directory a previous `cd` may have changed, or a Claude Code tool
-  call whose single argument is text. What the agent wrote around it,
-  such as its reason, never makes a summary whole.
+  directory, a command Claude Code asks to run as written in its shell, or
+  a Claude Code tool call whose single argument is text. A subagent's
+  command, or one asked after a call that may have changed the shell's
+  directory, shows whole only when it starts by going to a directory it
+  names in full. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
@@ -842,6 +854,9 @@ provider does with what the person writes while a turn runs:
 | `remove_queued` | `conversation.remove_queued` can take back a message in `state.queued`. |
 | `send_queued_now` | `conversation.send_queued_now` can be asked for now: something is queued, and the provider takes it into the running turn or, holding it after a stop, starts the next one with it. It is false while an earlier request is under way or was declined, and while a stop settles. |
 | `compact` | `conversation.compact` can summarise the history between turns. |
+
+A message in `state.queued` names the files that go with it in `files`, absent
+when there are none; its `text` names its images.
 
 Offer only what the conversation's controls allow. `send_queued_now` sends
 every queued message, not one, so label it that way. `state.send_now` then says
