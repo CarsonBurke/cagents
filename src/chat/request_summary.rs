@@ -270,7 +270,6 @@ impl Read {
             whole: false,
         }
     }
-    }
 }
 
 /// What a provider says beside questions it asks in its fields, which tells
