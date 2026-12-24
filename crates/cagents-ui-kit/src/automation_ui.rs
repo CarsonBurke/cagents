@@ -1459,6 +1459,28 @@ fn blocking_run(automation: &Automation) -> Option<Uuid> {
     run.filter(|_| automation.blocked.is_some())
 }
 
+/// Why `automation` can't be run by hand or removed yet, and what to do.
+fn held_reason(automation: &Automation) -> Option<&'static str> {
+    if automation.blocked.is_some() {
+        Some("See to the run it is stopped at first")
+    } else if automation.active_firing.is_some() {
+        Some("Wait for its current run to end, or cancel it on the run's page")
+    } else {
+        None
+    }
+}
+
+/// `button`, saying `reason` while it can't be pressed.
+fn explained<'a>(
+    button: crate::ui_controls::button::Button<'a, Action>,
+    reason: Option<&'static str>,
+) -> Element<'a, Action> {
+    match reason {
+        Some(reason) => button.disabled_reason(reason).into(),
+        None => button.into(),
+    }
+}
+
 impl State {
     /// Which of the Automations pane's three peer views is shown (#7937).
     pub fn section(&self) -> Section {
@@ -4455,24 +4477,34 @@ impl State {
                                 content =
                                     content.push(button("See the run", Action::Run(run), !busy));
                             }
+                        } else if self.pause_cause()
+                            == Some(crate::automations::LifecycleCause::ReleaseBlocked)
+                        {
+                            content = content.push(crate::design::body(
+                                "That session has closed since. Enable the automation to carry on.",
+                            ));
                         }
+                        let held = held_reason(selected);
                         let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
                             // Pausing, enabling or running relabels its
                             // button; the buttons after it stay put.
-                            crate::ui_controls::button::secondary("Pause")
-                                .instead("Enable…", !selected.enabled)
-                                .id(question_opener_id(Question::EnableAutomation))
-                                .on_press_maybe(if selected.enabled {
-                                    (!busy).then_some(Action::Pause(selected.id))
-                                } else {
-                                    (!busy && selected.blocked.is_none()).then_some(Action::Enable)
-                                })
-                                .into(),
+                            explained(
+                                crate::ui_controls::button::secondary("Pause")
+                                    .instead("Enable…", !selected.enabled)
+                                    .id(question_opener_id(Question::EnableAutomation))
+                                    .on_press_maybe(if selected.enabled {
+                                        (!busy).then_some(Action::Pause(selected.id))
+                                    } else {
+                                        (!busy && selected.blocked.is_none())
+                                            .then_some(Action::Enable)
+                                    }),
+                                held.filter(|_| selected.blocked.is_some()),
+                            ),
                         ];
                         // An event starts it; nothing runs it by hand.
                         if !evented {
-                            actions.push(
+                            actions.push(explained(
                                 crate::ui_controls::button::secondary("Run now…")
                                     .id(question_opener_id(Question::RunAutomationNow))
                                     .instead(
@@ -4484,25 +4516,19 @@ impl State {
                                         ),
                                     )
                                     .on_press_maybe(
-                                        (!busy
-                                            && selected.active_firing.is_none()
-                                            && selected.blocked.is_none())
-                                        .then_some(Action::RunNow),
-                                    )
-                                    .into(),
-                            );
+                                        (!busy && held.is_none()).then_some(Action::RunNow),
+                                    ),
+                                held,
+                            ));
                         }
-                        actions.push(
+                        actions.push(explained(
                             crate::ui_controls::button::secondary("Remove…")
                                 .id(question_opener_id(Question::RemoveAutomation))
                                 .on_press_maybe(
-                                    (!busy
-                                        && selected.active_firing.is_none()
-                                        && selected.blocked.is_none())
-                                    .then_some(Action::Remove),
-                                )
-                                .into(),
-                        );
+                                    (!busy && held.is_none()).then_some(Action::Remove),
+                                ),
+                            held,
+                        ));
                         if selected.definition.builtin.is_some()
                             && !builtin::unedited(&selected.definition)
                         {
@@ -4750,7 +4776,7 @@ impl State {
                         .filter(|selected| blocking_run(selected) == Some(run.firing.id))
                         .and_then(|selected| selected.blocked.as_deref());
                     content = content.push(crate::design::body(stuck.unwrap_or(
-                        "Session release pending. New runs cannot start until cleanup finishes.",
+                        "Its session is still closing, and the automation starts no other run until it has. If that takes long, the automation's page says why.",
                     )));
                 }
                 if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {

@@ -1915,7 +1915,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         for text in [
             "Retained partial result",
             "This result was shortened to keep history bounded.",
-            "Session release pending. New runs cannot start until cleanup finishes.",
+            "Its session is still closing, and the automation starts no other run until it has. If that takes long, the automation's page says why.",
             "Cancel run",
             "Open agent",
             "Run history",
@@ -5968,6 +5968,39 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
     assert_eq!(blocking_run(&stuck), stuck.active_firing);
     stuck.also_active = vec![Uuid::new_v4()];
     assert!(!shown(&stuck), "nothing says which of them it is");
+}
+
+#[test]
+fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
+    use crate::automations::LifecycleCause;
+    let mut held = automation();
+    assert_eq!(held_reason(&held), None);
+    held.active_firing = Some(Uuid::new_v4());
+    assert!(held_reason(&held).unwrap().contains("cancel it"));
+    held.blocked = Some("Its session could not be closed".into());
+    assert!(held_reason(&held).unwrap().contains("stopped at"));
+
+    let resumes = |blocked: bool, cause| {
+        let mut paused = automation();
+        paused.enabled = false;
+        paused.blocked = blocked.then(|| "Its session could not be closed".into());
+        let state = State {
+            pause_cause: Some(PauseCause {
+                id: paused.id,
+                updated_ms: paused.updated_ms,
+                cause: Some(cause),
+            }),
+            selected: Some(paused),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("That session has closed since."))
+    };
+    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
+    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
+    assert!(!resumes(false, LifecycleCause::ProjectClosed));
 }
 
 #[test]
