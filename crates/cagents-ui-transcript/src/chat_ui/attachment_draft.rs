@@ -149,6 +149,9 @@ pub fn mapped_beside(cursor: Cursor, change: &TextChange, side: Side) -> Option<
 pub struct Ticket {
     pub id: uuid::Uuid,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hangs up a transfer to a device as soon as the input is cancelled,
+    /// so a part the device is slow to take doesn't hold its worker.
+    transfer: std::sync::Arc<crate::device_service::file_upload::Cancellation>,
     permit: Option<std::sync::Arc<tokio::sync::OwnedSemaphorePermit>>,
 }
 pub struct Lease(Ticket);
@@ -170,6 +173,13 @@ impl Ticket {
     pub fn cancel(&self) {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
+        self.transfer.cancel();
+    }
+
+    /// What a transfer to a device registers its connection with, so that
+    /// cancelling this input hangs it up.
+    pub fn transfer(&self) -> &crate::device_service::file_upload::Cancellation {
+        &self.transfer
     }
 
     /// Hand off buffer accounting to an admitted blocking worker.
@@ -191,6 +201,7 @@ impl Ticket {
         let ticket = Self {
             id: uuid::Uuid::new_v4(),
             cancelled: Default::default(),
+            transfer: Default::default(),
             permit: Some(std::sync::Arc::new(pool.try_acquire_owned().ok()?)),
         };
         Some((ticket.clone(), Lease(ticket)))
