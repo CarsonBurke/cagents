@@ -31,8 +31,8 @@ pub(super) use startup::{
     settle_ended_startups,
 };
 pub(in crate::host) use startup::{
-    Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_ended_startups,
-    settle_startups_for_exit, startups_settled_for_exit,
+    Startup, cancel_startups_for_exit, reconcile_startup_cleanup, release_abandoned_startups,
+    release_ended_startups, settle_startups_for_exit, startups_settled_for_exit,
 };
 
 /// Unit-only HostState fixtures intentionally exercise local transports without

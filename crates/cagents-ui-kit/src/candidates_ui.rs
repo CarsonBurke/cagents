@@ -1562,8 +1562,8 @@ impl State {
                     page::Action::Sent(id, result) => {
                         self.settle_unsent(id, result).into_iter().collect()
                     }
-                    page::Action::StewardFailed(error) => vec![Effect::Notice {
-                        text: "The steward queue couldn’t be changed.".to_owned(),
+                    page::Action::StewardFailed { what, error } => vec![Effect::Notice {
+                        text: what.to_owned(),
                         details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],

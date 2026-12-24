@@ -96,6 +96,9 @@ pub(super) fn manage(
                 &ceiling,
                 agent_execution::now(),
             )?;
+        if let Some(session) = session {
+            super::notifications::saved_request_waits(host, session);
+        }
         notify(host, ServerMessage::CommandProposalsChanged);
         return Ok(Response::Proposal(Box::new(proposal)));
     }
@@ -174,6 +177,9 @@ pub(super) fn manage(
         notify(host, ServerMessage::CommandsChanged);
     }
     if proposals_changed {
+        if let Response::Proposal(proposal) = &response {
+            super::notifications::settle_saved_request(host, proposal.owner, proposal.id);
+        }
         notify(host, ServerMessage::CommandProposalsChanged);
     }
     Ok(response)
