@@ -100,15 +100,38 @@ accounts.
 
 **Browse device files…** in the same menu browses remote directories, edits UTF-8 text files up to 512 KiB,
 and runs Git status, unstaged/staged diff, stage, unstage, and commit on the device.
-It can also list worktrees, create a branch and worktree under `.worktrees/`, and
-remove a clean worktree without forcing deletion. Creation adds a clone-local
-`/.worktrees/` rule to Git's common `info/exclude` when needed, matching local
-creation without editing tracked `.gitignore`.
+It can also list worktrees and remove a clean one without forcing deletion.
+
+**New worktree** and **New worktree from this branch** open the same dialog as on
+this computer. The device checks the branch, base and destination, puts the
+worktree where its own `managed_worktree_directory` setting says, and runs the
+[worktree setup](worktree-setup.md) it trusts. The creation runs in the device's
+daemon and its journal, so it carries on when the window or the connection goes:
+its row says the connection was lost, follows it again once the device answers,
+and shows how it ended. A creation another window started on the device appears as
+a row here too, within a minute or so of the project next being read. If the window
+that started a creation closes first, the next one that sees it finish runs the
+worktree setup, once. **Check out pull request** in a device window's review makes or
+opens the pull request's worktree on the device the same way. A device too old for
+this opens its own simpler worktree tools instead, and says to run
+`cagents device update NAME`.
 **Open repository** (the sidebar's Projects **+**, the empty window or the
 command palette) chooses a folder on the device: pick it, or type its path, and
 choose **Open**. The project is published to the remote daemon and the window
 enters its checkout, as a local open does. In the file browser, the folder
 button beside the path does the same for the folder being browsed.
+
+An open file, **Changes** and **Files** follow the device: when an agent there
+edits a file, the window shows it as a window on that computer would, and an
+edit you have not saved stays yours to keep or give up. The window holds one
+request open for everything it shows and the device's daemon answers it when
+something happens, so nothing is asked over the link while nothing does. After
+a lost connection it asks what changed meanwhile. The filter of a folder
+project's **Files** is searched by the device's daemon, which honors the same
+ignore files as on this computer, stops when you change the filter, and says
+when it left something out. A device whose cagents predates this says so under
+an open file, has **Changes** and **Files** read again every few seconds
+instead, and has a filter search at most its first 500 folders.
 
 Saves compare the loaded content and serialize with other cagents saves; a changed file requires a
 reload. If the replacement is published but syncing its directory fails, the
@@ -292,13 +315,11 @@ The first device-window implementation uses Device files for remote filesystem
 and essential Git operations. The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
 and checks as a local window does, and **Open or create pull request…**
-creates one with the device's `gh`; pull requests and the repository open on
-GitHub, since reviewing one fetches it into a checkout on this computer. A
-device whose cagents predates this says to update it. The existing rich
-repository editor, language servers, local history resume picker, in-app
-pull-request review and advanced worktree management are not remote services yet; unsupported local operations are
-refused in device windows and tracked in [#688](https://github.com/CarsonBurke/cagents/issues/688). Run advanced Git/worktree tools
-in a remote terminal. Accounts, native provider sign-in, and managed account
+creates one with the device's `gh`. Reviewing one reads it with the device's
+`gh` and Git. A device whose cagents predates this says to update it. Language
+servers and the local history resume picker are not remote services yet;
+unsupported local operations are refused in device windows and tracked in
+[#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native provider sign-in, and managed account
 creation, linking, registration, and removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
 Per-pane device switching is tracked separately in [#687](https://github.com/CarsonBurke/cagents/issues/687).
