@@ -26,7 +26,7 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage,
-    MAX_HISTORY_PAGE, Occurrence, RunAccount, SessionMode, Summary, Visibility,
+    MAX_HISTORY_PAGE, Occurrence, PromptScope, RunAccount, SessionMode, Summary, Visibility, When,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
