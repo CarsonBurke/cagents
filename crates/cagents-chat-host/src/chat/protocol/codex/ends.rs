@@ -9,11 +9,9 @@
 use super::*;
 use crate::agent::background::{End, Task};
 
-/// The ends of each kind kept; the oldest go first.
+/// The ends of each kind kept; the oldest go first. One goes no sooner for
+/// being unread, as the daemon takes one that is gone to have been read.
 const MAX_ENDS: usize = 32;
-/// How many turns may end without reading of a command's end before it is no
-/// longer listed: one the person began, and one that told of it.
-const MAX_TURNS: u8 = 2;
 /// Codex waits at least this long for a command before it leaves it running,
 /// so the call that ran a shorter one returned its end.
 const SHORTEST_LEFT_MS: u64 = 250;
@@ -24,8 +22,6 @@ struct CommandEnd {
     session: u64,
     /// A turn before the one it ended in had left it running.
     left: bool,
-    /// The turns that ended without reading of it.
-    turns: u8,
 }
 
 #[derive(Default)]
@@ -82,7 +78,6 @@ impl Codex {
             },
             session,
             left,
-            turns: 0,
         };
         if self.activity.turn_is_busy() {
             let short = item["durationMs"]
@@ -179,10 +174,9 @@ impl Codex {
             rollout::turn_sessions(&self.expected_home, thread, turn, &mut sessions).is_some()
         });
         ends.retain_mut(|end| {
-            end.turns += 1;
             // From now on a turn before the running one left it.
             end.left = true;
-            read && end.turns <= MAX_TURNS && sessions.get(&end.session) == Some(&true)
+            read && sessions.get(&end.session) == Some(&true)
         });
         ends.drain(..ends.len().saturating_sub(MAX_ENDS));
         self.ends.commands = ends;

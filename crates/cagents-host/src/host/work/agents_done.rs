@@ -45,7 +45,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod own;
+pub(super) mod own;
 #[cfg(test)]
 mod tests;
 
@@ -98,6 +98,8 @@ pub(super) struct Shared {
     /// News its owner read and the store has, so that an owner that keeps
     /// asking, as a wait does, writes it once.
     read: Mutex<HashSet<String>>,
+    /// What ended in chats' own background since the thread last looked.
+    own: Mutex<own::Reports>,
 }
 
 impl Handle {
@@ -105,6 +107,57 @@ impl Handle {
     /// something it left running ended.
     pub(in crate::host) fn agents_changed(&self) {
         self.0.agents_done.signal.notify();
+    }
+
+    /// What `chat` left running changed. What ended is taken down now, for its
+    /// process may be gone before the thread looks.
+    pub(in crate::host) fn left_running_changed(
+        &self,
+        session: TerminalId,
+        execution: uuid::Uuid,
+        chat: &chat::runtime::Handle,
+    ) {
+        // Without a store no thread takes them up.
+        if self.0.holders.saved {
+            self.own_reports()
+                .add(own::report(session, execution, chat));
+        }
+        self.agents_changed();
+    }
+
+    fn own_reports(&self) -> std::sync::MutexGuard<'_, own::Reports> {
+        self.0
+            .agents_done
+            .own
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Writes down what ended in chats' own background and what their agents
+    /// have read of it.
+    fn keep_own_ends(&self, host: &SharedHost, registry: &SharedRegistry) -> Result<(), String> {
+        let arrived = std::mem::take(&mut *self.own_reports());
+        // In this order, so that what a chat says now has the last word.
+        let live = own::reports(host);
+        let kept = {
+            let reports: Vec<_> = arrived.iter().chain(&live).collect();
+            let lineages = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .session_lineages(reports.iter().map(|report| report.session));
+            lineages.and_then(|lineages| {
+                let reports: Vec<_> = reports
+                    .into_iter()
+                    .filter_map(|report| Some((*lineages.get(&report.session)?, report)))
+                    .collect();
+                self.store(|store| store.keep_own_ends(&reports))
+                    .ok_or_else(|| "what ended in the background could not be written down".into())
+            })
+        };
+        if kept.is_err() {
+            self.own_reports().put_back(arrived);
+        }
+        kept
     }
 
     /// The conversation that gave `run` read how it ended.
@@ -294,13 +347,13 @@ impl Watcher {
             }
         };
         let registry = agent_execution::registry(host)?;
+        work.keep_own_ends(host, &registry)?;
+        let since = since.max(now_unix_ms.saturating_sub(FRESH));
+        let own = work
+            .store(|store| store.own_ends(since))
+            .ok_or("what ended in the background could not be read")?;
         let chats = chats(host, &registry)?;
-        let (mut news, running, mut next) = gather(
-            host,
-            &registry,
-            &chats,
-            since.max(now_unix_ms.saturating_sub(FRESH)),
-        )?;
+        let (mut news, running, mut next) = gather(host, &registry, &chats, own, since)?;
         news.retain(|parent, _| !in_doubt.contains(parent));
         let keys: Vec<_> = news
             .values()
@@ -420,7 +473,12 @@ impl Watcher {
             self.at_rest.remove(&parent);
             return Ok(AGAIN);
         };
-        if !rests(host, registry, parent, &recipient, now_unix_ms)? {
+        // Codex takes a message while its subagents work, so what failed does
+        // not wait for them.
+        let failed = news
+            .iter()
+            .any(|news| matches!(news.subject, Subject::Own(_)) && news.outcome == Outcome::Failed);
+        if !rests(host, registry, parent, &recipient, failed, now_unix_ms)? {
             self.at_rest.remove(&parent);
             return Ok(AGAIN);
         }
@@ -526,13 +584,14 @@ fn chats(
         .collect())
 }
 
-/// What became of every agent a conversation started and of what it left
-/// running, by that conversation, for what ended since `since`; how much of the
+/// What became of every agent a conversation started since `since`, and of what
+/// it left running, which `own` has, by that conversation; how much of the
 /// latter still runs; and when to look again for what some ask.
 fn gather(
     host: &SharedHost,
     registry: &SharedRegistry,
     chats: &HashMap<Lineage, TerminalId>,
+    own: Vec<own::Kept>,
     since: u64,
 ) -> Result<(ByParent, HashMap<Lineage, usize>, Option<Duration>), String> {
     let (ended, waiting) = {
@@ -579,25 +638,47 @@ fn gather(
         }
     }
     let mut running = HashMap::new();
+    let mut executions = HashMap::new();
     for (&lineage, &session) in chats {
-        let Some(chat) = host.chat_presentation().handle(session) else {
+        let Some(stream) = host.chat_presentation().stream(session) else {
             continue;
         };
-        let own = own::of(&chat);
-        let mut ended = own.ended;
-        ended.retain(|ended| ended.ended_unix_ms >= since);
-        if ended.is_empty() {
+        let (chat, execution) = {
+            let stream = stream.lock();
+            (stream.handle.clone(), stream.execution_instance)
+        };
+        if chat.provider_running() {
+            running.insert(lineage, own::running(&chat));
+            executions.insert(lineage, execution);
+        }
+    }
+    // Nobody is told of what a chat that is gone left behind.
+    let mut hears = HashMap::new();
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for kept in own {
+        let lineage = kept.lineage;
+        let there = match hears.get(&lineage) {
+            Some(&there) => there,
+            None => {
+                let there = recipient(&registry, chats, lineage)?.is_some();
+                hears.insert(lineage, there);
+                there
+            }
+        };
+        if !there {
             continue;
         }
-        running.insert(lineage, own.running);
-        news.entry(lineage)
-            .or_default()
-            .extend(ended.into_iter().map(|ended| News {
-                key: own_key(lineage, &ended),
-                outcome: ended.outcome,
-                ran_unix_ms: None,
-                subject: Subject::Own(ended),
-            }));
+        let key = own_key(&kept);
+        let ended = own::Ended {
+            readable: executions.get(&lineage) == Some(&kept.execution),
+            end: kept.end,
+        };
+        news.entry(lineage).or_default().push(News {
+            key,
+            outcome: ended.outcome(),
+            ran_unix_ms: None,
+            subject: Subject::Own(ended),
+        });
     }
     Ok((news, running, again))
 }
@@ -761,14 +842,16 @@ fn for_a_person(registry: &Registry, agent: &Agent) -> Result<bool, String> {
 
 /// Whether `recipient` has finished what it was doing, has nothing else to
 /// turn to first, and was neither stopped nor left with a turn that failed,
-/// which are the person's to take up. One a usage limit stopped may be told, for
-/// the mailbox keeps the message until it can go on, unless it is about to go on
-/// by itself.
+/// which are the person's to take up. When something `failed` that it left
+/// running, its own turn being over is enough. One a usage limit stopped may be
+/// told, for the mailbox keeps the message until it can go on, unless it is
+/// about to go on by itself.
 fn rests(
     host: &SharedHost,
     registry: &SharedRegistry,
     lineage: Lineage,
     recipient: &Recipient,
+    failed: bool,
     now_unix_ms: u64,
 ) -> Result<bool, String> {
     let live = agent_execution::live_session(host, recipient.session);
@@ -813,11 +896,14 @@ fn rests(
         .as_ref()
         // An older helper would show the message as the person's.
         .is_some_and(|chat| !chat.provider_running() || chat.accepts_cagents_frames());
-    Ok(shows_sender
-        && matches!(
-            live.state,
-            ActivityState::Idle | ActivityState::LeftRunning | ActivityState::Scheduled
-        ))
+    let rests = match live.state {
+        ActivityState::Idle | ActivityState::LeftRunning | ActivityState::Scheduled => true,
+        ActivityState::Working | ActivityState::Background => {
+            failed && live.chat.as_ref().is_some_and(|chat| chat.takes_courier())
+        }
+        _ => false,
+    };
+    Ok(shows_sender && rests)
 }
 
 /// The message about `batch`: what happened to each agent, the command that
@@ -895,28 +981,40 @@ fn own_part(batch: &Batch<'_>) -> Option<String> {
     }
     let mut lines = vec![OWN_HEADING.to_owned()];
     lines.extend(ended.iter().take(NAMED).map(|ended| {
-        let kind = match ended.kind {
-            own::Kind::Command => "Command",
-            own::Kind::Subagent => "Subagent",
+        let kind = if ended.end.subagent {
+            "Subagent"
+        } else {
+            "Command"
         };
-        let label = match quotable(&ended.label) {
+        let label = match quotable(&ended.end.label) {
             label if label.is_empty() => String::new(),
             label => format!(" \"{label}\""),
         };
-        let happened = match ended.outcome {
-            Outcome::Failed => "failed",
-            _ => "finished",
+        let happened = if ended.end.failed {
+            "failed"
+        } else {
+            "finished"
         };
         format!("- {kind}{label} {happened}")
     }));
     if let more @ 1.. = ended.len().saturating_sub(NAMED) {
         lines.push(format!("- {more} more"));
     }
-    if ended.iter().any(|ended| ended.kind == own::Kind::Command) {
+    let readable = |subagent| {
+        ended
+            .iter()
+            .any(|ended| ended.readable && ended.end.subagent == subagent)
+    };
+    if readable(false) {
         lines.push("Read a command's output from its session.".into());
     }
-    if ended.iter().any(|ended| ended.kind == own::Kind::Subagent) {
+    if readable(true) {
         lines.push("A subagent's report is in this conversation.".into());
+    }
+    if ended.iter().any(|ended| !ended.readable) {
+        lines.push(
+            "This chat's process was replaced since, and output from before that is lost.".into(),
+        );
     }
     match batch.running {
         0 => {}
@@ -931,8 +1029,8 @@ fn end_key(run: RunId) -> String {
 }
 
 /// The provider numbers what it runs within one conversation.
-fn own_key(lineage: Lineage, ended: &own::Ended) -> String {
-    format!("own:{lineage}:{}", ended.id)
+fn own_key(kept: &own::Kept) -> String {
+    format!("own:{}:{}", kept.lineage, kept.end.id)
 }
 
 /// Names what is asked, too: a provider that starts again may number its

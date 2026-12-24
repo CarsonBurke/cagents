@@ -896,6 +896,32 @@ impl RemoteActor {
         Arc::make_mut(&mut actor.0.state.lock().unwrap()).background_ends = ends;
         actor
     }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn publish_ends_fixture(
+        &self,
+        ends: Vec<crate::agent::background::End>,
+        subagents_work: bool,
+    ) {
+        let mut state = self.0.state.lock().unwrap();
+        let state = Arc::make_mut(&mut state);
+        state.background_ends = ends;
+        state.activity = if subagents_work {
+            crate::agent::ActivityState::Working
+        } else {
+            crate::agent::ActivityState::Idle
+        };
+    }
+    /// Closes as an idle stop does, with a helper that lists nothing any more.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn stop_idle_fixture(&self, parked: bool) {
+        let mut resident = Resident::clone(&self.state());
+        resident.background_ends.clear();
+        let snapshot = Snapshot {
+            provider_parked: parked,
+            ..Snapshot::default()
+        };
+        self.publish_closed_inner(snapshot, Some(resident));
+    }
     /// A fixture proxy for `source`'s retained actor, held under `scope`, whose
     /// helper socket is `socket`. Its holder record names `source`'s terminal
     /// and boot, so the daemon can register and settle its exact ownership.

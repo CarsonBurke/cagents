@@ -851,7 +851,7 @@ fn changed_for_instance(
                 }
                 // What ended in its background comes with this update too.
                 if let Some(work) = host.services().work() {
-                    work.agents_changed();
+                    work.left_running_changed(id, stream.execution_instance, &stream.handle);
                 }
                 return;
             }

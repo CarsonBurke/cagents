@@ -154,6 +154,28 @@ impl Handle {
     pub fn fixture_ends_remote(ends: Vec<crate::agent::background::End>) -> Self {
         Self(Owner::Remote(RemoteActor::ends_fixture(ends)))
     }
+    /// `ends` came in its background, and subagents of it still work if
+    /// `subagents_work`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_background_ends(
+        &self,
+        ends: Vec<crate::agent::background::End>,
+        subagents_work: bool,
+    ) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.publish_ends_fixture(ends, subagents_work),
+            Owner::Local(_) => panic!("background ends fixture requires a retained actor"),
+        }
+    }
+    /// The daemon stopped its idle provider: `parked`, to open it again for
+    /// the next message, or to make room for another chat.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_stop_idle(&self, parked: bool) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.stop_idle_fixture(parked),
+            Owner::Local(_) => panic!("idle stop fixture requires a retained actor"),
+        }
+    }
     /// One whose provider waits for the answers to `requests`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {

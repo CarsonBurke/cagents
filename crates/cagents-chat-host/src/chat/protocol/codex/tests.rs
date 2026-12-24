@@ -12693,18 +12693,19 @@ fn a_command_that_ends_at_rest_is_unheard_until_a_turn_reads_it() {
     assert!(told.unheard().is_empty());
 }
 
-/// An end nobody reads is not looked for in every turn to come.
+/// An end that is gone counts as read, so turns that never looked at one leave
+/// it listed.
 #[test]
-fn an_unread_end_is_dropped_after_the_turn_that_could_tell_of_it() {
+fn an_unread_end_stays_listed_however_many_turns_pass() {
     let mut told = Told::new();
     told.turn_starts("one");
     told.command_starts("one", "build", 41);
     told.turn_ends("one", "completed", &[("build", "build")]);
     told.command_ends("one", "build", 41, 0);
-    for (turn, listed) in [("two", 1), ("three", 1), ("four", 0)] {
+    for turn in ["two", "three", "four", "five"] {
         told.turn_starts(turn);
         told.turn_ends(turn, "completed", &[]);
-        assert_eq!(told.unheard().len(), listed, "{turn}");
+        assert_eq!(told.unheard(), [("one/build", false)], "{turn}");
     }
 }
 
