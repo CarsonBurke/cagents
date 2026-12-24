@@ -4685,6 +4685,13 @@ impl Cagents {
             .map(|state| state.account.clone())
     }
 
+    pub(in crate::app) fn listed_accounts(
+        &self,
+        provider: Provider,
+    ) -> impl Iterator<Item = &Account> {
+        self.account_ui.of(provider).map(|state| &state.account)
+    }
+
     /// Changes which accounts are chosen, as a saved choice does.
     #[cfg(test)]
     pub(in crate::app) fn choose_accounts_for_test(&mut self, change: impl FnOnce(&mut Registry)) {

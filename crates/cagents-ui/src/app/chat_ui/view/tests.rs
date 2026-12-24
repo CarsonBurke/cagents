@@ -7447,8 +7447,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 /// A draft says why it won't start on the reader's default only while Send
-/// may choose its account: one that names a skill or a command starts on the
-/// account it shows, and a started chat has its account already.
+/// may choose its account: one that is a command starts on the account it
+/// shows, and a started chat has its account already.
 #[test]
 fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     let (mut runtime, _handle) = furnished_runtime();
@@ -7467,7 +7467,7 @@ fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     for (draft, said) in [
         ("", accounts.rerouted),
         ("Fix the layout", accounts.rerouted),
-        ("/review the layout", None),
+        ("/review the layout", accounts.rerouted),
         ("/resume layout", None),
     ] {
         runtime.replace_draft(text_editor::Content::with_text(draft));

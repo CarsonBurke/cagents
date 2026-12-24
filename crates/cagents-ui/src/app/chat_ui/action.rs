@@ -10,6 +10,9 @@ pub enum CapacityRouteOutcome {
     /// the window may fall back to the draft's shown account when it is not
     /// blocked.
     Fallback,
+    /// The daemon selected another account, which doesn't have every skill
+    /// the draft names as the shown account has it.
+    LacksSkill,
     /// The daemon explicitly refused the send (for example, all accounts are
     /// blocked after refreshing stale alternates, or daemon shutdown
     /// committed).

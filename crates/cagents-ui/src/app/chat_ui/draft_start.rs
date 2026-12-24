@@ -819,7 +819,8 @@ impl Cagents {
             );
         }
         let text = runtime.composer.text();
-        let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
+        // A draft that goes to another account names the same skills there.
+        let skills = &runtime.snapshot.skills;
         let resolved_text =
             completion::invocations(completion::from_leading_skill(&text, skills), skills)
                 .into_owned();
@@ -1434,27 +1435,6 @@ impl Cagents {
             })
     }
 
-    pub(super) fn draft_start_skills(
-        runtime: &Runtime,
-        switching_account: bool,
-        on_device: bool,
-    ) -> &[chat::Skill] {
-        if switching_account
-            && !(on_device
-                && runtime
-                    .session
-                    .launch
-                    .recipe
-                    .environment
-                    .contains_key(REMEMBERED_DRAFT_PERMISSION))
-        {
-            // The local draft's skills were read from the previous account.
-            &[]
-        } else {
-            &runtime.snapshot.skills
-        }
-    }
-
     pub(super) fn draft_start_message_matches(&self, pending: &DraftStartCheckpoint) -> bool {
         let target = pending.target;
         self.cards.get(&target.card).is_some_and(|card| match card {
@@ -1463,11 +1443,7 @@ impl Cagents {
                     && runtime.choosing()
                     && runtime.session == pending.source =>
             {
-                let skills = Self::draft_start_skills(
-                    runtime,
-                    pending.automatic_account,
-                    pending.backend.is_some(),
-                );
+                let skills = &runtime.snapshot.skills;
                 let resolved = completion::invocations(
                     completion::from_leading_skill(&runtime.composer.text(), skills),
                     skills,

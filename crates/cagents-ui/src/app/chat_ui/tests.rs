@@ -7717,27 +7717,162 @@ fn a_draft_send_starts_on_the_account_the_daemon_routes_it_to() {
         "once a start begins, the next Send routes under an identity of its own"
     );
 
-    // A draft that names a skill, read from the account it shows, starts
-    // there without asking.
-    let skilled = draft_chat(&mut app);
-    let skilled = chat_runtime(&app, skilled).target;
-    let runtime = app.chat_runtime_mut(skilled).unwrap();
-    Arc::make_mut(&mut runtime.snapshot).skills = vec![chat::Skill {
+    // A draft that resumes a conversation finds it on the account it shows,
+    // so it asks for no other.
+    let resuming = draft_chat(&mut app);
+    let resuming = chat_runtime(&app, resuming).target;
+    app.chat_runtime_mut(resuming)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("/resume layout"));
+    assert!(!app.draft_routes_through_daemon(resuming));
+}
+
+/// A draft that names a skill goes to the account the daemon chooses where
+/// that skill is the same, still naming it as the provider invokes it.
+/// Otherwise it starts on the account it shows, or keeps its message where
+/// that one is out.
+#[test]
+fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
+    const REVIEW: &str = "[$review](/skills/review/SKILL.md)";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("skill-route-test.sqlite3"),
+        "chat-skill-route-test",
+    );
+    let shown = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let review = chat::Skill {
         name: "review".into(),
         description: String::new(),
-        invocation: "$review".into(),
-    }];
-    // Named as the composer spells it, or as the provider does.
-    for draft in ["/review the layout", "$review the layout"] {
-        let runtime = app.chat_runtime_mut(skilled).unwrap();
-        runtime.replace_draft(text_editor::Content::with_text(draft));
-        assert!(crate::chat::compose::names_skill(
-            &runtime.composer.text(),
-            &runtime.snapshot.skills
-        ));
+        invocation: REVIEW.into(),
+    };
+    let draft = |app: &mut Cagents, listed: &[chat::Skill]| {
+        let card = draft_chat(app);
+        let runtime = chat_runtime_mut(app, card);
+        Arc::make_mut(&mut runtime.snapshot).skills = listed.to_vec();
+        runtime.replace_draft(text_editor::Content::with_text("/review the layout"));
+        (card, runtime.target)
+    };
+    let send = |app: &mut Cagents, target: Target| {
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        app.chat_ui.capacity_routes[&target].receipt.clone()
+    };
+    let started = |app: &Cagents, card: CardId| {
+        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(checkpoint.resolved_text, format!("{REVIEW} the layout"));
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe)
+    };
+
+    let (card, target) = draft(&mut app, std::slice::from_ref(&review));
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert_eq!(started(&app, card), Some(alternate.clone()));
+
+    let (card, target) = draft(&mut app, std::slice::from_ref(&review));
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::LacksSkill,
+    )));
+    assert_eq!(started(&app, card), Some(shown.clone()));
+
+    // Skills that load while the daemon chooses were not compared with the
+    // chosen account's.
+    let (card, target) = draft(&mut app, &[]);
+    let receipt = send(&mut app, target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).skills = vec![review.clone()];
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("The skills this message names changed while choosing its account. Send it again.")
+    );
+
+    let (card, target) = draft(&mut app, &[review]);
+    report_codex_quota(&mut app, &shown, false);
+    let receipt = send(&mut app, target);
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::LacksSkill,
+    )));
+    assert!(!app.chat_start_pending(card));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "/review the layout"
+    );
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(
+            "The account with usage left doesn't have the same skill. Choose an account, or remove the skill, and send again."
+        )
+    );
+}
+
+/// An account whose home links the shown one's skills has the same ones; one
+/// with a copy of its own, or none, doesn't.
+#[test]
+fn an_account_has_a_draft_s_skills_only_where_its_home_shares_them() {
+    use super::account_routing::SkilledDraft;
+
+    let homes = tempfile::tempdir().unwrap();
+    let home = |name: &str| homes.path().join(name);
+    for name in ["shown", "copied"] {
+        let skill = home(name).join("skills/review");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: review\ndescription: Review the change\n---\n",
+        )
+        .unwrap();
     }
-    drop(app.handle_chat_ui(Action::Submit(skilled, PromptMode::Send)));
-    assert!(!app.chat_ui.capacity_routes.contains_key(&skilled));
+    for name in ["linked", "without"] {
+        std::fs::create_dir_all(home(name)).unwrap();
+    }
+    std::os::unix::fs::symlink(home("shown").join("skills"), home("linked").join("skills"))
+        .unwrap();
+    let launch = |name: &str| chat::Launch {
+        provider: Provider::Codex,
+        recipe: LaunchRecipe {
+            unset_environment: Default::default(),
+            program: Provider::Codex.executable().into(),
+            arguments: Vec::new(),
+            working_directory: homes.path().into(),
+            environment: [
+                ("HOME".into(), home("person").display().to_string()),
+                ("CODEX_HOME".into(), home(name).display().to_string()),
+            ]
+            .into(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let account = Account::system(Provider::Codex).id();
+    for (name, same) in [
+        ("shown", true),
+        ("linked", true),
+        ("copied", false),
+        ("without", false),
+    ] {
+        let draft = SkilledDraft {
+            text: "/review the layout".into(),
+            skills: chat::skills::discover(&launch("shown")),
+            launches: [(account.clone(), launch(name))].into(),
+        };
+        assert_eq!(draft.keeps_its_skills_on(&account), same, "{name}");
+    }
 }
 
 #[test]

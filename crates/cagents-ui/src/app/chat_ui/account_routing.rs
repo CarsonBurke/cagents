@@ -1,5 +1,47 @@
 use super::*;
 use crate::account::routing::Reach;
+use crate::chat::compose::{names_skill, same_skills};
+use std::collections::BTreeMap;
+
+/// A draft that names skills, and the launch each account it could start on
+/// would give it.
+pub(super) struct SkilledDraft {
+    pub(super) text: String,
+    pub(super) skills: Vec<chat::Skill>,
+    pub(super) launches: BTreeMap<AccountId, chat::Launch>,
+}
+
+impl SkilledDraft {
+    /// Whether every skill the draft names is the same one on `account`. An
+    /// account's own home may lack it, or have a copy that differs. Reads
+    /// the account's skills, so it blocks.
+    pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
+        self.launches
+            .remove(account)
+            .and_then(discover_draft_skills)
+            .is_some_and(|there| same_skills(&self.text, &self.skills, &there))
+    }
+}
+
+/// The skills a conversation launched as `launch` could name, or `None`
+/// where its device gave no answer, which says nothing of the skills there.
+/// It blocks.
+fn discover_draft_skills(launch: chat::Launch) -> Option<Vec<chat::Skill>> {
+    if !crate::device::is_remote() {
+        return Some(chat::skills::discover(&launch));
+    }
+    match crate::device_service::request(crate::device_service::Operation::Skills { launch }) {
+        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
+        Ok(_) => {
+            tracing::warn!("a device answered a skills request with something else");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the device's skills could not be read");
+            None
+        }
+    }
+}
 
 /// The model and effort `defaults` start `provider` on, unless a launch in
 /// this window has refused that model since.
@@ -41,13 +83,12 @@ impl Runtime {
     }
 
     /// Whether this draft starts on the account it shows even while that one
-    /// is out. The skills and commands it can name were read from that
-    /// account, and another may not have them.
+    /// is out. The commands it can name were read from that account, and
+    /// another may not have them. One that names a skill may still go where
+    /// the skill is the same; see [`SkilledDraft`].
     fn starts_where_shown(&self) -> bool {
         let text = self.composer.text();
-        crate::chat::compose::names_skill(&text, &self.snapshot.skills)
-            || slash_invocation(&text, &self.snapshot).is_some()
-            || resume_invocation(&text).is_some()
+        slash_invocation(&text, &self.snapshot).is_some() || resume_invocation(&text).is_some()
     }
 
     /// Why Send starts this draft on another account than the reader's
@@ -1140,10 +1181,7 @@ impl Cagents {
             || resume_invocation(&runtime.composer.text()).is_some()
             || runtime.is_draft()
                 && ((!device_draft && self.draft_routes_through_daemon(target))
-                    || crate::chat::compose::names_skill(
-                        &runtime.composer.text(),
-                        &runtime.snapshot.skills,
-                    ))
+                    || names_skill(&runtime.composer.text(), &runtime.snapshot.skills))
         {
             return None;
         }
@@ -1628,7 +1666,8 @@ impl Cagents {
     /// every conversation it hosts and the launches reserved on each
     /// account. The daemon reserves that account for the conversation until
     /// it is hosted, so drafts sent together spread out instead of all
-    /// starting on the account that looked emptiest. Drafts pinned to an
+    /// starting on the account that looked emptiest. One that names a skill
+    /// goes only where that skill is the same. Drafts pinned to an
     /// account, on another device or with only one account to choose from
     /// start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
@@ -1655,8 +1694,11 @@ impl Cagents {
             revision: runtime.revision,
             launch: runtime.session.launch.clone(),
             settings: SendSettings::shown(runtime),
+            skills: runtime.snapshot.skills.clone(),
             cancel: cancel.clone(),
         };
+        let skilled = self.skilled_draft(runtime);
+        let shown = request.preferred.clone();
         self.chat_ui.capacity_routes.insert(target, route);
         cosmic::task::future(async move {
             let outcome = tokio::task::spawn_blocking(move || {
@@ -1691,7 +1733,15 @@ impl Cagents {
                 let result = crate::control::ControlClient::from_stream(stream)
                     .and_then(|mut client| client.chat_account_route(request));
                 match result {
-                    Ok(Some(reply)) => CapacityRouteOutcome::Routed(reply),
+                    Ok(Some(reply)) => {
+                        let moved =
+                            skilled.filter(|_| reply.account != shown && !cancel.is_cancelled());
+                        if moved.is_some_and(|draft| !draft.keeps_its_skills_on(&reply.account)) {
+                            CapacityRouteOutcome::LacksSkill
+                        } else {
+                            CapacityRouteOutcome::Routed(reply)
+                        }
+                    }
                     Ok(None) => CapacityRouteOutcome::Fallback,
                     Err(ControlError::Remote {
                         code: ProtocolErrorCode::NotAdmitted,
@@ -1723,6 +1773,29 @@ impl Cagents {
                 CapacityRouteOutcome::Fallback
             });
             Message::ChatUi(Action::CapacityRouted(target, receipt, outcome))
+        })
+    }
+
+    /// What tells whether an account has the skills `runtime`'s draft names,
+    /// or `None` where it names none.
+    fn skilled_draft(&self, runtime: &Runtime) -> Option<SkilledDraft> {
+        let text = runtime.composer.text();
+        let skills = &runtime.snapshot.skills;
+        if !names_skill(&text, skills) {
+            return None;
+        }
+        let launch = &runtime.session.launch;
+        Some(SkilledDraft {
+            text,
+            skills: skills.clone(),
+            launches: self
+                .listed_accounts(launch.provider)
+                .filter_map(|account| {
+                    let mut launch = launch.clone();
+                    bind_chat_account(&mut launch.recipe, account).ok()?;
+                    Some((account.id(), launch))
+                })
+                .collect(),
         })
     }
 
@@ -1896,16 +1969,26 @@ impl Cagents {
             return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
         let current = self.chat_account(route.launch.provider, &route.launch.recipe);
+        let shown_out = current
+            .as_ref()
+            .and_then(|id| self.known_account(id))
+            .filter(|account| self.routing_account_blocked(account));
         let account = match outcome {
             CapacityRouteOutcome::Refused { refusal, note } => {
                 return self.decline_send(target, refusal, note);
             }
+            CapacityRouteOutcome::LacksSkill => {
+                if shown_out.is_some() {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "The account with usage left doesn't have the same skill. Choose an account, or remove the skill, and send again.",
+                    );
+                }
+                None
+            }
             CapacityRouteOutcome::Fallback => {
-                if let Some(account) = current
-                    .as_ref()
-                    .and_then(|id| self.known_account(id))
-                    .filter(|account| self.routing_account_blocked(account))
-                {
+                if let Some(account) = shown_out {
                     let model = self
                         .chat_runtime(target)
                         .and_then(|runtime| runtime.chosen_model().id);
@@ -1934,6 +2017,21 @@ impl Cagents {
                             "The chosen account is no longer available. Review it and send again.",
                         );
                     };
+                    // The account was checked for the skills listed when the
+                    // draft was sent; its own may have loaded since.
+                    if self.chat_runtime(target).is_some_and(|runtime| {
+                        !same_skills(
+                            &runtime.composer.text(),
+                            &route.skills,
+                            &runtime.snapshot.skills,
+                        )
+                    }) {
+                        return self.decline_send(
+                            target,
+                            SendRefusal::StaleComposer,
+                            "The skills this message names changed while choosing its account. Send it again.",
+                        );
+                    }
                     Some(account)
                 }
             }
@@ -2990,33 +3088,12 @@ impl Cagents {
         let launch = runtime.session.launch.clone();
         cosmic::task::future(async move {
             let source = launch.clone();
-            let skills = tokio::task::spawn_blocking(move || {
-                if crate::device::is_remote() {
-                    match crate::device_service::request(crate::device_service::Operation::Skills {
-                        launch: source,
-                    }) {
-                        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
-                        // An unanswered request says nothing of the device's
-                        // skills: the list keeps those it has, and the next
-                        // change to the draft asks again.
-                        Ok(_) => {
-                            tracing::warn!(
-                                "a device answered a skills request with something else"
-                            );
-                            None
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "the device's skills could not be read");
-                            None
-                        }
-                    }
-                } else {
-                    Some(chat::skills::discover(&source))
-                }
-            })
-            .await
-            .ok()
-            .flatten();
+            // Without an answer the list keeps the skills it has, and the
+            // next change to the draft asks again.
+            let skills = tokio::task::spawn_blocking(move || discover_draft_skills(source))
+                .await
+                .ok()
+                .flatten();
             Message::ChatUi(Action::DraftSkills(target, launch, skills))
         })
     }
