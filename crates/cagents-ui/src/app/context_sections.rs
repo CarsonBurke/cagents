@@ -1698,7 +1698,8 @@ impl Cagents {
         let mut spoken = None;
         let mut controls: Vec<Element<'_, Message>> = Vec::new();
         let slots = header_slots(self.pane_inspector_width(card));
-        let mut whole_switch = views.len() < slots;
+        // Beside the chevron, with a control's width of the title's room.
+        let mut whole_switch = views.len() <= slots;
         let mut body = None;
         let (mut count, mut description) = (count, description);
         // A chat's changes lead with a summary; an editor pane, where the
