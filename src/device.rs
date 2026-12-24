@@ -21,6 +21,8 @@ mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod identity;
 mod key;
+#[cfg(feature = "ui")]
+pub mod loopback;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;

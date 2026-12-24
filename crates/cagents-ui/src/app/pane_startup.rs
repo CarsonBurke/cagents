@@ -1537,13 +1537,52 @@ impl Cagents {
         if url.scheme() == "file" {
             return self.open_document_link(self.placement_anchor(), url.as_str());
         }
-        match destination {
+        let (url, carried) = match self.carry_device_port(url) {
+            Ok(reached) => reached,
+            Err(notice) => {
+                self.status = Some(notice);
+                return Task::none();
+            }
+        };
+        let open = match destination {
             LinkOpenDestination::IntegratedBrowser => self.add_browser(url),
             LinkOpenDestination::SystemDefault => {
                 let opened = self.system_url_opener.open(url);
                 cosmic::task::future(async move { Message::ExternalLinkOpened(opened.await) })
             }
+        };
+        Task::batch([carried, open])
+    }
+
+    /// Makes a link to `localhost` in a device's window reach that device,
+    /// where it was written, rather than this computer. Answers what to open
+    /// and the task that carries it there while the window is open.
+    fn carry_device_port(&mut self, url: Url) -> Result<(Url, Task<Message>), TransientNotice> {
+        use crate::device::loopback;
+
+        let Some(device) = crate::device::selected().filter(|_| loopback::is_loopback(&url)) else {
+            return Ok((url, Task::none()));
+        };
+        let opened = loopback::open(device, &url).map_err(|error| {
+            TransientNotice::failure(
+                Raised::Asked,
+                format!("Couldn't open {}'s port on this computer.", device.name),
+                error.to_string(),
+            )
+        })?;
+        if let Some((there, here)) = opened.moved {
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "Port {there} is in use on this computer, so {}'s opens on port {here}.",
+                    device.name
+                ),
+            ));
         }
+        let carry = opened.carry.map_or_else(Task::none, |carry| {
+            cosmic::iced::Task::future(carry).discard()
+        });
+        Ok((opened.url, carry))
     }
 
     pub(super) fn open_clicked_link(&mut self, url: Url) -> Task<Message> {
