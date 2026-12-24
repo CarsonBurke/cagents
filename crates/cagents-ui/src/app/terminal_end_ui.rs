@@ -396,6 +396,8 @@ pub(super) struct EndedTerminalFooterProps {
     pub(super) actions: Option<EndedTerminalActionsProps>,
     /// Something the program started still runs.
     pub(super) left_running: bool,
+    /// Whether closing the pane asks before stopping that.
+    pub(super) close_asks: bool,
 }
 
 pub(super) fn ended_terminal_footer_view<'a>(
@@ -472,7 +474,8 @@ pub(super) fn ended_terminal_footer_view<'a>(
     if props.left_running {
         rows.push(
             design::caption(format!(
-                "Something it started is still running. {CLOSING_ASKS}"
+                "Something it started is still running. {}",
+                closing_stops(props.close_asks)
             ))
             .into(),
         );
@@ -489,7 +492,14 @@ pub(super) fn ended_terminal_footer_view<'a>(
     footer_surface(widget::column::with_children(rows).spacing(space::S).into())
 }
 
-const CLOSING_ASKS: &str = "Closing the pane asks before stopping it.";
+/// What closing the pane does to what the program left running.
+fn closing_stops(asks: bool) -> &'static str {
+    if asks {
+        "Closing the pane asks before stopping it."
+    } else {
+        "Closing the pane stops it."
+    }
+}
 
 /// `fish ended. Something it started is still running.`
 pub(super) fn left_running_headline(session: &TerminalSession) -> String {
@@ -501,14 +511,20 @@ pub(super) fn left_running_headline(session: &TerminalSession) -> String {
 
 /// The footer of a terminal whose program finished before what it started. It
 /// wraps in a narrow pane, as its second sentence is the news.
-pub(super) fn left_running_footer_view<'a>(headline: String) -> Element<'a, Message> {
+pub(super) fn left_running_footer_view<'a>(
+    headline: String,
+    close_asks: bool,
+) -> Element<'a, Message> {
     footer_surface(
         widget::row::with_children(vec![
             crate::ui_controls::badge("ended".to_owned(), TerminalOutcome::Unknown.tone()),
             widget::column::with_children(vec![
                 design::heading(headline).width(Length::Fill).into(),
-                design::caption(format!("You can restart here once it ends. {CLOSING_ASKS}"))
-                    .into(),
+                design::caption(format!(
+                    "You can restart here once it ends. {}",
+                    closing_stops(close_asks)
+                ))
+                .into(),
             ])
             .spacing(space::XXS)
             .width(Length::Fill)
@@ -771,6 +787,7 @@ impl Cagents {
             output_intent,
             actions,
             left_running: self.program_left_something_running(card),
+            close_asks: self.asks(super::terminal_close::QUESTION),
         }
     }
 

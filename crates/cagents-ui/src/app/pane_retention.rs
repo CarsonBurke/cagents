@@ -123,8 +123,11 @@ pub(super) struct TerminalContentProps {
 pub(super) enum TerminalFooterProps {
     Ended(Box<terminal_end_ui::EndedTerminalFooterProps>),
     /// The program ended and something it started still runs: the sentence
-    /// saying so.
-    LeftRunning(String),
+    /// saying so, and whether closing the pane asks before stopping that.
+    LeftRunning {
+        headline: String,
+        close_asks: bool,
+    },
     /// Preformatted local timestamp caption (`"Last scheduled run at …"`) so
     /// the pure builder never reads `TimeZone::system()`.
     LastScheduled(String),
@@ -361,9 +364,10 @@ pub(super) fn build_terminal_footer(
 ) -> Element<'static, Message> {
     match props {
         TerminalFooterProps::Ended(ended) => terminal_end_ui::ended_terminal_footer_view(id, ended),
-        TerminalFooterProps::LeftRunning(headline) => {
-            terminal_end_ui::left_running_footer_view(headline.clone())
-        }
+        TerminalFooterProps::LeftRunning {
+            headline,
+            close_asks,
+        } => terminal_end_ui::left_running_footer_view(headline.clone(), *close_asks),
         TerminalFooterProps::LastScheduled(caption) => {
             widget::container(design::caption(caption.clone()))
                 .padding([space::XXS, space::S])
@@ -640,9 +644,10 @@ impl Cagents {
                 self.ended_terminal_footer_props(id, session, pane_offers_actions),
             )))
         } else if let Some(session) = self.terminal_left_running(id).filter(|_| !closing_terminal) {
-            Some(TerminalFooterProps::LeftRunning(
-                terminal_end_ui::left_running_headline(session),
-            ))
+            Some(TerminalFooterProps::LeftRunning {
+                headline: terminal_end_ui::left_running_headline(session),
+                close_asks: self.asks(terminal_close::QUESTION),
+            })
         } else if !closing_terminal
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
             && let Some(at) = handle

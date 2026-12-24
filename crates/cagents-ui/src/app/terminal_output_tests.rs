@@ -2321,8 +2321,10 @@ fn a_program_that_leaves_a_process_running_keeps_its_output_on_screen() {
     assert!(app.notices.entries.is_empty());
     assert!(app.ended_terminal(card).is_none());
     assert!(!app.terminal_takes_input(card));
-    let Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning(headline)) =
-        app.terminal_footer_props(card, false, false)
+    let Some(crate::app::pane_retention::TerminalFooterProps::LeftRunning {
+        headline,
+        close_asks: true,
+    }) = app.terminal_footer_props(card, false, false)
     else {
         panic!("the footer says what still runs");
     };
