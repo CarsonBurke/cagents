@@ -1008,9 +1008,20 @@ fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Op
     if point.advanced_on_disk(launch) {
         return Some(true);
     }
-    match snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot)) {
-        Some(last) => Some(last != *point),
-        None => point.is_last_on_disk(launch).then_some(false),
+    let live = snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot));
+    let from_disk = live.is_none();
+    if live.or_else(|| ResumePoint::saved(launch))? == *point {
+        return Some(false);
+    }
+    // Another turn is the last. That is a later one, unless the history lacks
+    // the turn the limit stopped: the provider may have refused its message
+    // before saving it, and then the last turn is an older one.
+    match point.is_saved(launch) {
+        Some(false) => None,
+        // The file's turns were looked through above, so the message was
+        // taken into a turn under way, which began before it.
+        Some(true) if from_disk => None,
+        _ => Some(true),
     }
 }
 

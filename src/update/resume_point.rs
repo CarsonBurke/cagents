@@ -305,13 +305,6 @@ impl ResumePoint {
         })
     }
 
-    /// Whether this is the last turn the provider's own file has. One that
-    /// isn't was not necessarily followed: a refused message may never have
-    /// been saved, which leaves an older turn the last.
-    pub fn is_last_on_disk(&self, launch: &crate::chat::Launch) -> bool {
-        Self::saved(launch).as_ref() == Some(self)
-    }
-
     /// Whether the provider's own file has this turn, also as a message that
     /// was sent into one already under way. None where the file doesn't tell:
     /// it can't be read, or is too large to look through.
@@ -723,7 +716,6 @@ mod tests {
         writeln!(file, "{reply}").unwrap();
         assert_eq!(point.is_saved(&launch), Some(false));
         assert!(!point.advanced_on_disk(&launch));
-        assert!(!point.is_last_on_disk(&launch), "an older one is");
 
         let queued = serde_json::json!({
             "type": "attachment", "sessionId": SESSION, "uuid": AFTER,
@@ -740,7 +732,6 @@ mod tests {
         let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
         writeln!(file, "{}", claude_user(BEFORE, "the question")).unwrap();
         assert_eq!(point.is_saved(&launch), Some(true));
-        assert!(point.is_last_on_disk(&launch));
         let elsewhere = crate::test_fixture::tempdir().unwrap();
         let unread = self::launch(Provider::Claude, elsewhere.path());
         assert_eq!(point.is_saved(&unread), None);
