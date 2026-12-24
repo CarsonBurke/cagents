@@ -9,9 +9,18 @@ first fetches what Cargo.lock names for this host and has not been downloaded
 here, which is nothing on a host that has built or analyzed the checkout; the
 builds themselves run on the build host, so this one may lack a new dependency.
 See docs/development.md#feature-boundaries.
+
+It also checks that the commands of one graph compile one shared library.
+Cargo unifies features over the packages a command selects, so two selections
+that differ in one dependency's features each compile the library, and
+everything between it and that dependency, for themselves.
 """
 
 import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -75,6 +84,20 @@ ROOT_UI_FORBIDDEN = {
     **GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI,
 }
 
+# The commands that build their tests on one compile of the shared library: a
+# lane's own, by its name in mise.toml, and those `test-lib` runs for the
+# packages in its graph, by theirs. `ui-terminal` and the `-ui` halves of the
+# smaller packages stay out: they lack features that Iced and libcosmic bring,
+# which the library has no reason to name.
+SHARED_LIBRARY = {
+    "cli": (("cli",), ("cli", "terminal-client", "ui-accounts")),
+    "host": (("host",), ("host", "chat-host", "terminal-host", "source-control",
+                         "conversation-history", "storage-host")),
+    "ui": (("ui", "editor"), ("ui", "ui-composer", "ui-kit", "ui-settings", "ui-transcript")),
+}
+# The library's own tests under each graph.
+OWN_TESTS = {"cli": "shared-cli", "host": "shared-host", "ui": "shared-ui"}
+
 
 def lanes(root):
     try:
@@ -113,6 +136,68 @@ def check(cargo, root, lane, selection, forbidden=None):
     return problems
 
 
+def library_tests(root):
+    """`test-lib`'s lanes, as the arguments that select each one's packages."""
+    loader = importlib.machinery.SourceFileLoader("test_lib_lanes", str(root / "scripts/test-lib"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return {name: ["--locked", "--no-default-features", "--package", package, "--lib", *features]
+            for name, (package, _, features) in module.LANES.items()}
+
+
+def shared_library(cargo, root, arguments):
+    """The library `cargo test` with these arguments links: each package beneath
+    it with its features. Only Cargo's unit graph separates that from what the
+    command's own harnesses use, and stable Cargo prints it when asked this way."""
+    result = subprocess.run([cargo, "test", "--no-run", "--offline", "--unit-graph", "-Zunstable-options", *arguments],
+                            cwd=root, stdout=subprocess.PIPE, text=True, env=dict(os.environ, RUSTC_BOOTSTRAP="1"))
+    if result.returncode:
+        raise RuntimeError("cargo could not resolve it, above")
+    units = json.loads(result.stdout)["units"]
+    pending = [index for index, unit in enumerate(units)
+               if unit["mode"] == "build" and unit["target"]["name"] == "cagents" and unit["target"]["kind"] == ["lib"]]
+    if len(pending) > 1:
+        raise RuntimeError(f"it compiles the shared library {len(pending)} times")
+    # Empty for the library's own tests: the harness is its only compile.
+    reached = set()
+    while pending:
+        index = pending.pop()
+        if index not in reached:
+            reached.add(index)
+            pending += [dependency["index"] for dependency in units[index]["dependencies"]]
+    # Without the checkout's path: `.../crates/cagents-os#0.0.0`, `registry...#url@2.5.8`.
+    # A build script's dependencies are resolved apart, so a package can appear twice.
+    return {(units[index]["pkg_id"].rsplit("/", 1)[-1], units[index]["target"]["kind"][0], units[index]["mode"],
+             tuple(sorted(units[index]["features"]))) for index in reached}
+
+
+def differing_libraries(cargo, root, variables, group):
+    """Describes each command of the group whose library isn't the first one's."""
+    selections = library_tests(root)
+    lane_names, library_names = SHARED_LIBRARY[group]
+    commands = {f"test:{name}": [*variables[name], "--all-targets"] for name in lane_names}
+    commands.update({f"test:lib {name}": selections[name] for name in library_names})
+    problems, first, expected = [], None, None
+    for name, arguments in commands.items():
+        try:
+            library = shared_library(cargo, root, arguments)
+        except RuntimeError as error:
+            problems.append(f"{name}: {error}")
+            continue
+        if expected is None:
+            first, expected = name, library
+        elif library != expected:
+            lines = [f"  {command} has {package} ({kind}) with features: {', '.join(features) or 'none'}"
+                     for command, only in ((first, expected - library), (name, library - expected))
+                     for package, kind, _, features in sorted(only)]
+            problems.append(f"{first} and {name} each compile the shared library, because their features differ. "
+                            "Name the missing ones in the root package's Cargo.toml:\n" + "\n".join(lines))
+    if shared_library(cargo, root, selections[OWN_TESTS[group]]):
+        problems.append(f"test:lib {OWN_TESTS[group]} compiles the shared library beside its test harness, "
+                        "because a dev-dependency of the root package depends on it")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--cargo", default="cargo", help="Cargo to run (default: cargo on PATH)")
@@ -135,6 +220,12 @@ def main():
     for problem in check(arguments.cargo, arguments.root, "cagents/ui", ROOT_UI_SELECTION, ROOT_UI_FORBIDDEN):
         print(f"check-lane-isolation: the cagents/ui crate {problem}", file=sys.stderr)
         failed = True
+    # A fixture checkout need not have the library's test commands.
+    if (arguments.root / "scripts/test-lib").exists():
+        for group in SHARED_LIBRARY:
+            for problem in differing_libraries(arguments.cargo, arguments.root, variables, group):
+                print(f"check-lane-isolation: {problem}", file=sys.stderr)
+                failed = True
     if failed:
         return 1
     print(f"check-lane-isolation: {len(FORBIDDEN)} lanes resolve only their own graphs")

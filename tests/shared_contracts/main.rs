@@ -8,12 +8,5 @@
 #[path = "../support/test_name.rs"]
 mod test_name;
 
-// `support/isolated_git.rs`, which the library also includes, names the
-// process module from its crate's root.
-#[cfg(all(target_os = "linux", feature = "ui"))]
-use cagents::process;
-
 mod account_cache_contract;
 mod mobile_api_contract;
-mod repository_git_contract;
-mod repository_scale_contract;
