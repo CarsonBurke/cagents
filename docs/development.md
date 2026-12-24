@@ -1063,7 +1063,8 @@ the single `cagents` crate is most of each.
 
 No CI runs on pull requests: `main` is built and tested after changes land, by
 [GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
-GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes. fw16 checks
+GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes, and says
+sooner whether they compile. fw16 checks
 the lanes GitHub has no equal of, tests the engines, and builds the release
 bundles and the executables native evidence uses.
 
@@ -1097,7 +1098,7 @@ The dictation and CEF lanes select their engines.
 GitHub's lanes check all targets at once, and test targets turn on features
 such as the shared library's `test-support` for the whole build. Code that only
 those features have, or a warning in it, shows only in a build without them. So
-each lane on GitHub also checks its executable with `cargo check --package
+GitHub's `Rust compile` also checks each lane's executable with `cargo check --package
 PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
 code without debug assertions, as a release does, so code that needs an item
 under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
@@ -1201,8 +1202,8 @@ as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
-tell nobody when they fail. For each of the Rust, Script contracts, Script
-contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
+tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
+Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. A later
@@ -2696,8 +2697,7 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates. It then checks
-the lane's executable as a release builds it, which the verdict calls `shipped`. The `host` lane
+runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
@@ -2710,6 +2710,14 @@ time, even and odd by number, so one compiles what landed while the other tests,
 and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
 newest queued run of each kind, so it tests everything that landed before it. A
 failure therefore belongs to one of the commits after the last run that passed.
+
+`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
+compiles. For each lane it checks and lints every target, then the executable as a
+release selects it, which its verdict calls `shipped`. It links no executable and
+runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
+the issue "Main GitHub sentinel: Rust compile failed" names the errors and
+[holds landings](#landing-a-pull-request) into the lanes that fail, while `Rust` may
+still be testing an earlier commit. A pass doesn't say that the tests link or pass.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -2750,13 +2758,14 @@ releases, Pages and the script contracts.
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for
 a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
-anything into another's build. Cargo goes by the files' times, which a new checkout
+anything into another's build. `Rust compile` keeps its own, `rust-warm-compile-LANE`. Cargo goes by the files' times, which a new checkout
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. Cargo can't see a change to the machine's own
 libraries, or a `m/mod.rs` added beside `m.rs`, so once a day a run of `main` builds everything again. When the output
 is missing or can't be read, the lane does too; its "Start from main's build
 output" step says which it was. To rule the warm start out as the cause of a
-failure, delete the repository's `rust-warm-LANE` artifacts and run the lane again.
+failure, delete the repository's `rust-warm-LANE` or `rust-warm-compile-LANE`
+artifacts and run the lane again.
 
 #### Script contracts
 
@@ -3371,9 +3380,10 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
-Before anything else, it checks the two issues that list the lanes failing on
+Before anything else, it checks the three issues that list the lanes failing on
 `main`: **Main test sentinel: test failure** for those tested on fw16, and
-**Main GitHub sentinel: Rust failed** for GitHub's own run. From
+**Main GitHub sentinel: Rust failed** and **Main GitHub sentinel: Rust compile
+failed** for GitHub's own runs. From
 the PR's diff against its merge base with `main`, without asking GitHub, it
 works out which of the sentinel's lanes build something the PR changes. It
 resolves each lane's packages and features through the manifests at the PR's
@@ -3392,7 +3402,7 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads both issues through the same shared
+Otherwise `scripts/gh-test-sentinel` reads them all through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
