@@ -1787,6 +1787,7 @@ fn committed_exit_stops_accepting_activations() {
             .send_blocking(instance::UiActivation {
                 token: None,
                 session: None,
+                notice: None,
                 update: None,
             })
             .is_err()
@@ -3820,6 +3821,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                             ..
                         }) => {
                             format!("Err(Recovery({message:?})), recovery_present=true")
+                        }
+                        Err(crate::editor::retained_save::RetainedSaveError::WriteProtected) => {
+                            "Err(WriteProtected), recovery_present=false".into()
                         }
                     };
                     Some(format!(
@@ -14758,6 +14762,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
             },
             amend: false,
             amends: None,
+            shown: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );
@@ -19562,6 +19567,22 @@ fn shared_preferences_read_before_a_local_save_cannot_revert_it_after_acknowledg
     assert_eq!(app.settings_ui.draft.sidebar_worktrees(), Grouped);
 }
 
+/// A window that works with a device passes these on for the device's notices,
+/// so one that kept its own would turn away what the others still want.
+#[test]
+fn notification_settings_changed_in_another_window_reach_this_one() {
+    let mut app = context_inspector_test_app(false);
+    let mut settings = AppSettings::clone(&app.settings);
+    settings.notifications.success = false;
+    let wanted = settings.notifications;
+    drop(app.update(Message::SharedPreferencesObserved {
+        generation: app.settings_persistence.ack_generation,
+        settings: Box::new(settings),
+    }));
+    assert_eq!(app.settings.notifications, wanted);
+    assert_eq!(app.notification_ui.pending_preferences(), Some(wanted));
+}
+
 #[test]
 fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved() {
     use settings::AccountUsageDisplay::{Left, Used};
@@ -19814,6 +19835,36 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
     // Nothing legible survived, so the card is named for its kind rather
     // than losing its header, its accessible name and the window title.
     assert_eq!(state.cards[2].title, "Repository");
+}
+
+/// A window seeds the daemon with what it restored, so a title an earlier
+/// build saved must be gone before that.
+#[test]
+fn a_restored_browser_card_is_named_by_its_site() {
+    let mut state = WorkspaceState {
+        cards: vec![CardState {
+            id: CardId::new(),
+            generation: 1,
+            title: "Reset code 4711".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://www.example.test/mail?token=s".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        }]
+        .into(),
+        ..WorkspaceState::default()
+    };
+
+    normalize_restored_titles(&mut state);
+
+    assert_eq!(state.cards[0].title, "example.test");
 }
 
 #[test]

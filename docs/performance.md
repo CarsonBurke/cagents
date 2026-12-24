@@ -559,8 +559,8 @@ uses the production 8 MiB archive budget. Terminal/history setup is outside
 timing, and each timed sample includes result creation and disposal. They do
 not measure UI latency or compositor presentation.
 
-Misses scan all retained rows. Dense hits stop at the 10,001st match, returning
-10,000 results with the truncation flag; they do not scan the entire fixture.
+Misses and hits both scan all retained rows. Past 10,000 matches the newest are
+kept and the results carry the truncation flag.
 Both live and completed cases print their actual retained row counts and assert
 minimum fixture sizes and expected results. Compare each workload against its
 own baseline, since the archive budget can retain fewer rows than live history.
@@ -578,6 +578,9 @@ These are pooled medians on a shared host, not performance budgets. The fixture
 retained 7,132 live rows and 6,317 completed rows. Raw samples and build facts
 are in [terminal-search-reference.json](../fixtures/terminal-search-reference.json).
 
+These capped-hit samples predate keeping the newest matches: their scans
+stopped at the 10,001st, so today's take longer.
+
 | Workload | Before | After | Speedup |
 | --- | --- | --- | --- |
 | Live history, miss | 11.49 ms | 4.26 ms | 2.70× |
@@ -589,9 +592,9 @@ are in [terminal-search-reference.json](../fixtures/terminal-search-reference.js
 | Matcher wrapped repetitive prefix, miss | 652.23 ms | 47.30 ms | 13.79× |
 | Matcher Unicode, capped hits | 4.05 ms | 1.89 ms | 2.14× |
 
-Matcher misses process 40,000 rows; matcher dense hits process about 2,501
-rows before reaching the result limit. Each live/completed capped-hit workload
-processes about 5,001 rows. The baseline uses the original matcher and live
+Matcher misses process 40,000 rows; in these samples matcher dense hits processed
+about 2,501 rows before reaching the result limit, and each live/completed
+capped-hit workload about 5,001 rows. The baseline uses the original matcher and live
 ASCII ingestion with the same benchmark fixtures; its bulk-append benchmark
 helper delegates to the original character-by-character implementation.
 The two additional Unicode-miss guard workloads have optimized samples only
@@ -802,6 +805,24 @@ frame that draws. That was about a third of the traced time here, and a window
 without a screen reader spends none of it. The scene turns it off for every step
 but switching, which finds channels by name; do the same in another scene before
 ranking costs by its `A11y` and `Operate` phases.
+
+## The window's budget
+
+`mise run budget:ui` runs the whole application headless in a large workspace,
+with twenty chats at work and three of them side by side, and does what a
+person does there: opens and switches between long chats, types, scrolls, moves
+the pointer and lets agents go on. It counts the instructions the window's
+thread retires, which a loaded machine does not change, and prints for each
+scene the whole cost and the longest single update or frame, in millions. It
+fails when either is over the budget recorded in
+`crates/cagents-ui/src/app/channel_open_workload/budget.rs`, so one build of
+the branch gives the answer.
+
+Run it for a change to an update, a view, layout, drawing or the workspace
+projection. It leaves out what the application hands to workers, presenting to
+the compositor, and any wait for a lock or the disk, so a native session still
+has to show how the window feels. It needs a Linux hardware counter, which the
+build host has and most virtual machines don't.
 
 ## Launching and opening in a busy workspace
 

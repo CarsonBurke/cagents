@@ -993,6 +993,43 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
     assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
     assert!(app.tab(id).unwrap().mutation.is_none());
 
+    let made = git(root, &["rev-parse", "HEAD"]);
+    sidebar_action(
+        &mut app,
+        SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend: true,
+        },
+    );
+    assert_eq!(
+        app.tab(id).unwrap().navigation.commit_message(),
+        "Keep my message",
+        "amending starts from the last commit's message"
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::CommitMessageChanged {
+            key: key.clone(),
+            message: "Reworded".into(),
+        },
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::Commit {
+            key: key.clone(),
+            message: "Reworded".into(),
+            amend: true,
+        },
+    );
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(
+        git(root, &["log", "--format=%s"]),
+        "Reworded\nInitial",
+        "the last commit is replaced, not added to"
+    );
+    assert_ne!(git(root, &["rev-parse", "HEAD"]), made);
+    assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
+
     let branch = cagents::repository::ValidatedBranchName::parse("main").unwrap();
     sidebar_action(
         &mut app,
@@ -3888,22 +3925,22 @@ fn control_space_is_the_completion_chord() {
 
     // A modifier-held space carries no text, so the physical code is the
     // only reliable signal; the character form is the fallback.
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character("x".into()),
         Physical::Code(Code::Space),
         Modifiers::CTRL
     ));
-    assert!(is_completion_chord(
+    assert!(cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
         Modifiers::CTRL
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Character(" ".into()),
         Physical::Code(Code::Space),
         Modifiers::empty()
     ));
-    assert!(!is_completion_chord(
+    assert!(!cagents_ui_kit::interaction::completion_chord(
         &Key::Named(Named::Enter),
         Physical::Code(Code::Enter),
         Modifiers::CTRL
@@ -5276,10 +5313,10 @@ fn a_git_tab_names_the_branch_each_snapshot_reads() {
     let id = add(&mut app, "/workspace", None);
     app.tab_mut(id).unwrap().git = true;
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("main")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("main"))))));
     assert_eq!(row(&app, id), (Some("main".into()), false));
     drop(app.refresh_snapshot(id, false));
-    drop(app.update(Message::Snapshot(id, Ok(branch("feature")))));
+    drop(app.update(Message::Snapshot(id, Box::new(Ok(branch("feature"))))));
     assert_eq!(row(&app, id), (Some("feature".into()), false));
 
     let mut unborn = changes_snapshot(Vec::new());
@@ -5309,14 +5346,14 @@ fn mutation_refresh_discards_superseded_snapshot_results() {
 
     // The old read must not publish even an error after a mutation has
     // requested a replacement.
-    drop(app.update(Message::Snapshot(id, Err("superseded".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("superseded".into())))));
     assert!(app.notice.is_none());
-    drop(app.update(Message::Snapshot(id, Err("current".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("current".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 
     // Several forced requests coalesce to one replacement, not a queue
     // that can keep publishing results after that replacement completes.
-    drop(app.update(Message::Snapshot(id, Err("unexpected".into()))));
+    drop(app.update(Message::Snapshot(id, Box::new(Err("unexpected".into())))));
     assert_eq!(app.notice.as_deref(), Some("current"));
 }
 
@@ -5887,8 +5924,10 @@ fn timed_out_handoff_is_dropped_without_opening_duplicate_tabs() {
 fn exit_aborted_by_carried_edits_resumes_deferred_launches() {
     let mut app = editor();
     let id = add(&mut app, "/workspace", Some("a.rs"));
-    app.tab_mut(id).unwrap().carried_text =
-        Some((PathBuf::from("/workspace/a.rs"), "unsaved".into()));
+    app.tab_mut(id).unwrap().carried_text = Some((
+        PathBuf::from("/workspace/a.rs"),
+        UnsavedText::for_test("unsaved"),
+    ));
     app.deferred_launches.push(target("/workspace/deferred.rs"));
     app.exiting = true;
 
@@ -6534,6 +6573,43 @@ fn renaming_a_dirty_file_carries_its_unsaved_edits_to_the_new_name() {
     assert!(app.tab(id).unwrap().runtime.is_dirty());
 }
 
+/// Unsaved edits must not be saved over what an agent wrote meanwhile just
+/// because the file was renamed in between.
+#[test]
+fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    std::fs::write(root.join("a.txt"), "agent\n").unwrap();
+    for name in ["b.txt", "c.txt"] {
+        let open = app.tab(id).unwrap().runtime.selected_path().unwrap();
+        let open = open.to_string_lossy().into_owned();
+        file_command(&mut app, id, &open, FileCommand::Rename);
+        submit_file_dialog(&mut app, Some(name));
+
+        let tab = app.tab(id).unwrap();
+        assert_eq!(tab.runtime.selected_path(), Some(Path::new(name)));
+        assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+        assert!(tab.runtime.has_save_conflict(), "{name}");
+    }
+
+    // Chosen, the edits are carried like any others.
+    let keep = app.update(Message::Repository(RepositoryAction::KeepBufferVersion {
+        card: id,
+    }));
+    run_tasks(&mut app, keep);
+    file_command(&mut app, id, "c.txt", FileCommand::Rename);
+    submit_file_dialog(&mut app, Some("d.txt"));
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert!(tab.runtime.is_dirty() && !tab.runtime.has_save_conflict());
+    assert_eq!(
+        std::fs::read_to_string(root.join("d.txt")).unwrap(),
+        "agent\n"
+    );
+}
+
 #[test]
 fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let (_directory, root) = plain_folder();
@@ -6542,7 +6618,7 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let id = open_real_folder(&mut app, &root, Some("a.txt"));
     // A rename finished during shutdown: its edits wait for the file to open.
     let tab = app.tab_mut(id).unwrap();
-    tab.carried_text = Some(("renamed.txt".into(), "unsaved\n".into()));
+    tab.carried_text = Some(("renamed.txt".into(), UnsavedText::for_test("unsaved\n")));
     tab.pending_file = Some(PendingFile {
         origin: OpenOrigin::Initial(None),
         path: "renamed.txt".into(),
@@ -6563,7 +6639,7 @@ fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     assert!(app.tab(id).is_some());
     assert_eq!(
         app.tab(id).unwrap().carried_text,
-        Some(("renamed.txt".into(), "unsaved\n".into()))
+        Some(("renamed.txt".into(), UnsavedText::for_test("unsaved\n")))
     );
     assert!(
         app.notice
@@ -6593,7 +6669,10 @@ fn edits_that_cannot_follow_a_rename_are_kept_in_a_new_note() {
     let mut app = configured(&configuration);
     let id = open_real_folder(&mut app, &root, Some("a.txt"));
     // Edits carried from a rename whose file another open overtook.
-    app.tab_mut(id).unwrap().carried_text = Some(("renamed.txt".into(), "unsaved saved\n".into()));
+    app.tab_mut(id).unwrap().carried_text = Some((
+        "renamed.txt".into(),
+        UnsavedText::for_test("unsaved saved\n"),
+    ));
     let task = app.apply_carried_text(id);
     run_tasks(&mut app, task);
 
@@ -8477,6 +8556,7 @@ fn changes_snapshot(
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 

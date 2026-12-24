@@ -117,6 +117,7 @@ pub enum SettingsField {
     TerminalScrollbackMib,
     ManagedWorktreeDirectory,
     NotifyMergedWorktrees,
+    DeleteFinishedWorktrees,
     WorktreeSort,
     SidebarWorktrees,
     DefaultWorktreePane,
@@ -124,6 +125,7 @@ pub enum SettingsField {
     DefaultColumnFraction,
     LinkOpenDestination,
     EditorAutoSave,
+    EditorAutoClose,
     EditorWrapLines,
     EditorWrapProse,
     DiffHideUnchanged,
@@ -149,6 +151,7 @@ pub enum SettingsField {
     ResumeSessionsAfterReboot,
     CreditCagentsInCommits,
     SendProblemsBack,
+    TrustProjectsInChats,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -388,6 +391,7 @@ impl SettingsField {
             Self::DefaultColumnFraction => "New panes take",
             Self::LinkOpenDestination => "Open links in",
             Self::EditorAutoSave => "Save files automatically",
+            Self::EditorAutoClose => "Close brackets and quotes",
             Self::EditorWrapLines => "Wrap long lines",
             Self::EditorWrapProse => "Wrap Markdown and text",
             Self::DiffHideUnchanged => "Hide unchanged lines in diffs",
@@ -467,10 +471,12 @@ impl SettingsField {
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Width",
             Self::NotifyMergedWorktrees => "Tell me when a merged worktree still has my files",
+            Self::DeleteFinishedWorktrees => "Delete finished worktrees",
             Self::RelaunchAgentsOnUpgrade => "Update even if an agent has to be reopened by hand",
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
             Self::SendProblemsBack => "Send problems back to the agent",
+            Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
@@ -540,12 +546,14 @@ impl SettingsField {
             Self::WorkStaleAfterDays
             | Self::CandidatesEnabled
             | Self::ManagedWorktreeDirectory
+            | Self::DeleteFinishedWorktrees
             | Self::WorktreeSort
             | Self::SidebarWorktrees
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
-            | Self::SendProblemsBack => SettingsCategory::Projects,
+            | Self::SendProblemsBack
+            | Self::TrustProjectsInChats => SettingsCategory::Projects,
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
@@ -560,6 +568,7 @@ impl SettingsField {
             | Self::ShowMentionedPullRequests
             | Self::PullRequestCopyFormat => SettingsCategory::Inspector,
             Self::EditorAutoSave
+            | Self::EditorAutoClose
             | Self::EditorWrapLines
             | Self::EditorWrapProse
             | Self::EditorSyntaxTheme
@@ -837,12 +846,14 @@ pub struct SettingsDraft {
     pub(crate) terminal_scrollback_mib: String,
     pub(crate) managed_worktree_directory: String,
     pub(crate) notify_merged_worktrees: bool,
+    pub(crate) delete_finished_worktrees: bool,
     pub(crate) worktree_sort: String,
     pub(crate) sidebar_worktrees: settings::SidebarWorktrees,
     pub(crate) default_worktree_pane: settings::DefaultPane,
     pub(crate) default_channel_pane: settings::DefaultPane,
     pub(crate) default_column_fraction: String,
     pub(crate) editor_auto_save: bool,
+    pub(crate) editor_auto_close: bool,
     pub(crate) editor_wrap_lines: bool,
     pub(crate) editor_wrap_prose: bool,
     pub(crate) diff_hide_unchanged: bool,
@@ -874,6 +885,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) send_problems_back: bool,
+    pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
@@ -1004,6 +1016,7 @@ impl SettingsDraft {
             terminal_scrollback_mib: settings.terminal_scrollback_mib.to_string(),
             managed_worktree_directory: settings.managed_worktree_directory.clone(),
             notify_merged_worktrees: settings.notify_merged_worktrees,
+            delete_finished_worktrees: settings.delete_finished_worktrees,
             worktree_sort: match settings.worktree_sort {
                 settings::WorktreeSort::Newest => "newest",
                 settings::WorktreeSort::Oldest => "oldest",
@@ -1015,6 +1028,7 @@ impl SettingsDraft {
             default_worktree_pane: settings.default_worktree_pane,
             default_channel_pane: settings.default_channel_pane,
             editor_auto_save: settings.editor_auto_save,
+            editor_auto_close: settings.editor_auto_close,
             editor_wrap_lines: settings.editor_wrap_lines,
             editor_wrap_prose: settings.editor_wrap_prose,
             diff_hide_unchanged: settings.diff_hide_unchanged,
@@ -1050,6 +1064,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             send_problems_back: settings.send_problems_back,
+            trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
@@ -1090,6 +1105,9 @@ impl SettingsDraft {
             SettingsField::TerminalScrollbackMib => self.terminal_scrollback_mib = value,
             SettingsField::ManagedWorktreeDirectory => self.managed_worktree_directory = value,
             SettingsField::NotifyMergedWorktrees => self.notify_merged_worktrees = value == "true",
+            SettingsField::DeleteFinishedWorktrees => {
+                self.delete_finished_worktrees = value == "true"
+            }
             SettingsField::WorktreeSort => self.worktree_sort = value,
             SettingsField::SidebarWorktrees => {
                 if let Some(mode) = settings::SidebarWorktrees::from_key(&value) {
@@ -1108,6 +1126,7 @@ impl SettingsDraft {
             }
             SettingsField::DefaultColumnFraction => self.default_column_fraction = value,
             SettingsField::EditorAutoSave => self.editor_auto_save = value == "true",
+            SettingsField::EditorAutoClose => self.editor_auto_close = value == "true",
             SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
             SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
             SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
@@ -1171,6 +1190,7 @@ impl SettingsDraft {
                 self.resume_sessions_after_reboot = value == "true"
             }
             SettingsField::SendProblemsBack => self.send_problems_back = value == "true",
+            SettingsField::TrustProjectsInChats => self.trust_projects_in_chats = value == "true",
             SettingsField::CreditCagentsInCommits => {
                 self.credit_cagents_in_commits = value == "true"
             }
@@ -1682,6 +1702,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.notify_merged_worktrees = enabled)
             .map_err(|_| "Choose whether to be notified about merged worktrees.".to_owned()),
+        SettingsField::DeleteFinishedWorktrees => value
+            .parse::<bool>()
+            .map(|enabled| next.delete_finished_worktrees = enabled)
+            .map_err(|_| "Choose whether finished worktrees are deleted.".to_owned()),
         SettingsField::RelaunchAgentsOnUpgrade => value
             .parse::<bool>()
             .map(|enabled| next.relaunch_agents_on_upgrade = enabled)
@@ -1690,6 +1714,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::TrustProjectsInChats => value
+            .parse::<bool>()
+            .map(|enabled| next.trust_projects_in_chats = enabled)
+            .map_err(|_| "Choose whether chats trust your projects.".to_owned()),
         SettingsField::SendProblemsBack => value
             .parse::<bool>()
             .map(|enabled| next.send_problems_back = enabled)
@@ -1738,6 +1766,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.editor_auto_save = enabled)
             .map_err(|_| "Choose whether editor auto-save is enabled.".to_owned()),
+        SettingsField::EditorAutoClose => value
+            .parse::<bool>()
+            .map(|enabled| next.editor_auto_close = enabled)
+            .map_err(|_| "Choose whether brackets and quotes are closed.".to_owned()),
         SettingsField::EditorSyntaxTheme => settings::EditorSyntaxTheme::from_key(value)
             .map(|theme| next.editor_syntax_theme = theme)
             .ok_or_else(|| "Choose one of the listed syntax themes.".to_owned()),

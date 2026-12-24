@@ -1420,6 +1420,27 @@ impl Cagents {
                 }
                 Task::none()
             }
+            ModelUpdate::DiskFull(full) => {
+                self.shared_views.disk_full = full;
+                if full {
+                    let disk = match crate::device::selected() {
+                        Some(device) => format!("The disk on {} is full.", device.name),
+                        None => "The disk is full.".to_owned(),
+                    };
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "{disk} Changes are kept while this window is open, and saved once there is space."
+                            ),
+                        )
+                        .with_key(NoticeKey::ChangesUnsaved),
+                    );
+                } else {
+                    self.resolve_notice(NoticeKey::ChangesUnsaved);
+                }
+                Task::none()
+            }
             ModelUpdate::NavigationFailed(error) => {
                 self.status = Some(
                     TransientNotice::warning(Raised::Asked, "Could not reorder the sidebar")

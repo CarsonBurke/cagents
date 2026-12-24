@@ -3730,6 +3730,7 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
     spec.model = Some("fixture-model".into());
     spec.permission_mode = Some("on-request".into());
     spec.reasoning_effort = Some("low".into());
+    let project = std::fs::canonicalize(root.join("project")).unwrap();
     let server_root = root.clone();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -3800,7 +3801,13 @@ fn fresh_codex_execution_uses_owned_listener_and_correlated_provider_result() {
                     assert_eq!(frame["params"]["approvalPolicy"], "on-request");
                     assert_eq!(
                         frame["params"]["config"],
-                        json!({"model_reasoning_effort": "low"})
+                        // The person started it, in a project of theirs.
+                        json!({
+                            "model_reasoning_effort": "low",
+                            "projects": {
+                                project.to_str().unwrap(): {"trust_level": "trusted"}
+                            }
+                        })
                     );
                     json!({"thread":{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
@@ -10937,6 +10944,49 @@ fn an_interrupting_prompt_is_what_the_agent_reads_next() {
     }
     assert_eq!(provider_order(root), [9, 2, 3, 4]);
     drop(courier);
+}
+
+/// An interrupt also stops a turn no run started, leaving the finished run as
+/// it was, and once that turn has ended there is nothing to stop again.
+#[test]
+fn an_interrupt_stops_a_turn_no_run_started() {
+    if isolated("an_interrupt_stops_a_turn_no_run_started").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request);
+    let interrupt = || {
+        process(
+            &host,
+            Authority::default(),
+            Operation::Control {
+                agent: first.agent,
+                command: Control::Interrupt {
+                    including_subagents: false,
+                },
+            },
+        )
+    };
+    let interrupts = || std::fs::read_to_string(root.join("interrupts")).unwrap();
+    resume_provider_turn(root, &handle);
+
+    interrupt().unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    eventually(
+        || root.join("interrupts").exists(),
+        "the provider never got the interrupt",
+    );
+    assert_eq!(interrupts(), "interrupt\n");
+    assert_eq!(settled(&host, first.id), first);
+
+    eventually(
+        || handle.parent_turn_active() == Some(false),
+        "the interrupted turn never ended",
+    );
+    let error = interrupt().unwrap_err();
+    assert!(error.contains("no active run"), "{error}");
+    assert_eq!(interrupts(), "interrupt\n");
 }
 
 /// A prompt that interrupts a turn no run started stops that turn, and says

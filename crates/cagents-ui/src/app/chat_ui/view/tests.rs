@@ -3031,6 +3031,33 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
                 "Claude is compacting the chat".to_owned()
             ))
         );
+        // So does a request the provider makes again, as with no network.
+        let again = chat::trying_again("Can't reach Claude", 3, 10);
+        {
+            let snap = Arc::make_mut(&mut tool_rt.snapshot);
+            snap.compacting = false;
+            snap.detail = again.clone();
+        }
+        let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(
+            tool_rt.closing_line(glyph, label, false, None),
+            Some((TurnStateGlyph::WorkingDot, again.clone()))
+        );
+        // Also where the reply it was writing would read as "Responding".
+        let reply = item(
+            "reply",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "Half an".into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+        );
+        Arc::make_mut(&mut tool_rt.snapshot)
+            .items
+            .push(Arc::new(reply));
+        let (_, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(label, again);
     }
 
     // The command left running in the background while the agent goes
@@ -12312,7 +12339,7 @@ fn up_reaches_the_queue_from_an_empty_draft_and_alt_up_from_anywhere() {
     assert!(!queue_key(&unfocused, true));
 }
 
-/// Ctrl+Up takes every waiting message back, with or without a draft;
+/// Ctrl+Up, Cmd+Up on macOS, takes every waiting message back, with or without a draft;
 /// with Shift it stays the editor's selection, and other arrows and
 /// modifiers keep what they do.
 #[test]
@@ -12320,13 +12347,13 @@ fn ctrl_up_takes_back_the_whole_queue() {
     use keyboard::Modifiers;
     use keyboard::key::Named;
     for (named, modifiers, expected) in [
-        (Named::ArrowUp, Modifiers::CTRL, true),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT, false),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::ALT, false),
+        (Named::ArrowUp, Modifiers::COMMAND, true),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::CTRL | Modifiers::LOGO, false),
         (Named::ArrowUp, Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::empty(), false),
-        (Named::ArrowDown, Modifiers::CTRL, false),
+        (Named::ArrowDown, Modifiers::COMMAND, false),
     ] {
         assert_eq!(
             queue_all_key(&key(named, modifiers)),
@@ -12334,7 +12361,7 @@ fn ctrl_up_takes_back_the_whole_queue() {
             "{named:?} {modifiers:?}"
         );
     }
-    let mut unfocused = key(Named::ArrowUp, Modifiers::CTRL);
+    let mut unfocused = key(Named::ArrowUp, Modifiers::COMMAND);
     unfocused.status = text_editor::Status::Active;
     assert!(!queue_all_key(&unfocused));
 }

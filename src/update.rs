@@ -1278,7 +1278,8 @@ fn spawn_update_worker(
     log: File,
     lock: &crate::instance::OwnedLock,
 ) -> io::Result<std::process::Child> {
-    let mut command = Command::new(executable);
+    // The worker starts daemons and windows, which raise their own limits.
+    let mut command = crate::descriptor_limit::companion(executable);
     command
         .arg("update-worker")
         .arg(job)
@@ -1958,7 +1959,8 @@ fn served_version_root(layout: &InstallLayout) -> Result<PathBuf, UpdateError> {
 /// outlives it, and comes from the installed tree so that the windows it
 /// reopens and the daemon they attach to are one matched set.
 pub fn restart_into_installed(installed_ui: &Path) -> Result<(), UpdateError> {
-    let mut command = Command::new(crate::companion::Product::Cli.beside(installed_ui)?);
+    let mut command =
+        crate::descriptor_limit::companion(crate::companion::Product::Cli.beside(installed_ui)?);
     command
         .args(["restart-windows", "--instance", crate::instance::NAME])
         .stdin(Stdio::null())

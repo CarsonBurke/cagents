@@ -3,6 +3,11 @@
 use super::*;
 
 impl RepositoryRuntime {
+    /// Whether typing an opening bracket or quote also puts in its closer.
+    pub fn set_auto_close(&mut self, enabled: bool) {
+        self.auto_close = enabled;
+    }
+
     pub fn set_auto_save(&mut self, enabled: bool) {
         if self.auto_save != enabled {
             self.auto_save = enabled;
@@ -92,6 +97,34 @@ impl RepositoryRuntime {
     /// Called after buffer changes (including LSP completions) and save results.
     /// Unchanged revisions do not create timers; stale timers cannot write.
     pub fn auto_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
+        match (self.unsaved_copy_task(), self.timed_save_task(card)) {
+            (Some(copy), save) => Task::batch([copy, save]),
+            (None, save) => save,
+        }
+    }
+
+    /// Keeps a copy of edits no save is writing yet, on this computer. A
+    /// save waits for typing to pause, so its being due is no reason to go
+    /// without. A device's text never touches this one's disk.
+    fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+            return None;
+        }
+        document
+            .unsaved_copy
+            .keep(
+                &self.descriptor.worktree.join(&document.source),
+                document.edited_version(),
+                document.revision,
+                || document.content.text_snapshot(),
+            )
+            .map(|writes| Task::future(writes).discard())
+    }
+
+    fn timed_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
         let Some(revision) = self.auto_save_revision() else {
             self.auto_save_pending = None;
             return Task::none();
@@ -189,10 +222,17 @@ impl RepositoryRuntime {
     }
 
     pub fn request_save(&mut self, card: CardId, overwrite: bool) -> Task<RepositoryAction> {
+        let mut overwrite = overwrite;
         // Save is an editing boundary even when the current bytes are already
         // saved, or a background write currently prevents starting a new one.
         if let DocumentState::Editable(document) = &mut self.document {
             document.history.seal();
+            // The reader was asked about the file's permissions, not about
+            // newer text in it, which is still a conflict.
+            if overwrite && document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Allowed;
+                overwrite = document.conflict;
+            }
         }
         self.request_save_inner(card, overwrite)
     }
@@ -250,6 +290,17 @@ impl RepositoryRuntime {
         if let FileHost::Device(device) = &self.host {
             return self.request_device_save(card, overwrite, device.clone());
         }
+        if !overwrite
+            && let DocumentState::Editable(document) = &mut self.document
+            && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
+            && document.disk_problem != Some(DiskProblem::Deleted)
+        {
+            // The edits were made to an older file, so writing them takes a
+            // choice, as for a file that changed while it was open.
+            document.error = Some(SAVE_CONFLICT.into());
+            document.error_from_document_watch = false;
+            return Task::none();
+        }
         // A file created again replaces nothing, so it needs no attested
         // read of what is there, which a Reload that found nothing can't give.
         let recreate = matches!(&self.document, DocumentState::Editable(document)
@@ -280,24 +331,40 @@ impl RepositoryRuntime {
             }
             return Task::none();
         };
-        let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
-            match &self.document {
-                DocumentState::Editable(document)
-                    if (document.dirty || document.durability_warning().is_some() || recreate)
-                        && document.active_save.is_none() =>
-                {
-                    (
-                        document.path.clone(),
-                        document.source.clone(),
-                        document.content.text(),
-                        document.disk_hash,
-                        document.revision,
-                        document.history.revision(),
-                        document.content.text_snapshot(),
-                    )
-                }
-                _ => return Task::none(),
-            };
+        let (ask_first, executable) = match &self.document {
+            DocumentState::Editable(document) => (
+                document.write_protection != WriteProtection::Allowed,
+                document.executable,
+            ),
+            _ => (true, 0),
+        };
+        let (
+            path,
+            destination,
+            text,
+            disk_hash,
+            revision,
+            history_revision,
+            basis,
+            snapshot_source,
+        ) = match &self.document {
+            DocumentState::Editable(document)
+                if (document.dirty || document.durability_warning().is_some() || recreate)
+                    && document.active_save.is_none() =>
+            {
+                (
+                    document.path.clone(),
+                    document.source.clone(),
+                    document.content.text(),
+                    document.disk_hash,
+                    document.revision,
+                    document.history.revision(),
+                    document.history.basis().cloned(),
+                    document.content.text_snapshot(),
+                )
+            }
+            _ => return Task::none(),
+        };
         let operation = match crate::operation_recovery::begin_operation(
             &window,
             self.descriptor.worktree.clone(),
@@ -322,6 +389,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };
@@ -329,6 +397,9 @@ impl RepositoryRuntime {
             // Background persistence is not a new editing gesture. Its
             // 800 ms debounce can expire inside a one-second typing group;
             // explicit Save seals that group at its public entry point.
+            if document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Unasked;
+            }
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
@@ -350,9 +421,16 @@ impl RepositoryRuntime {
                         &root,
                         &destination,
                         &text,
+                        executable,
                     );
                     operation.finish(None);
                     return result;
+                }
+                if ask_first
+                    && crate::editor::retained_save::write_protected(&root, &destination)
+                {
+                    operation.finish(None);
+                    return Err(crate::editor::retained_save::RetainedSaveError::WriteProtected);
                 }
                 let result =
                     crate::filesystem_recovery_context::FilesystemRecoveryContext::acquire_for_save(
@@ -466,6 +544,7 @@ impl RepositoryRuntime {
             unconfirmed,
             revision,
             history_revision,
+            basis,
             snapshot_source,
         ) = match &self.document {
             DocumentState::Editable(document)
@@ -494,6 +573,7 @@ impl RepositoryRuntime {
                     document.device_unconfirmed.clone(),
                     document.revision,
                     document.history.revision(),
+                    document.history.basis().cloned(),
                     document.content.text_snapshot(),
                 )
             }
@@ -506,6 +586,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };

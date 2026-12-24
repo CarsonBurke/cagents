@@ -1061,6 +1061,19 @@ impl Registry {
         Some(removed)
     }
 
+    /// Lists an archived account again under its original key, so it keeps
+    /// its home and saved conversations. `false`, changing nothing, for one
+    /// that isn't archived or is still being signed out.
+    pub fn unarchive(&mut self, key: Uuid) -> bool {
+        match self.archive_state(key) {
+            Some(ArchiveState::Duplicate | ArchiveState::SignedOut) => {
+                self.clear_archive(key);
+                true
+            }
+            Some(ArchiveState::SignOutPending) | None => false,
+        }
+    }
+
     fn clear_archive(&mut self, key: Uuid) {
         self.archived.retain(|archived| *archived != key);
         self.sign_out_pending.retain(|pending| *pending != key);

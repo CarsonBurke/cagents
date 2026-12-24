@@ -94,19 +94,29 @@ thread_local! {
     pub(super) static PROJECT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Wrapper around `SharedRevisioned<Vec<SidebarProject>>` that checks revision
-/// or pointer identity in O(1) and counts fallback content comparisons in
-/// tests.
+/// The projects, compared by what the list draws of them. A revision or
+/// pointer match answers in O(1).
 #[derive(Debug, Clone)]
-struct ProjectsProp(SharedRevisioned<Vec<SidebarProject>>);
+struct ProjectsProp {
+    projects: SharedRevisioned<Vec<SidebarProject>>,
+    /// Whether the list says what state checkouts are in: on their rows, or
+    /// in the rail's description of a project.
+    checkout_status: bool,
+}
 
 impl PartialEq for ProjectsProp {
     fn eq(&self, other: &Self) -> bool {
-        SharedRevisioned::same_revision_or_ptr(&self.0, &other.0) || {
-            #[cfg(test)]
-            PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
-            *self.0 == *other.0
-        }
+        self.checkout_status == other.checkout_status
+            && (SharedRevisioned::same_revision_or_ptr(&self.projects, &other.projects) || {
+                #[cfg(test)]
+                PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
+                self.projects.len() == other.projects.len()
+                    && self
+                        .projects
+                        .iter()
+                        .zip(other.projects.iter())
+                        .all(|(one, other)| one.draws_as(other, self.checkout_status))
+            })
     }
 }
 
@@ -152,6 +162,7 @@ pub(super) struct SidebarProjectsProps {
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
     beside_start_page: bool,
+    steward_queue: bool,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
@@ -176,12 +187,16 @@ impl SidebarProjectsProps {
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
+            steward_queue: model.steward_queue,
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
             names_alike: BTreeSet::new(),
-            projects: ProjectsProp(model.projects.clone()),
+            projects: ProjectsProp {
+                projects: model.projects.clone(),
+                checkout_status: compact || state.nav.default_worktree_display().shows_checkouts(),
+            },
         }
     }
 
@@ -189,7 +204,7 @@ impl SidebarProjectsProps {
     /// read apart. The rail draws no names.
     fn with_width(mut self, width: f32) -> Self {
         if !self.compact {
-            self.names_alike = names_alike_at_the_start(&self.projects.0, width);
+            self.names_alike = names_alike_at_the_start(&self.projects.projects, width);
         }
         self
     }
@@ -199,6 +214,7 @@ impl SidebarProjectsProps {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            steward: self.steward_queue,
         }
     }
 
@@ -1130,7 +1146,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let compact = props.compact;
     let modal_open = props.modal_open;
     let mut projects = filtered_projects(
-        &props.projects.0,
+        &props.projects.projects,
         props.project_menus(),
         nav,
         props.drawn_followed_card,
@@ -1152,7 +1168,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     .is_some()
         })
         .collect::<Vec<_>>();
-    let in_progress = in_progress_rows(&props.projects.0, nav, compact);
+    let in_progress = in_progress_rows(&props.projects.projects, nav, compact);
     let in_progress = (!in_progress.is_empty()).then(|| {
         in_progress_section(
             &in_progress,
@@ -1805,6 +1821,8 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
+    /// Whether the list draws the project's checkouts under this row.
+    checkouts_shown: bool,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in
     /// the words the indicator's tooltip does, as a channel or pane row's
@@ -1874,7 +1892,8 @@ pub(super) fn project_identity_row(
         .id(chrome.open_id.clone())
         .name(name)
         .on_press_maybe(
-            project_heading_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project, details.checkouts_shown)
+                .and_then(|action| gated(action, modal_open)),
         );
     let mut tip = if compact {
         chrome.heading_name.to_string()
@@ -1897,8 +1916,12 @@ pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
     SidebarAction::ActivateRow(navigation::Activation::open(current))
 }
 
-pub(super) fn project_heading_action(project: &SidebarProject) -> Option<SidebarAction> {
-    navigation::Activation::project_heading(project).map(SidebarAction::ActivateRow)
+pub(super) fn project_heading_action(
+    project: &SidebarProject,
+    checkouts_shown: bool,
+) -> Option<SidebarAction> {
+    navigation::Activation::project_heading(project, checkouts_shown)
+        .map(SidebarAction::ActivateRow)
 }
 
 /// The project's name, on one line, fading rather than wrapping so a long
@@ -2058,6 +2081,55 @@ fn compact_operation_rows(
     })
 }
 
+/// The rows for a project's requests that no open pane shows. Like a running
+/// creation they stay when the project is folded, and each opens its review
+/// from whichever project the window shows.
+fn request_rows(
+    requests: &[ProjectRequest],
+    compact: bool,
+    modal_open: bool,
+) -> impl Iterator<Item = Element<'static, SidebarAction>> {
+    let grid = RowGrid::child(compact);
+    let waiting = AttentionSummary {
+        waiting: 1,
+        approval: 1,
+        ..AttentionSummary::default()
+    };
+    requests.iter().map(move |request| {
+        let glyph = child_glyph(Icon::Alarm, GlyphTone::Ink(RowInk::Full), compact);
+        let content = if compact {
+            grid.rail(glyph, rail::Badges::attention(waiting))
+        } else {
+            grid.content(
+                glyph,
+                Some(
+                    crate::ui_controls::fade_text(request.name.clone())
+                        .width(Length::Fill)
+                        .into(),
+                ),
+                attention_indicator(waiting),
+            )
+        };
+        let description = format!(
+            "Review the request to schedule {}. {}",
+            request.name, request.origin
+        );
+        let control = grid
+            .control(content, false)
+            .id(stable_id(format!("request.{}.review", request.id)))
+            .name(description.clone())
+            .on_press_maybe(gated(
+                SidebarAction::ReviewRequest {
+                    id: request.id,
+                    revision: request.revision,
+                },
+                modal_open,
+            ))
+            .width(Length::Fill);
+        grid.mount(crate::interaction::tooltip(control, description))
+    })
+}
+
 /// The leading glyph: the worktree icon the row will keep, muted, while the
 /// creation runs; the error glyph once it has failed. The spinner is the status
 /// slot's in a row, and a corner badge's in the rail.
@@ -2175,7 +2247,7 @@ fn unreachable_project<'a>(
             },
             stand_in,
             reloading: project.reloading,
-            retry: project_heading_action(project),
+            retry: project_heading_action(project, nav.shows_checkouts(project.id)),
             remove: (!waiting).then_some(SidebarAction::ProjectCommand {
                 project_id: project.id,
                 worktree_id: None,
@@ -2184,10 +2256,17 @@ fn unreachable_project<'a>(
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
             selection: Some(SelectionRow::Project(project.id)),
-            operations: if compact {
-                compact_operation_rows(project, modal_open).collect()
-            } else {
-                operation_rows(project, modal_open).collect()
+            operations: {
+                let requests = request_rows(nav.project_requests(project.id), compact, modal_open);
+                if compact {
+                    requests
+                        .chain(compact_operation_rows(project, modal_open))
+                        .collect()
+                } else {
+                    requests
+                        .chain(operation_rows(project, modal_open))
+                        .collect()
+                }
             },
         },
         nav,
@@ -2747,6 +2826,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
+            checkouts_shown: nav.shows_checkouts(project_id),
             scheduled,
             attention: header_attention,
             unfinished,
@@ -2841,7 +2921,8 @@ pub(super) fn project_view<'a>(
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
     let mut column = widget::column::with_capacity(worktree_count + 2);
-    for row in operation_rows(entity, modal_open) {
+    let requests = request_rows(nav.project_requests(project_id), false, modal_open);
+    for row in requests.chain(operation_rows(entity, modal_open)) {
         column = column.push(row);
     }
 
@@ -3068,7 +3149,8 @@ pub(super) fn compact_project_identity(
         .id(project.chrome.open_id.clone())
         .name(description)
         .on_press_maybe(
-            project_heading_action(project).and_then(|action| gated(action, modal_open)),
+            project_heading_action(project, nav.shows_checkouts(project.id))
+                .and_then(|action| gated(action, modal_open)),
         );
     grid.mount(crate::interaction::tooltip(control, tip))
 }
@@ -3095,7 +3177,10 @@ fn compact_project<'a>(
         selection
     };
     let mut column = widget::column::with_capacity(project.worktrees.len() + 1).width(Length::Fill);
-    for row in compact_operation_rows(entity, modal_open) {
+    let requests = nav.project_requests(entity.id);
+    for row in
+        request_rows(requests, true, modal_open).chain(compact_operation_rows(entity, modal_open))
+    {
         column = column.push(row);
     }
     let mut members = Vec::new();
@@ -3173,7 +3258,7 @@ fn compact_project<'a>(
         let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
         members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
     }
-    let has_children = !members.is_empty() || !entity.operations.is_empty();
+    let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
     // own and hidden checkouts leave their panes' rows, so the chip keeps

@@ -112,6 +112,31 @@ pub(super) fn convert_result(
             kind: LocationKind::References,
             items: convert_locations(&snapshot, request, &locations.unwrap_or_default()),
         },
+        RawResult::Formatting(edits) => {
+            // All or nothing: a document laid out in part can be broken.
+            let edits = edits
+                .unwrap_or_default()
+                .into_iter()
+                .map(|edit| {
+                    Ok(LspTextEdit {
+                        range: snapshot.native_range_within(edit.range)?,
+                        new_text: edit.new_text,
+                    })
+                })
+                .collect::<Result<_, LspError>>();
+            match edits {
+                Ok(edits) => LspEvent::Formatting {
+                    request: request.id,
+                    doc: request.doc,
+                    edits,
+                },
+                Err(error) => LspEvent::RequestFailed {
+                    request: request.id,
+                    doc: request.doc,
+                    error,
+                },
+            }
+        }
     }
 }
 

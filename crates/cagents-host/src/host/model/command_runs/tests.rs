@@ -101,6 +101,7 @@ impl Fixture {
                 request,
                 subject: Some(resolved),
                 project: &self.project,
+                place: &self.project,
                 session: Session::Background,
                 routing: Some(&route),
                 continued_in_background: true,
@@ -550,6 +551,7 @@ fn an_existing_agents_queued_run_keeps_the_permission_ceilings_for_dispatch() {
         request: &request,
         subject: request.subject.as_ref(),
         project: &fixture.project,
+        place: &fixture.project,
         session: Session::Foreground,
         routing: None,
         continued_in_background: false,
@@ -723,4 +725,74 @@ fn downgrade_preserves_command_history_and_receipts_without_redispatch() {
             .len(),
         2
     );
+}
+
+#[test]
+fn a_command_runs_in_each_worktree_and_numbers_agents_of_one_name() {
+    let mut fixture = Fixture::new();
+    let command = Uuid::new_v4();
+    let definition = Definition {
+        name: "Tidy".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        prompt: "Tidy up".into(),
+        input_label: None,
+        variants: vec![Variant {
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        }],
+        accounts: Accounts::Auto,
+        session: Session::Background,
+    };
+    fixture
+        .registry
+        .create_command(command, definition)
+        .unwrap();
+    let mut run = |place: &Path| {
+        let request = RunRequest {
+            command,
+            revision: 1,
+            subject: None,
+            input: None,
+            project: None,
+            agent: None,
+            account: None,
+            idempotency_key: Uuid::new_v4(),
+        };
+        fixture
+            .registry
+            .submit_command_agent(
+                &Origin::User,
+                &Submit {
+                    name: Some("tidy".into()),
+                    ..execution(&fixture.project, None, request.idempotency_key)
+                },
+                None,
+                None,
+                &Prepared {
+                    request: &request,
+                    subject: None,
+                    project: &fixture.project,
+                    place,
+                    session: Session::Background,
+                    routing: None,
+                    continued_in_background: false,
+                    remember_project: None,
+                    existing_ceilings: &[],
+                },
+                10,
+            )
+            .unwrap()
+    };
+    let here = PathBuf::from("/work/here");
+    let first = run(&here).accepted.unwrap().agent;
+    assert_eq!(first.name.as_deref(), Some("tidy"));
+    let there = run(Path::new("/work/there")).accepted.unwrap().agent;
+    assert_eq!(there.name.as_deref(), Some("tidy-2"));
+    assert!(matches!(
+        run(&here).outcome,
+        RunOutcome::AlreadyRunning(run) if run.agent == first.id
+    ));
 }
