@@ -45,6 +45,8 @@ struct BaselineSummary {
     #[serde(skip)]
     waiting: Option<String>,
     blocked: Option<String>,
+    #[serde(skip)]
+    paused_because: Option<String>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
     #[serde(skip)]
@@ -87,6 +89,8 @@ struct BaselineFiring {
     account: Option<RunAccount>,
     #[serde(skip)]
     said: Option<String>,
+    #[serde(skip)]
+    stopped_by: Option<StartProblem>,
 }
 
 fn baseline_visibility() -> Visibility {
@@ -113,6 +117,8 @@ struct BaselineAutomation {
     requested_by: Option<agent_execution::Lineage>,
     #[serde(skip)]
     also_active: Vec<Uuid>,
+    #[serde(skip)]
+    paused_because: Option<String>,
 }
 
 impl Serialize for Automation {

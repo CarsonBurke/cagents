@@ -1043,7 +1043,12 @@ fn authority_failure_closes_only_an_unclaimed_launch_and_pauses_its_schedule() {
         .unwrap();
     let accepted = claim.accepted.unwrap();
     registry
-        .fail_automation_start(claim.firing.id, "Target was replaced".into(), 201, true)
+        .fail_automation_start(
+            claim.firing.id,
+            "Target was replaced".into(),
+            201,
+            Some(StartProblem::Folder),
+        )
         .unwrap();
     let pending = registry.pending_automation_attention(100).unwrap();
     assert_eq!(pending.len(), 1);
@@ -1084,7 +1089,12 @@ fn authority_failure_closes_only_an_unclaimed_launch_and_pauses_its_schedule() {
     assert!(registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert!(
         registry
-            .fail_automation_start(second.firing.id, "Late error".into(), 204, true)
+            .fail_automation_start(
+                second.firing.id,
+                "Late error".into(),
+                204,
+                Some(StartProblem::Folder)
+            )
             .is_err()
     );
     assert_eq!(
@@ -1144,7 +1154,12 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
         } else {
             assert!(
                 registry
-                    .fail_automation_start(claim.firing.id, "Rejected".into(), 202, true)
+                    .fail_automation_start(
+                        claim.firing.id,
+                        "Rejected".into(),
+                        202,
+                        Some(StartProblem::Folder)
+                    )
                     .is_err()
             );
         }
@@ -1174,7 +1189,12 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             crate::notifications::Kind::Cancelled
         } else {
             registry
-                .fail_automation_start(claim.firing.id, "Rejected".into(), 202, true)
+                .fail_automation_start(
+                    claim.firing.id,
+                    "Rejected".into(),
+                    202,
+                    Some(StartProblem::Folder),
+                )
                 .unwrap();
             crate::notifications::Kind::Failed
         };
@@ -4087,6 +4107,10 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     let blocked = registry.automation_audit(created.id, None, 100).unwrap();
     assert_eq!(blocked.events[0].cause, LifecycleCause::PrecheckInterrupted);
     assert!(blocked.events[0].blocked);
+    assert_eq!(
+        why_paused(&registry, created.id).as_deref(),
+        LifecycleCause::PrecheckInterrupted.why_paused(None)
+    );
     assert!(
         registry
             .finish_automation_precheck(
@@ -4106,6 +4130,10 @@ fn automation_lifecycle_precheck_cleanup_recovery_is_atomic_and_does_not_reenabl
     let current = registry.automation(created.id).unwrap();
     assert!(!current.enabled && current.blocked.is_none() && current.active_firing.is_none());
     assert_eq!(recovered.revision, current.revision);
+    assert_eq!(
+        why_paused(&registry, created.id).as_deref(),
+        Some(crate::automations::NOTHING_HOLDS_IT)
+    );
 }
 
 #[test]
@@ -4564,6 +4592,18 @@ fn accepted_run_interruption_keeps_execution_attention_without_a_second_automati
     );
 }
 
+/// What the list and the automation's own page say of its pause, which is
+/// never saved with it.
+fn why_paused(registry: &Registry, id: Uuid) -> Option<String> {
+    let mut shown = registry.automation(id).unwrap();
+    assert_eq!(shown.paused_because, None);
+    registry.explain_pause(&mut shown).unwrap();
+    let listed = registry.automations(None, 10).unwrap();
+    let row = listed.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.paused_because, shown.paused_because);
+    shown.paused_because
+}
+
 #[test]
 fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_receipts() {
     for pause in [false, true] {
@@ -4595,7 +4635,7 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                 claim.firing.id,
                 "private authority diagnostic".into(),
                 300,
-                pause,
+                pause.then_some(StartProblem::Folder),
             )
             .unwrap();
         let pending = registry.pending_automation_notifications(100).unwrap();
@@ -4607,6 +4647,9 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
             let event = pending[0].event();
             assert_eq!(event.cause, LifecycleCause::StartPaused);
             assert_eq!(event.firing, Some(firing.id));
+            assert_eq!(firing.stopped_by, Some(StartProblem::Folder));
+            let folder = LifecycleCause::StartPaused.why_paused(Some(StartProblem::Folder));
+            assert_eq!(why_paused(&registry, created.id).as_deref(), folder);
             assert_eq!(
                 &registry
                     .automation_audit(created.id, None, 1)
@@ -4614,6 +4657,29 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                     .events[0],
                 event
             );
+            // One saved before what was wrong was recorded leads to its run.
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_firings SET record=json_remove(record,'$.stopped_by')
+                     WHERE id=?1",
+                    [firing.id.to_string()],
+                )
+                .unwrap();
+            assert_eq!(
+                why_paused(&registry, created.id).as_deref(),
+                LifecycleCause::StartPaused.why_paused(None)
+            );
+            // What it runs now isn't what couldn't start.
+            let current = registry.automation(created.id).unwrap();
+            let mut changed = current.definition.clone();
+            changed.prompt = "Review another fixture".into();
+            registry
+                .edit_automation(created.id, current.revision, changed, 400, test_identity())
+                .unwrap();
+            assert_eq!(why_paused(&registry, created.id), None);
+        } else {
+            assert_eq!(firing.stopped_by, None);
         }
     }
     let (mut registry, _directory, definition) = fixture();

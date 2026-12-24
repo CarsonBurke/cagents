@@ -453,6 +453,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         skipped_occurrences: None,
         account: None,
         said: None,
+        stopped_by: None,
     }
 }
 
@@ -4091,15 +4092,17 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     assert!(!chosen(&state));
 }
 
-/// Opening a paused automation acknowledges the notice that said why
-/// the system paused it, so its header says why instead (#7955): read
-/// by itself once nothing else is in flight, without holding up the
-/// controls, and only once per pause however the read turns out.
+/// Opening a paused automation acknowledges the notice that said why the
+/// system paused it, so its page says why too (#7955). The cause its buttons
+/// go by is read by itself once nothing else is in flight, without holding
+/// up the controls, and only once per pause however the read turns out.
 #[test]
 fn a_paused_automation_says_why_the_system_paused_it() {
     use crate::automations::{LifecycleCause, LifecycleEvent, LifecyclePage};
     let mut automation = automation();
     automation.updated_ms = 300;
+    let why = LifecycleCause::ProjectClosed.why_paused(None).unwrap();
+    automation.paused_because = Some(why.into());
     let id = automation.id;
     let event = |sequence, cause: LifecycleCause, enabled, occurred_ms| LifecycleEvent {
         sequence,
@@ -4111,14 +4114,6 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         enabled,
         blocked: false,
         firing: None,
-    };
-    let header = |state: &State| {
-        Outline::of(state, 900.0, 700.0)
-            .texts
-            .iter()
-            // The list's row says "Paused" too, before the open automation.
-            .rfind(|(text, _)| text.starts_with("Paused"))
-            .map(|(text, _)| text.clone())
     };
     let received = |state: &mut State, sequence, response: Result<Response, String>| {
         state.update(Action::Received {
@@ -4163,7 +4158,13 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         }
     );
     assert!(state.pending.unwrap().1.background_read());
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.pause_cause(), None);
+    let said = Outline::of(&state, 900.0, 700.0)
+        .texts
+        .iter()
+        .filter(|(text, _)| text == why)
+        .count();
+    assert_eq!(said, 2, "its row and its page say why, before that read");
     // An edit since doesn't hide the pause before it.
     received(
         &mut state,
@@ -4179,7 +4180,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         })),
     );
     assert!(state.pending.is_none(), "read once");
-    assert_eq!(header(&state).as_deref(), Some("Paused · project closed"));
+    assert_eq!(state.pause_cause(), Some(LifecycleCause::ProjectClosed));
     assert!(
         state.lifecycle.is_none(),
         "the Lifecycle list stays as the user left it"
@@ -4191,7 +4192,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
 
     // Paused again since: the new pause is read.
     state.selected.as_mut().unwrap().updated_ms = 400;
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.pause_cause(), None);
     let Some(Effect::Request { sequence, .. }) = state.read_pause_cause() else {
         panic!("the new pause is read");
     };
@@ -4207,7 +4208,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
             earlier_events_unavailable: false,
         })),
     );
-    assert_eq!(header(&state).as_deref(), Some("Paused · run interrupted"));
+    assert_eq!(state.pause_cause(), Some(LifecycleCause::RunInterrupted));
 
     // A pause the user made needs no reason given, and Lifecycle
     // receipts the user loaded that reach it are read from directly.
@@ -4220,10 +4221,10 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         next: None,
         earlier_events_unavailable: false,
     });
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.pause_cause(), None);
     assert!(state.read_pause_cause().is_none(), "already loaded");
 
-    // A read that fails leaves the header as it was, and isn't repeated
+    // A read that fails names no cause, and isn't repeated
     // for the same pause.
     let mut state = State {
         rows: vec![automation.summary(None)].into(),
@@ -4239,7 +4240,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         state.error.is_none(),
         "a reason it couldn't give is no error"
     );
-    assert_eq!(header(&state).as_deref(), Some("Paused"));
+    assert_eq!(state.pause_cause(), None);
     assert!(state.read_pause_cause().is_none());
 }
 
@@ -4275,9 +4276,9 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         Cause::RunInterrupted,
         Cause::ReleaseBlocked,
     ] {
-        assert!(cause.pause_reason().is_some(), "{cause:?}");
+        assert!(cause.why_paused(None).is_some(), "{cause:?}");
         assert_eq!(
-            system_pause(&events(&[
+            system_pause_cause(&events(&[
                 (Cause::ReleaseRecovered, false),
                 (Cause::Edited, false),
                 (cause, false),
@@ -4288,18 +4289,18 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
     }
     for user in [Cause::Disabled, Cause::Created] {
         assert_eq!(
-            system_pause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
+            system_pause_cause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
             None,
             "{user:?}"
         );
         assert_eq!(
-            system_pause(&events(&[(Cause::Moved, false), (user, false)])),
+            system_pause_cause(&events(&[(Cause::Moved, false), (user, false)])),
             None,
             "moving while off never implies a system pause after {user:?}"
         );
     }
     assert_eq!(
-        system_pause(&events(&[
+        system_pause_cause(&events(&[
             (Cause::Moved, false),
             (Cause::ProjectClosed, false),
         ])),
@@ -4307,7 +4308,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         "moving while off preserves an earlier system pause cause"
     );
     assert_eq!(
-        system_pause(&events(&[
+        system_pause_cause(&events(&[
             (Cause::Edited, false),
             (Cause::Enabled, true),
             (Cause::ProjectClosed, false),
@@ -4315,7 +4316,7 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
         None,
         "enabled since"
     );
-    assert_eq!(system_pause(&[]), None);
+    assert_eq!(system_pause_cause(&[]), None);
 }
 
 #[test]
@@ -6446,29 +6447,21 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
     let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
     assert!(cleaning.unwrap().contains("Restarting the computer"));
 
-    let resumes = |blocked: bool, cause| {
-        let mut paused = automation();
-        paused.enabled = false;
-        paused.blocked = blocked.then(|| "Its session could not be closed".into());
-        let state = State {
-            pause_cause: Some(PauseCause {
-                id: paused.id,
-                updated_ms: paused.updated_ms,
-                cause: Some(cause),
-            }),
-            selected: Some(paused),
-            ..Default::default()
-        };
-        Outline::of(&state, 900.0, 700.0)
+    // What was said of the block is over once the daemon says so.
+    held.enabled = false;
+    held.paused_because = Some(crate::automations::NOTHING_HOLDS_IT.into());
+    let state = State {
+        selected: Some(held),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    outline.text(crate::automations::NOTHING_HOLDS_IT);
+    assert!(
+        !outline
             .texts
             .iter()
-            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
-    };
-    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
-    assert!(resumes(false, LifecycleCause::RunInterrupted));
-    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
-    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
-    assert!(!resumes(false, LifecycleCause::ProjectClosed));
+            .any(|(text, _)| text == "Its session could not be closed")
+    );
 }
 
 #[test]

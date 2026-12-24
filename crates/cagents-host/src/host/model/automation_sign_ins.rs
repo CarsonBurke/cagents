@@ -19,7 +19,7 @@ use uuid::Uuid;
 use super::Registry;
 use crate::{
     account::AccountId,
-    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason},
+    automations::{AWAITING_RETRY, AWAITING_SIGN_IN, Firing, SkipReason, WAITED_FOR_ANSWER},
 };
 
 /// What opens the key of a refused start. No account's identity does.
@@ -175,6 +175,8 @@ pub(super) fn settle(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::host) enum Missed {
     Skipped(SkipReason),
+    /// It was skipped while the run before it waited for the reader's answer.
+    AwaitingAnswer,
     /// It failed before it had an agent.
     Failed,
 }
@@ -229,7 +231,8 @@ impl Registry {
                      (SELECT MAX(sequence) FROM automation_lifecycle
                       WHERE automation = f.automation) AS sequence,
                      CASE WHEN substr(w.account, 1, length(?3)) = ?3
-                         THEN json_extract(f.record, '$.skip') END
+                         THEN json_extract(f.record, '$.skip') END,
+                     json_extract(f.record, '$.diagnostic')
                  FROM automation_sign_in_waits w
                  JOIN automation_firings f ON f.id = w.firing
                  JOIN automations a ON a.id = f.automation
@@ -251,6 +254,7 @@ impl Registry {
                                 row.get::<_, String>(3)?,
                                 row.get(4)?,
                                 row.get::<_, Option<String>>(5)?,
+                                row.get::<_, Option<String>>(6)?,
                             ))
                         },
                     )
@@ -258,9 +262,16 @@ impl Registry {
             })
             .map_err(|error| error.to_string())?
             .map(
-                |(account, firing, since_ms, automation, sequence, skipped)| {
+                |(account, firing, since_ms, automation, sequence, skipped, diagnostic)| {
                     let missed = if account.starts_with(MISSED) {
                         Some(match skipped {
+                            Some(_)
+                                if diagnostic
+                                    .as_deref()
+                                    .is_some_and(|why| why.starts_with(WAITED_FOR_ANSWER)) =>
+                            {
+                                Missed::AwaitingAnswer
+                            }
                             Some(reason) => Missed::Skipped(
                                 serde_json::from_value(reason.into())
                                     .map_err(|error| error.to_string())?,

@@ -21,7 +21,7 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Automation, Firing, FiringState, SessionMode, Trigger},
+    automations::{Automation, Firing, FiringState, SessionMode, StartProblem, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
@@ -587,10 +587,14 @@ impl Handle {
         automation
             .and_then(|(mut automation, identity)| {
                 let definition = &mut automation.definition;
-                if let Err(why) = service::validate_target(host, definition, &identity)
-                    .and_then(|_| agent_execution::selected_account(&definition.agent))
+                if let Err((why, problem)) = service::validate_target(host, definition, &identity)
+                    .map_err(|why| (why, StartProblem::Folder))
+                    .and_then(|_| {
+                        agent_execution::selected_account(&definition.agent)
+                            .map_err(|why| (why, StartProblem::Account))
+                    })
                 {
-                    return Ok(Routed::to(AccountRoute::Refused(why)));
+                    return Ok(Routed::to(AccountRoute::Refused(why, problem)));
                 }
                 if let Some(project) = project {
                     definition.agent.target.repository = project.to_owned();
@@ -671,7 +675,7 @@ impl Handle {
         if let Err(error) = crate::host::client::ensure_control_open(host) {
             let now = service::now()?;
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.fail_automation_start(claim.firing.id, error.message, now, false)?;
+            registry.fail_automation_start(claim.firing.id, error.message, now, None)?;
             if claim.definition.precheck.is_some() {
                 // This branch precedes any Worker::launch attempt or proof file.
                 registry.confirm_unlaunched_automation_precheck(
@@ -687,19 +691,23 @@ impl Handle {
         let (directory, identity) = match claim
             .definition
             .startable()
+            .map_err(|error| (error, StartProblem::Permission))
             .and_then(|()| {
                 service::validate_target(host, &claim.definition, &claim.target_identity)
+                    .map_err(|error| (error, StartProblem::Folder))
             })
             .and_then(|directory| {
-                agent_execution::selected_account(&claim.definition.agent).map(|_| directory)
+                agent_execution::selected_account(&claim.definition.agent)
+                    .map(|_| directory)
+                    .map_err(|error| (error, StartProblem::Account))
             }) {
             Ok(directory) => directory,
-            Err(error) => {
+            Err((error, problem)) => {
                 let now = service::now()?;
                 let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
                 // One answering prompts tries again later instead: the cause
                 // may pass, and off it would leave every later prompt waiting.
-                let pause = !claim.definition.when.answers_prompts();
+                let pause = (!claim.definition.when.answers_prompts()).then_some(problem);
                 registry.fail_automation_start(claim.firing.id, error, now, pause)?;
                 if claim.definition.precheck.is_some() {
                     // Target/account refusal happened before Worker::launch.
@@ -758,7 +766,7 @@ impl Handle {
                             claim.firing.id,
                             format!("Cannot start the precheck: {error}"),
                             service::now()?,
-                            false,
+                            None,
                         )?;
                         if nothing_created {
                             match registry.confirm_unlaunched_automation_precheck(
@@ -1409,7 +1417,7 @@ impl Handle {
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing.id, error, now, true)?;
+                .fail_automation_start(firing.id, error, now, Some(StartProblem::Folder))?;
             return Ok(None);
         }
         let mut accepted = unsent.accepted;
@@ -1498,7 +1506,8 @@ impl Handle {
             ),
             Err(error) => {
                 // As in `launch`, one answering prompts tries again later.
-                let pause = !automation.definition.when.answers_prompts();
+                let pause =
+                    (!automation.definition.when.answers_prompts()).then_some(StartProblem::Folder);
                 self.0
                     .registry
                     .lock()
@@ -1521,7 +1530,7 @@ impl Handle {
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .fail_automation_start(firing, error.clone(), now, false)
+                .fail_automation_start(firing, error.clone(), now, None)
                 .or(Err(error))
         })
     }

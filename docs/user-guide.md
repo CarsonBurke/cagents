@@ -1458,6 +1458,12 @@ automation will do, with the settings it was saved with, before confirmation; ch
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 
+When cagents pauses an automation itself, it says why and what to do next: on
+the automation's page, in its row under **Automations**, in the notification,
+and in `cagents automation list` and `cagents automation show`. The notification
+opens the automation. Once whatever stopped it is over, the page says that
+nothing holds it up any more, and **Enable…** carries on.
+
 ### Where an automation's runs appear
 
 Unless an existing channel was explicitly chosen and approved, the first accepted run creates the automation’s own channel, named after the
@@ -1497,10 +1503,11 @@ repeated local minutes run once. Each automation has one active run, and an
 overlapping deadline is skipped rather than queued behind it.
 
 You get a notification on this computer when a scheduled run is skipped, whether
-cagents could not start it in time or the run before it hadn't finished. It opens
+cagents could not start it in time or the run before it hadn't finished. If that
+run was waiting for your answer, the notification and the history say so. It opens
 the automation, whose history says why, and where **Run now** makes up for it.
 A scheduled run that fails before its agent starts, as when its first command
-times out, is told of the same way. There is at most one a day for each
+times out, is told of the same way, as **Scheduled run failed**. There is at most one a day for each
 automation; its history lists every such run. A precheck that says no is not a
 skipped run in this sense, and sends nothing.
 
@@ -1547,7 +1554,8 @@ and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
-agent or channel, and the automation is paused until you fix it.
+agent or channel, and the automation is paused until you fix it. Its page says
+which of the two to check under **Edit**.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project

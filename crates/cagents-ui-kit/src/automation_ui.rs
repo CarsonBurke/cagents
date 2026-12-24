@@ -2922,9 +2922,8 @@ impl State {
     }
 
     /// Reads, once the open automation's own reads are done, why the system
-    /// paused it when the receipts at hand don't say: the header names the
-    /// cause, which acknowledging its notice on opening would otherwise
-    /// leave only in the Lifecycle list (#7955).
+    /// paused it when the receipts at hand don't say, for what its buttons
+    /// offer and why they can't be pressed.
     fn read_pause_cause(&mut self) -> Option<Effect> {
         if self.shows_commands()
             || self.discard_draft.is_some()
@@ -2978,7 +2977,7 @@ impl State {
             .as_ref()
             .filter(|selected| !selected.enabled)?;
         match self.current_lifecycle() {
-            Some(events) => system_pause(events),
+            Some(events) => system_pause_cause(events),
             None => {
                 self.pause_cause
                     .filter(|read| {
@@ -3127,7 +3126,7 @@ impl State {
                     Ok(Response::Audit(page))
                         if page.events.iter().all(|event| event.automation == id) =>
                     {
-                        system_pause(&page.events)
+                        system_pause_cause(&page.events)
                     }
                     _ => None,
                 };
@@ -4739,17 +4738,10 @@ impl State {
                         let busy = busy || self.selected_unconfirmed();
                         // Status and actions lead; the instructions and launch
                         // settings, which can run long, unfold on request.
-                        // Opening it acknowledges the pause's notice, so the
-                        // header says what the notice did.
                         let state = if selected.enabled {
-                            "Enabled".to_owned()
+                            "Enabled"
                         } else {
-                            self.pause_cause()
-                                .and_then(|cause| cause.pause_reason())
-                                .map_or_else(
-                                    || "Paused".to_owned(),
-                                    |reason| format!("Paused · {reason}"),
-                                )
+                            "Paused"
                         };
                         let evented = selected.definition.when.is_event();
                         let name = crate::design::title(selected.definition.name.as_str());
@@ -4782,34 +4774,26 @@ impl State {
                                         "{state} · Next: {}",
                                         next_moment(calendar, next, selected_zone.as_ref())
                                     ),
-                                    None => state,
+                                    None => state.to_owned(),
                                 },
                             },
                         ));
                         let cause = self.pause_cause();
                         let held = held_reason(selected, cause);
-                        if let Some(blocked) = &selected.blocked {
-                            about = about.push(crate::design::body(blocked));
-                            // It may be far down the history.
-                            if let Some(run) = blocking_run(selected).filter(|_| {
-                                cause
-                                    != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
-                            }) {
-                                about = about.push(button("See the run", Action::Run(run), !busy));
-                            }
-                        } else if held.is_none()
-                            && matches!(
-                                cause,
-                                Some(
-                                    crate::automations::LifecycleCause::ReleaseBlocked
-                                        | crate::automations::LifecycleCause::RunInterrupted
-                                        | crate::automations::LifecycleCause::PrecheckInterrupted
-                                )
-                            )
+                        // What it is blocked over is in the daemon's words, for
+                        // a pause that none of its receipts explain.
+                        if let Some(why) = selected
+                            .paused_because
+                            .as_deref()
+                            .or(selected.blocked.as_deref())
                         {
-                            about = about.push(crate::design::body(
-                                "Nothing holds this automation up any more. Enable it to carry on.",
-                            ));
+                            about = about.push(crate::design::body(why));
+                        }
+                        // It may be far down the history.
+                        if let Some(run) = blocking_run(selected).filter(|_| {
+                            cause != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
+                        }) {
+                            about = about.push(button("See the run", Action::Run(run), !busy));
                         }
                         let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
@@ -5338,6 +5322,7 @@ pub mod test_support {
             next: None,
             active_firing: None,
             also_active: Vec::new(),
+            paused_because: None,
             reuse_agent: None,
             channel: None,
             blocked: None,

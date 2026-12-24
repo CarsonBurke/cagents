@@ -97,7 +97,7 @@ fn process_user(
         &request,
         Request::Edit { .. } | Request::Remove { .. } | Request::SetEnabled { enabled: true, .. }
     );
-    let response = match request {
+    let mut response = match request {
         Request::Propose { .. } => {
             return Err(
                 "Prepare automation approval requests from a live hosted conversation".into(),
@@ -179,13 +179,10 @@ fn process_user(
                 .map_err(Into::into);
         }
         Request::Show { id } => {
-            return registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .automation(id)
-                .map(Box::new)
-                .map(Response::Automation)
-                .map_err(Into::into);
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
+            registry.explain_pause(&mut automation)?;
+            return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
             return registry
@@ -268,6 +265,15 @@ fn process_user(
     };
     if resolves_attention && let Some(broker) = host.services().notifications() {
         broker.reconcile_automation_attention();
+    }
+    if let Response::Automation(automation) = &mut response
+        && let Err(error) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .explain_pause(automation)
+    {
+        // The change is made; only why it was off before is missing.
+        tracing::warn!(id = %automation.id, %error, "cannot tell why an automation is paused");
     }
     super::wake(host);
     Ok(response)
@@ -378,8 +384,10 @@ fn process_hosted(
         Request::List { after, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
-            let automation = registry.lock().unwrap_or_else(|p| p.into_inner()).automation(id)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut automation = registry.automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
+            registry.explain_pause(&mut automation)?;
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
