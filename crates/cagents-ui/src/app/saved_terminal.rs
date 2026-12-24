@@ -38,6 +38,8 @@ pub(super) struct Entry {
     // Its enablement still requires a current, successful absence check.
     show_relaunch: bool,
     directory: Directory,
+    // Its device runs a cagents too old to look for it.
+    device_outdated: bool,
     authority: crate::agent_execution::Authority,
     socket: Result<Option<PathBuf>, String>,
 }
@@ -90,12 +92,6 @@ impl Action {
     }
 }
 
-/// Preserve the existing remote User route. A scoped caller must instead be
-/// refused by this captured-scope path before any endpoint/bridge resolution.
-fn owns_context(remote: bool, authority: &crate::agent_execution::Authority) -> bool {
-    !remote || authority.token().is_some()
-}
-
 /// These callbacks can reach ordinary User commands. Inherited scope must not
 /// escape the captured refusal through a different control on the same view.
 fn allows_command(authority: &crate::agent_execution::Authority, command: Command) -> bool {
@@ -135,7 +131,7 @@ pub(super) fn attachment(
                 TerminalContinuity::RelaunchAvailable { .. } | TerminalContinuity::Exited { .. }
             )
         {
-            return Err("The existing terminal has uncertain ownership".into());
+            return Err("cagents can't confirm which pane the running terminal belongs to".into());
         }
         return Ok(Some(hosted.session.clone()));
     }
@@ -214,7 +210,7 @@ fn confirm_disconnected(
                     .iter()
                     .any(|previous| previous.id == source.id))
     }) {
-        return Err("Terminal ownership changed while checking recovery; reconnect again".into());
+        return Err("The terminal changed while cagents was checking it. Reconnect again".into());
     }
     Ok(())
 }
@@ -241,6 +237,51 @@ fn inspect_inventory(
     Ok(None)
 }
 
+/// Whether a saved terminal's directory is still there, asked of the
+/// computer it runs on: a device's daemon, at `socket`, lists it.
+fn saved_directory(path: &Path, socket: &Path, remote: bool) -> Directory {
+    if remote {
+        return device_directory(crate::control::ControlClient::connect(socket).and_then(
+            |mut client| {
+                client.device_operation(crate::device_service::Operation::List {
+                    path: path.to_owned(),
+                })
+            },
+        ));
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Directory::Available,
+        Ok(_) => Directory::Missing,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Directory::Missing,
+        Err(_) => Directory::Unknown,
+    }
+}
+
+/// A device lists only a directory that is there. Its own refusal says why
+/// in the words of its I/O error: no such directory, or a file in its place,
+/// is missing. Anything else, an unreachable device included, is unknown,
+/// which only keeps Relaunch from being offered.
+fn device_directory(
+    listed: Result<crate::device_service::Reply, crate::control::ControlError>,
+) -> Directory {
+    match listed {
+        Ok(crate::device_service::Reply::Directory { .. }) => Directory::Available,
+        // Both refusals come from reading a directory that opened.
+        Err(crate::control::ControlError::Remote { message, .. })
+            if message.contains("more than 4096 entries")
+                || message == "directory contains a non-UTF-8 name" =>
+        {
+            Directory::Available
+        }
+        Err(crate::control::ControlError::Remote { message, .. })
+            if message.ends_with("(os error 2)") || message.ends_with("(os error 20)") =>
+        {
+            Directory::Missing
+        }
+        _ => Directory::Unknown,
+    }
+}
+
 /// Keep the captured endpoint through the actual attachment, not just its
 /// inventory lookup. The normal constructor may resolve the selected device
 /// again; this saved-source operation must not follow a later device switch.
@@ -251,18 +292,45 @@ pub(super) fn attach_existing(
     proof: HostSessionProof,
     sender: async_channel::Sender<TerminalWakeup>,
 ) -> Result<StartedTerminal, String> {
-    surface_attachment_allowed(&recovered.session)?;
-    let handle = cagents_terminal_client::HostedTerminalHandle::connect_at(
+    attach_recovered(
+        card,
+        recovered,
+        TerminalStartMode::Attach(proof),
         socket,
-        recovered.session.id,
-        Some(proof),
-        move |wake| {
-            let _ = sender.try_send(TerminalWakeup {
-                card,
-                generation: wake.generation,
-            });
-        },
+        sender,
     )
+}
+
+/// [`attach_existing`], to the worker a device's daemon found when `mode`
+/// names one. It never starts anything.
+fn attach_recovered(
+    card: CardId,
+    recovered: daemon_recovery::RecoveredTerminal,
+    mode: TerminalStartMode,
+    socket: PathBuf,
+    sender: async_channel::Sender<TerminalWakeup>,
+) -> Result<StartedTerminal, String> {
+    use cagents_terminal_client::HostedTerminalHandle;
+
+    surface_attachment_allowed(&recovered.session)?;
+    let wake = move |wake: crate::terminal::TerminalWake| {
+        let _ = sender.try_send(TerminalWakeup {
+            card,
+            generation: wake.generation,
+        });
+    };
+    let terminal = recovered.session.id;
+    let handle = match mode {
+        TerminalStartMode::Attach(proof) => {
+            HostedTerminalHandle::connect_at(socket, terminal, Some(proof), wake)
+        }
+        TerminalStartMode::AttachRecovered { proof, worker, .. } => {
+            HostedTerminalHandle::connect_recovered_at(socket, terminal, proof, worker, wake)
+        }
+        TerminalStartMode::Spawn(_) => {
+            return Err("The existing terminal has uncertain ownership".into());
+        }
+    }
     .map_err(|error| error.to_string())?;
     handle.wait_until_attached(crate::terminal::SPAWN_START_TIMEOUT + Duration::from_secs(10))?;
     drop(recovered.recovery_lease);
@@ -299,7 +367,9 @@ impl Cagents {
                     .as_ref()
                     .ok()
                     .and_then(|socket| socket.as_ref())
-                    .is_some_and(|expected| self.card_local_socket(card).as_ref() == Some(expected))
+                    .is_some_and(|expected| {
+                        self.card_existing_socket(card).as_ref() == Some(expected)
+                    })
                 && !self.terminal_start_in_flight(card)
                 && !self.terminal_retry_pending(card)
                 && !self.durable.pending_terminal_creations.contains(&card)
@@ -333,7 +403,9 @@ impl Cagents {
                     .as_ref()
                     .ok()
                     .and_then(|socket| socket.as_ref())
-                    .is_some_and(|expected| self.card_local_socket(card).as_ref() == Some(expected))
+                    .is_some_and(|expected| {
+                        self.card_existing_socket(card).as_ref() == Some(expected)
+                    })
         })
     }
 
@@ -356,10 +428,9 @@ impl Cagents {
     ) -> bool {
         let authority = crate::agent_execution::Authority::from_environment();
         let endpoint = self.card_endpoint(card);
-        // A device that isn't connected is treated as another device's.
-        let remote = endpoint.map_or(true, |endpoint| endpoint.is_remote());
         if !candidate(source)
-            || !owns_context(remote, &authority)
+            // A device that isn't connected keeps its pane waiting for it.
+            || (endpoint.is_err() && authority.token().is_none())
             || self.shared_views.defaults.contains_key(&card)
             || self.shared_views.attached.contains(&card)
             || self.durable.pending_terminal_creations.contains(&card)
@@ -368,9 +439,12 @@ impl Cagents {
         {
             return false;
         }
+        // A scoped caller is refused before any endpoint is resolved. A pane on
+        // a device takes the bridge to its daemon that never starts one, the
+        // same bridge however far the window's startup is.
         let socket = match endpoint {
-            Ok(endpoint) if authority.token().is_none() && !remote => endpoint
-                .socket_path()
+            Ok(endpoint) if authority.token().is_none() => endpoint
+                .existing_socket_path()
                 .map(Some)
                 .map_err(|error| error.to_string()),
             _ => Ok(None),
@@ -384,6 +458,7 @@ impl Cagents {
                 previous_disposition: None,
                 show_relaunch: false,
                 directory: Directory::Unknown,
+                device_outdated: false,
                 authority,
                 socket,
             },
@@ -402,6 +477,29 @@ impl Cagents {
         self.inspect_saved_terminal_for(card, false)
     }
 
+    /// Looks again for the saved terminals that a daemon which didn't answer
+    /// left unchecked, now that it does. Nothing is started by it.
+    pub(super) fn recheck_unavailable_saved_terminals(&mut self) -> Task<Message> {
+        let cards = self
+            .saved_terminals
+            .entries
+            .iter()
+            .filter(|(card, entry)| {
+                entry.authority.token().is_none() && self.saved_terminal_unavailable(**card)
+            })
+            .map(|(card, _)| *card)
+            .collect::<Vec<_>>();
+        if cards.is_empty() {
+            return Task::none();
+        }
+        self.recovery_inventory.invalidate();
+        let checks = cards
+            .into_iter()
+            .map(|card| self.inspect_saved_terminal(card))
+            .collect::<Vec<_>>();
+        Task::batch(checks)
+    }
+
     fn inspect_saved_terminal_for(&mut self, card: CardId, relaunch: bool) -> Task<Message> {
         if self.terminal_start_in_flight(card)
             || self.pane_close_owned(card)
@@ -418,8 +516,20 @@ impl Cagents {
             return Task::none();
         }
         let request = uuid::Uuid::new_v4();
+        let endpoint = self.card_endpoint(card);
         let entry = self.saved_terminals.entries.get_mut(&card).unwrap();
         entry.request = request;
+        // A device's bridge that stopped is built again at another path, so
+        // each check takes the current one. This computer's never moves.
+        if entry.authority.token().is_none() {
+            entry.socket = match endpoint {
+                Ok(endpoint) => endpoint
+                    .existing_socket_path()
+                    .map(Some)
+                    .map_err(|error| error.to_string()),
+                Err(away) => Err(away.to_string()),
+            };
+        }
         if !matches!(entry.disposition, Disposition::Pending) {
             entry.previous_disposition = Some(entry.disposition);
         }
@@ -464,6 +574,9 @@ impl Cagents {
         let source = entry.source.clone();
         let authority = entry.authority.clone();
         let socket = entry.socket.clone();
+        let remote = self
+            .card_endpoint(card)
+            .map_or(true, |endpoint| endpoint.is_remote());
         self.saved_terminals.active = Some(request);
         // Capture caller scope and selected local endpoint before deferring.
         // A scoped caller cannot fall through to the ordinary User attachment.
@@ -480,20 +593,7 @@ impl Cagents {
             let endpoint = socket.as_ref().ok().cloned().flatten();
             let original = source.clone();
             let outcome = tokio::task::spawn_blocking(move || {
-                let directory = if authority.token().is_none()
-                    && socket.as_ref().is_ok_and(|path| path.is_some())
-                {
-                    match std::fs::metadata(&source.launch.working_directory) {
-                        Ok(metadata) if metadata.is_dir() => Directory::Available,
-                        Ok(_) => Directory::Missing,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            Directory::Missing
-                        }
-                        Err(_) => Directory::Unknown,
-                    }
-                } else {
-                    Directory::Unknown
-                };
+                let checked = socket.clone();
                 let result = (|| {
                     if authority.token().is_some() {
                         return Err(
@@ -559,6 +659,26 @@ impl Cagents {
                         )
                         .map(Some);
                     }
+                    if remote && source.continuity.live_proof().is_some() {
+                        // Its worker and recovery lease are on the device,
+                        // whose daemon looks for them there.
+                        let client = connect()?.client;
+                        if client.proof() != &proof {
+                            return Err("The terminal service changed during recovery".into());
+                        }
+                        let recovered = terminal_launch::recover_device_terminal_on(
+                            crate::terminal::ReadyDaemon {
+                                socket: socket.clone(),
+                                client,
+                            },
+                            source.clone(),
+                            None,
+                        )?;
+                        let Some((recovered, mode)) = recovered else {
+                            return Ok(None);
+                        };
+                        return attach_recovered(card, recovered, mode, socket, sender).map(Some);
+                    }
                     if source.continuity.live_proof().is_some() {
                         let recovered = daemon_recovery::inspect_saved_with(
                             source.clone(),
@@ -621,6 +741,14 @@ impl Cagents {
                     )
                     .map(Some)
                 })();
+                // A device is asked only about a terminal found not running,
+                // the one offered a relaunch, which needs its directory.
+                let directory = match (&checked, authority.token()) {
+                    (Ok(Some(socket)), None) if !remote || matches!(result, Ok(None)) => {
+                        saved_directory(&source.launch.working_directory, socket, remote)
+                    }
+                    _ => Directory::Unknown,
+                };
                 (directory, result)
             })
             .await;
@@ -746,7 +874,7 @@ impl Cagents {
                 && entry.socket.as_ref().ok().cloned().flatten() == socket
         }) && !self.pane_close_owned(card)
             && match socket.as_ref() {
-                Some(expected) => self.card_local_socket(card).as_ref() == Some(expected),
+                Some(expected) => self.card_existing_socket(card).as_ref() == Some(expected),
                 None => result.is_err(),
             };
         if !current {
@@ -783,6 +911,9 @@ impl Cagents {
             result => {
                 let entry = self.saved_terminals.entries.get_mut(&card).unwrap();
                 entry.directory = directory;
+                entry.device_outdated = result
+                    .as_ref()
+                    .is_err_and(|error| error == terminal_launch::RECOVERY_NEEDS_UPDATE);
                 let absent = result.is_ok();
                 entry.show_relaunch |= absent;
                 entry.disposition = if absent {
@@ -877,7 +1008,7 @@ impl Cagents {
         };
         let relaunch_plan = super::terminal_relaunch_plan(&entry.source);
         let description = if entry.authority.token().is_some() {
-            "Use the original workspace window to reconnect or manage this saved terminal. You can copy its details here."
+            "Reconnect or manage this saved terminal in the window it was opened in. You can copy its details here."
         } else {
             match if pending {
                 entry.previous_disposition.unwrap_or(entry.disposition)
@@ -892,8 +1023,11 @@ impl Cagents {
                 Disposition::Dormant => {
                     "Not connected. The saved command was not restarted. Reconnect checks for the original terminal. Nothing runs again until you choose."
                 }
+                Disposition::Unavailable if entry.device_outdated => {
+                    "Its computer runs an older cagents that can't look for this terminal. Update cagents there, then reconnect. The saved command has not been restarted."
+                }
                 Disposition::Unavailable => {
-                    "The existing terminal could not be verified. Reconnect to check again; the saved command has not been restarted."
+                    "cagents couldn't check whether the terminal is still running. Reconnect to check again; the saved command has not been restarted."
                 }
             }
         };
@@ -945,9 +1079,9 @@ impl Cagents {
         }
         let can_create_terminal = allows_command(&entry.authority, Command::NewTerminal);
         let new_terminal =
-            crate::ui_controls::button::secondary("New terminal in selected workspace")
+            crate::ui_controls::button::secondary("New terminal in the selected folder")
                 .id(control_id("new"))
-                .name("Create a separate terminal in the currently selected workspace")
+                .name("Create a separate terminal in the selected folder")
                 .on_press_maybe(
                     (can_create_terminal && wait_reason.is_none())
                         .then(|| action(Command::NewTerminal)),
@@ -959,7 +1093,7 @@ impl Cagents {
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
                 .id(control_id("folder"))
-                .name("Choose another workspace folder")
+                .name("Open another project folder")
                 .on_press_maybe(
                     allows_command(&entry.authority, Command::Folder)
                         .then(|| action(Command::Folder)),
@@ -994,7 +1128,7 @@ impl Cagents {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
             }
-            Directory::Unknown => "The saved directory has not been verified.",
+            Directory::Unknown => "cagents hasn't confirmed that the saved folder is still there.",
             Directory::Available => {
                 "Opening another folder or terminal does not change this saved command."
             }

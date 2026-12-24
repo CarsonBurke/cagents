@@ -913,7 +913,7 @@ fn refused_or_unavailable_first_start_checkpoint_preserves_draft_and_never_start
             );
             assert!(
                 app.draft_start_save_failure(card, result.as_ref().unwrap_err())
-                    .contains("Your draft is retained. Copy it into a new chat and send it there.")
+                    .contains("Your draft is kept. Move it to a new chat and send it there.")
             );
         }
         drop(app.draft_start_checkpointed(target, attempt, result));
@@ -3494,4 +3494,325 @@ fn draft_with_attachments_off_primary_is_refused_before_and_during_first_start()
     assert_eq!(draft.composer.text(), "First prompt remains local");
     assert_eq!(draft.attachments, images);
     assert_eq!(draft.error.as_deref(), Some(expected.as_str()));
+}
+
+/// A Claude draft with its own options, a picture and a file, whose first send
+/// storage has really refused because it holds another identity for the pane.
+/// Returns the app, its directory, and the draft's card, target and channel.
+fn identity_refused_draft() -> (
+    Cagents,
+    tempfile::TempDir,
+    CardId,
+    Target,
+    crate::model::ChannelId,
+) {
+    let (mut app, directory, card, target) = fixture_for_provider(Provider::Claude);
+    let channel = crate::model::ChannelId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.push(crate::model::ProjectChannel {
+        id: channel,
+        project_id: ProjectId::new(),
+        title: "Release".into(),
+        title_source: Default::default(),
+        ordinal: 1,
+        shared: false,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    });
+    durable.active_channel = Some(channel);
+
+    let mut source = runtime(&app, card).session.clone();
+    set_draft_permission_mode(&mut source.launch.recipe, Provider::Claude, "plan");
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("FIXTURE_OPTION".into(), "kept".into());
+    let choice = (Some("opus".to_owned()), Some("high".to_owned()));
+    draft_choice::set(&mut source, &choice);
+    app.replace_chat_conversation(card, source.clone());
+    let draft = app.chat_card_runtime_mut(target).unwrap();
+    draft.session = source.clone();
+    draft.draft_model_chosen = true;
+    draft.draft_mode_chosen = true;
+    let snapshot = Arc::make_mut(&mut draft.snapshot);
+    (snapshot.selected_model, snapshot.reasoning) = choice;
+    snapshot.permission_mode = Some("plan".into());
+    let mut attachments = draft.attachments.clone();
+    attachments.push(Attachment::file(directory.path().join("notes.txt")));
+    draft.replace_attachments(attachments);
+    app.persist();
+    let writer = app.session.as_ref().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+
+    let mut foreign = source.clone();
+    foreign.id = TerminalId::new();
+    writer
+        .operation_store()
+        .replace_chat_identity(card, source.id, &foreign)
+        .unwrap();
+    refuse_send(&mut app, target);
+    (app, directory, card, target, channel)
+}
+
+/// Sends `target`'s draft and delivers storage's refusal of its identity.
+fn refuse_send(app: &mut Cagents, target: Target) {
+    let (target, attempt, result) = checkpoint(app.start_chat_draft(target));
+    assert!(
+        matches!(
+            &result,
+            Err(crate::session::PaneSaveRefusal::Identity { .. })
+        ),
+        "{result:?}"
+    );
+    drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
+        target, attempt, result,
+    ))));
+    assert!(runtime(app, target.card).identity_refused());
+}
+
+fn move_draft(app: &mut Cagents, target: Target) {
+    drop(app.update(Message::ChatUi(Action::MoveDraftToNewChat(target))));
+}
+
+fn open_cards(app: &Cagents) -> Vec<CardId> {
+    app.workspace.order().collect()
+}
+
+/// Whether `card`'s pane draws the move's button, and whether a click on it
+/// asks for the move.
+fn move_button(app: &Cagents, target: Target) -> Option<bool> {
+    use super::test_support::{button_bounds, centre, click, laid_out};
+    use iced::{advanced::Layout, mouse::Cursor};
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(700.0, 800.0));
+    let mut view = app.chat_view(target.card);
+    let (mut tree, node) = laid_out(&mut view, &renderer, viewport.size());
+    let accessible = view
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+    let button = button_bounds(&accessible, "Move draft to new chat")?;
+    let mut messages = vec![];
+    click(
+        &mut view,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        Cursor::Available(centre(button)),
+        &viewport,
+        &mut messages,
+    );
+    Some(messages.iter().any(|message| {
+        matches!(message, Message::ChatUi(Action::MoveDraftToNewChat(found)) if *found == target)
+    }))
+}
+
+/// The channels `card` is filed in.
+fn channels_of(app: &Cagents, card: CardId) -> Vec<crate::model::ChannelId> {
+    app.durable
+        .channels
+        .iter()
+        .filter(|channel| channel.cards.contains(&card))
+        .map(|channel| channel.id)
+        .collect()
+}
+
+#[test]
+fn an_identity_refused_draft_moves_whole_to_one_new_chat_and_is_not_sent() {
+    let (mut app, _directory, card, target, channel) = identity_refused_draft();
+    app.chrome_ui
+        .user_titles
+        .insert(card, "Ship checklist".into());
+    app.chat_card_runtime_mut(target).unwrap().mode_before_plan = Some("acceptEdits".into());
+    let source = runtime(&app, card).session.clone();
+    let attachments = runtime(&app, card).attachments.clone();
+    assert_eq!(attachments.len(), 2, "a picture and a file");
+    let before = open_cards(&app);
+    assert_eq!(move_button(&app, target), Some(true));
+
+    move_draft(&mut app, target);
+
+    let moved = app.workspace.focused().unwrap();
+    assert!(!before.contains(&moved));
+    let new = runtime(&app, moved);
+    assert!(new.is_draft());
+    assert_eq!(new.composer.text(), "First prompt remains local");
+    assert_eq!(new.attachments, attachments);
+    assert_eq!(new.error, None);
+    // The same chat under a new identity: folder, account, permissions and
+    // every other launch option, and the model chosen for it.
+    assert_ne!(new.session.id, source.id);
+    assert_eq!(new.session.launch.provider, source.launch.provider);
+    assert_eq!(new.session.launch.recipe, source.launch.recipe);
+    assert_eq!(
+        draft_choice::get(&new.session),
+        Some((Some("opus".into()), Some("high".into())))
+    );
+    assert_eq!(new.snapshot.selected_model.as_deref(), Some("opus"));
+    assert_eq!(new.snapshot.reasoning.as_deref(), Some("high"));
+    assert_eq!(new.snapshot.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(new.mode_before_plan.as_deref(), Some("acceptEdits"));
+    assert_eq!(channels_of(&app, moved), [channel]);
+    assert_eq!(
+        app.pane_notice_title(moved).as_deref(),
+        Some("Ship checklist")
+    );
+    // Nothing was sent.
+    no_starter(&app, moved);
+    assert!(app.chat_ui.draft_checkpoints.is_empty());
+
+    // The press that was still on its way finds nothing to move.
+    let after = app.durable.cards.len();
+    move_draft(&mut app, target);
+    assert_eq!(app.durable.cards.len(), after);
+
+    // The pane that could never send it goes, once the keyboard has left it.
+    assert_eq!(
+        app.workspace.pending_close().map(|close| close.unmounting),
+        Some(card)
+    );
+    drop(app.update(Message::CommitClose(card)));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(app.workspace.focused(), Some(moved));
+    assert_eq!(
+        runtime(&app, moved).composer.text(),
+        "First prompt remains local"
+    );
+
+    // Storage holds the draft in the new pane only, and the old one closed,
+    // though it never took that pane's identity.
+    let writer = app.session.as_ref().unwrap();
+    let _ = writer.flush(Duration::from_secs(5));
+    let store = writer.operation_store();
+    let saved = store.load_workspace(app.durable.id, None).unwrap().unwrap();
+    assert_eq!(saved.chat_drafts[&moved], "First prompt remains local");
+    assert_eq!(saved.chat_draft_attachments[&moved], attachments);
+    assert!(!saved.chat_drafts.contains_key(&card));
+    assert!(!saved.chat_draft_attachments.contains_key(&card));
+    assert!(
+        !store
+            .load_card(card, None)
+            .unwrap()
+            .unwrap()
+            .existence
+            .is_open()
+    );
+
+    // The new chat's first save goes through, which is what the move is for.
+    let target = runtime(&app, moved).target;
+    let (_, _, result) = checkpoint(app.start_chat_draft(target));
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Outside any channel the new chat joins its source's view.
+#[test]
+fn an_identity_refused_draft_in_a_folders_view_moves_within_it() {
+    let (mut app, directory, card, target, _) = identity_refused_draft();
+    let view = directory.path().to_owned();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.clear();
+    durable.active_channel = None;
+    durable.card_scopes.insert(card, view.clone());
+    app.active_workspace = Some(view.clone());
+
+    move_draft(&mut app, target);
+
+    let moved = app.workspace.focused().unwrap();
+    assert_ne!(moved, card);
+    assert_eq!(app.durable.card_scopes.get(&moved), Some(&view));
+    assert_eq!(
+        runtime(&app, moved).composer.text(),
+        "First prompt remains local"
+    );
+    assert_eq!(runtime(&app, moved).attachments.len(), 2);
+}
+
+#[test]
+fn a_draft_that_cannot_move_stays_exactly_where_it_was() {
+    let unchanged = |app: &Cagents, card, before: &[CardId], attachments: &[Attachment], case| {
+        assert_eq!(open_cards(app), before, "{case}");
+        let draft = runtime(app, card);
+        assert_eq!(
+            draft.composer.text(),
+            "First prompt remains local",
+            "{case}"
+        );
+        assert_eq!(draft.attachments, attachments, "{case}");
+        assert!(
+            draft.identity_refused(),
+            "{case}: the way out stays offered"
+        );
+    };
+
+    let (mut app, directory, card, target, _) = identity_refused_draft();
+    let before = open_cards(&app);
+    let attachments = runtime(&app, card).attachments.clone();
+
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    assert_eq!(move_button(&app, target), None);
+    move_draft(&mut app, target);
+    unchanged(&app, card, &before, &attachments, "workspace held");
+    assert_eq!(
+        runtime(&app, card).composer_note(),
+        Some(WORKSPACE_HOLDS_CHANGE)
+    );
+    app.set_workspace_reopening(None);
+
+    // A file still being chosen would arrive in the pane the draft had left.
+    crate::app::chat_ui::with_attachment_chooser_open_for_test(&mut app, card, |app| {
+        assert_eq!(move_button(app, target), Some(false));
+        move_draft(app, target);
+        unchanged(app, card, &before, &attachments, "file chooser open");
+    });
+
+    // Another device's window is taking it.
+    app.chat_card_runtime_mut(target).unwrap().placing = Some(new_chat_scope::Placing {
+        device: "studio".into(),
+        offered: None,
+    });
+    assert_eq!(move_button(&app, target), Some(false));
+    move_draft(&mut app, target);
+    unchanged(&app, card, &before, &attachments, "on its way to a device");
+    app.chat_card_runtime_mut(target).unwrap().placing = None;
+
+    app.project_ui.begin_deleting(directory.path().to_owned());
+    move_draft(&mut app, target);
+    unchanged(&app, card, &before, &attachments, "worktree being deleted");
+    assert_eq!(
+        runtime(&app, card).composer_note(),
+        Some("That worktree is being deleted. A new chat can't start there.")
+    );
+}
+
+#[test]
+fn only_an_identity_refusal_offers_to_move_the_draft() {
+    let (mut app, _directory, card, target) = fixture();
+    let before = open_cards(&app);
+    app.session.as_mut().unwrap().shutdown();
+    let (saved, attempt, result) = checkpoint(app.start_chat_draft(target));
+    assert!(result.is_err());
+    drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
+        saved, attempt, result,
+    ))));
+    assert!(runtime(&app, card).error.is_some());
+    assert_eq!(move_button(&app, target), None);
+    move_draft(&mut app, target);
+    assert_eq!(open_cards(&app), before);
+    assert_eq!(
+        runtime(&app, card).composer.text(),
+        "First prompt remains local"
+    );
+
+    // An error that replaces the refusal takes its button away with it.
+    let (mut app, _directory, card, target, _) = identity_refused_draft();
+    app.chat_card_runtime_mut(target).unwrap().error = Some("Another failure".into());
+    assert_eq!(move_button(&app, target), None);
+    let before = open_cards(&app);
+    move_draft(&mut app, target);
+    assert_eq!(open_cards(&app), before);
+    assert_eq!(runtime(&app, card).attachments.len(), 2);
 }

@@ -52,6 +52,59 @@ pub fn spec_mode(provider: Provider, mode: &str) -> &str {
     }
 }
 
+/// The permissions an agent started with nobody there can be given, as a
+/// launch spec names them: the draft's, and the ones a chat has no use for.
+/// Codex's sandboxes without questions let such a run go on inside them, and
+/// Oh My Pi's modes are given as its launch takes them.
+pub fn unattended_modes(provider: Provider) -> Vec<String> {
+    let mut modes: Vec<String> = draft_modes(provider)
+        .iter()
+        .map(|mode| spec_mode(provider, mode).to_owned())
+        .collect();
+    match provider {
+        Provider::Codex => {
+            modes.insert(1, "never/read-only".into());
+            modes.insert(3, "never/workspace-write".into());
+        }
+        Provider::Omp => modes.extend(
+            provider
+                .permission_modes()
+                .iter()
+                .map(|mode| (*mode).to_owned()),
+        ),
+        // It goes on without what its settings don't allow.
+        Provider::Muse if !modes.iter().any(|mode| mode == "dontAsk") => {
+            modes.push("dontAsk".into());
+        }
+        _ => {}
+    }
+    modes.retain(|mode| provider.check_permission_mode(mode).is_ok());
+    modes
+}
+
+/// What `mode` of `provider` means, for one its terminal calls by a name of
+/// its own, such as Muse's `never`.
+pub fn meaning(provider: Provider, mode: &str) -> &str {
+    if provider == Provider::Claude && mode == "default" {
+        return "manual";
+    }
+    provider
+        .acp()
+        .into_iter()
+        .flat_map(|acp| acp.modes)
+        .find(|(name, _)| *name == mode)
+        .map_or(mode, |(_, meaning)| meaning)
+}
+
+/// Whether an agent of `provider` in `mode` never stops to have an action
+/// approved: it runs them all, or goes on without those it may not run.
+pub fn never_asks(provider: Provider, mode: &str) -> bool {
+    let mode = meaning(provider, mode);
+    skips_approvals(mode)
+        || mode == "dontAsk"
+        || (provider == Provider::Codex && (mode == "never" || mode.starts_with("never/")))
+}
+
 /// Whether a new agent's launch spec can start `provider` in its draft mode
 /// `mode`, translated by [`spec_mode`], as the phone's start does.
 pub fn spec_takes(provider: Provider, mode: &str) -> bool {
@@ -128,7 +181,7 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         // Antigravity's own descriptions of its modes.
         (Provider::Antigravity, "default") => "Ask before edits and commands",
         (Provider::Antigravity, "acceptEdits") => {
-            "Approve file edits in the workspace without asking"
+            "Approve file edits in the chat's folder without asking"
         }
         (Provider::Antigravity, "auto") => {
             "Approve edits and safe commands; ask before irreversible actions"
@@ -150,12 +203,12 @@ fn generic_description(mode: &str) -> &str {
     match mode {
         "manual" | "default" => "Review tool requests before allowing them",
         "acceptEdits" => "Allow file edits; review other tool requests",
-        "auto" => "Claude reviews actions; explicit intent can clear soft blocks",
+        "auto" => "Claude checks each action and blocks risky ones",
         "plan" => "Explore and plan before making changes",
         "dontAsk" => "Block actions that are not already allowed",
         "bypassPermissions" | "yolo" => "Skip approval checks",
-        "readOnly" => "Read files without changing the workspace",
-        "workspaceWrite" => "Allow changes inside the workspace",
+        "readOnly" => "Read files without changing them",
+        "workspaceWrite" => "Allow changes inside the chat's folder",
         _ => "Provider permission policy",
     }
 }
@@ -179,7 +232,7 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
             "Read only, ask before unknown commands",
             "Read files; ask before any command not known to be safe",
         ),
-        "on-request/read-only" => ("Read only", "Read files without changing the workspace"),
+        "on-request/read-only" => ("Read only", "Read files without changing them"),
         "on-failure/read-only" => (
             "Read only, ask on failure",
             "Read files; ask to retry a failed command outside the sandbox",
@@ -190,16 +243,18 @@ fn codex_pair(mode: &str) -> Option<(&'static str, &'static str)> {
         ),
         "untrusted/workspace-write" => (
             "Workspace write, ask before unknown commands",
-            "Allow changes inside the workspace; ask before any command not known to be safe",
+            "Allow changes inside the chat's folder; ask before any command not known to be safe",
         ),
-        "on-request/workspace-write" => ("Workspace write", "Allow changes inside the workspace"),
+        "on-request/workspace-write" => {
+            ("Workspace write", "Allow changes inside the chat's folder")
+        }
         "on-failure/workspace-write" => (
             "Workspace write, ask on failure",
-            "Allow changes inside the workspace; ask to retry a failed command outside it",
+            "Allow changes inside the chat's folder; ask to retry a failed command outside it",
         ),
         "never/workspace-write" => (
             "Workspace write, never ask",
-            "Allow changes inside the workspace; refuse anything outside it without asking",
+            "Allow changes inside the chat's folder; refuse anything outside it without asking",
         ),
         "untrusted/danger-full-access" => (
             "Full access, ask before unknown commands",

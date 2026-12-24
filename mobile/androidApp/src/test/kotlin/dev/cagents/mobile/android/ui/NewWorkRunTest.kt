@@ -9,6 +9,7 @@ import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.KeptStart
 import dev.cagents.mobile.android.data.StartStore
 import dev.cagents.mobile.android.data.StartsUnderWay
+import dev.cagents.mobile.client.AgentChoice
 import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.OutgoingFile
@@ -103,6 +104,7 @@ class NewWorkRunTest {
     private var minted = 0
     private var optionReads = 0
     private val shown = mutableListOf<String>()
+    private val used = mutableListOf<AgentChoice>()
 
     @AfterTest
     fun cleanUp() {
@@ -117,8 +119,8 @@ class NewWorkRunTest {
             NewWorkRun(
                 target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
-                StartOptions(scope, { _, _ -> WorkOptions().also { optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
-                { started, _ -> shown += started.agent }, keep,
+                StartOptions(scope, { _, _, fresh -> WorkOptions().also { if (!fresh) optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
+                { started, _ -> shown += started.agent }, keep, { agent, _ -> used += agent },
             )
         }
 
@@ -180,6 +182,32 @@ class NewWorkRunTest {
         assertNull(kept())
         assertEquals(listOf("a1"), shown)
         assertEquals(1, asked.size)
+        app.cancel()
+    }
+
+    @Test
+    fun theNextChatStartsAsTheLastThatDid() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        assertTrue(run.untouched)
+        run.options.load("shop", null)
+        type(run, PROMPT)
+        assertFalse(run.untouched)
+        run.start(request, "Claude Code")
+        asks(1)
+        asked[0].second.completeExceptionally(RequestFailed(RemoteError(ErrorCode.BadRequest, "No such model.")))
+        while (run.progress.value.busy) settle()
+        assertEquals(emptyList(), used)
+        // What was written stays, to send again.
+        assertEquals("No such model.", run.progress.value.error)
+        assertEquals(PROMPT, run.prompt)
+        assertEquals(Draft(PROMPT), kept())
+        val other = request.copy(provider = "codex", model = "gpt-5", reasoning = "high")
+        run.start(other, "Codex")
+        asks(2)
+        asked[1].second.complete(StartedAgent("a1"))
+        while (run.progress.value.started == null) settle()
+        assertEquals(listOf(AgentChoice(Surface.Chat, "codex", model = "gpt-5", reasoning = "high")), used)
         app.cancel()
     }
 

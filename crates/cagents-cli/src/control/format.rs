@@ -294,7 +294,7 @@ pub(super) fn program() -> String {
     }
 }
 
-fn device_program(device: &str) -> String {
+pub(super) fn device_program(device: &str) -> String {
     // A name beginning with '-' needs '=' so clap does not see another flag.
     let separator = if device.starts_with('-') { '=' } else { ' ' };
     format!("cagents --device{separator}{}", shell_word(device))
@@ -529,7 +529,7 @@ mod tests {
             qualify(before),
             "No session or agent matches `cagents sessions --all`; list them with `cagents --device=-desk sessions --all`"
         );
-        let draining = "The daemon is already shutting down. It is waiting for its session processes to exit. Run `cagents daemon status` to check progress.";
+        let draining = "The background service is stopping. It's waiting for its chats and terminals to close. Run `cagents daemon status` to check progress.";
         assert_eq!(
             qualify(draining),
             draining.replace(

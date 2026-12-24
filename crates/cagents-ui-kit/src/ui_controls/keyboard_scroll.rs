@@ -86,6 +86,8 @@ impl operation::Focusable for State {
 enum Motion {
     /// Down by this many lines, or up when negative.
     Lines(f32),
+    /// Right by this many lines, or left when negative.
+    Across(f32),
     /// Down by this many viewports, or up when negative.
     Pages(f32),
     Start,
@@ -112,6 +114,8 @@ impl Motion {
         Some(match named {
             Named::ArrowDown => Self::Lines(1.0),
             Named::ArrowUp => Self::Lines(-1.0),
+            Named::ArrowRight => Self::Across(1.0),
+            Named::ArrowLeft => Self::Across(-1.0),
             Named::PageDown => Self::Pages(1.0),
             Named::PageUp => Self::Pages(-1.0),
             Named::Home => Self::Start,
@@ -125,13 +129,15 @@ impl Motion {
 /// a code block's own horizontal scrollbar sits inside it.
 struct Scroll {
     motion: Motion,
+    /// The scrollable was met, whether or not it could move that way.
+    met: bool,
     /// The vertical offset the scrollable reports once it has moved.
     moved: Option<f32>,
 }
 
 impl Operation for Scroll {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        if self.moved.is_none() {
+        if !self.met {
             operate(self);
         }
     }
@@ -144,14 +150,18 @@ impl Operation for Scroll {
         _translation: Vector,
         state: &mut dyn operation::Scrollable,
     ) {
-        if self.moved.is_some() {
+        if std::mem::replace(&mut self.met, true) {
             return;
         }
-        let y = match self.motion {
-            Motion::Lines(lines) => Some(lines * LINE_STEP),
+        let by = |x, y| Some(operation::scrollable::AbsoluteOffset { x, y });
+        let step = match self.motion {
+            Motion::Lines(lines) => by(0.0, lines * LINE_STEP),
+            // Nothing to see across: the key stays the application's.
+            Motion::Across(_) if content.width <= bounds.width => return,
+            Motion::Across(lines) => by(lines * LINE_STEP, 0.0),
             // A page keeps a line of what was on screen, so the reader
             // does not lose their place across the turn.
-            Motion::Pages(pages) => Some(pages * (bounds.height - LINE_STEP).max(LINE_STEP)),
+            Motion::Pages(pages) => by(0.0, pages * (bounds.height - LINE_STEP).max(LINE_STEP)),
             Motion::Start => {
                 state.scroll_to(operation::scrollable::AbsoluteOffset {
                     x: None,
@@ -167,12 +177,8 @@ impl Operation for Scroll {
                 None
             }
         };
-        if let Some(y) = y {
-            state.scroll_by(
-                operation::scrollable::AbsoluteOffset { x: 0.0, y },
-                bounds,
-                content,
-            );
+        if let Some(step) = step {
+            state.scroll_by(step, bounds, content);
         }
         self.moved = Some(
             state
@@ -275,6 +281,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
         };
         let mut scroll = Scroll {
             motion,
+            met: false,
             moved: None,
         };
         self.content
@@ -404,6 +411,14 @@ mod tests {
             Motion::of(&Key::Character(" ".into()), Modifiers::SHIFT),
             Some(Motion::Pages(-1.0))
         );
+        assert_eq!(
+            Motion::of(&key(Named::ArrowRight), none),
+            Some(Motion::Across(1.0))
+        );
+        assert_eq!(
+            Motion::of(&key(Named::ArrowLeft), none),
+            Some(Motion::Across(-1.0))
+        );
         assert_eq!(Motion::of(&key(Named::Home), none), Some(Motion::Start));
         assert_eq!(Motion::of(&key(Named::End), none), Some(Motion::End));
         for chord in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
@@ -472,6 +487,8 @@ mod tests {
             [100.0 - LINE_STEP]
         );
         assert_eq!(send(&mut tree, press(Named::ArrowDown), inside), [100.0]);
+        // It fits across, so these stay the application's.
+        assert!(send(&mut tree, press(Named::ArrowRight), inside).is_empty());
         assert_eq!(send(&mut tree, press(Named::End), inside), [900.0]);
         assert_eq!(
             send(&mut tree, press(Named::PageUp), inside),

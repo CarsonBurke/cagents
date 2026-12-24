@@ -2,6 +2,7 @@
 //! Wire reference: anthropics/claude-agent-sdk-python, _internal/query.py,
 //! _internal/transport/subprocess_cli.py and types.py; matched SDK 0.3.236.
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
+use super::change_description;
 use super::saved_plan::SavedPlan;
 use super::{Adapter, EmbeddedFrame, ProcessSpec, QueuedInput, Step};
 use crate::account::{self, LiveReport};
@@ -1967,16 +1968,13 @@ fn edit_notes(name: &str, input: &Value) -> Vec<String> {
                 .into(),
         );
     }
-    // A patch is made of lines, so it can't show how the last one ends.
-    let unseen = |edit: &Value| {
-        let (old, new) = (string(edit, "old_string"), string(edit, "new_string"));
-        !old.is_empty()
-            && !new.is_empty()
-            && (old.ends_with('\n') != new.ends_with('\n')
-                || old.contains('\r') != new.contains('\r'))
-    };
-    if each_edit(name, input).any(unseen) {
-        notes.push("This also changes line breaks, which the patch doesn\u{2019}t show.".into());
+    if each_edit(name, input).any(|edit| {
+        change_description::unseen_line_breaks(
+            string(edit, "old_string"),
+            string(edit, "new_string"),
+        )
+    }) {
+        notes.push(change_description::LINE_BREAKS_UNSEEN.into());
     }
     notes
 }

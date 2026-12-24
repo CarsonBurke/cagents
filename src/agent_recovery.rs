@@ -1305,6 +1305,84 @@ pub(crate) fn native_runtime_environment_key(name: &str) -> bool {
         )
 }
 
+/// The variables Claude Code documents (code.claude.com/docs/en/env-vars) whose
+/// names say nothing of Claude. A terminal's Claude reads them, so a chat's
+/// does too. `MCP_CLIENT_SECRET`, a secret only `claude mcp add` reads, and
+/// `DEBUG`, which many programs read, are left out.
+#[cfg(any(feature = "host", feature = "ui"))]
+const CLAUDE_SETTINGS: &[&str] = &[
+    "API_FORCE_IDLE_TIMEOUT",
+    "API_TIMEOUT_MS",
+    "BASH_DEFAULT_TIMEOUT_MS",
+    "BASH_MAX_OUTPUT_LENGTH",
+    "BASH_MAX_TIMEOUT_MS",
+    "BETA_TRACING_ENDPOINT",
+    "CCR_FORCE_BUNDLE",
+    "CLOUD_ML_REGION",
+    "DISABLE_AUTOUPDATER",
+    "DISABLE_AUTO_COMPACT",
+    "DISABLE_BUG_COMMAND",
+    "DISABLE_COMPACT",
+    "DISABLE_COST_WARNINGS",
+    "DISABLE_DOCTOR_COMMAND",
+    "DISABLE_ERROR_REPORTING",
+    "DISABLE_EXTRA_USAGE_COMMAND",
+    "DISABLE_FEEDBACK_COMMAND",
+    "DISABLE_GROWTHBOOK",
+    "DISABLE_INSTALLATION_CHECKS",
+    "DISABLE_INSTALL_GITHUB_APP_COMMAND",
+    "DISABLE_INTERLEAVED_THINKING",
+    "DISABLE_LOGIN_COMMAND",
+    "DISABLE_LOGOUT_COMMAND",
+    "DISABLE_PROMPT_CACHING",
+    "DISABLE_PROMPT_CACHING_FABLE",
+    "DISABLE_PROMPT_CACHING_HAIKU",
+    "DISABLE_PROMPT_CACHING_OPUS",
+    "DISABLE_PROMPT_CACHING_SONNET",
+    "DISABLE_TELEMETRY",
+    "DISABLE_UPDATES",
+    "DISABLE_UPGRADE_COMMAND",
+    "DO_NOT_TRACK",
+    "ENABLE_BETA_TRACING_DETAILED",
+    "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "ENABLE_PROMPT_CACHING_1H",
+    "ENABLE_PROMPT_CACHING_1H_BEDROCK",
+    "ENABLE_TOOL_SEARCH",
+    "FORCE_AUTOUPDATE_PLUGINS",
+    "FORCE_HYPERLINK",
+    "FORCE_PROMPT_CACHING_5M",
+    "IS_DEMO",
+    "MAX_MCP_OUTPUT_TOKENS",
+    "MAX_STRUCTURED_OUTPUT_RETRIES",
+    "MAX_THINKING_TOKENS",
+    "MCP_CONNECTION_NONBLOCKING",
+    "MCP_CONNECT_TIMEOUT_MS",
+    "MCP_DISCOVERY_CACHE",
+    "MCP_DISCOVERY_CACHE_MAX_STALE_S",
+    "MCP_DISCOVERY_CACHE_STRIKES",
+    "MCP_DISCOVERY_CACHE_TTL_S",
+    "MCP_OAUTH_CALLBACK_PORT",
+    "MCP_PROTOCOL_NEGOTIATION",
+    "MCP_REMOTE_SERVER_CONNECTION_BATCH_SIZE",
+    "MCP_SDK_GENERATION",
+    "MCP_SERVER_CONNECTION_BATCH_SIZE",
+    "MCP_TIMEOUT",
+    "MCP_TOOL_TIMEOUT",
+    "SLASH_COMMAND_TOOL_CHAR_BUDGET",
+    "USE_BUILTIN_RIPGREP",
+];
+
+/// Whether `name` is one of Claude Code's settings that only its documentation
+/// ties to it: [`CLAUDE_SETTINGS`], or OpenTelemetry's own `OTEL_` variables,
+/// which its telemetry reads.
+///
+/// A daemon from before these were known refuses a chat whose execution
+/// environment names one. One that takes them offers `ChatClaudeSettings`.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(crate) fn documented_claude_setting(provider: Provider, name: &str) -> bool {
+    provider == Provider::Claude && (CLAUDE_SETTINGS.contains(&name) || name.starts_with("OTEL_"))
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
     let starts_with = |prefix: &str| {
@@ -1383,7 +1461,9 @@ fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
         Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
         Provider::Muse => &["MUSE"],
     };
-    if prefixes.iter().any(|prefix| starts_with(prefix)) {
+    if prefixes.iter().any(|prefix| starts_with(prefix))
+        || documented_claude_setting(provider, name)
+    {
         return true;
     }
     if [
@@ -1461,7 +1541,9 @@ fn sensitive_environment_key(name: &str) -> bool {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn persistable_environment_entry(name: &str, value: &str) -> bool {
-    if credential_environment_key(name) || indirect_environment_key(name) {
+    // OpenTelemetry's `_HEADERS` variables usually hold an API key.
+    let telemetry_headers = name.starts_with("OTEL_") && name.ends_with("_HEADERS");
+    if credential_environment_key(name) || indirect_environment_key(name) || telemetry_headers {
         return false;
     }
     // A proxy/base URL can contain credentials even when its variable name does
@@ -1694,8 +1776,10 @@ fn preserved_native_environment(
             }
             environment.insert(name.to_owned(), original);
         } else if provider_setting_environment_key(provider, name) {
-            if sensitive_environment_key(name)
-                || matches!(name, "NODE_OPTIONS" | "BUN_OPTIONS" | "LD_PRELOAD")
+            // Where telemetry goes is neither the account nor a permission.
+            if !documented_claude_setting(provider, name)
+                && (sensitive_environment_key(name)
+                    || matches!(name, "NODE_OPTIONS" | "BUN_OPTIONS" | "LD_PRELOAD"))
             {
                 return Err(format!(
                     "The source uses credential, account, or permission setting {name}, which requires explicit launch configuration before native handoff; the source has not been stopped."

@@ -1,7 +1,7 @@
 # Device windows
 
 A cagents window can connect to a daemon on another computer while the window
-runs on your desktop. Terminals, native conversations, account probes, and the
+runs on your desktop. Terminals, native chats, account probes, and the
 **Device files** tools execute on the selected device. Each device has its own
 saved windows; opening another device does not move or stop the existing jobs.
 
@@ -81,7 +81,8 @@ Beside the control, the status bar shows the window's device's processor,
 memory and disk use, each as a ring and a percentage, read on that device by
 its daemon. A figure is grey until it is high: amber at 80% and red at 90%,
 where the disk reads **Disk 92% full**. In a window narrower than 1200 pixels
-the bar shows only the high ones; the device menu always shows all three.
+the bar shows only the high ones; the device menu then shows
+all three.
 Processor use is
 smoothed over a few seconds, and disk use is the file system holding the
 device user's home directory. Hover for cores and load average, memory and swap
@@ -129,7 +130,7 @@ as `~/.profile`, so its `PATH` can lack directories they add, such as
 as `ssh build-host` would start it, allowing 5 seconds for its startup files,
 unless the daemon that started it already did. It then uses that shell's
 `PATH`, after any directories only the `PATH` it was given names, such as a
-script's own, so terminals, provider CLIs and conversations on the device find
+script's own, so terminals, provider CLIs and chats on the device find
 the same programs an SSH login does, in the same order, whether a device
 window, the desktop or its autostart entry started the daemon. If the shell
 does not answer in time, the daemon keeps the `PATH` it was given.
@@ -215,10 +216,24 @@ started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
 
+## Links to a device's localhost
+
+In a device's window, a link to `http://localhost:5173` or another loopback
+address means the device, where the server that printed it runs. Opening one
+makes that port listen on this computer too, on its loopback addresses only,
+and each connection goes to the device through SSH. The same port is used where
+it is free here; otherwise the link opens on another, and a notice says which.
+
+Only opening such a link does this, for that port alone. The port stays open to
+programs on this computer until the window closes. An address typed in a
+browser pane, or a pane restored after a restart, still means this computer
+until the link is opened again. The device's SSH server must allow forwarding
+(`AllowTcpForwarding`), which it does by default.
+
 ## Starting a chat on another device
 
-The device above a new chat's message is the one its window works on. Choose
-another there and the chat opens in that device's window, which opens if it
+Once you have saved another device, the one named above a new chat's message is
+the one its window works on. Choose another there and the chat opens in that device's window, which opens if it
 isn't open yet. The message, agent, model and permission mode go with it, and
 the original closes once the other window has saved it. You can keep the chat
 where it is instead while it opens there; if that window already has it, it is in
@@ -234,7 +249,8 @@ Attached files stay on the device they were attached on, so remove them before
 changing device.
 
 **Connect to a device…** in the same list saves a device, then opens the chat
-on it.
+on it. The first one is saved from the device menu in the status bar, or from
+this list while the status bar is hidden.
 
 ## Updating a device
 
@@ -309,8 +325,9 @@ reopen after a cagents update bring it back connected to that device, until you
 switch it back to **This computer**. This computer records which device each of
 its windows shows in `window-devices.json` in its data directory. When the
 device takes more than two seconds to answer, a notice says cagents is
-connecting to it. When the window cannot reconnect, a screen says why, offers
-**Try again**, the device's update or install when versions differ, and
+connecting to it. When the window cannot reconnect, a screen says why, and
+opens the window by itself once a device that was asleep or off the network can
+be reached. It also offers **Try again**, the device's update or install when versions differ, and
 **Open on this computer**, which opens the window here and forgets the device.
 `cagents --device local ui` opens this computer's window without changing the
 record.
@@ -335,15 +352,19 @@ Then a session on this computer uses the device as you would:
 
 ```console
 cagents --device build-host agent spawn --provider codex --project /home/user/projects/example 'Run the tests'
-cagents --device build-host agent wait AGENT
-cagents --device build-host agent send AGENT 'Fix the failure too'
-cagents --device build-host agent close AGENT
+cagents agent wait build-host:AGENT
+cagents agent send build-host:AGENT 'Fix the failure too'
+cagents agent close build-host:AGENT
 ```
+
+`build-host:AGENT` is short for `--device build-host` with `AGENT`, wherever
+`send`, `ask`, `transcript`, `compact`, `resume` or `agent` takes a session, agent
+or run. Without either, it is looked up on this computer only.
 
 On the device, the session has a session's scope: it may start, message, wait
 for and close its own agents and terminals there, and message other sessions.
 Like a session on the device, it can also read every terminal's screen and
-every conversation there, including your own, so allow agents only on a device
+every chat there, including your own, so allow agents only on a device
 whose contents you would show them. Through cagents it may not change accounts,
 the daemon, installations or device links, and, as on this computer, it may
 only use a project already open on the device. Its agents there are its
@@ -362,8 +383,8 @@ them.
 Mail comes back on its own. The replies a session gets from the device's
 agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
-computer's own sessions do: in a conversation as its next prompt, or in a
-terminal through its hook or `cagents inbox`. A conversation sees each marked
+computer's own sessions do: in a chat as its next prompt, or in a
+terminal through its hook or `cagents inbox`. A chat sees each marked
 `sent from build-host`. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on

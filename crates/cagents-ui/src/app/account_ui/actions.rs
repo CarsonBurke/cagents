@@ -21,17 +21,31 @@ impl Cagents {
         accounts.retain(|account| self.account_ui.uses(account.provider));
         accounts
     }
-    /// The models, and their efforts, a new conversation's composer offers.
+    /// The models, and their efforts, a new conversation's composer offers on
+    /// each account.
     pub(in crate::app) fn automation_models(&self) -> crate::automation_ui::Models {
         // Every provider's, even one turned off: an automation saved on it
         // keeps its listed model and efforts. The editor offers the providers.
-        Provider::ALL
-            .into_iter()
-            .filter_map(|provider| {
-                let catalog = self.account_ui.catalog(provider)?;
-                Some((provider, catalog.models.clone()))
-            })
-            .collect()
+        crate::automation_ui::Models {
+            latest: Provider::ALL
+                .into_iter()
+                .filter_map(|provider| {
+                    let catalog = self.account_ui.catalog(provider)?;
+                    Some((provider, catalog.models.clone()))
+                })
+                .collect(),
+            accounts: self
+                .account_ui
+                .accounts
+                .iter()
+                .filter_map(|state| {
+                    let listed = self
+                        .account_ui
+                        .catalog_for(state.account.provider, Some(&state.id))?;
+                    Some((state.id.clone(), listed.models.clone()))
+                })
+                .collect(),
+        }
     }
 
     pub(super) fn automation_account_entries(
@@ -70,7 +84,7 @@ impl Cagents {
         let omp = Account::system(Provider::Omp);
         if !choices.iter().any(|choice| choice.id == omp.id()) {
             choices.push(crate::automation_ui::AccountChoice {
-                label: "Omp (provider-managed login)".into(),
+                label: "Oh My Pi (its own sign-in)".into(),
                 provider: Provider::Omp,
                 id: omp.id(),
             });
@@ -2795,6 +2809,9 @@ impl Cagents {
 
     /// Finds the CLI to sign in with off the interface thread, as probes do.
     pub(super) fn sign_in(&mut self, id: AccountId, device: bool) -> Task<Message> {
+        // The computer this window shows signs Codex in with a code, so this
+        // computer's browser and its callback port have no part in it.
+        let device = device || crate::device::is_remote();
         self.sign_ins.asked_in = None;
         let Some(account) = self
             .account_ui

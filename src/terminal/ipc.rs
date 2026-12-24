@@ -639,7 +639,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// `TERMINAL_PRUNED_ROWS` and `TERMINAL_CLIPBOARD_WRITES`.
 /// Version 329 appends `automations::Trigger::StewardQueue`; see
 /// `STEWARD_QUEUE`.
-pub const PROTOCOL_VERSION: u16 = 329;
+/// Version 330 appends `Prompts` to `TerminalScroll`.
+pub const PROTOCOL_VERSION: u16 = 330;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -673,8 +674,14 @@ pub const RETIRED_CHANNEL_WORK: &str =
 /// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
 /// How a daemon that is stopping refuses every request but a status read.
+/// Windows and commands of other versions compare it, so it stays as it is;
+/// a client reads it as [`DAEMON_STOPPING`].
 pub const DAEMON_DRAINING: &str =
     "The daemon is already shutting down. It is waiting for its session processes to exit.";
+/// [`DAEMON_DRAINING`] as a person reads it. Any advice the daemon added
+/// follows it.
+pub const DAEMON_STOPPING: &str =
+    "The background service is stopping. It's waiting for its chats and terminals to close.";
 /// An inventory reader must drop every collected page and start again.
 pub const TERMINAL_INVENTORY_CHANGED: &str =
     "The terminal inventory changed while it was being read; start the listing again";

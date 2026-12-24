@@ -47,6 +47,7 @@ set -- --edition 2024 ${check:+"$check"} \
     crates/cagents-host/src/host/model/automations/history_tests.rs \
     crates/cagents-host/src/host/model/automations/placement_tests.rs \
     crates/cagents-host/src/host/model/automations/slot_wait_tests.rs \
+    crates/cagents-host/src/host/model/automations/steward_tests.rs \
     crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs \
     crates/cagents-ui/src/app/home_admission_tests.rs \
     crates/cagents-ui/src/app/navigation_save_tests.rs \

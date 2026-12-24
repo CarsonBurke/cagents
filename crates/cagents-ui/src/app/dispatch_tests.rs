@@ -259,6 +259,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
         UpdateEntry {
             channel_cleanup_paused: false,
             notice_control: None,
+            shares_projection: false,
             timed: false,
             settled_projection: Task::none(),
             oracle_message: None,
@@ -506,6 +507,7 @@ fn a_nested_message_that_changes_attention_scope_resets_the_activation() {
             UpdateEntry {
                 channel_cleanup_paused: false,
                 notice_control: None,
+                shares_projection: false,
                 timed: false,
                 settled_projection: Task::none(),
                 oracle_message: None,
@@ -550,6 +552,7 @@ fn an_update_run_during_admission_leaves_the_message_its_scope_change() {
         UpdateEntry {
             channel_cleanup_paused: false,
             notice_control: None,
+            shares_projection: false,
             timed: false,
             settled_projection: Task::none(),
             oracle_message: None,

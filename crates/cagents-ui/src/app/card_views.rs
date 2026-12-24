@@ -424,59 +424,42 @@ impl Cagents {
             let toolbar = widget::container(
                 widget::row::with_children(
                     vec![
-                        crate::interaction::tooltip_above(
-                            widget::button::icon(Icon::ChevronLeft)
+                        Element::from(
+                            crate::ui_controls::icon_button(Icon::ChevronLeft, "Back")
+                                .chord(Some(BROWSER_BACK_CHORD))
+                                .tip_above()
                                 .id(chrome.map_or_else(
                                     || card_control_id(id, "browser.back"),
                                     |chrome| chrome.browser_back_id.clone(),
                                 ))
-                                .name("Back")
-                                .width(ICON_CONTROL_SIZE)
-                                .height(ICON_CONTROL_SIZE)
                                 .on_press_maybe(can_go_back.then_some(Message::BrowserBack(id))),
-                            crate::interaction::RichTip::new("Back").shortcut(BROWSER_BACK_CHORD),
                         ),
-                        crate::interaction::tooltip_above(
-                            widget::button::icon(Icon::ChevronRight)
-                                .id(chrome.map_or_else(
-                                    || card_control_id(id, "browser.forward"),
-                                    |chrome| chrome.browser_forward_id.clone(),
-                                ))
-                                .name("Forward")
-                                .width(ICON_CONTROL_SIZE)
-                                .height(ICON_CONTROL_SIZE)
-                                .on_press_maybe(
-                                    can_go_forward.then_some(Message::BrowserForward(id)),
-                                ),
-                            crate::interaction::RichTip::new("Forward")
-                                .shortcut(BROWSER_FORWARD_CHORD),
-                        ),
-                        crate::interaction::tooltip_above(
-                            widget::button::icon(if browser_loading {
-                                Icon::Cancel
-                            } else {
-                                Icon::Refresh
-                            })
+                        crate::ui_controls::icon_button(Icon::ChevronRight, "Forward")
+                            .chord(Some(BROWSER_FORWARD_CHORD))
+                            .tip_above()
                             .id(chrome.map_or_else(
-                                || card_control_id(id, "browser.reload"),
-                                |chrome| chrome.browser_reload_id.clone(),
+                                || card_control_id(id, "browser.forward"),
+                                |chrome| chrome.browser_forward_id.clone(),
                             ))
-                            .name(if browser_loading { "Stop" } else { "Reload" })
-                            .width(ICON_CONTROL_SIZE)
-                            .height(ICON_CONTROL_SIZE)
-                            .on_press_maybe(active.then_some(if browser_loading {
-                                Message::BrowserStop(id)
-                            } else {
-                                Message::BrowserReload(id)
-                            })),
-                            if browser_loading {
-                                crate::interaction::TipBody::from("Stop")
-                            } else {
-                                crate::interaction::RichTip::new("Reload")
-                                    .shortcut(browser_reload_chord())
-                                    .into()
-                            },
-                        ),
+                            .on_press_maybe(can_go_forward.then_some(Message::BrowserForward(id)))
+                            .into(),
+                        if browser_loading {
+                            crate::ui_controls::icon_button(Icon::Cancel, "Stop")
+                        } else {
+                            crate::ui_controls::icon_button(Icon::Refresh, "Reload")
+                                .chord(Some(browser_reload_chord()))
+                        }
+                        .tip_above()
+                        .id(chrome.map_or_else(
+                            || card_control_id(id, "browser.reload"),
+                            |chrome| chrome.browser_reload_id.clone(),
+                        ))
+                        .on_press_maybe(active.then_some(if browser_loading {
+                            Message::BrowserStop(id)
+                        } else {
+                            Message::BrowserReload(id)
+                        }))
+                        .into(),
                         address_input.into(),
                     ]
                     .into_iter()
@@ -486,39 +469,29 @@ impl Cagents {
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )
                     .chain(agent_indicator)
-                    // Beside an agent's name and Take over, it is an icon,
-                    // which leaves the address its room.
-                    .chain([if agent_page {
-                        crate::interaction::tooltip_above(
-                            widget::button::icon(Icon::Open)
-                                .id(card_control_id(id, "browser.system"))
-                                .name("Open in system browser")
-                                .width(ICON_CONTROL_SIZE)
-                                .height(ICON_CONTROL_SIZE)
-                                .on_press(Message::OpenBrowserInSystem(id)),
-                            // The agent's page leaves its own profile for
-                            // the person's browser, where the person's
-                            // sign-ins are.
-                            "Open in system browser, with your sign-ins",
-                        )
-                    } else {
-                        crate::ui_controls::button::secondary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into()
-                    }])
+                    .chain([crate::ui_controls::icon_button(
+                        Icon::Open,
+                        // An agent's page leaves its own profile for the
+                        // person's browser, where the person's sign-ins are.
+                        if agent_page {
+                            "Open in system browser, with your sign-ins"
+                        } else {
+                            "Open in system browser"
+                        },
+                    )
+                    .name("Open in system browser")
+                    .tip_above()
+                    .id(card_control_id(id, "browser.system"))
+                    .on_press(Message::OpenBrowserInSystem(id))
+                    .into()])
                     // Logins go to the person's profile, which an agent's
                     // page doesn't use.
                     .chain((!agent_page).then(|| {
-                        crate::interaction::tooltip_above(
-                            widget::button::icon(Icon::Import)
-                                .id(card_control_id(id, "browser.import-logins"))
-                                .name("Import browser logins")
-                                .width(ICON_CONTROL_SIZE)
-                                .height(ICON_CONTROL_SIZE)
-                                .on_press(Message::BrowserImport(browser_import_ui::Action::Open)),
-                            "Import browser logins",
-                        )
+                        crate::ui_controls::icon_button(Icon::Import, "Import browser logins")
+                            .tip_above()
+                            .id(card_control_id(id, "browser.import-logins"))
+                            .on_press(Message::BrowserImport(browser_import_ui::Action::Open))
+                            .into()
                     }))
                     .chain(toolbar_toggle())
                     .collect::<Vec<_>>(),
@@ -653,6 +626,12 @@ impl Cagents {
                 )
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
+                // An agent reads its page, so the person's files stay out
+                // of it. A page that waits on a dialog takes none either.
+                .takes_files(
+                    (self.card_browser_agent(id).is_none() && browser.dialog.is_none())
+                        .then_some(("browser", id)),
+                )
                 .on_direct_input(self.browser_take_over_on_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,
@@ -1047,7 +1026,7 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption("Preparing this workspace pane…")
+                        design::caption("Preparing this pane…")
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),
                     ])
@@ -1088,20 +1067,29 @@ impl Cagents {
                     )
                     .into()
             });
-            let trailing: Vec<Element<'a, Message>> =
-                preview.into_iter().chain(toolbar_toggle()).collect();
+            // Before the toggles, which stay put as the readout's width
+            // changes.
+            let trailing: Vec<Element<'a, Message>> = self
+                .caret_readout(runtime)
+                .into_iter()
+                .chain(preview)
+                .chain(toolbar_toggle())
+                .collect();
             let trailing = (!trailing.is_empty()).then(|| {
                 widget::row::with_children(trailing)
                     .spacing(space::XXS)
                     .align_y(Alignment::Center)
                     .into()
             });
-            if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+            let chords =
+                crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts);
+            if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
                 id,
                 runtime,
                 trailing,
-                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+                &chords,
                 self.tab_focus(),
+                runtime.shows_diff().then(|| self.diff_review(id, &chords)),
                 Message::Repository,
             ) {
                 rows.push(toolbar);

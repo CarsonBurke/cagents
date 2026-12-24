@@ -27,7 +27,7 @@ export const features = {
   chat: {
     path: "chat/",
     name: "Native chat",
-    summary: "Readable agent conversations that switch to a terminal and back",
+    summary: "Readable agent chats that switch to a terminal and back",
     group: "Agents",
     icon: "chat",
     title: "Native chat for Claude Code, Codex and more · cagents",
@@ -68,7 +68,7 @@ export const features = {
     highlights: [
       "Session and week left on every login, and a warning before one runs out",
       "Automatic moves to another account when one runs out",
-      "Pin an account to a conversation or a project",
+      "Pin an account to a chat or a project",
     ],
     docs: { href: `${DOCS}accounts/`, label: "Set up your accounts" },
   },
@@ -200,7 +200,7 @@ export const features = {
     screenshot: "codex-terminal",
     highlights: [
       "Switch between chat and a terminal mid-response",
-      "Branch a conversation from a finished turn",
+      "Branch a chat from a finished turn",
       "Subagents in tabs of their own, nested ones too",
     ],
     docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },

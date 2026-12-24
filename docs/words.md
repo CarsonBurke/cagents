@@ -12,6 +12,7 @@ command-line flags, which keep their names.
 | **agent** | Claude Code, Codex and the others, and the one doing the work. Say the product's name where either could be meant. Never an account. | provider, harness |
 | **background service** | What keeps chats and terminals running while the window is closed. The command is still `cagents daemon`. | daemon, terminal service, host |
 | **channel** | The place in a project that keeps related chats and terminals together. It isn't a chat: it can hold several, or none. | workspace |
+| **workspace** | Only the optional view that puts panes from several channels side by side in slots | the window, a project, a channel, everything that is open |
 | **main checkout** | The folder a project was added from | main, primary or root checkout or worktree |
 | **worktree** | A separate folder for a branch | checkout |
 | **computer**, **This computer** | A machine cagents runs on. The page that lists them is **Devices**. | device, local, host name |

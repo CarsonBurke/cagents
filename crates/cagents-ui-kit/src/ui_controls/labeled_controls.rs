@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn controls_move_beneath_and_wrap_in_order_when_the_line_is_full() {
-        let bounds = lay_out("Previous workspace", &[120.0, 140.0, 44.0], 200.0);
+        let bounds = lay_out("Previous channel or worktree", &[120.0, 140.0, 44.0], 200.0);
         let [label, first, second, buttons] = bounds[..] else {
             panic!("{bounds:?}");
         };

@@ -1022,6 +1022,27 @@ prepare_fixture() {
     chmod 755 "$fixture/bin/curl"
     # Links the app opens are recorded in state/opened-urls, not shown in a browser.
     install -m 755 "$tool_root/tests/fixtures/fixture-xdg-open.sh" "$fixture/bin/xdg-open"
+    # So are the documents it opens, which go to the application for their type.
+    mkdir -p -- "$fixture/data/applications" "$fixture/config"
+    cat >"$fixture/data/applications/cagents-evidence-document.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Native evidence document recorder
+NoDisplay=true
+Exec=$fixture/bin/xdg-open %u
+DESKTOP
+    {
+        printf '[Default Applications]\n'
+        printf '%s=cagents-evidence-document.desktop;\n' \
+            application/pdf application/zip image/gif image/jpeg image/png image/svg+xml image/webp \
+            text/csv text/html text/markdown text/plain text/css text/x-patch text/calendar \
+            application/json application/xml application/yaml application/toml \
+            video/mp4 video/webm video/x-matroska audio/mpeg audio/mp4 audio/ogg audio/x-wav audio/flac \
+            application/gzip application/x-tar application/x-compressed-tar \
+            application/vnd.openxmlformats-officedocument.wordprocessingml.document \
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet \
+            application/vnd.openxmlformats-officedocument.presentationml.presentation
+    } >"$fixture/config/mimeapps.list"
     # SSH reaches only the devices under devices/, each a second daemon on
     # this computer: save a device whose host is `fixture-device`.
     install -m 755 "$tool_root/tests/fixtures/fixture-ssh.sh" "$fixture/bin/ssh"

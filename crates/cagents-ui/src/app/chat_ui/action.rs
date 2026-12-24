@@ -84,6 +84,9 @@ pub enum Action {
     /// Points a draft at another account of its provider.
     ChooseAccount(Target, AccountId),
     NewChatOnAvailableAccount(Target),
+    /// Moves a draft storage won't start here to a new chat like this one,
+    /// unsent.
+    MoveDraftToNewChat(Target),
     RecoverAccount(CardId, AccountId),
     /// Asks the device to list a conversation's account again: its home is
     /// still there, but the account list lost it.
@@ -567,6 +570,9 @@ pub enum Action {
         Arc<[patch_view::PatchModel]>,
         crate::settings::SyntaxTheme,
     ),
+    /// The colours of an opened step's texts, which opened plain while the
+    /// grammars loaded.
+    DetailColoured(Target, String, Arc<[tool_text::Coloured]>),
     /// The shown page's patches, coloured again in a changed syntax theme.
     ChangesRecoloured(
         Target,
@@ -815,6 +821,8 @@ pub enum Action {
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
     HistoryViewportChanged(Target),
+    /// Rows whose results wait for the reader to move on left their view.
+    ReadingMoved(Target),
     RetryEarlierHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),
@@ -860,6 +868,7 @@ impl Action {
             | Self::LogicalProseRead(target, ..)
             | Self::LogicalProsePrefix(target, ..)
             | Self::MarkdownPrepared(target, ..)
+            | Self::DetailColoured(target, ..)
             | Self::LocalPromptPrepared(target, ..)
             | Self::DraftPermissionResolved(target, ..)
             | Self::DraftModelConfigured(target, ..)
@@ -884,6 +893,7 @@ impl Action {
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
+            | Self::ReadingMoved(target)
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
@@ -940,6 +950,7 @@ impl Action {
             Self::DraftModel(..) => "DraftModel",
             Self::ChooseAccount(..) => "ChooseAccount",
             Self::NewChatOnAvailableAccount(..) => "NewChatOnAvailableAccount",
+            Self::MoveDraftToNewChat(..) => "MoveDraftToNewChat",
             Self::RecoverAccount(..) => "RecoverAccount",
             Self::RestoreAccount(..) => "RestoreAccount",
             Self::AccountRestored(..) => "AccountRestored",
@@ -1148,6 +1159,7 @@ impl Action {
             Self::UnfoldEdits(..) => "UnfoldEdits",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
+            Self::DetailColoured(..) => "DetailColoured",
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
@@ -1243,6 +1255,7 @@ impl Action {
             Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
+            Self::ReadingMoved(..) => "ReadingMoved",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
             Self::ModelPicker(..) => "ModelPicker",
             Self::PermissionPicker(..) => "PermissionPicker",
@@ -1312,6 +1325,8 @@ impl Action {
                 | Self::AskDeliveringAgain(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
+                // A step stays plain until its colours arrive.
+                | Self::DetailColoured(..)
                 | Self::ChangesRecoloured(..)
                 | Self::RequestRead(..)
                 | Self::RequestsSettled(..)
@@ -1462,6 +1477,7 @@ impl Action {
             Self::DraftModel(target, _, _)
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
+            | Self::MoveDraftToNewChat(target)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)

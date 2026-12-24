@@ -3663,11 +3663,11 @@ fn select_failure_category(errors: &[StoreError]) -> SaveFailureCategory {
 fn save_refusal(failure: Option<SaveFailureCategory>) -> String {
     match failure {
         Some(category) => format!(
-            "workspace could not be saved: {}. {}",
+            "this window could not be saved: {}. {}",
             category.label(),
             category.guidance()
         ),
-        None => "the workspace hasn't finished saving yet. Try again in a moment.".to_owned(),
+        None => "this window hasn't finished saving yet. Try again in a moment.".to_owned(),
     }
 }
 
@@ -3692,7 +3692,7 @@ fn window_state_refusal(category: SaveFailureCategory, refused: &[QuarantinedWri
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "workspace could not be saved: storage refused part of the window's own state ({}): \
+        "this window could not be saved: storage refused part of the window's own state ({}): \
          {subjects}. {}",
         category.label(),
         quarantine_guidance(refused)

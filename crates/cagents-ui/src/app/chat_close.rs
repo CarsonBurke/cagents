@@ -53,6 +53,14 @@ impl Cagents {
             .initial_focus(widget::Id::new(CANCEL), widget::Id::new(CONFIRM))
     }
 
+    /// The chat the open question is about.
+    pub(super) fn chat_close_asking(&self) -> Option<CardId> {
+        self.dialogs
+            .chat_close_confirm
+            .as_ref()
+            .map(|intent| intent.card)
+    }
+
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
         self.reset_shared_removal_for_new_close(card);
@@ -82,12 +90,18 @@ impl Cagents {
         }
         // A question asked beside a close under way could end up under that
         // close's own dialog. A chat with nothing to ask doesn't have to wait.
-        if self.chat_close_dialog_visible()
-            || (self.chat_close_would_ask(card).is_some() && self.another_close_under_way(card))
-        {
-            self.queue_card_close(card, false);
+        if self.chat_close_dialog_visible() {
+            self.queue_card_close_behind_question(card, false);
             return Some(Task::none());
         }
+        if self.chat_close_would_ask(card).is_some()
+            && let Some(blocker) = self.close_to_wait_for(card)
+        {
+            self.queue_card_close_behind(card, blocker, false);
+            return Some(Task::none());
+        }
+        // Asked again, it may have stopped waiting for a stranded removal.
+        self.stop_waiting_to_close(card);
         self.ask_before_chat_close(card)
     }
 

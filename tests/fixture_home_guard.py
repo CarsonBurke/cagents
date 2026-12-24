@@ -106,7 +106,7 @@ SCENES = (
     "busy-workspace-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
-    "automation-account-scene.sh",
+    "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
@@ -121,8 +121,6 @@ SCENES = (
 )
 
 NOT_APPLICABLE = {
-    "ambition-forge.py": "reads and writes only under AMBITION_ROOT, which it refuses without the marker",
-    "ambition-run.py": "writes only in the new, empty root it makes; the Claude folder is only handed to the programs it runs",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",
@@ -170,6 +168,7 @@ EXTERNAL_GUARDED = {
     "cleared-terminal-recovery.py": "NewWriterContracts",
     "courier-receipt-lock.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
+    "foreign-draft-identity.py": "NewWriterContracts",
     "pull-request-reference-scope.py": "NewWriterContracts",
     "pull-request-reference-table.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
@@ -182,6 +181,7 @@ EXTERNAL_GUARDED = {
     "resumed-helper-scene.sh": "NewWriterContracts",
     "step-failures-scene.sh": "NewWriterContracts",
     "candidates-triage-scene.sh": "NewWriterContracts",
+    "steward-queue-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
     "mobile-computers-scene.sh": "NewWriterContracts",
     "website-scene.py": "NewWriterContracts",
@@ -1512,10 +1512,12 @@ class NewWriterContracts(Home):
     def test_fixture_seeders_refuse_an_unmarked_fixture(self):
         for script in ("work-board.py", "work-board-projects.py", "offline-review-cache.py",
                        "device-files-large.py",
-                       "stale-chat-copy.py", "pull-request-reference-scope.py",
+                       "stale-chat-copy.py", "foreign-draft-identity.py",
+                       "pull-request-reference-scope.py",
                        "pull-request-reference-table.py"):
             with self.subTest(script=script):
-                args = ["Example"] if script == "stale-chat-copy.py" else []
+                args = (["Example"] if script in ("stale-chat-copy.py", "foreign-draft-identity.py")
+                        else [])
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / script), *args],
                                       "CAGENTS_EVIDENCE_FIXTURE", self.home)
 
@@ -1552,6 +1554,7 @@ class NewWriterContracts(Home):
             ("resumed-helper", [], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("step-failures", ["theme", "dark"], "HOME", self.home / "home"),
             ("candidates-triage", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
+            ("steward-queue", ["queue"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("work-board", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("website", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
         ):

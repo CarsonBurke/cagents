@@ -332,6 +332,11 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     }
                     detail.push_str(diagnostic);
                 }
+                if detail.is_empty()
+                    && let Some(said) = &run.said
+                {
+                    detail.push_str(said);
+                }
                 if run.release_pending {
                     if !detail.is_empty() {
                         detail.push_str("; ");
@@ -391,6 +396,13 @@ fn detail_human(
         }
     }
     lines.extend(skipped_occurrences_human(firing, now_ms));
+    if let (cagents::automations::FiringState::Waiting, Some(agent)) = (firing.state, firing.agent)
+    {
+        lines.push(super::format::hint(&[(
+            format!("{} agent requests {agent}", super::format::program()),
+            "lists what it asks",
+        )]));
+    }
     lines.join("\n")
 }
 
@@ -684,6 +696,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -722,6 +735,7 @@ mod tests {
             diagnostic: Some(diagnostic.into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -770,6 +784,20 @@ mod tests {
             detail_human(&routed, Some(&result), 120_000),
             "00000000-0000-0000-0000-000000000001\tFinished\nRan on claude/system, the default account for its project.\nAll checks passed"
         );
+        let asking = Uuid::from_u128(4);
+        let waiting = Firing {
+            state: FiringState::Waiting,
+            agent: Some(asking.into()),
+            account: None,
+            ..routed
+        };
+        let shown = detail_human(&waiting, None, 120_000);
+        assert!(
+            shown.ends_with(&format!(
+                "\nhint: `cagents agent requests {asking}` lists what it asks"
+            )),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -806,6 +834,7 @@ mod tests {
             diagnostic: Some("Try later".into()),
             skipped_occurrences: None,
             account: None,
+            said: None,
         };
         let page = HistoryPage {
             firings: vec![firing],

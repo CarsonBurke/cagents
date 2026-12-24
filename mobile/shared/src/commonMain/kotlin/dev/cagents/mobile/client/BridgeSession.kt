@@ -22,10 +22,13 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerializationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
@@ -72,6 +75,13 @@ class BridgeSession(
     @kotlin.concurrent.Volatile
     private var lastSent: TimeMark = timeSource.markNow()
 
+    /** Since when each line other than a check has been leaving, waiting its turn included. */
+    private val leaving = MutableStateFlow<Map<Long, TimeMark>>(emptyMap())
+
+    /** When a line last took a while to leave: the end of it may still be on its way. */
+    @kotlin.concurrent.Volatile
+    private var lastHeldUp: TimeMark? = null
+
     /** What its messages go to, as the computer names it, once it has answered; null when it can't be asked after one. */
     @kotlin.concurrent.Volatile
     var service: String? = null
@@ -113,7 +123,12 @@ class BridgeSession(
      * Sends [call] and waits for its `ok`. Throws [RequestFailed] for an
      * `error` answer and [ConnectionLost] when the connection ends first.
      */
-    suspend fun call(call: Call): ServerLine.Ok {
+    suspend fun call(call: Call): ServerLine.Ok = send(call) {}
+
+    /** Asks whether the computer still answers, as [call] does, running [written] once the question has left. */
+    suspend fun ping(written: () -> Unit): ServerLine.Ok = send(Call.Ping, written)
+
+    private suspend fun send(call: Call, written: () -> Unit): ServerLine.Ok {
         val answer = CompletableDeferred<ServerLine.Ok>()
         val id = lock.withLock {
             ended?.let { throw ConnectionLost(it, unsent = true) }
@@ -123,8 +138,16 @@ class BridgeSession(
         }
         try {
             try {
-                channel.writeLine(encodeRequest(id, call))
-                lastSent = timeSource.markNow()
+                val asked = timeSource.markNow()
+                if (call != Call.Ping) leaving.update { it + (id to asked) }
+                try {
+                    channel.writeLine(encodeRequest(id, call))
+                } finally {
+                    leaving.update { it - id }
+                }
+                val sent = timeSource.markNow()
+                lastSent = sent
+                if (asked.elapsedNow() >= HELD_UP) lastHeldUp = sent
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -132,6 +155,7 @@ class BridgeSession(
                 channel.close()
                 throw ConnectionLost(e.message ?: "The connection was lost.")
             }
+            written()
             return answer.await()
         } finally {
             // A caller that stopped waiting, such as a timed-out ping, leaves nothing behind.
@@ -231,6 +255,13 @@ class BridgeSession(
     /** How long nothing has arrived from the computer: no line, and no part of one. */
     fun quietFor(): Duration = minOf(lastHeard.elapsedNow(), channel.lastActivity?.elapsedNow() ?: Duration.INFINITE)
 
+    /** When the network last took bytes of a line being written; see [LineChannel.lastWritten]. */
+    val lastWritten: TimeMark? get() = channel.lastWritten
+
+    /** Whether something such as a photo is slow to leave, or was less than [recent] ago. */
+    fun heldUp(recent: Duration): Boolean =
+        leaving.value.values.any { it.elapsedNow() >= HELD_UP } || lastHeldUp?.let { it.elapsedNow() < recent } == true
+
     /** How long this side has sent nothing. */
     fun silentFor(): Duration = lastSent.elapsedNow()
 
@@ -242,5 +273,10 @@ class BridgeSession(
     fun close() {
         isClosed = true
         channel.close()
+    }
+
+    private companion object {
+        /** How long a line takes to leave before it counts as held up. */
+        val HELD_UP = 1.seconds
     }
 }

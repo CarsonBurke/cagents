@@ -123,7 +123,7 @@ REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/
                      "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished")))
+                         "unfinished", "automations")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
@@ -203,7 +203,7 @@ JOBS = (
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
               sources=(*SENTINEL, "scripts/check-lane-isolation", "scripts/test-lib", "scripts/rust_modules.py",
-                       "scripts/rust-ci", "scripts/script_reads.py"),
+                       "scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py"),
               reads=(*MANIFESTS, ".github/workflows/rust.yml")),
         # Reads every script and Python test as text.
         Suite("script loader", "tests/script_loader.py", sources=LANDING, scans=("scripts/**", "tests/**")),
@@ -331,10 +331,6 @@ JOBS = (
                        "crates/cagents-repository/src/github/issue_status.rs"),
               reads=("tests/fixtures/lib/*",),
               syntax=(("sh", "tests/fixtures/fixture-gh.sh"),)),
-        Suite("ambition run", "tests/ambition_run_fixture.py",
-              sources=("tests/fixtures/ambition-run.py", "tests/fixtures/ambition-forge.py",
-                       "tests/fixtures/fixture-gh.sh", "tests/fixtures/lib/fixture-home.sh",
-                       "scripts/fixture_home.py")),
         Suite("Work board projects fixture", "tests/work_board_projects_fixture.py",
               sources=("tests/fixtures/work-board-projects.py", "tests/fixtures/fixture-gh.sh",
                        "scripts/fixture_home.py", "tests/fixtures/lib/fixture-home.sh"),
@@ -418,7 +414,7 @@ JOBS = (
                      "src/terminal/ipc/named.rs", "crates/cagents-host/src/host/client/older_clients.rs",
                      "tests/fixtures/protocol-contract/*", "tests/fixtures/wire-formats/**")),
         Suite("Rust lanes in CI", "tests/rust_ci.py",
-              sources=(*LANDING, "scripts/rust-ci", ".github/workflows/rust.yml", "scripts/cargo-lane")),
+              sources=(*LANDING, "scripts/rust-ci", "scripts/warm_target.py", ".github/workflows/rust.yml", "scripts/cargo-lane")),
         Suite("merge train", "tests/merge_train.py",
               sources=(*LANDING, "scripts/merge-train", "scripts/rust-ci", ".github/workflows/rust.yml",
                        "scripts/cargo-offload", "scripts/cargo_build_layout.py", "scripts/cargo_lease_timing.py",

@@ -2297,7 +2297,7 @@ impl Codex {
                             .into(),
                     );
                     let folder = crate::chat::readable::value(&params["grantRoot"]);
-                    beyond_parts.push_str(&format!("\nRequested root:\n{folder}"));
+                    beyond_parts.push_str(&format!("\nAsks to write in:\n{folder}"));
                     subject.detail("Asks to write in", folder);
                 }
                 subject.unshown = unshown.join(" ");
@@ -2408,7 +2408,24 @@ impl Codex {
                     }
                     Some("form") => {
                         match super::super::elicitation::form(&params["requestedSchema"], super::super::elicitation::Dialect::Mcp) {
-                            Ok((_, value)) => { fields = value; actions.insert("accept".into(), json!("accept")); }
+                            Ok((_, value)) => {
+                                fields = value;
+                                actions.insert("accept".into(), json!("accept"));
+                                if fields.is_empty() {
+                                    let lasting = actions.len();
+                                    actions.extend(terms::lasting_tool_approvals(&params["_meta"]));
+                                    // A server can send the same marks itself, so what is
+                                    // allowed to last says whose request it is, whatever
+                                    // the server's own words say. Codex runs the person's
+                                    // connectors as one server of its own.
+                                    if actions.len() > lasting
+                                        && let Some(server) = params["serverName"].as_str()
+                                        && server != "codex_apps"
+                                    {
+                                        description.push_str(&format!("\nAsked for by the MCP server {server}."));
+                                    }
+                                }
+                            }
                             Err(error) => description.push_str(&format!("\nCannot safely render this form: {error}. Decline/cancel remain available.")),
                         }
                     }
@@ -2515,6 +2532,8 @@ impl Codex {
                     )?;
                     let content = form.content(&answers)?;
                     json!({"action":"accept","content":content})
+                } else if let Some(persist) = terms::persistence(&action) {
+                    json!({"action":"accept","content":{},"_meta":{"persist":persist}})
                 } else {
                     json!({"action":choice})
                 }
@@ -2522,6 +2541,7 @@ impl Codex {
         };
         self.idle_retirement.changed_settings |= result["scope"] == "session"
             || result["decision"] == "acceptForSession"
+            || result["_meta"]["persist"] == "session"
             || result["decision"].get("acceptSettings").is_some()
             || result["decision"]
                 .get("acceptWithExecpolicyAmendment")

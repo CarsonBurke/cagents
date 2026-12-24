@@ -20,11 +20,8 @@ impl State {
         self.steward = queue;
     }
 
-    pub fn report_steward_error(&mut self, error: &str) {
-        self.notice = Some(format!(
-            "The steward queue couldn’t be changed. {}",
-            design::failure_cause(error)
-        ));
+    pub fn report_steward_error(&mut self, what: &str, error: &str) {
+        self.notice = Some(format!("{what} {}", design::failure_cause(error)));
     }
 
     fn queue_item(&self) -> Option<ItemRef> {
@@ -41,9 +38,13 @@ impl State {
         Some((queue, queue.of(&self.queue_item()?)?))
     }
 
+    fn is_merged(&self) -> Option<bool> {
+        Some(self.target.as_ref()?.pull_request.state.0 == "MERGED")
+    }
+
     /// Whether there is something to do with it in the queue: while it is
     /// open, or still there.
-    fn offers_stewarding(&self) -> bool {
+    pub(super) fn offers_stewarding(&self) -> bool {
         self.steward.is_some()
             && self.target.as_ref().is_some_and(|target| {
                 target.pull_request.state.0 == "OPEN" || self.stewarded().is_some()
@@ -62,7 +63,7 @@ impl State {
         let queue = self.steward.as_deref()?;
         let open = self.steward_menu == Some(self.generation);
         let label = match self.stewarded() {
-            Some((queue, entry)) => steward_ui::line(queue, entry),
+            Some((queue, entry)) => steward_ui::line(queue, entry, self.is_merged()),
             None => "Steward".to_owned(),
         };
         let id = self.question_ids.steward.clone();
@@ -86,8 +87,9 @@ impl State {
     /// Its state in the queue, under what else is known of it.
     pub(super) fn steward_note(&self) -> Option<Element<'_, Action>> {
         let (queue, entry) = self.stewarded()?;
+        let merged = self.is_merged();
         // A note the state needs is said here, where there is room for it.
-        let state = steward_ui::state_text(steward_ui::line(queue, entry), entry);
+        let state = steward_ui::state_text(steward_ui::line(queue, entry, merged), entry, merged);
         Some(match &entry.note {
             Some(note) => widget::column::with_children(vec![
                 state,

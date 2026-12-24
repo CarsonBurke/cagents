@@ -17,8 +17,8 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, Outcome, RECENT, RECHECK, RETRY,
-    Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
+    Asked, Attempt, Continuations, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT,
+    RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
     unfinished, with_registry,
@@ -543,6 +543,8 @@ impl Continuations {
             Some(false) => {}
             // Its owner waits for it, and learns from its answer.
             None if wait.run.is_some() => {}
+            // The person has already said to go on.
+            None if self.pressed(wait.lineage) => {}
             None if wait.phase == WaitPhase::Waiting => wait.phase = WaitPhase::Asking,
             None => {}
         }
@@ -1005,13 +1007,26 @@ fn arrived_in(
 /// `None` where its history doesn't tell.
 fn went_on(wait: &LimitWait, launch: &Launch, snapshot: Option<&Snapshot>) -> Option<bool> {
     let point = wait.point.as_ref()?;
-    if point.advanced_on_disk(launch) {
+    if snapshot.is_some_and(|snapshot| point.advanced_in(launch.provider, snapshot))
+        || point.advanced_on_disk(launch)
+    {
         return Some(true);
     }
-    let last = snapshot
-        .and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot))
-        .or_else(|| ResumePoint::saved(launch))?;
-    Some(last != *point)
+    let live = snapshot.and_then(|snapshot| ResumePoint::capture(launch.provider, snapshot));
+    let from_disk = live.is_none();
+    if live.or_else(|| ResumePoint::saved(launch))? == *point {
+        return Some(false);
+    }
+    // Another turn is the last. That is a later one, unless the history lacks
+    // the turn the limit stopped: the provider may have refused its message
+    // before saving it, and then the last turn is an older one.
+    match point.is_saved(launch) {
+        Some(false) => None,
+        // It began no turn of its own, or it was found above: it was taken
+        // into one under way, and nothing tells whether that is the last.
+        Some(true) if from_disk => None,
+        _ => Some(true),
+    }
 }
 
 /// Whether what is known of the accounts now lets `wait` go on before what it
@@ -1022,7 +1037,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
         return Ok(true);
     };
     let provider = wait.session.launch.provider;
-    let accounts = AccountSelection::current(host)?.for_conversation();
+    let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
     if let Some(own) = wait
@@ -1054,9 +1069,19 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     })?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
+    // Close to the reset, an agent isn't moved by an old reading alone.
+    let near = waits
+        .until_ms
+        .is_some_and(|until| until <= after(accounts.now(), NEAR_RESET));
+    let accounts = accounts.unattended(wait.run.is_some() && !near);
     Ok(accounts
-        .select_elsewhere(provider, &left, model, effort)
-        .is_some())
+        .decide(&account_selection::Work::GoOn {
+            provider,
+            left: &left,
+            model,
+            reasoning_effort: effort,
+        })
+        .is_ok())
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old

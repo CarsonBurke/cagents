@@ -52,14 +52,17 @@ pub(super) fn browser_reload_chord() -> String {
 
 /// Every chord a focused browser pane answers, with the message it sends.
 #[cfg(target_os = "linux")]
-pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
+pub(super) fn browser_chords() -> [(String, fn(CardId) -> Message); 7] {
+    let primary = settings::ModifierNames::CURRENT.primary;
     [
-        (
-            format!("{}+L", settings::ModifierNames::CURRENT.primary),
-            Message::FocusBrowserAddress,
-        ),
+        (format!("{primary}+L"), Message::FocusBrowserAddress),
         (browser_reload_chord(), Message::BrowserReload),
         ("F5".to_owned(), Message::BrowserReload),
+        (
+            format!("{primary}+Shift+R"),
+            Message::BrowserReloadPastCache,
+        ),
+        ("Shift+F5".to_owned(), Message::BrowserReloadPastCache),
         (BROWSER_BACK_CHORD.to_owned(), Message::BrowserBack),
         (BROWSER_FORWARD_CHORD.to_owned(), Message::BrowserForward),
     ]
@@ -167,6 +170,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
+        | Message::ShowBeside { .. }
         | Message::PaneWidgetFocused(_)
         | Message::MovePaneToChannel { .. }
         | Message::MovePaneBack { .. }
@@ -189,12 +193,15 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewBrowser
         | Message::RetryCard(_)
         | Message::FocusAdjacent(_)
+        | Message::Travel(_)
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
+        | Message::ReviewStepFile { .. }
+        | Message::ReviewFinishFile { .. }
         | Message::ReviewFilePanelResize { .. }
         | Message::ReviewFilePanelResizeFinished
         | Message::ContextSection(_)
@@ -268,6 +275,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
+        | Message::BrowserReloadPastCache(_)
         | Message::BrowserStop(_)
         | Message::BrowserView(..)
         | Message::FocusBrowserAddress(_)
@@ -465,6 +473,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
             | Message::FocusCard(_)
+            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::TerminalReviewMode { .. }
             | Message::FocusAdjacent(_)
@@ -511,6 +520,7 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
     !matches!(
         message,
         Message::FocusCard(_)
+            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
@@ -526,7 +536,8 @@ pub(super) fn observes_workspace_model(message: &Message) -> bool {
 }
 
 /// Messages that may run while background repository loads wait for their
-/// shared reconciliation: further loads, which join it, and the reconciliation.
+/// shared reconciliation: further loads, which join it, the reconciliation,
+/// and the projection the loads owe, which it finds already run.
 pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
     matches!(
         message,
@@ -534,6 +545,23 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
             open_cards: false,
             ..
         } | Message::RepositoryReconciliationDue
+            | Message::SharedProjectionDue
+    )
+}
+
+/// Background arrivals that come in runs, one per conversation or project, and
+/// may share one full projection; see [`projection_state::SharedProjection`].
+/// Their handlers read the workspace itself, never what an earlier arrival in
+/// the run would have projected from it.
+pub(super) fn shares_projection(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
+            | Message::GitUi(_)
+            | Message::RepositoryLoaded {
+                open_cards: false,
+                ..
+            }
     )
 }
 

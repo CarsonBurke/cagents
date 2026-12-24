@@ -412,12 +412,16 @@ fn a_device_reads_a_conversations_opening_and_checks_from_its_own_history() {
         serde_json::from_value(json!({"provider": Provider::Claude, "session": id, "turn": turn}))
             .unwrap()
     };
-    match ask(&Request::Advanced {
-        checks: vec![
-            (launch.clone(), point(&first)),
-            (launch.clone(), point(&sent)),
-        ],
-    }) {
+    let checks = vec![
+        (launch.clone(), point(&first)),
+        (launch.clone(), point(&sent)),
+    ];
+    assert_eq!(
+        super::advanced(&checks, Duration::ZERO),
+        [false, false],
+        "out of time, both stay on offer"
+    );
+    match ask(&Request::Advanced { checks }) {
         Ok(Reply::Advanced(answers)) => assert_eq!(answers, [true, false]),
         reply => panic!("unexpected reply {reply:?}"),
     }

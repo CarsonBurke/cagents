@@ -2,7 +2,7 @@
 //! observations. Provider execution stays in the shared execution service.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, Weak},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -21,7 +21,7 @@ use super::{
     service, sign_in_notices,
 };
 use crate::{
-    automations::{Firing, FiringState, SessionMode, Trigger},
+    automations::{Automation, Firing, FiringState, SessionMode, Trigger},
     host::{
         agent_execution::{self, continuation::Routed},
         model::{AccountRoute, AutomationsChanged, Claimed, SlotRetry},
@@ -385,7 +385,7 @@ impl Handle {
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id);
+        let routed = self.route(&host, id, None);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -426,7 +426,7 @@ impl Handle {
         // The scheduler closes an agent that outlived its reuse time when it
         // wakes; a prompt can arrive first, as after the computer sleeps.
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id);
+        let routed = self.route(&host, id, None);
         let claim = self
             .0
             .registry
@@ -468,7 +468,7 @@ impl Handle {
         merge: &crate::automations::merges::Merge,
     ) -> Result<(), String> {
         let trigger = merge.trigger(Uuid::new_v4());
-        self.fire_on_event(id, execution_revision, trigger, &merge.input())
+        self.fire_on_event(id, execution_revision, trigger, &merge.input(), None)
     }
 
     /// Starts a run of `id`, an automation that works through the steward
@@ -488,22 +488,24 @@ impl Handle {
             mode: work.mode,
         };
         let input = serde_json::to_string(work).map_err(|error| error.to_string())?;
-        self.fire_on_event(id, execution_revision, trigger, &input)
+        self.fire_on_event(id, execution_revision, trigger, &input, Some(&work.project))
     }
 
+    /// `project` is where the run works, if not in the automation's own.
     fn fire_on_event(
         &self,
         id: Uuid,
         execution_revision: u64,
         trigger: Trigger,
         input: &str,
+        project: Option<&Path>,
     ) -> Result<(), String> {
         let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
         self.retire_expired_reuse(&host, Some(id));
-        let routed = self.route(&host, id);
+        let routed = self.route(&host, id, project);
         let claim = self
             .0
             .registry
@@ -573,8 +575,9 @@ impl Handle {
     /// start: its directory and account are checked before a firing is
     /// accepted, so one refused leaves no agent or channel behind. Reads both,
     /// so no registry lock is held. What else can't be read is left to the
-    /// launch, which says what is wrong with it.
-    fn route(&self, host: &SharedHost, id: Uuid) -> Routed {
+    /// launch, which says what is wrong with it. A run that works in another
+    /// `project` than the automation's own takes the account chosen for that.
+    fn route(&self, host: &SharedHost, id: Uuid, project: Option<&Path>) -> Routed {
         let automation = self
             .0
             .registry
@@ -582,12 +585,15 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .automation_for_start(id);
         automation
-            .and_then(|(automation, identity)| {
-                let definition = &automation.definition;
+            .and_then(|(mut automation, identity)| {
+                let definition = &mut automation.definition;
                 if let Err(why) = service::validate_target(host, definition, &identity)
                     .and_then(|_| agent_execution::selected_account(&definition.agent))
                 {
                     return Ok(Routed::to(AccountRoute::Refused(why)));
+                }
+                if let Some(project) = project {
+                    definition.agent.target.repository = project.to_owned();
                 }
                 agent_execution::continuation::route(host, definition)
             })
@@ -595,6 +601,23 @@ impl Handle {
                 tracing::debug!(%id, %error, "cannot tell whether an automation's account can take its work");
                 Routed::to(AccountRoute::Saved)
             })
+    }
+
+    /// [`Self::route`] for a run already claimed.
+    fn route_firing(&self, host: &SharedHost, firing: &Firing) -> Routed {
+        let project = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .steward_project(firing);
+        match project {
+            Ok(project) => self.route(host, firing.automation, project.as_deref()),
+            Err(error) => {
+                tracing::debug!(firing = %firing.id, %error, "cannot tell which project's account a run takes");
+                Routed::to(AccountRoute::Saved)
+            }
+        }
     }
 
     fn claim_manual(
@@ -820,6 +843,106 @@ impl Handle {
         }
     }
 
+    /// Starts what `automation`, whose time has come, is due, or records what
+    /// it missed.
+    fn start_due(
+        &self,
+        host: &SharedHost,
+        automation: &Automation,
+        now: u64,
+        checking: &mut bool,
+        slot_delay: &mut Option<Duration>,
+    ) -> Result<(), String> {
+        let Some(previous) = &automation.next else {
+            return Ok(());
+        };
+        let Some(schedule) = automation.definition.when.schedule() else {
+            return Ok(());
+        };
+        let plan = match Compiled::new(schedule).and_then(|schedule| schedule.due(previous, now)) {
+            Ok(plan) => plan,
+            // Its schedule can't be worked out, as when a system update took
+            // its time zone away. It never comes right by itself.
+            Err(error) => {
+                return self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pause_unschedulable_automation(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        error,
+                        now,
+                    );
+            }
+        };
+        if let Some(occurrence) = plan.fire {
+            let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
+                self.0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .skip_automation_deadlines(
+                        automation.id,
+                        automation.execution_revision,
+                        previous,
+                        occurrence.clone(),
+                        now,
+                    )?;
+                &occurrence
+            } else {
+                previous
+            };
+            let routed = self.route(host, automation.id, None);
+            let claim = {
+                let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                // One started just before it may have taken the last slot.
+                if registry.awaits_precheck_slot(automation.id, now)? {
+                    return Ok(());
+                }
+                registry.claim_automation_routed(
+                    automation.id,
+                    automation.execution_revision,
+                    Some(expected),
+                    Trigger::Scheduled {
+                        occurrence: occurrence.clone(),
+                    },
+                    Some(plan.next),
+                    false,
+                    None,
+                    &routed.route,
+                    now,
+                )?
+            };
+            routed.accepted(claim.accepted.as_ref());
+            *checking |= claim.created
+                && claim.firing.state == FiringState::Prechecking
+                && claim.definition.precheck.is_some();
+            if claim.created && claim.firing.awaits_start() {
+                // Refused just now: the next wake starts its timer.
+                *slot_delay = Some(
+                    slot_delay.map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
+                );
+            }
+            self.launch(host, claim)?;
+        } else {
+            self.0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .skip_automation_deadlines(
+                    automation.id,
+                    automation.execution_revision,
+                    previous,
+                    plan.next,
+                    now,
+                )?;
+        }
+        Ok(())
+    }
+
     fn history_retry_remaining(&self) -> Option<Duration> {
         let mut state = self.0.wake.state.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -1019,80 +1142,23 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .due_automations(now, 4)?;
+        // One that can't start leaves the others their turn.
+        let mut failed = None;
         for automation in due {
-            let Some(previous) = &automation.next else {
-                continue;
-            };
-            let Some(schedule) = automation.definition.when.schedule() else {
-                continue;
-            };
-            let plan = Compiled::new(schedule)?.due(previous, now)?;
-            if let Some(occurrence) = plan.fire {
-                let expected = if plan.missed && occurrence.due_ms > previous.due_ms {
-                    self.0
-                        .registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .skip_automation_deadlines(
-                            automation.id,
-                            automation.execution_revision,
-                            previous,
-                            occurrence.clone(),
-                            now,
-                        )?;
-                    &occurrence
-                } else {
-                    previous
-                };
-                let routed = self.route(host, automation.id);
-                let claim = self
-                    .0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .claim_automation_routed(
-                        automation.id,
-                        automation.execution_revision,
-                        Some(expected),
-                        Trigger::Scheduled {
-                            occurrence: occurrence.clone(),
-                        },
-                        Some(plan.next),
-                        false,
-                        None,
-                        &routed.route,
-                        now,
-                    )?;
-                routed.accepted(claim.accepted.as_ref());
-                checking |= claim.created
-                    && claim.firing.state == FiringState::Prechecking
-                    && claim.definition.precheck.is_some();
-                if claim.created && claim.firing.awaits_start() {
-                    // Refused just now: the next wake starts its timer.
-                    slot_delay = Some(
-                        slot_delay
-                            .map_or(SlotBackoff::FIRST, |delay| delay.min(SlotBackoff::FIRST)),
-                    );
-                }
-                self.launch(host, claim)?;
-            } else {
-                self.0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .skip_automation_deadlines(
-                        automation.id,
-                        automation.execution_revision,
-                        previous,
-                        plan.next,
-                        now,
-                    )?;
+            if let Err(error) =
+                self.start_due(host, &automation, now, &mut checking, &mut slot_delay)
+            {
+                tracing::warn!(%error, automation = %automation.id, "a due automation could not start");
+                failed.get_or_insert(error);
             }
+        }
+        if let Some(error) = failed {
+            return Err(error);
         }
         let (automation_deadline, history_deadline) = {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             (
-                registry.next_automation_deadline()?,
+                registry.next_automation_deadline(now)?,
                 registry.next_removed_automation_history_deadline(),
             )
         };
@@ -1226,7 +1292,7 @@ impl Handle {
         {
             return Ok(true);
         }
-        let routed = self.route(host, firing.automation);
+        let routed = self.route_firing(host, firing);
         let retry = self
             .0
             .registry
@@ -1388,7 +1454,7 @@ impl Handle {
         firing: &Firing,
         unsent: crate::agent_execution::Accepted,
     ) -> Result<crate::agent_execution::Accepted, String> {
-        let routed = self.route(host, firing.automation);
+        let routed = self.route_firing(host, firing);
         let AccountRoute::On(on) = &routed.route else {
             return Ok(unsent);
         };
@@ -1614,7 +1680,7 @@ impl Handle {
                 return Ok(true);
             }
             Ok(Status::Complete(outcome)) => {
-                let routed = self.route(host, firing.automation);
+                let routed = self.route_firing(host, firing);
                 let accepted = self.0.registry.lock().unwrap_or_else(|p| p.into_inner()).finish_automation_precheck_routed(firing.id, outcome, &routed.route, now)?;
                 routed.accepted(accepted.as_ref());
                 if let Some(accepted) = accepted {

@@ -170,6 +170,7 @@ icons! {
     Warning => "warning",
     Worktree => "worktree",
     WorktreeAdd => "worktree-add",
+    Wrap => "wrap",
     ZoomFit => "zoom-fit",
     ZoomIn => "zoom-in",
     ZoomOut => "zoom-out",
@@ -201,6 +202,20 @@ impl From<Icon> for Handle {
 /// row. Use this outside buttons, where no control style supplies icon color.
 pub fn passive_icon<'a, Message: 'a>(icon: impl Into<Handle>, size: u16) -> Element<'a, Message> {
     tinted_icon(icon, size, crate::design::muted_icon_color)
+}
+
+/// A project's own picture, or the folder it is without one.
+pub fn project_icon<'a, Message: 'a>(
+    avatar: Option<&cosmic::iced::advanced::image::Handle>,
+    size: u16,
+) -> Element<'a, Message> {
+    match avatar {
+        Some(avatar) => cosmic::iced::widget::image(avatar.clone())
+            .width(size)
+            .height(size)
+            .into(),
+        None => passive_icon(Icon::Folder, size),
+    }
 }
 
 /// [`passive_icon`] in `color`, for one that carries a state on a neutral

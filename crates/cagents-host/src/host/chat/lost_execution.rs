@@ -117,6 +117,43 @@ pub(super) fn refuse_scheduled_agent(host: &SharedHost, session: &Session) -> Re
     Ok(())
 }
 
+/// Whether nothing of `session` still runs, whose helper left no word of how
+/// it ended. True only while the caller claims the conversation, as an exact
+/// close does; see [`settle_lost_execution`].
+pub(in crate::host) fn nothing_runs(host: &SharedHost, session: &Session) -> Result<bool, String> {
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !claimed_for_close(&state, session) {
+            return Ok(false);
+        }
+        state.proof().clone()
+    };
+    Ok(what_holds(host, session, &proof)?.is_none())
+}
+
+/// Holds an automation's lost agent while its close commits, where its helper
+/// left no word and [`nothing_runs`] of it. `None` leaves it to the ordinary
+/// close, whose refusal says what holds it.
+pub(in crate::host) fn fence_lost_automation(
+    host: &SharedHost,
+    session: &Session,
+    console: Option<&crate::model::TerminalSession>,
+) -> Result<Option<LostHolderFence>, String> {
+    let Ok(fence) = reserve_unhosted_allocation(host, session, console) else {
+        return Ok(None);
+    };
+    Ok(nothing_runs(host, session)?.then_some(LostHolderFence(fence)))
+}
+
+/// Lets go of what was kept for `session` until its helper answered, once its
+/// close or release is saved. The caller still claims the conversation.
+pub(in crate::host) fn let_go_of_lost(host: &SharedHost, session: &Session) {
+    let _ = return_listener_allocation(session);
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_native_adoption(session.id);
+}
+
 /// Gives back the listener allocation of a Codex conversation whose provider
 /// has ended, as its holder does when it releases. A holder that died never
 /// will, and its directory would outlive the conversation. An endpoint that
@@ -279,7 +316,8 @@ pub(super) fn registered_native_owner(
 /// [`crate::daemon::lost_processes`]). The person closes it again afterwards.
 ///
 /// A conversation's processes are those in a dead helper's session or its
-/// provider's process group, for every owner of this boot registered for it,
+/// provider's process group, for every owner of this boot registered for it
+/// and every start of it whose helper was killed,
 /// and for Codex the provider named by its listener directory with its group:
 /// exactly what its Close counts. Only those of `end` are ended, the ones the
 /// person was shown, so a process found later is shown before it is ended. A
@@ -296,7 +334,8 @@ pub(in crate::host) fn lost_processes(
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chat_handoffs.contains_key(&session.id)
             || state.native_actor_startups.values().any(|startup| {
-                startup.source.id == session.id || startup.requested.id == session.id
+                (startup.source.id == session.id || startup.requested.id == session.id)
+                    && startup.context.killed_startup().is_none()
             })
         {
             return Err(lost_execution_refusal(session, Holds::InProgress));
@@ -312,17 +351,21 @@ pub(in crate::host) fn lost_processes(
     if owners.iter().any(|owner| owner.holder.is_current()) {
         return Err(HELPER_STILL_RUNS.into());
     }
+    // A start whose helper was killed may be registered nowhere else.
+    let killed = retained_actor::killed_startup_owners(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        session,
+    );
     let listener = session
         .owned_codex_listener
         .as_ref()
         .filter(|_| session.owns_codex_listener());
     let census = || -> Result<Vec<crate::daemon::lost_processes::Survivor>, String> {
         let mut found = Vec::new();
-        for owner in &owners {
-            found.extend(crate::daemon::lost_processes::census(
-                &owner.holder,
-                &owner.root,
-            )?);
+        let registered = owners.iter().map(|owner| (&owner.holder, &owner.root));
+        let killed = killed.iter().map(|(helper, root)| (helper, root));
+        for (holder, root) in registered.chain(killed) {
+            found.extend(crate::daemon::lost_processes::census(holder, root)?);
         }
         if let Some(listener) = &listener {
             #[cfg(target_os = "linux")]
@@ -431,6 +474,9 @@ pub(super) fn what_holds_after_startup(
             || state.chat_handoffs.contains_key(&session.id)
             || state.native_actor_startups.values().any(|startup| {
                 (startup.source.id == session.id || startup.requested.id == session.id)
+                    // One whose helper was killed after its installation has
+                    // nothing more to report. What it left is read below.
+                    && !(startup.failed_close.is_some() && startup.context.killed_startup().is_some())
                     && settled_startup.is_none_or(|settled| {
                         !Arc::ptr_eq(&startup.context, &settled.startup.context)
                     })

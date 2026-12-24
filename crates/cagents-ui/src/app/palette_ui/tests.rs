@@ -733,7 +733,7 @@ fn the_keyboard_scrolls_the_results_it_builds_to_the_selection() {
         .map(|index| {
             app.palette_entry(
                 (
-                    format!("Open workspace: {index}"),
+                    format!("Open worktree: {index}"),
                     Detail::Text(String::new()),
                     // Each its own result, as panes are.
                     Message::Palette(Action::FocusPane(CardId::new())),
@@ -845,7 +845,7 @@ fn many_results_build_only_the_rows_in_and_near_view() {
         .map(|index| {
             app.palette_entry(
                 (
-                    format!("Open workspace: {index}"),
+                    format!("Open worktree: {index}"),
                     Detail::Text(String::new()),
                     Message::RunCommand(Command::NewTerminal),
                 ),
@@ -914,7 +914,8 @@ fn palette_command_uses_new_settings_destination_for_restoration() {
     let mut tree = Tree::new(focus_fixture_view(&app).as_widget());
     let open = app.update_palette(Action::Open);
     let _ = app.update_palette(Action::Query("open settings".into()));
-    assert_eq!(app.palette_entries().len(), 1);
+    // Opening the settings file answers to the same words, after the pane.
+    assert_eq!(app.palette_entries()[0].0, "Open settings");
     let _ = focus_fixture_step(&app, &mut tree, &renderer, open, false);
     let submit = app.update_palette(Action::Submit);
     let destination = app.workspace.focused().unwrap();
@@ -1222,10 +1223,13 @@ fn what_is_typed_finds_what_it_means_first() {
         ("find", "Find in pane"),
         ("resume", "Resume chat"),
         ("history", "Resume chat"),
-        ("add project", "New project"),
+        ("add project", "Open project folder"),
+        ("new project", "Open project folder"),
+        ("next workspace", "Next channel or worktree"),
+        ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
         ("onboard", "Open channel: New onboarding · cagents"),
-        ("fix-sidebar", "Open workspace: fix-sidebar · cagents"),
+        ("fix-sidebar", "Open worktree: fix-sidebar · cagents"),
     ] {
         drop(app.update_palette(Action::Query(query.into())));
         let found = app
@@ -1306,12 +1310,12 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Find in pane",
         "Cycle pane width",
         "Commit changes",
-        "Next workspace",
+        "Next channel or worktree",
         "Show projects needing attention",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
-    assert!(offers(&empty, "New project"));
+    assert!(offers(&empty, "Open project folder"));
 }
 
 /// A page of Settings opens on the page, whichever was shown last.

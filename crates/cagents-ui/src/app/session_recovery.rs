@@ -134,9 +134,9 @@ impl Cagents {
         };
         Some(crate::ui_controls::owned(
             intent.clone(),
-            crate::ui_controls::button::secondary("Recover terminal ownership…")
+            crate::ui_controls::button::secondary("Move terminal to this pane…")
                 .id(widget::Id::new("session-recovery.open"))
-                .name("Review recovery of the refused terminal from its closed pane")
+                .name("Move the terminal here from its closed pane")
                 .on_press_maybe(
                     (!self.modal_is_open())
                         .then_some(Message::SessionRecovery(Action::Open(Box::new(intent)))),
@@ -190,7 +190,7 @@ impl Cagents {
                                 .closed_terminal_pane_adoption(&snapshot, card, terminal)
                                 .map_err(|error| error.to_string())?
                                 .ok_or_else(|| {
-                                    "Storage no longer has the exact closed owner in this window."
+                                    "The closed pane that had this terminal is no longer saved."
                                         .to_owned()
                                 })?;
                             Review::from_snapshot(&snapshot, recovery)
@@ -216,7 +216,7 @@ impl Cagents {
                     }
                     Ok(_) => {
                         self.session_recovery.error = Some(
-                            "The refused pane changed. Cancel and review the current save notice."
+                            "This pane has changed. Cancel, then check the save notice again."
                                 .into(),
                         )
                     }
@@ -235,7 +235,7 @@ impl Cagents {
                 if !self.session_recovery_review_is_current(&review) {
                     self.session_recovery.focus = 0;
                     self.session_recovery.error = Some(
-                        "The refused pane changed. Cancel and review the current save notice."
+                        "This pane has changed. Cancel, then check the save notice again."
                             .into(),
                     );
                     return recovery_focus(0);
@@ -256,7 +256,7 @@ impl Cagents {
                         Ok(receipt) => tokio::task::spawn_blocking(move || {
                             receipt
                                 .recv()
-                                .map_err(|error| format!("Session writer disconnected: {error}"))
+                                .map_err(|error| format!("Saving stopped: {error}"))
                                 .and_then(|result| result)
                         })
                         .await
@@ -372,9 +372,9 @@ impl Cagents {
             return None;
         }
         let mut rows: Vec<Element<'_, Message>> = vec![
-            design::title("Recover terminal ownership?").into(),
+            design::title("Move the terminal to this pane?").into(),
             notice_body(
-                "The live pane has not been saved because its terminal belongs to a closed pane. Recovery preserves the closed pane's history and saves this window's current layout, panes, and drafts together.",
+                "This pane isn't being saved, because its terminal still belongs to a closed pane. Moving the terminal here keeps the closed pane's history, and saves this window's layout, panes and drafts.",
             ),
         ];
         if let Some(review) = &state.review {
@@ -389,16 +389,16 @@ impl Cagents {
                 .filter(|title| !title.is_empty())
                 .unwrap_or(&review.target_title);
             rows.push(notice_detail(format!(
-                "Closed pane: “{}”\nLive pane: “{}”",
+                "Closed pane: “{}”\nThis pane: “{}”",
                 source_title, target_title
             )));
-            rows.push(notice_detail("Only this exact closed owner's terminal will move to the live pane. Recovery does not start, stop, or replace the terminal. If either pane's identity or saved state changed, storage refuses the transfer."));
+            rows.push(notice_detail("The terminal keeps running as it is. If either pane has changed since, nothing moves."));
         }
         if state.preparing {
-            rows.push(notice_detail("Verifying the saved closed owner…"));
+            rows.push(notice_detail("Checking the closed pane…"));
         }
         if state.pending {
-            rows.push(notice_detail("Saving the recovered workspace…"));
+            rows.push(notice_detail("Moving and saving…"));
         }
         if let Some(error) = &state.error {
             rows.push(notice_detail(error));
@@ -409,7 +409,7 @@ impl Cagents {
                 .on_press_maybe(
                     (!state.pending).then_some(Message::SessionRecovery(Action::Cancel)),
                 ),
-            crate::ui_controls::button::primary("Recover and save")
+            crate::ui_controls::button::primary("Move and save")
                 .id(widget::Id::new("session-recovery.confirm"))
                 .on_press_maybe(
                     (!state.pending

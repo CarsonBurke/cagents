@@ -704,7 +704,7 @@ impl Application for Editor {
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
                     if self.note_operation_recovery_close_blocked() {
-                        self.notice = Some("Finish or resolve retained file operations before closing this window.".into());
+                        self.notice = Some("A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into());
                         return Task::none();
                     }
                     if self
@@ -1893,7 +1893,6 @@ impl Application for Editor {
                     self.shortcut_draft = self.shortcuts.clone();
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
-                        tab.runtime.set_wrap(self.settings.editor_wrap());
                         tab.runtime
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime.set_syntax_theme(self.settings.syntax_theme());
@@ -1901,11 +1900,13 @@ impl Application for Editor {
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
+                    let wrap = self.settings.editor_wrap();
                     let runtime_tasks = self
                         .tabs
                         .iter_mut()
                         .map(|tab| {
                             Task::batch([
+                                repository_task(tab.runtime.set_wrap(wrap)),
                                 repository_task(
                                     tab.runtime
                                         .update_find_preferences(tab.id, options, preserve),
@@ -2430,13 +2431,7 @@ impl Application for Editor {
         // The COSMIC header above has no separator of its own: always rule
         // off the content below it, tabs or placeholder alike.
         body.push(design::horizontal_rule());
-        body.push(
-            self.operation_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .view()
-                .map(Message::OperationRecovery),
-        );
+        body.extend(self.operation_recovery_strip());
         if let Some(tab) = self.current() {
             let mut editor = Vec::new();
             let mut toolbar_controls = Vec::new();

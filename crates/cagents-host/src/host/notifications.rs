@@ -125,6 +125,26 @@ struct QueuedReviewUpdate {
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
 
+/// A request an agent saved for the person to decide, as to schedule work. It
+/// waits whatever its conversation does meanwhile, until it is decided.
+const SAVED_REQUEST_PREFIX: &str = "saved-request:";
+
+fn saved_request_key(id: Uuid) -> String {
+    format!("{SAVED_REQUEST_PREFIX}{id}")
+}
+
+/// Whether the unread notice of `unread` stays when `later` arrives for the same
+/// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
+/// request, which its agent finishing leaves undecided. The person was told of
+/// the request once, and isn't told again at the end of each turn.
+fn outlasts(unread: &Event, later: &Event) -> bool {
+    matches!(later.target, Target::Session(_))
+        && (unread.evidence.kind.outlasts(later.evidence.kind)
+            || unread.evidence.kind == Kind::Waiting
+                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && later.evidence.kind == Kind::Succeeded)
+}
+
 fn terminal_wait_prefix(boot: &BootId, process: AgentProcessIdentity) -> String {
     format!(
         "{TERMINAL_WAIT_PREFIX}{boot}:{}:{}:",
@@ -149,10 +169,11 @@ impl WaitingClear {
     fn matches(&self, event: &Event) -> bool {
         event.evidence.kind == Kind::Waiting
             && event.target == self.target
-            && self
-                .source_prefix
-                .as_ref()
-                .is_none_or(|prefix| event.evidence.key.starts_with(prefix))
+            && match &self.source_prefix {
+                Some(prefix) => event.evidence.key.starts_with(prefix),
+                // Its agent working on decides no saved request.
+                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+            }
     }
 }
 
@@ -268,7 +289,7 @@ impl Pending {
     /// This batch's work with `newer`, a later batch, applied after it, as if
     /// both had been queued as one: a later retirement withdraws an earlier
     /// event for its session, and a later event replaces an earlier one, unless
-    /// the earlier one [outlasts](Kind::outlasts) it.
+    /// the earlier one [`outlasts`] it.
     fn followed_by(mut self, newer: Pending) -> Pending {
         for target in newer.retired {
             let key = target.storage_key();
@@ -320,10 +341,8 @@ impl Pending {
             .events
             .iter()
             .find(|(queued, _)| queued.storage_key() == key)
-            .map(|(_, queued)| queued.evidence.kind);
-        if matches!(target, Target::Session(_))
-            && queued.is_some_and(|queued| queued.outlasts(event.evidence.kind))
-        {
+            .map(|(_, queued)| queued);
+        if queued.is_some_and(|queued| outlasts(queued, &event)) {
             return;
         }
         let replaces_existing = queued.is_some();
@@ -681,6 +700,17 @@ impl Handle {
         });
     }
 
+    fn settle_saved_request(&self, sessions: Vec<TerminalId>, id: Uuid) {
+        self.change(|pending| {
+            for session in sessions {
+                pending.clear_waiting(WaitingClear {
+                    target: Target::Session(session),
+                    source_prefix: Some(saved_request_key(id)),
+                });
+            }
+        });
+    }
+
     pub(super) fn record_terminal_wait(
         &self,
         mut event: Event,
@@ -838,6 +868,29 @@ impl Handle {
             .collect()
     }
 
+    /// The unread notices of automations' runs that failed or were interrupted.
+    pub(in crate::host) fn unread_run_failures(&self) -> Vec<(Uuid, crate::model::RunId)> {
+        self.0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .iter()
+            .filter_map(|notice| match notice.event.target {
+                Target::AgentRun(run)
+                    if !notice.acknowledged
+                        && matches!(
+                            notice.event.evidence.kind,
+                            Kind::Failed | Kind::Interrupted
+                        ) =>
+                {
+                    Some((notice.id, run))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(in crate::host) fn purge_queued_merged_worktrees(&self) {
         self.change(|pending| {
             pending
@@ -881,6 +934,70 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// Tells of the request the agent of `session` just saved for the person to
+/// decide, and may be waiting for. The notice opens that conversation, which
+/// offers the request.
+pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
+    if let Some(notifications) = host.services().notifications()
+        && let Some(asker) = super::agent_execution::live_session(host, session)
+        && let Some(provider) = asker.provider
+        && let Some((id, asks)) = undecided_request(host, session)
+    {
+        let mut event = Event::session(
+            session,
+            provider,
+            asker.directory,
+            crate::notifications::Evidence {
+                key: saved_request_key(id),
+                kind: Kind::Waiting,
+            },
+        );
+        // The broker names the conversation.
+        event.content = Some(crate::notifications::Content {
+            conversation: String::new(),
+            preview: crate::notifications::presentation::plain_preview(&asks),
+            request: Some(crate::notifications::RequestType::Approval),
+        });
+        notifications.record(event);
+    }
+}
+
+/// Settles what tells of the saved request `id` of the conversation `asker`,
+/// which was decided.
+pub(super) fn settle_saved_request(
+    host: &SharedHost,
+    asker: crate::agent_execution::Lineage,
+    id: Uuid,
+) {
+    let Some(notifications) = host.services().notifications() else {
+        return;
+    };
+    let sessions = super::agent_execution::registry(host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .lineage_succession(asker)
+    });
+    match sessions {
+        Ok(sessions) => notifications.settle_saved_request(sessions, id),
+        Err(error) => tracing::warn!(%error, "cannot settle the notice of a decided request"),
+    }
+}
+
+fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, String)> {
+    super::agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .undecided_request(session)
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%session, %error, "cannot read what a notified session asked for");
+            None
+        })
 }
 
 /// Capture the exact predecessor set and committed notice boundary at
@@ -2657,6 +2774,11 @@ async fn run(
                 return;
             }
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
+            // Someone who turned off what waits for them still hears that the
+            // agent finished, which an unread request would keep from them.
+            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+                continue;
+            }
             name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
                 event

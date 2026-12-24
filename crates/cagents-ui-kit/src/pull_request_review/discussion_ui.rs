@@ -195,6 +195,21 @@ impl From<&Mutation> for Write {
 // the review, whose files can be hidden, and the button it names with them.
 /// Waits for [`Action::Settle`].
 const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
+/// What to say when the pull request changed under a draft at `destination`,
+/// and the button that brings the draft up to the latest changes.
+fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
+    match destination {
+        Destination::File(_) => (
+            "Your draft is kept, but the pull request has changed. Choose Use the latest changes before posting it.",
+            "Use the latest changes",
+        ),
+        _ => (
+            "Your draft is kept, but the changes under it have moved. Choose Find its line again, or pick the new line beside the code.",
+            "Find its line again",
+        ),
+    }
+}
+
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
@@ -386,6 +401,10 @@ impl State {
         };
         self.discussion.summary = text_editor::Content::with_text(&drafts.summary);
         self.discussion.comment = text_editor::Content::with_text(&drafts.comment);
+        // What is written next goes on from it.
+        for draft in [&mut self.discussion.summary, &mut self.discussion.comment] {
+            draft.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        }
         self.discussion.event = drafts.event;
         self.discussion.unknown = drafts.unknown;
         self.discussion.sent = drafts.sent;
@@ -893,6 +912,7 @@ impl State {
             Action::BeginFile(path) if self.drafting_file(&path) => {
                 // The file's draft is already open: take the reader back to it.
                 self.effects.push(Effect::RevealFileDiscussion);
+                return self.focus_composer();
             }
             // Drafting is local until it is saved, so a background refresh
             // must not swallow keystrokes. Only an in-flight write, whose
@@ -976,7 +996,10 @@ impl State {
                             composer.range = self.range.clone();
                             self.cache_dirty = true;
                             self.discussion.drafts_saved = false;
-                            self.notice = Some("Draft re-anchored to the current head. Check its line before posting.".into());
+                            self.notice = Some(
+                                "Found its line in the latest changes. Check it before posting."
+                                    .into(),
+                            );
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -1015,9 +1038,9 @@ impl State {
                         composer.authority = authority;
                         composer.range = self.range.clone();
                         self.cache_dirty = true;
-                    } else {
-                        self.notice = Some("Save or cancel the open comment first.".into());
+                        return self.focus_composer();
                     }
+                    self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
                 self.discussion.composer = Some(Composer {
@@ -1029,6 +1052,7 @@ impl State {
                     markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
+                return self.focus_composer();
             }
             Action::BeginFile(path) => {
                 if self
@@ -1053,6 +1077,7 @@ impl State {
                 });
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
+                return self.focus_composer();
             }
             Action::Reply(id) => {
                 if self.discussion.composer.is_some() {
@@ -1069,6 +1094,7 @@ impl State {
                     markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
+                return self.focus_composer();
             }
             Action::Edit(id) => {
                 if self.discussion.composer.is_some() {
@@ -1082,15 +1108,18 @@ impl State {
                 }) else {
                     return ActionTask::none();
                 };
+                let mut content = text_editor::Content::with_text(&comment.body);
+                content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
                 self.discussion.composer = Some(Composer {
                     authority: self.authority().expect("loaded review authority"),
                     range: self.range.clone(),
                     destination: Destination::Edit(id),
-                    content: text_editor::Content::with_text(&comment.body),
+                    content,
                     preview: false,
                     markdown: Arc::default(),
                     fences: crate::code_fence::Fences::default(),
                 });
+                return self.focus_composer();
             }
             Action::Composer(_)
             | Action::Preview
@@ -1130,7 +1159,7 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(old, new)| old.merge_base != new.merge_base))
                 {
-                    self.notice = Some("The draft's diff changed. Re-anchor it to the current head, or select its new line in the gutter.".into());
+                    self.notice = Some(moved_draft(&composer.destination).0.into());
                     return ActionTask::none();
                 }
                 if !single
@@ -1335,19 +1364,39 @@ impl State {
             })
     }
 
+    /// Whether nothing is written in the comment box.
+    pub fn answer_is_empty(&self) -> bool {
+        self.discussion.comment.is_empty()
+    }
+
+    /// What the comment box holds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn answer_text(&self) -> String {
+        self.discussion.comment.text()
+    }
+
+    /// Whether the popover that submits a review is open.
+    pub(super) fn is_submitting_review(&self) -> bool {
+        self.discussion.review_open
+    }
+
     /// Whether the comment box takes text: not while what is in it is, or may
     /// have been, posted, nor before the text kept from last time is back in it.
-    fn can_write_comment(&self) -> bool {
+    pub(super) fn can_write_comment(&self) -> bool {
         self.load == LoadState::Ready && !self.holds(cache::Sent::Comment)
     }
 
     /// One place to answer the pull request from, whether GitHub or an agent
     /// is to have what is written.
-    pub(super) fn comment_box(&self) -> Option<Element<'_, super::Action>> {
+    pub(super) fn comment_box(&self, id: widget::Id) -> Option<Element<'_, super::Action>> {
         let target = self.target.as_ref()?;
-        let mut editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+        let ask = (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
+            .then_some(Action::AskAgent);
+        let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
+            .id(id)
             .placeholder("Write a comment, or what an agent should do")
             .height(COMMENT_BOX_HEIGHT);
+        let mut editor = sends(editor, ask.clone());
         if self.can_write_comment() {
             editor = editor.on_action(Action::CommentBox);
         }
@@ -1376,11 +1425,9 @@ impl State {
         let ask = crate::interaction::tooltip(
             crate::ui_controls::button::secondary("Ask an agent")
                 .instead("Opening…", self.discussion.asking)
-                .on_press_maybe(
-                    (!self.holds(cache::Sent::Comment) && !self.discussion.asking)
-                        .then_some(Action::AskAgent),
-                ),
-            "Puts this in a chat, where you send it",
+                .on_press_maybe(ask),
+            crate::interaction::RichTip::new("Puts this in a chat, where you send it")
+                .shortcut(SEND_KEYS),
         );
         let mut rows = widget::column::with_capacity(3)
             .push(editor)
@@ -1764,6 +1811,16 @@ impl State {
         )
     }
 
+    /// Moves the keyboard to the comment being written beside the code, which
+    /// goes back from its preview to be written, and scrolls to it.
+    fn focus_composer(&mut self) -> ActionTask {
+        if let Some(composer) = &mut self.discussion.composer {
+            composer.preview = false;
+        }
+        iced::widget::operation::focus(self.question_ids.composer.clone())
+            .chain(crate::interaction::reveal_focused())
+    }
+
     /// Moves the keyboard to where `question` opens.
     fn focus_question(&self, question: Question) -> ActionTask {
         question.focus_task(
@@ -1969,6 +2026,35 @@ fn unavailable_text(theme: &cosmic::Theme) -> iced::widget::text::Style {
         color: Some(color),
         ..Default::default()
     }
+}
+
+/// The keys that do what a comment's first button does; see [`sends`].
+const SEND_KEYS: &str = if cfg!(target_os = "macos") {
+    "Cmd+Enter"
+} else {
+    "Ctrl+Enter"
+};
+
+/// `editor`, in which [`SEND_KEYS`] ask for `action`, and do nothing while
+/// there is none.
+fn sends<'a>(
+    editor: crate::ui_controls::field::TextEditor<'a, Action>,
+    action: Option<Action>,
+) -> crate::ui_controls::field::TextEditor<'a, Action> {
+    use iced::keyboard::{Key, key::Named};
+    editor.key_binding(move |press| {
+        if matches!(press.key, Key::Named(Named::Enter))
+            && press.modifiers.command()
+            && !press.modifiers.shift()
+            && !press.modifiers.alt()
+        {
+            return Some(match &action {
+                Some(action) => text_editor::Binding::Custom(action.clone()),
+                None => text_editor::Binding::Sequence(Vec::new()),
+            });
+        }
+        text_editor::Binding::from_key_press(press)
+    })
 }
 
 /// A popover's dismissive and committing actions, the commit at the trailing
@@ -2376,13 +2462,23 @@ impl State {
                         .is_none_or(|(a, b)| a.merge_base != b.merge_base)
             });
             if stale {
-                rows.push(design::caption("The draft is kept, but its diff changed. Re-anchor it automatically, or pick a new line in the gutter.").into());
+                let (explanation, update) = moved_draft(&composer.destination);
+                rows.push(design::caption(explanation).into());
                 rows.push(
-                    crate::ui_controls::button::secondary("Re-anchor to current head")
+                    crate::ui_controls::button::secondary(update)
                         .on_press_maybe(enabled.then_some(Action::Reanchor))
                         .into(),
                 );
             }
+            let editing = matches!(composer.destination, Destination::Edit(_));
+            let written = !composer.content.text().trim().is_empty();
+            let commit = if editing || has_pending_review {
+                Action::Save
+            } else {
+                Action::SaveNow
+            };
+            let commit = (enabled && !stale && (editing || !pending_on_old_head) && written)
+                .then_some(commit);
             if composer.preview {
                 rows.push(
                     crate::code_fence::view(
@@ -2396,15 +2492,16 @@ impl State {
                     .map(|uri| Action::OpenLink(uri.to_string())),
                 );
             } else {
-                let mut editor = text_editor::TextEditor::new(&composer.content)
+                let editor = crate::ui_controls::field::editor("Review comment", &composer.content)
+                    .id(self.question_ids.composer.clone())
                     .placeholder("Leave a review comment…")
                     .height(140);
+                let mut editor = sends(editor, commit.clone());
                 if !self.holds(cache::Sent::Composer) {
                     editor = editor.on_action(Action::Composer);
                 }
                 rows.push(editor.into());
             }
-            let editing = matches!(composer.destination, Destination::Edit(_));
             if pending_on_old_head && !editing {
                 rows.push(
                     design::caption("Your pending review is on an older commit, so this can't be added to it. Discard that review to start one on this head, or comment now.")
@@ -2418,47 +2515,38 @@ impl State {
                         .into(),
                 );
             }
+            // Starting a review relabels this button; the controls beside it
+            // stay put.
+            let commit = crate::ui_controls::button::primary("Comment")
+                .instead("Save comment", editing)
+                .instead("Add to review", has_pending_review)
+                .on_press_maybe(commit);
             rows.push(
                 widget::row::with_children(vec![
-                    // Starting a review relabels this button; the
-                    // controls beside it stay put.
-                    self.read_only_reason(
-                        crate::ui_controls::button::primary("Comment")
-                            .instead(
-                                "Save comment",
-                                matches!(composer.destination, Destination::Edit(_)),
-                            )
-                            .instead("Add to review", has_pending_review)
-                            .on_press_maybe(
-                                (enabled
-                                    && !stale
-                                    && (editing || !pending_on_old_head)
-                                    && !composer.content.text().trim().is_empty())
-                                .then_some(
-                                    if matches!(composer.destination, Destination::Edit(_))
-                                        || has_pending_review
-                                    {
-                                        Action::Save
-                                    } else {
-                                        Action::SaveNow
-                                    },
-                                ),
-                            ),
-                    ),
+                    if enabled {
+                        let posts = !editing && !has_pending_review;
+                        let what = if posts {
+                            "Posts to GitHub now"
+                        } else {
+                            "Saves it in your pending review"
+                        };
+                        crate::interaction::tooltip(
+                            commit,
+                            crate::interaction::RichTip::new(what).shortcut(SEND_KEYS),
+                        )
+                    } else {
+                        self.read_only_reason(commit)
+                    },
                     self.read_only_reason(
                         crate::ui_controls::button::secondary("Add to review")
                             .instead("Comment now", has_pending_review)
-                            .on_press_maybe(
-                                (enabled
-                                    && !stale
-                                    && !matches!(composer.destination, Destination::Edit(_))
-                                    && !composer.content.text().trim().is_empty())
-                                .then_some(if has_pending_review {
+                            .on_press_maybe((enabled && !stale && !editing && written).then_some(
+                                if has_pending_review {
                                     Action::SaveNow
                                 } else {
                                     Action::Save
-                                }),
-                            ),
+                                },
+                            )),
                     ),
                     // Local to the draft, so live through a background
                     // refresh, as typing is; only a write in flight holds them.
@@ -2471,6 +2559,8 @@ impl State {
                         .into(),
                 ])
                 .spacing(space::S)
+                // Every one stays in reach in a narrow pane.
+                .wrap()
                 .into(),
             );
         }

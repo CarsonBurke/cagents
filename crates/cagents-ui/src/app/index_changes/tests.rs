@@ -1,4 +1,4 @@
-use super::super::tests::{context_inspector_test_app, install_panel};
+use super::super::tests::{context_inspector_test_app, install_panel, source_control};
 use super::*;
 use crate::repository::RepoPath;
 
@@ -188,6 +188,38 @@ fn a_question_about_conflict_markers_lets_the_waiting_clicks_run() {
     assert!(waiting(&app, &key).is_empty());
     settle(&mut app, &key, None);
     assert!(app.source_control_mutations.is_empty());
+}
+
+/// #8937: by the time a push ends the person is doing something else, so the
+/// markers are reported in the panel rather than asked about over the window.
+#[test]
+fn conflict_markers_found_after_a_push_are_reported_and_not_asked_about() {
+    let (mut app, key) = panel();
+    let refuse = |app: &mut Cagents| {
+        let operation = app.source_control_mutations[&key.canonical_path].id;
+        drop(app.update(Message::StageNeedsConfirmation {
+            key: key.clone(),
+            operation,
+            selection: selection("conflicted"),
+            paths: vec![RepoPath::parse("conflicted").unwrap()],
+        }));
+    };
+    app.begin_mutation(&key, MutationKind::Push, None).unwrap();
+    click(&mut app, &key, "conflicted", true);
+    settle(&mut app, &key, None);
+    refuse(&mut app);
+    assert!(app.sidebar_state.pending_git_confirmation().is_none());
+    assert!(!app.modal_is_open());
+    assert!(app.source_control_mutations.is_empty());
+    let error = source_control(&app).error.as_ref().expect("it is reported");
+    assert_eq!(
+        error.cause,
+        "conflicted still has conflict markers. Stage it again to mark it resolved."
+    );
+
+    click(&mut app, &key, "conflicted", true);
+    refuse(&mut app);
+    assert!(app.sidebar_state.pending_git_confirmation().is_some());
 }
 
 #[test]

@@ -1198,7 +1198,7 @@ impl Cagents {
         };
         if Some(selected) == active {
             // Its panes are behind the switcher, as they will be on release.
-            return notice("Current workspace");
+            return notice("You are here");
         }
         let Some(card) = panes.focused else {
             return notice("Nothing open yet");

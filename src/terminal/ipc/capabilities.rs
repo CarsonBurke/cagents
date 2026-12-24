@@ -79,6 +79,8 @@ pub enum Capability {
     StartAttached,
     CheckoutChannel,
     ChatContinueOn,
+    ChatClaudeSettings,
+    HostedChat,
 }
 
 impl Capability {
@@ -149,6 +151,8 @@ impl Capability {
         Self::StartAttached,
         Self::CheckoutChannel,
         Self::ChatContinueOn,
+        Self::ChatClaudeSettings,
+        Self::HostedChat,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -219,6 +223,10 @@ impl Capability {
             Self::StartAttached => "agent.start_attached.v1",
             Self::CheckoutChannel => "workspace.checkout_channel.v1",
             Self::ChatContinueOn => "chat.continue_on.v1",
+            // No request: the daemon takes a chat whose execution environment
+            // names one of `agent_recovery::documented_claude_setting`.
+            Self::ChatClaudeSettings => "chat.claude_settings.v1",
+            Self::HostedChat => "chat.hosted.v1",
         }
     }
 

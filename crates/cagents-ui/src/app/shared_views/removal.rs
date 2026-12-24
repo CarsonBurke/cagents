@@ -685,9 +685,7 @@ impl Cagents {
         self.notices.record(
             TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "{subject} closed here, but the workspace couldn't close it in other windows."
-                ),
+                format!("{subject} closed here, but cagents couldn't close it in other windows."),
             )
             .with_key(NoticeKey::SharedWorktreeClose(card))
             .with_details(error),
@@ -713,19 +711,10 @@ impl Cagents {
             self.shared_views.worktree_close_retries.remove(&card);
             return self.reconcile_notice_popup();
         };
-        if self.refuse_workspace_write() {
+        if self.refuse_workspace_write() || !self.publish_worktree_close_again(&mut close, revision)
+        {
             return Task::none();
         }
-        close.operation = crate::model::OperationId::new();
-        close.revision = revision;
-        if !self.publish_pending_pane_close(&close, unix_millis()) {
-            return Task::none();
-        }
-        self.shared_views.pending.push((
-            close.operation.as_uuid(),
-            close.scope.clone(),
-            close.change.clone(),
-        ));
         self.shared_views.worktree_close_retries.insert(card, close);
         self.notices.record(TransientNotice::progress(
             Raised::Asked,
@@ -733,6 +722,44 @@ impl Cagents {
             "Closing the pane in other windows…",
         ));
         self.refocus_notices()
+    }
+
+    /// Publishes a refused worktree close as a new operation on the view as it
+    /// is now. Whether it went out.
+    fn publish_worktree_close_again(
+        &mut self,
+        close: &mut PendingPaneClose,
+        revision: u64,
+    ) -> bool {
+        close.operation = crate::model::OperationId::new();
+        close.revision = revision;
+        if !self.publish_pending_pane_close(close, unix_millis()) {
+            return false;
+        }
+        self.shared_views.pending.push((
+            close.operation.as_uuid(),
+            close.scope.clone(),
+            close.change.clone(),
+        ));
+        true
+    }
+
+    /// The chat closed in `card` has stopped. A worktree close the registry
+    /// refused until then goes out once more, or is offered to the person
+    /// when it can't.
+    pub(in crate::app) fn finish_worktree_close_after_stop(&mut self, card: CardId) {
+        let Some((mut close, error)) = self.shared_views.worktree_closes_after_stop.remove(&card)
+        else {
+            return;
+        };
+        // The pane may have gone or changed hands meanwhile.
+        let Some(revision) = self.worktree_close_retry_revision(&close) else {
+            return;
+        };
+        if !self.publish_worktree_close_again(&mut close, revision) {
+            let title = self.closed_pane_notice_title(card, &close.scope);
+            self.report_worktree_close_retry(card, close, title.as_deref(), &error);
+        }
     }
 
     pub(in crate::app) fn clear_worktree_close_notices(&mut self) {

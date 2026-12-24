@@ -506,4 +506,130 @@ fn a_merge_that_makes_the_prompt_too_long_pauses_with_a_notice() {
         crate::automations::LifecycleCause::StartPaused
     );
     assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+
+    // It still owes that merge, and any since it was turned on: once the
+    // person has seen to the prompt, both start it.
+    let shorter = Definition {
+        prompt: "Check the worktree".into(),
+        ..saved.definition.clone()
+    };
+    let edited = registry
+        .edit_automation(automation.id, saved.revision, shorter, 2_000, identity())
+        .unwrap();
+    assert!(registry.merge_listeners().unwrap().is_empty());
+    let on = registry
+        .set_event_automation_enabled(automation.id, edited.revision, true, true, 900_000)
+        .unwrap();
+    assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 500);
+    assert!(
+        registry
+            .merges_started(automation.id, &[merged.occurrence()])
+            .unwrap()
+            .is_empty()
+    );
+    let again = claim(&mut registry, automation.id, &merged, 900_001).unwrap();
+    assert_ne!(again.id, refused.id);
+    assert_eq!(again.state, crate::automations::FiringState::Accepted);
+    assert_eq!(
+        registry
+            .merges_started(automation.id, &[merged.occurrence()])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(claim(&mut registry, automation.id, &merged, 900_002).is_err());
+
+    // Turned off by the person, it owes nothing from before it is on again.
+    let off = registry
+        .set_event_automation_enabled(automation.id, on.revision, false, false, 900_003)
+        .unwrap();
+    registry
+        .set_event_automation_enabled(automation.id, off.revision, true, true, 900_004)
+        .unwrap();
+    assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 900_004);
+}
+
+/// Its run was accepted and could not be launched, with nothing sent.
+#[test]
+fn a_merge_whose_launch_stopped_its_automation_starts_it_once_it_is_on_again() {
+    let (mut registry, _directory, target) = fixture();
+    let automation = registry
+        .create_automation(on_merges(target.clone()), 100, identity())
+        .unwrap();
+    registry
+        .set_event_automation_enabled(automation.id, automation.revision, true, true, 500)
+        .unwrap();
+    let merged = merge(&target.repository, 7);
+    let first = claim(&mut registry, automation.id, &merged, 1_000).unwrap();
+    let run = first.run.expect("it was accepted");
+    registry
+        .fail_automation_start(first.id, "Its folder is gone".into(), 1_001, true)
+        .unwrap();
+    let stopped = registry.automation(automation.id).unwrap();
+    assert!(!stopped.enabled);
+    registry
+        .set_event_automation_enabled(automation.id, stopped.revision, true, true, 900_000)
+        .unwrap();
+    assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 500);
+    let again = claim(&mut registry, automation.id, &merged, 900_001).unwrap();
+    assert_eq!(again.state, crate::automations::FiringState::Accepted);
+    assert_ne!(again.run.expect("a run of its own"), run);
+}
+
+/// Merges it was stopped for before it came to listen for others aren't owed.
+#[test]
+fn a_stopped_automation_given_another_trigger_or_project_listens_from_when_it_is_on_again() {
+    for moves in [false, true] {
+        let (mut registry, _directory, target) = fixture();
+        let mut definition = on_merges(target.clone());
+        definition.prompt = "x".repeat(crate::agent_execution::MAX_PROMPT_BYTES);
+        let automation = registry
+            .create_automation(definition.clone(), 100, identity())
+            .unwrap();
+        registry
+            .set_event_automation_enabled(automation.id, automation.revision, true, true, 500)
+            .unwrap();
+        claim(
+            &mut registry,
+            automation.id,
+            &merge(&target.repository, 7),
+            1_000,
+        )
+        .unwrap();
+        let stopped = registry.automation(automation.id).unwrap();
+        assert!(!stopped.enabled);
+        if moves {
+            let elsewhere = target.repository.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: elsewhere.clone(),
+                    name: "Another project".into(),
+                    kind: ProjectKind::Folder,
+                })
+                .unwrap();
+            definition.agent.target = Target {
+                repository: elsewhere.clone(),
+                directory: elsewhere,
+                placement: None,
+            };
+        } else {
+            definition.when = When::PullRequestMerged {
+                scope: PromptScope::Everywhere,
+            };
+        }
+        let edited = registry
+            .edit_automation(
+                automation.id,
+                stopped.revision,
+                definition,
+                2_000,
+                identity(),
+            )
+            .unwrap();
+        registry
+            .set_event_automation_enabled(automation.id, edited.revision, true, true, 3_000)
+            .unwrap();
+        assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 3_000);
+    }
 }

@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// The name a person gave a pane of this window's own, for the shared pane
+/// that takes its place.
+#[derive(Clone)]
+pub(super) struct CarriedName {
+    card: CardId,
+    name: String,
+}
+
 impl Cagents {
     pub(in crate::app) fn reconcile_shared_views(&mut self) -> Task<Message> {
         let _timing = Pass::start(
@@ -524,6 +532,8 @@ impl Cagents {
         if let Some(topology) = topology {
             let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
+            // A seed's layout already carries its panes' names.
+            self.publish_carried_names(&mut views);
         }
         if !presentation {
             phase.mark("shared_aliases");
@@ -862,6 +872,14 @@ impl Cagents {
                 if !self.rekey_shared_terminal_draft(alias, shared.id) {
                     continue;
                 }
+                if shared.user_title.is_none()
+                    && let Some(name) = self.chrome_ui.user_titles.get(&alias)
+                {
+                    self.shared_views.carried_names.push(CarriedName {
+                        card: shared.id,
+                        name: name.clone(),
+                    });
+                }
                 self.shared_views
                     .adoptions
                     .push(crate::persistence::TerminalPaneAdoption {
@@ -887,6 +905,7 @@ impl Cagents {
                 self.carry_draft_model(alias, shared.id);
                 self.forget_adopted_chat_alias(alias);
             }
+            self.replace_slot_pane(alias, shared.id);
             self.detach_shared_pane(alias);
             self.remove_shared_channel_member(alias);
             if self.shared_views.seeded_alias_layouts.contains_key(&scope) {
@@ -897,6 +916,45 @@ impl Cagents {
             }
         }
         adopted_for_layout
+    }
+
+    /// Gives shared panes the names a person gave this window's own panes for
+    /// the same terminals, which they took the place of.
+    fn publish_carried_names(&mut self, views: &mut [View]) {
+        if self.shared_views.carried_names.is_empty() {
+            return;
+        }
+        let Some(admission) = self.workspace_write_admission() else {
+            return;
+        };
+        for carried in std::mem::take(&mut self.shared_views.carried_names) {
+            // By its pane, which may have moved on while writes were held.
+            let shows = |view: &View| view.panes.iter().any(|pane| pane.id == carried.card);
+            let Some(view) = views.iter_mut().find(|view| shows(view)) else {
+                // This pass may leave its view out.
+                if self.workspace_model.views.iter().any(shows) {
+                    self.shared_views.carried_names.push(carried);
+                }
+                continue;
+            };
+            let CarriedName { card, name } = carried;
+            let scope = view.scope.clone();
+            let revision = view.revision;
+            let Some(pane) = view
+                .panes
+                .iter_mut()
+                .find(|pane| pane.id == card && pane.user_title.is_none())
+            else {
+                continue;
+            };
+            let before = pane.clone();
+            pane.user_title = Some(name);
+            let change = Change::Update {
+                before,
+                pane: pane.clone(),
+            };
+            let _ = self.enqueue_view_change(&admission, &scope, revision, change);
+        }
     }
 
     pub(super) fn publish_adopted_seed_layouts(
@@ -1024,9 +1082,7 @@ impl Cagents {
         if self.shared_views.seeding.contains(&scope) {
             Some("This pane opens once cagents finishes restoring its channel.")
         } else if self.shared_views.seed_failures.contains_key(&scope) {
-            Some(
-                "cagents couldn't restore this channel into the shared workspace, so this pane can't open yet.",
-            )
+            Some("cagents couldn't restore this channel, so this pane can't open yet.")
         } else if self.shared_views.blocked.contains(&scope) {
             Some(
                 "This pane opens once cagents finishes restoring another view that shares a chat with this channel.",

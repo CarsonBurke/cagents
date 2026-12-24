@@ -120,6 +120,11 @@ pub const DENY_AND_REMEMBER: &str = "Always deny";
 /// How a label ends for an answer that lasts until its conversation closes.
 pub const FOR_THIS_CHAT: &str = " in this chat";
 
+/// Action IDs that allow an MCP tool past the call Codex asks about: until the
+/// conversation closes, and for good.
+pub const ALLOW_TOOL_IN_CHAT: &str = "accept-in-chat";
+pub const ALLOW_TOOL_ALWAYS: &str = "accept-remember";
+
 /// Whether `choice` is a decision Codex offers with terms, so it does more
 /// than answer its request. Codex's decisions are numbered, and only one with
 /// terms is described; one this version can't read has no other sign of it.
@@ -2238,6 +2243,27 @@ impl Command {
             | Self::ShowSchedule(_)
             | Self::RunScheduled { .. } => false,
         }
+    }
+
+    /// Whether this needs the provider back in a conversation the daemon let
+    /// it go from while it was idle. Anything else is answered from what the
+    /// conversation still holds.
+    pub fn resumes_parked(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. }
+                | Self::Slash { .. }
+                | Self::Compact
+                | Self::Branch { .. }
+                | Self::ListBranches
+                | Self::SetModel { .. }
+                | Self::SetFastMode { .. }
+                | Self::SetPermissionMode { .. }
+                | Self::RefreshPermissions
+                | Self::UpdatePermissionSettings { .. }
+                | Self::DismissPermissionDenial { .. }
+                | Self::SetInterruptMode { .. }
+        )
     }
 
     /// Whether files go to the provider with this command.

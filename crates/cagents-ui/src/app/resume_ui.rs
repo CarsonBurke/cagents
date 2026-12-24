@@ -1898,7 +1898,7 @@ impl Cagents {
         if !self.resume_completion_current(&operation) {
             return;
         }
-        const CHANGED: &str = "The workspace changed. Try reopening the chat again.";
+        const CHANGED: &str = "Your projects changed meanwhile. Try reopening the chat again.";
         match operation {
             ResumeOperation::QueuedDraft(_) | ResumeOperation::Channel(_) => {
                 self.resume_ui.queued_draft_check = None;
@@ -2620,7 +2620,7 @@ impl Cagents {
         else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
+                "The chat’s folder is gone. Open a channel, then use Reopen closed pane to recover its unsent work there.",
             ));
             return Task::none();
         };
@@ -2685,17 +2685,19 @@ impl Cagents {
             || self.workspace_model.identity != recovery.registry
             || crate::device::selected() != Some(&recovery.device)
         {
-            self.resume_error("The workspace changed. Try reopening the draft again.");
+            self.resume_error("Your projects changed meanwhile. Try reopening the draft again.");
             return Task::none();
         }
         match result {
             Ok(path) if path == recovery.destination => {}
             Ok(_) => {
-                self.resume_error("The device workspace now points to a different directory.");
+                self.resume_error("The project is now in a different folder on that computer.");
                 return Task::none();
             }
             Err(error) => {
-                self.resume_error(&format!("Could not open the device workspace. {error}"));
+                self.resume_error(&format!(
+                    "Couldn't open the project on that computer. {error}"
+                ));
                 return Task::none();
             }
         }
@@ -3457,7 +3459,7 @@ impl Cagents {
             Ok(Some(_)) => {
                 return self.fail_reopening(
                     card,
-                    "The service did not prepare this exact saved chat. Its original identity was retained.",
+                    "cagents couldn't get this saved chat ready to resume. It's still in Resume chat.",
                 );
             }
             Ok(None) => {
@@ -3886,7 +3888,7 @@ impl Cagents {
             // The refusal's own notice stands, with its details and severity;
             // the picker, if open, shows its message too.
             Some(message) => self.resume_ui.error = Some(message),
-            None => self.resume_error("Could not open this chat's workspace."),
+            None => self.resume_error("Couldn't open this chat's folder."),
         }
     }
 

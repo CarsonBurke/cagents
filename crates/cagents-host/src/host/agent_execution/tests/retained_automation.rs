@@ -662,6 +662,193 @@ fn a_hidden_fresh_automation_reopens_its_saved_conversation_from_history() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
+/// A window that opens after the daemon restarted restores each pane, and
+/// resumes a Claude conversation the daemon will not hand it. A run that
+/// finished has nothing to resume: it opens read-only, or says why not
+/// without leave to start its provider.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
+    if isolated_retained() {
+        return;
+    }
+    use crate::automations::SessionMode;
+    use crate::host::chat::upgrade_resolution;
+
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let mut definition = automation.definition.clone();
+    definition.session_mode = SessionMode::Fresh;
+    let automation = {
+        let mut store = store.lock().unwrap();
+        let (_, identity) = store.automation_for_start(automation.id).unwrap();
+        store
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                definition,
+                now(),
+                identity,
+            )
+            .unwrap()
+    };
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let done = settled(&host, accepted.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let HostedSession::Chat(source) = store
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+    else {
+        panic!("expected the exact hosted conversation");
+    };
+    let handle = host.lock().unwrap().chats[&source.id].handle();
+    let conversation = handle.confirmed_session_id().unwrap();
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    // A window that read the pane before the provider named the conversation
+    // writes the descriptor it saw.
+    let forget = || {
+        use crate::{model::CardKind, workspace_model::views::Change};
+        let mut store = store.lock().unwrap();
+        let scope = store.agent(accepted.agent.id).unwrap().placement;
+        let view = store.view_snapshot(&scope).unwrap().0.unwrap();
+        let shows = |kind: &CardKind| matches!(kind, CardKind::Chat(chat) if chat.id == source.id);
+        let before = view.panes.iter().find(|pane| shows(&pane.kind)).unwrap();
+        let mut pane = before.clone();
+        let CardKind::Chat(chat) = &mut pane.kind else {
+            unreachable!()
+        };
+        assert!(chat.launch.session_id.take().is_some());
+        store
+            .apply(&ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update {
+                    before: before.clone(),
+                    pane,
+                },
+            })
+            .unwrap();
+        let saved = store.chat_pane_descriptor(source.id).unwrap().unwrap();
+        saved.launch.session_id
+    };
+    // It could have been cleared while its process ran.
+    assert_eq!(forget(), None);
+    let control = host.lock().unwrap().control_gate.clone();
+    wait_until(
+        || {
+            let _admission = control.shared();
+            match reconcile_agent_run_under_control(&host, &done, AutomationRelease::Fresh).unwrap()
+            {
+                Reconciliation::Idle => true,
+                Reconciliation::Busy => false,
+                other => panic!("the finished run settled as {other:?}"),
+            }
+        },
+        "the finished run did not release its provider",
+    );
+    let named = {
+        let store = store.lock().unwrap();
+        store.chat_pane_descriptor(source.id).unwrap().unwrap()
+    };
+    assert_eq!(
+        named.launch.session_id.as_deref(),
+        Some(conversation.as_str()),
+        "the finished run's pane names its conversation again"
+    );
+    assert_eq!(forget().as_deref(), Some(conversation.as_str()));
+    // What the window saved: the pane with the conversation it last showed.
+    let source = {
+        let store = store.lock().unwrap();
+        assert!(store.agent_process_ended(accepted.agent.id).unwrap());
+        store.chat_pane_descriptor(source.id).unwrap().unwrap()
+    };
+    assert!(source.native_continuity.is_retained_actor());
+    let window = 17;
+
+    drop((handle, control, store));
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    drop(host);
+    drop(lease);
+    let restart = |name: &str| {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let mut state = HostState::new(proof);
+        state.install_model(Registry::at(&path).unwrap());
+        state.register_client(window);
+        (Arc::new(crate::host::state::HostLock::new(state)), lease)
+    };
+    let ended = |host: &SharedHost| {
+        registry(host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_process_ended(accepted.agent.id)
+            .unwrap()
+    };
+    let projects = path.parent().unwrap().join("home/.claude/projects");
+    let aside = projects.with_extension("aside");
+
+    let starts = || {
+        std::fs::read_to_string(path.parent().unwrap().join("spawns"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let ran = starts();
+    assert!(ran > 0);
+
+    // Again after a second restart, from the reader the first one opened.
+    let mut shown = source.clone();
+    for name in ["restarted", "restarted-again"] {
+        let (host, lease) = restart(name);
+        // Its transcript is out of reach for now, as on a disk not mounted.
+        std::fs::rename(&projects, &aside).unwrap();
+        let refused = upgrade_resolution::resolve(&host, window, &shown).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.retryable),
+            (
+                crate::terminal_ipc::ProtocolErrorCode::TerminalNotFound,
+                true
+            ),
+            "{name}: {refused:?}"
+        );
+        assert!(ended(&host) && host.lock().unwrap().chats.is_empty());
+
+        std::fs::rename(&aside, &projects).unwrap();
+        let resolved = upgrade_resolution::resolve(&host, window, &shown).unwrap();
+        assert!(resolved.is_saved_history_projection_of(&source), "{name}");
+        assert_eq!(resolved.proof.as_ref(), Some(host.proof()));
+        assert!(ended(&host));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle()
+                .is_read_only_history()
+        );
+        shown = resolved;
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(host);
+        drop(lease);
+    }
+    assert_eq!(starts(), ran, "nothing started the finished run's provider");
+}
+
 /// #4327, end to end: a retained Claude conversation whose provider stopped
 /// reopens by itself for the next prompt. It reopens in the directory the
 /// agent was accepted in, and not at all while a link stands at that path.

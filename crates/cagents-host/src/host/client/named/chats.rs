@@ -224,6 +224,120 @@ pub(super) fn stop(
     reply::<ChatStop>(frame, proof, ChatStopReply { late }, Vec::new())
 }
 
+/// How long a conversation may take to finish pausing, or to be resumed by
+/// something else, before a request to resume it is refused.
+const CHANGING_HANDS: Duration = Duration::from_secs(6);
+
+/// How long a resumed provider may take to start. One that takes longer is
+/// still sent what it was resumed for, and answers for itself.
+const PROVIDER_START: Duration = Duration::from_secs(45);
+
+const CHAT_POLL: Duration = Duration::from_millis(20);
+
+pub(super) fn hosted(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let HostedChat { chat, resume } = payload::<HostedChat>(frame)?;
+    let session = if resume {
+        resume_hosted(host, client_id, chat)?
+    } else {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        // Read as the list of chats is, which says the same of the others.
+        admit_shared_request(host, client_id, &ClientRequest::ChatList)?;
+        hosted_session(host, chat)?.0
+    };
+    reply::<HostedChat>(frame, proof, session, Vec::new())
+}
+
+/// The conversation `chat` and its provider, unless that ended for good.
+fn hosted_session(
+    host: &SharedHost,
+    chat: TerminalId,
+) -> Result<(crate::chat::Session, crate::chat::runtime::Handle), ProtocolError> {
+    use crate::host::chat::Availability;
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .chats
+        .get(&chat)
+        .filter(|_| state.chat_availability(chat) != Availability::Exited)
+        .map(|record| (record.current_session(), record.handle()))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                "The chat has ended",
+                false,
+            )
+        })
+}
+
+/// Resumes `chat` where the daemon let its provider go while it was idle, as
+/// the mailbox does for a message to it, and answers once it can be written
+/// to. The caller holds no control admission, so nothing waits behind this.
+fn resume_hosted(
+    host: &SharedHost,
+    client_id: ClientId,
+    chat: TerminalId,
+) -> Result<crate::chat::Session, ProtocolError> {
+    use crate::host::chat::Availability;
+    let refused = |reason: String| ProtocolError::new(ProtocolErrorCode::NotAdmitted, reason, true);
+    let (source, parked) = hosted_session(host, chat)?;
+    // Admitted as a window resuming its own pane.
+    let admission = ClientRequest::ChatResumeDirect {
+        source,
+        execution_environment: Default::default(),
+    };
+    let until = Instant::now() + CHANGING_HANDS;
+    let (resumed, handle) = loop {
+        {
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(host, client_id, &admission)?;
+            let availability = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chat_availability(chat);
+            match availability {
+                Availability::Running => break hosted_session(host, chat)?,
+                Availability::Retiring => {}
+                // One that is gone may have been resumed meanwhile, which
+                // this finds by the provider it had.
+                Availability::Parked | Availability::Exited => {
+                    if let Some((resumed, _)) =
+                        crate::host::agent_execution::reopen_parked(host, chat, &parked)
+                            .map_err(refused)?
+                    {
+                        break hosted_session(host, resumed)?;
+                    }
+                }
+            }
+        }
+        if Instant::now() >= until {
+            return Err(refused(
+                "The chat could not be resumed yet. Try again, or open it on the computer.".into(),
+            ));
+        }
+        thread::sleep(CHAT_POLL);
+    };
+    let until = Instant::now() + PROVIDER_START;
+    while !handle.is_ready() && !handle.is_completed() && Instant::now() < until {
+        thread::sleep(CHAT_POLL);
+    }
+    if handle.is_completed() {
+        return Err(refused(
+            handle
+                .snapshot(None)
+                .and_then(|snapshot| snapshot.error)
+                .or_else(|| handle.failure())
+                .unwrap_or_else(|| "The chat ended as it was resumed".into()),
+        ));
+    }
+    Ok(resumed)
+}
+
 pub(super) fn open_history(
     host: &SharedHost,
     client_id: ClientId,

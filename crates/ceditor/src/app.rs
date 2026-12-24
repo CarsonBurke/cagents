@@ -255,11 +255,13 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         let token = CancellationToken::default();
         // A repository can appear between tabs, even for the same directory.
         // Failed discovery still permits editing an ordinary directory.
-        let repository_root = self
-            .git
-            .discover_worktree_root(&directory, &token)
-            .ok()
-            .flatten();
+        let repository_root = if is_directory {
+            self.git.discover_worktree_root(&directory, &token)
+        } else {
+            self.git.discover_file_worktree_root(&directory, &token)
+        }
+        .ok()
+        .flatten();
         let snapshot = repository_root
             .as_ref()
             .map(|root| {
@@ -775,6 +777,8 @@ impl crate::preferences::EditorShortcuts {
             next_unviewed: self.chord(EditorShortcut::ReviewNextUnviewed),
             next_change: self.chord(EditorShortcut::ReviewNextChange),
             previous_change: self.chord(EditorShortcut::ReviewPreviousChange),
+            // The editor has no changed-file stepping to bind.
+            ..Default::default()
         }
     }
 

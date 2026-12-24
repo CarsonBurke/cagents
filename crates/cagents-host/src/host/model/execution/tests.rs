@@ -661,6 +661,20 @@ fn a_shared_codex_console_keeps_its_native_agent_and_requires_the_current_pair()
             .bind_handoff_console(&chat, Some(&console), &replacement, false)
             .unwrap()
     );
+    // A console that ended, and whose replacement never started, doesn't
+    // stand in the way of the next one.
+    let registry = std::sync::Mutex::new(registry);
+    let ended = crate::host::chat::ended_codex_console(&registry, chat.id)
+        .unwrap()
+        .expect("no holder runs it");
+    assert_eq!(ended, replacement);
+    let mut registry = registry.into_inner().unwrap();
+    replacement.launch.arguments.push("--fixture-next".into());
+    assert!(
+        registry
+            .bind_handoff_console(&chat, Some(&ended), &replacement, false)
+            .unwrap()
+    );
     let model = registry.model().unwrap();
     let agent = registry.agent(accepted.agent.id).unwrap();
     assert_eq!(agent.session, Some(native));
@@ -4156,6 +4170,53 @@ fn a_claude_pane_that_drops_its_conversation_is_not_given_it_back() {
         })
         .unwrap();
     assert_eq!(saved_chat_pane(&registry, pane), (cleared, None));
+}
+
+/// An automation's run that stopped is only read again, so its pane names its
+/// conversation. One a person took over may have been cleared since its agent
+/// last saved an ID, so that ID may name the conversation they left.
+#[test]
+fn a_stopped_run_names_its_conversation_unless_a_person_took_it_over() {
+    use crate::workspace_model::views::Scope;
+    for taken_over in [false, true] {
+        let (mut registry, _directory, request) = fixture();
+        let automation = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let accepted = registry.submit_agent(&automation, &request, 1).unwrap();
+        let HostedSession::Chat(mut named) = source() else {
+            unreachable!()
+        };
+        named.native_continuity =
+            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        let bound = HostedSession::Chat(named.clone());
+        registry
+            .bind_agent(accepted.agent.id, None, bound.clone())
+            .unwrap();
+        let mut unnamed = named.clone();
+        unnamed.launch.session_id = None;
+        let pane = crate::model::CardId::from_uuid(accepted.agent.id.as_uuid());
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Channel(accepted.agent.channel().unwrap()),
+                panes: vec![chat_pane(pane, &unnamed)],
+                closed: vec![],
+            })
+            .unwrap();
+        if taken_over {
+            registry
+                .claim_agent_interaction(accepted.agent.id, None)
+                .unwrap();
+        }
+        assert_eq!(saved_chat_pane(&registry, pane).1, None);
+        assert!(registry.stop_agent_process(&bound, 2).unwrap());
+        assert!(registry.agent_process_ended(accepted.agent.id).unwrap());
+        let expected = if taken_over { unnamed } else { named.clone() };
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+        // Nor does the next start bring it back.
+        assert_eq!(registry.save_agent_pane_identities().written, Vec::new());
+        assert_eq!(saved_chat_pane(&registry, pane).0, expected);
+    }
 }
 
 /// The provider can name the thread while the launch is still pending,

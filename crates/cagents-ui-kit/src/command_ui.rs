@@ -316,6 +316,18 @@ impl Draft {
         }
     }
 
+    /// The account every run on `provider` uses, when only one may.
+    fn account(&self, provider: Provider) -> Option<&AccountId> {
+        if self.automatic {
+            return None;
+        }
+        let mut pinned = self
+            .pinned
+            .iter()
+            .filter(|account| provider_of(account) == Some(provider));
+        pinned.next().filter(|_| pinned.next().is_none())
+    }
+
     /// The definition as entered, checked as far as this window can; the
     /// daemon checks it all again when saving.
     fn definition(&self, models: &Models) -> Result<Definition, String> {
@@ -324,12 +336,14 @@ impl Draft {
             return Err("Name the command".into());
         }
         if self.variants.is_empty() {
-            return Err("Add a provider to run the command with".into());
+            return Err("Add an agent to run the command with".into());
         }
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let provider = variant.provider();
-            variant.launch.check(provider, models)?;
+            variant
+                .launch
+                .check(models.of(provider, self.account(provider)))?;
             variants.push(Variant {
                 provider,
                 model: variant.launch.model(),
@@ -754,14 +768,15 @@ impl State {
                 }
             }
             Action::VariantModel(index, choice) => {
-                if let Some(variant) = draft.variants.get_mut(index) {
-                    let provider = variant.provider();
-                    variant.launch.choose(choice, provider, models);
+                if let Some(provider) = draft.variants.get(index).map(VariantDraft::provider) {
+                    let models = models.of(provider, draft.account(provider));
+                    draft.variants[index].launch.choose(choice, models);
                 }
             }
             Action::VariantModelId(index, model) => {
                 if let Some(variant) = draft.variants.get_mut(index) {
                     variant.launch.model = model;
+                    variant.launch.custom = true;
                 }
             }
             Action::VariantEffort(index, effort) => {
@@ -947,6 +962,14 @@ pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
     format!("{line} — {}", decision.reason.describe())
 }
 
+/// The provider `id` signs in to, which its first part names.
+fn provider_of(id: &AccountId) -> Option<Provider> {
+    let (provider, _) = id.as_str().split_once('/')?;
+    Provider::ALL
+        .into_iter()
+        .find(|candidate| candidate.executable() == provider)
+}
+
 /// An account as the reader named it. One this window does not list is named
 /// by its provider alone: its ID is the installation's, not the reader's.
 pub fn account_label<'a>(
@@ -956,11 +979,8 @@ pub fn account_label<'a>(
     if let Some(account) = accounts.into_iter().find(|account| account.id == *id) {
         return account.label.clone();
     }
-    let (provider, key) = id.as_str().split_once('/').unwrap_or_default();
-    let provider = Provider::ALL
-        .iter()
-        .find(|candidate| candidate.executable() == provider);
-    match (provider, key) {
+    let (_, key) = id.as_str().split_once('/').unwrap_or_default();
+    match (provider_of(id), key) {
         (Some(provider), "system") => format!("{} signed-in account", provider.label()),
         (Some(provider), _) => format!("another {} account", provider.label()),
         (None, _) => "another account".into(),
@@ -1312,15 +1332,15 @@ impl State {
         }
         facts.push(fact(
             if definition.variants.len() > 1 {
-                "Providers, in order of preference"
+                "Agents, in order of preference"
             } else {
-                "Provider"
+                "Agent"
             },
             providers.into(),
         ));
         facts.push(fact("Accounts", accounts));
         facts.push(fact(
-            "Session",
+            "How it runs",
             crate::design::body(match definition.session {
                 Session::Foreground => "Opens as a pane in its project",
                 Session::Background => "Runs in the background and notifies when done",
@@ -1524,6 +1544,7 @@ impl State {
         for (index, variant) in draft.variants.iter().enumerate() {
             let choices = offered(variant.provider);
             let provider = variant.provider();
+            let models = self.models.of(provider, draft.account(provider));
             let mut controls = vec![
                 widget::container(
                     crate::ui_controls::field::select(
@@ -1539,7 +1560,7 @@ impl State {
                             move |choice| Action::VariantProvider(index, choices[choice])
                         },
                     )
-                    .name("Provider"),
+                    .name("Agent"),
                 )
                 .width(Length::Fill)
                 .into(),
@@ -1548,7 +1569,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::ChevronUp,
-                        "Prefer this provider",
+                        "Prefer this agent",
                     )
                     .on_press(Action::RaiseVariant(index))
                     .into(),
@@ -1558,7 +1579,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::Close,
-                        "Remove this provider",
+                        "Remove this agent",
                     )
                     .on_press(Action::RemoveVariant(index))
                     .into(),
@@ -1570,22 +1591,19 @@ impl State {
                     .align_y(Alignment::Center)
                     .into(),
                 variant.launch.model_picker(
-                    provider,
-                    &self.models,
+                    models,
                     move |choice| Action::VariantModel(index, choice),
                     move |value| Action::VariantModelId(index, value),
                 ),
                 variant
                     .launch
-                    .effort_picker(provider, &self.models, move |effort| {
-                        Action::VariantEffort(index, effort)
-                    }),
+                    .effort_picker(models, move |effort| Action::VariantEffort(index, effort)),
             ])
             .spacing(space::S);
             if draft.advanced {
                 block = block.push(
                     widget::column::with_children(vec![
-                        crate::design::caption("Permissions (blank uses the provider default)")
+                        crate::design::caption("Permissions (blank uses the agent's default)")
                             .into(),
                         crate::ui_controls::field::text("Permissions", &variant.permission)
                             .on_input(move |value| Action::VariantPermission(index, value))
@@ -1601,7 +1619,7 @@ impl State {
         }
         let used: BTreeSet<_> = draft.variants.iter().map(|v| v.provider).collect();
         let mut more = vec![
-            crate::ui_controls::button::secondary("Add a provider")
+            crate::ui_controls::button::secondary("Add an agent")
                 .on_press_maybe((used.len() < PROVIDERS.len()).then_some(Action::AddVariant))
                 .into(),
             crate::ui_controls::button::disclosure(
@@ -1615,11 +1633,9 @@ impl State {
         if count > 1 {
             more.insert(
                 0,
-                crate::design::caption(
-                    "The first provider with an account that can run it is used.",
-                )
-                .width(Length::Fill)
-                .into(),
+                crate::design::caption("The first agent with an account that can run it is used.")
+                    .width(Length::Fill)
+                    .into(),
             );
         }
         providers = providers.push(
@@ -1656,7 +1672,11 @@ impl State {
                 let id = account.id.clone();
                 providers = providers.push(
                     crate::ui_controls::field::checkbox(pinned)
-                        .label(format!("{} · {}", account.provider.label(), account.label))
+                        .label(match account.provider {
+                            // Its one account is named after it already.
+                            Provider::Omp => account.label.clone(),
+                            provider => format!("{} · {}", provider.label(), account.label),
+                        })
                         .on_toggle(move |on| Action::PinAccount(id.clone(), on)),
                 );
             }
@@ -1674,7 +1694,7 @@ impl State {
             }
             if !any {
                 providers = providers.push(crate::design::caption(
-                    "No accounts for these providers. Sign in from Accounts.",
+                    "No accounts for these agents. Sign in from Accounts.",
                 ));
             }
         }
@@ -1684,7 +1704,7 @@ impl State {
                 Some(usize::from(draft.background)),
                 |choice| Action::Background(choice == 1),
             )
-            .name("Where it runs")
+            .name("How it runs")
             .into(),
             crate::design::caption(if draft.background {
                 "You're notified when it finishes; open it from the notification."
@@ -1694,9 +1714,9 @@ impl State {
             .into(),
         ])
         .spacing(space::S);
-        let command = section("Command", "What the agent should do", command.into());
-        let providers = section("Providers and accounts", "Where it runs", providers.into());
-        let session = section("Session", "How you follow the run", session.into());
+        let command = section("What the agent should do", "", command.into());
+        let providers = section("Agents and accounts", "", providers.into());
+        let session = section("How it runs", "", session.into());
         let layout: Element<'a, Action> = if width >= 820.0 {
             widget::row::with_children(vec![
                 widget::container(command)

@@ -139,6 +139,11 @@ impl Handle {
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
     }
+    /// [`Self::fixture_waiting_remote`] on `requests`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
+        Self(Owner::Remote(RemoteActor::asking_fixture(requests)))
+    }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
     #[cfg(any(test, feature = "test-support"))]
@@ -1393,6 +1398,17 @@ impl Handle {
                 let state = remote.state();
                 let request = chat::leading_request(&state.requests)?;
                 request.summary(directory, state.request_readings.get(&request.id))
+            }
+        }
+    }
+    /// What a notice says of the leading pending request, without anything
+    /// secret it asks for; `None` once none is pending.
+    pub fn waiting_content(&self) -> Option<crate::notifications::Content> {
+        match &self.0 {
+            Owner::Local(local) => local.waiting_content(),
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                super::super::notification::waiting_content(state.title.as_deref(), &state.requests)
             }
         }
     }

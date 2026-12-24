@@ -37,6 +37,9 @@ const LAUNCHER_MARGIN: Duration = Duration::from_secs(5);
 /// leaves room for the line's prefix.
 const MAX_REPORT_BYTES: usize = crate::control::MAX_UI_LAUNCH_HANDSHAKE_BYTES - 128;
 const DETAILS_LABEL: &str = " Details: ";
+/// What [`crate::workspace_model::REGISTRY_UNAVAILABLE`], which only programs
+/// compare, means to a person.
+pub(super) const REGISTRY_UNREAD: &str = "the background service could not open its record of them";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -452,8 +455,7 @@ impl Cagents {
         }
         if scan.registry_unavailable {
             return Err(StartupReport::Incomplete(format!(
-                "recovery-incomplete: saved panes reconnected, but the shared workspace could not be restored because {}. This window remains available with its own saved layout.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "recovery-incomplete: saved panes reconnected, but your projects and channels could not be restored because {REGISTRY_UNREAD}. This window remains available with its own saved layout.",
             )));
         }
         Ok(None)
@@ -652,7 +654,7 @@ impl Cagents {
         if self.shared_views.registry_unavailable {
             if !needs_registry.is_empty() {
                 sentences.push(format!(
-                    "{} cannot reopen while the shared workspace is unavailable: {}.",
+                    "{} cannot reopen until your projects can load: {}.",
                     saved_panes(needs_registry.len()),
                     self.startup_pane_names(&needs_registry),
                 ));
@@ -663,7 +665,7 @@ impl Cagents {
         if !out_of_step.is_empty() {
             let them = pronoun(out_of_step.len());
             sentences.push(format!(
-                "{} reconnected and can be used in this window, but the shared workspace lists {them} under a different background service: {}.",
+                "{} reconnected and can be used in this window, but your channels still list {them} under a different background service: {}.",
                 saved_panes(out_of_step.len()),
                 self.startup_pane_names(out_of_step),
             ));
@@ -681,8 +683,7 @@ impl Cagents {
         }
         if self.shared_views.registry_unavailable {
             sentences.push(format!(
-                "The shared workspace could not be restored because {}.",
-                crate::workspace_model::REGISTRY_UNAVAILABLE
+                "Your projects and channels could not be restored because {REGISTRY_UNREAD}."
             ));
         }
         sentences.join(" ")
@@ -703,7 +704,7 @@ impl Cagents {
                 _ => "each reconnects when you open it",
             };
             sentences.push(format!(
-                "{} {} waiting for the shared workspace: {}. Nothing is needed from you now; once the workspace is ready, {reconnects}.",
+                "{} {} waiting for your projects to load: {}. Nothing is needed from you now; once they have loaded, {reconnects}.",
                 saved_panes(terminals.len()),
                 is_or_are(terminals.len()),
                 self.startup_pane_names(&terminals),
@@ -715,7 +716,7 @@ impl Cagents {
                 _ => ("They reopen on their own", "them"),
             };
             sentences.push(format!(
-                "{} {} waiting for the shared workspace: {}. {reopens} once the workspace is ready; until then, opening {them} shows any unsent text.",
+                "{} {} waiting for your projects to load: {}. {reopens} once they have loaded; until then, opening {them} shows any unsent text.",
                 saved_panes(chats.len()),
                 is_or_are(chats.len()),
                 self.startup_pane_names(&chats),
@@ -1203,7 +1204,7 @@ impl Cagents {
         let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
-                "recovery-incomplete: this window's shared workspace did not finish loading in time. The window and its saved panes remain available.{settled} The update has not been verified.{detail}"
+                "recovery-incomplete: this window's projects did not finish loading in time. The window and its saved panes remain available.{settled} The update has not been verified.{detail}"
             ));
         }
         let waiting =
@@ -1217,7 +1218,7 @@ impl Cagents {
         let settled = self.startup_settled_alongside(&scan);
         if pending.panes.is_empty() {
             return StartupReport::Incomplete(format!(
-                "recovery-incomplete: this window's shared workspace made no progress loading for {} seconds. The window and its saved panes remain available.{settled} The update has not been verified.{detail}",
+                "recovery-incomplete: this window's projects made no progress loading for {} seconds. The window and its saved panes remain available.{settled} The update has not been verified.{detail}",
                 NO_PROGRESS.as_secs()
             ));
         }
@@ -1235,8 +1236,7 @@ impl Cagents {
         if let Some((scope, reason)) = self.shared_views_active_scope_hold_detail() {
             if self.shared_views.registry_unavailable {
                 return StartupReport::Incomplete(format!(
-                    "recovery-incomplete: the shared workspace could not be restored because {}. {notes}",
-                    crate::workspace_model::REGISTRY_UNAVAILABLE
+                    "recovery-incomplete: your projects and channels could not be restored because {REGISTRY_UNREAD}. {notes}"
                 ));
             }
             if !self.workspace_write_held()
@@ -1300,11 +1300,12 @@ impl Cagents {
         let Some(context) = self.reserve_startup_inspection() else {
             return Task::none();
         };
-        inspection_task(context, crate::device::is_remote(), || {
-            // Never start a daemon merely to ask it; the panes' own
-            // attaches decide whether this window needs one.
-            let socket =
-                crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+        inspection_task(context, || {
+            // Never start a daemon merely to ask it, on this computer or on
+            // the window's device; the panes' own attaches decide whether
+            // this window needs one.
+            let socket = crate::terminal::existing_daemon_socket_path()
+                .map_err(|error| error.to_string())?;
             read_startup_state(socket)
         })
     }
@@ -1522,10 +1523,7 @@ impl Cagents {
             // The actual inspection producer still uses the real connector.
             return Some(endpoint.clone());
         }
-        if crate::device::is_remote() {
-            return None;
-        }
-        crate::terminal::ipc::daemon_socket_path().ok()
+        crate::terminal::existing_daemon_socket_path().ok()
     }
 
     /// Answer the launcher by its deadline. The window can still learn the
@@ -1599,7 +1597,7 @@ impl Cagents {
                         // Update the pane and the notice without answering the
                         // launch handshake a second time.
                         self.startup_gate.retained = true;
-                        self.startup_gate.reported_notice = Some(RETAINED_NOTICE.to_owned());
+                        self.startup_gate.reported_notice = Some(retained_text(shown_device()));
                         self.resolve_notice(NoticeKey::StartupRecovery);
                         self.report_notice(
                             retained_notice(&detail).with_key(NoticeKey::StartupRecovery),
@@ -1736,7 +1734,7 @@ impl Cagents {
             (PaneConcern::Refused, "could not reconnect"),
             (
                 PaneConcern::DifferentOwner,
-                "await confirmation from the shared workspace",
+                "have yet to be confirmed by the background service",
             ),
             (PaneConcern::Unverified, "still need verification"),
         ] {
@@ -1749,7 +1747,7 @@ impl Cagents {
                 let description = match (concern, cards.len()) {
                     (PaneConcern::Reconnecting, 1) => "has yet to reconnect",
                     (PaneConcern::DifferentOwner, 1) => {
-                        "awaits confirmation from the shared workspace"
+                        "has yet to be confirmed by the background service"
                     }
                     (PaneConcern::Unverified, 1) => "still needs verification",
                     _ => description,
@@ -1879,7 +1877,7 @@ impl Cagents {
         let settings = settings.map(|settings| self.acknowledge_settings_save(settings));
         if let Err(error) = settings.and(saved) {
             return self.finish_startup_with_notice(StartupReport::Incomplete(format!(
-                "recovery-incomplete: saved panes reconnected, but the recovered workspace could not be saved: {error}. This window remains available; retry saving before updating again."
+                "recovery-incomplete: saved panes reconnected, but what was recovered could not be saved: {error}. This window remains available; retry saving before updating again."
             )));
         }
         match self.inspect_startup_panes() {
@@ -1935,7 +1933,7 @@ fn terminal_surface_ready(
 /// The report for a view this window shows that was never admitted.
 fn views_incomplete(hold: &str) -> String {
     format!(
-        "recovery-incomplete: this window's shared workspace did not finish restoring: {hold}. Nothing was closed or restarted, and this window stays available. The update has not been verified."
+        "recovery-incomplete: this window's projects did not finish loading: {hold}. Nothing was closed or restarted, and this window stays available. The update has not been verified."
     )
 }
 
@@ -1973,10 +1971,10 @@ pub(super) fn unavailable_terminal_caption(reason: Option<&str>) -> String {
 pub(super) fn held_terminal_caption(reason: Option<&str>) -> String {
     match reason {
         Some(reason) => format!(
-            "This terminal reconnects here once the shared workspace is ready. {}. Nothing was closed or restarted.",
+            "This terminal reconnects here once your projects have loaded. {}. Nothing was closed or restarted.",
             reason_sentence(reason)
         ),
-        None => "This terminal reconnects here once the shared workspace is ready. Nothing was closed or restarted.".to_owned(),
+        None => "This terminal reconnects here once your projects have loaded. Nothing was closed or restarted.".to_owned(),
     }
 }
 
@@ -2060,11 +2058,10 @@ fn inspect_late_restore(restore: LateRestore) -> Task<Message> {
 /// boundary. Eligibility and physical occupancy are retired independently.
 fn inspection_task(
     context: InspectionContext,
-    remote: bool,
     inspect: impl FnOnce() -> Result<Observation, String> + Send + 'static,
 ) -> Task<Message> {
     cosmic::task::future(async move {
-        let outcome = tokio::task::spawn_blocking(move || inspect_existing_daemon(remote, inspect))
+        let outcome = tokio::task::spawn_blocking(inspect)
             .await
             .map_err(|error| error.to_string())
             .and_then(|state| state);
@@ -2072,26 +2069,36 @@ fn inspection_task(
     })
 }
 
-/// Ordinary remote bridges may start their selected daemon on connection.
-/// Until an inspection-only route exists, keep that caller unavailable.
-fn inspect_existing_daemon(
-    remote: bool,
-    inspect: impl FnOnce() -> Result<Observation, String>,
-) -> Result<Observation, String> {
-    if remote {
-        return Err("Startup inspection is unavailable for this remote connection".into());
-    }
-    inspect()
+/// What the window says when its daemon, on `device` unless it is this
+/// computer's, kept its original owners after a failed restore; the daemon's
+/// own reason goes beneath it as details. The hold lasts as long as its
+/// daemon, which admits fresh work beside it and stops only once no held
+/// original owns work, so its steps end there.
+fn retained_text(device: Option<&str>) -> String {
+    let (update, there, stop) = match device {
+        Some(device) => (
+            format!("The update of {device}"),
+            " there",
+            format!("`cagents daemon stop` on {device} and reopen cagents here"),
+        ),
+        None => (
+            "The update".to_owned(),
+            "",
+            "`cagents daemon stop` and reopen cagents".to_owned(),
+        ),
+    };
+    format!(
+        "{update} couldn't reopen every saved chat and terminal, so cagents is holding them{there} as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let what is held finish, or close it, then run {stop}. The update has not been verified."
+    )
 }
 
-/// What the window says when the daemon kept its original owners after a
-/// failed restore; the daemon's own reason goes beneath it as details.
-/// The hold lasts as long as its daemon, which admits fresh work beside it
-/// and stops only once no held original owns work, so its steps end there.
-const RETAINED_NOTICE: &str = "The update couldn't reopen every saved chat and terminal, so cagents is holding them as they were. Their original processes are still running, and nothing was closed or deleted. New chats and terminals can start meanwhile. To end the hold, let what is held finish, or close it, then run `cagents daemon stop` and reopen cagents. The update has not been verified.";
+/// The device this window shows, unless it is this computer.
+fn shown_device() -> Option<&'static str> {
+    crate::device::selected().map(|device| device.name.as_str())
+}
 
 fn retained_notice(detail: &str) -> TransientNotice {
-    TransientNotice::warning(Raised::Background, RETAINED_NOTICE)
+    TransientNotice::warning(Raised::Background, retained_text(shown_device()))
         .with_details(bounded_detail(detail))
 }
 
@@ -2124,7 +2131,8 @@ pub(super) fn update_failure(message: &str) -> UpdateFailure {
     if is_retained_report(&grouped.to_lowercase()) {
         return UpdateFailure {
             summary: "saved chats and terminals could not be fully restored".to_owned(),
-            notice: TransientNotice::warning(Raised::Asked, RETAINED_NOTICE).with_details(grouped),
+            notice: TransientNotice::warning(Raised::Asked, retained_text(None))
+                .with_details(grouped),
             #[cfg(test)]
             retained: true,
         };

@@ -38,10 +38,7 @@ const PERMISSION_MODES: [(&str, &str); 6] = [
         "Auto-accept edits",
         "Allow file edits; review other tool requests",
     ),
-    (
-        "Auto",
-        "Claude reviews actions; explicit intent can clear soft blocks",
-    ),
+    ("Auto", "Claude checks each action and blocks risky ones"),
     ("Plan", "Explore and plan before making changes"),
     ("Don't ask", "Block actions that are not already allowed"),
     ("YOLO", "Skip approval checks"),
@@ -335,7 +332,7 @@ impl GalleryState {
             .align_y(Alignment::Center),
         )
         .padding(iced::Padding {
-            top: space::XXS,
+            top: space::S,
             right: space::XXS,
             bottom: 0.0,
             left: design::POPOVER_ROW_INSET_X,

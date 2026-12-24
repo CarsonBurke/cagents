@@ -347,6 +347,20 @@ impl Limited {
         self.look_now();
     }
 
+    /// Forgets what was read of the accounts, but for that the default one is
+    /// back at `back` and the other had room nine hours ago.
+    fn read_long_ago(&self, back: u64) {
+        let dirs = crate::instance::project_dirs().unwrap();
+        std::fs::remove_file(dirs.cache_dir().join("account-usage.json")).unwrap();
+        let Accounts { default, other, .. } = &self.accounts;
+        let hour = 3_600_000;
+        let day_before = back - 24 * hour;
+        self.accounts
+            .reported(default, UsageStatus::Limited, 1.0, 0.0, day_before);
+        self.accounts
+            .reported(other, UsageStatus::Ok, 0.05, 0.0, now() - 9 * hour);
+    }
+
     /// Has the wait looked at as things are now. An attempt and a pass begun
     /// before they changed end first, or they would put the next look off
     /// again.
@@ -1154,6 +1168,27 @@ fn a_conversation_carried_on_elsewhere_is_not_asked_after_a_reboot() {
     });
     assert_eq!(chat.running(), []);
     assert_eq!(chat.prompts().len(), 1);
+}
+
+/// Claude may never have saved the message the limit refused. The last turn in
+/// the file is then an older one, which is not someone having gone on.
+#[test]
+fn a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_whose_stopped_message_was_never_saved_goes_on_when_told").is_some() {
+        return;
+    }
+    let chat = Limited::waiting_over_a_reboot(&[]);
+    let stopped = chat.wait().unwrap().point.unwrap();
+    let path = chat.history(&chat.accounts.default);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(stopped.turn()));
+    let older = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&path, saved.replace(stopped.turn(), &older)).unwrap();
+    chat.account_is_back();
+    chat.assert_rests();
+    assert_eq!(chat.plan(None), Some(LimitWaitState::Unsure));
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_where_it_is();
 }
 
 /// Nothing starts for a conversation whose worktree was deleted meanwhile.
@@ -2021,6 +2056,9 @@ fn a_move_never_admitted_reopens_nothing() {
         picked: false,
         done: Arc::default(),
     });
+    // A pass that began before that can still change the wait saved below, and
+    // the attempt would no longer hold the current one.
+    chat.scan();
     let wait = LimitWait::new(
         Lineage(id),
         source.clone(),
@@ -2999,10 +3037,25 @@ fn an_agent_cut_off_that_cannot_be_reopened_reports_what_it_did() {
     // The next look must not find it before the daemon is gone.
     agent.chat.courier = None;
     cut_off_at_exit(&agent.chat.host);
+    let starts = || {
+        let root = std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap();
+        let starts = std::fs::read_to_string(Path::new(&root).join("directories"));
+        starts.unwrap().lines().count()
+    };
+    let before = starts();
     agent.chat.reboot();
 
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("cagents could not carry it on: "),
+        "{reason}"
+    );
+    // An attempt starts no provider while the one before still holds the
+    // conversation, so how many get that far depends on when it lets go.
+    let tried = starts() - before;
+    assert!((1..=5).contains(&tried), "{tried} providers were started");
     assert_eq!(ended.result.text, "Read the code.");
     assert_eq!(ended.result.usage.output_tokens, 5);
     assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");
@@ -3258,6 +3311,57 @@ fn an_agents_run_goes_on_under_an_account_with_room_as_the_same_run() {
         "{on}"
     );
     assert!(then.contains("and then this"), "{then}");
+}
+
+/// The accounts can't be read again, so what the other one showed long ago
+/// decides, unless the wait for a reset is short.
+#[test]
+fn an_agents_run_goes_on_under_an_account_read_long_ago() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_goes_on_under_an_account_read_long_ago").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.chat.read_long_ago(now() + 5 * 3_600_000);
+    let run = agent.submit("USAGE_LIMIT");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.assert_moved();
+}
+
+#[test]
+fn an_agents_run_waits_for_a_near_reset_before_an_account_read_long_ago() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_waits_for_a_near_reset_before_an_account_read_long_ago").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let back = now() / 1_000 * 1_000 + 600_000;
+    agent.chat.read_long_ago(back);
+    agent.waiting_run();
+    let waits_for = agent.chat.wait().unwrap().waits_for.unwrap();
+    assert_eq!(waits_for.until_ms, Some(back));
+    assert_eq!(waits_for.account, Some(agent.chat.accounts.default.id()));
+}
+
+/// The account read long ago would come first, but isn't worth the move this
+/// close to the reset. The nearly spent one is, since it was read just now.
+#[test]
+fn an_agents_run_near_a_reset_goes_on_under_an_account_read_just_now() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_near_a_reset_goes_on_under_an_account_read_just_now").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.chat.read_long_ago(now() / 1_000 * 1_000 + 600_000);
+    let read_now = agent.chat.accounts.another();
+    agent.chat.accounts.keep(&read_now, UsageStatus::Ok, 0.98);
+    let run = agent.submit("USAGE_LIMIT");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let home = read_now.resolved_home().unwrap();
+    let running = agent.chat.running();
+    let [(_, at)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    assert_eq!(at, home.to_str().unwrap());
 }
 
 /// Nothing holds the decision back here, so it may be made before the run's

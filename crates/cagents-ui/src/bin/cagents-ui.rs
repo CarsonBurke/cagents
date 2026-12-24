@@ -32,6 +32,15 @@ const STARTUP_WAIT_DEVICE: &str = "--device";
 
 cagents::stamp_version!();
 
+/// Whether a display is named for this process. Only Linux has sessions
+/// without one that can still start programs, such as a login over SSH.
+fn has_desktop() -> bool {
+    !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 pub(crate) fn main() -> std::process::ExitCode {
     main_with_before_start(|| Ok(()))
 }
@@ -142,9 +151,13 @@ pub(crate) fn main_with_before_start(
         // panic has to release it before this process dies. The crash record
         // itself is written by the hook installed above, which runs next.
         if std::thread::current().id() == main_thread {
-            let _ = cagents::instance::report_ui_startup(&Err(format!(
-                "UI initialization failed: {panic}"
-            )));
+            let _ = cagents::instance::report_ui_startup(&Err(if has_desktop() {
+                format!("UI initialization failed: {panic}")
+            } else {
+                "there is no desktop to open a window on. Open cagents from a terminal in your \
+                 graphical session; over SSH, use the other commands in `cagents --help`"
+                    .to_owned()
+            }));
         }
         previous_hook(panic);
     }));
@@ -995,12 +1008,12 @@ impl cosmic::Application for StartupWait {
         let (title, detail, note) = match &self.kind {
             StartupWaitKind::Daemon => (
                 "Starting cagents".to_owned(),
-                "The background service is still starting. Your workspace opens as soon as it is ready.".to_owned(),
-                "Starting can take longer while it restores your sessions. Hiding this message does not stop cagents from opening.",
+                "The background service is still starting. Your window opens as soon as it is ready.".to_owned(),
+                "Starting can take longer while it restores your chats and terminals. Hiding this message does not stop cagents from opening.",
             ),
             StartupWaitKind::Update => (
                 "Finishing the update".to_owned(),
-                "Your workspace will open after cagents restores your sessions.".to_owned(),
+                "Your window will open after cagents restores your chats and terminals.".to_owned(),
                 "The update continues if you hide this window.",
             ),
             StartupWaitKind::Device(name) => (

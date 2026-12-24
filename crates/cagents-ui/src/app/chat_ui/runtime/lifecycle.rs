@@ -368,6 +368,7 @@ impl Runtime {
         let bytes = self.snapshot.transcript_bytes();
         let cache_entries = self.cache.len();
         self.release_transcript_caches();
+        self.held_results = Default::default();
         self.logical_prose.release();
         Arc::make_mut(&mut self.snapshot).evict_transcript();
         self.prose_layout = Arc::default();
@@ -660,11 +661,11 @@ impl Runtime {
     /// half-entered request answers still need this runtime.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
-            Some("Finish or cancel the file chooser before leaving the chat.")
+            Some("Finish or cancel the file chooser first.")
         } else if self.attachment_inserts.count() != 0 {
-            Some("Wait for the image attachment to finish before leaving the chat.")
+            Some("Wait for the image attachment to finish first.")
         } else if !self.commands.is_idle() {
-            Some("Wait for the pending chat command to finish before leaving the chat.")
+            Some("Wait for the pending chat command to finish first.")
         } else if self.queued.is_some() {
             Some(QUEUED_BLOCKER)
         } else if self
@@ -683,13 +684,13 @@ impl Runtime {
                     .is_some_and(|reference| reference.validate().is_err())
             })
         {
-            Some("Send or remove the attached images before leaving the chat.")
+            Some("Send or remove the attached images first.")
         } else if self
             .answers
             .values()
             .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
         {
-            Some("Submit or clear the answer you started before leaving the chat.")
+            Some("Submit or clear the answer you started first.")
         } else {
             None
         }
@@ -706,7 +707,7 @@ impl Runtime {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
             } else if self.followups_sending() {
-                Some("Wait for the queued message to be sent before leaving the chat.")
+                Some("Wait for the queued message to be sent first.")
             } else {
                 None
             }
