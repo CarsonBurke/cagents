@@ -3229,9 +3229,7 @@ impl Cagents {
             // It looks at every precondition again.
             return self.handle_project_action(Action::ConfirmDelete);
         }
-        // Another Enter meant for the first press must not answer what is
-        // shown only now.
-        crate::workspace_widget::focus_after_loading(delete_confirm_id(), delete_cancel_id())
+        self.yield_deletion_focus()
     }
 
     /// Whether the finished question would tell the person nothing that they
@@ -3400,7 +3398,7 @@ impl Cagents {
             )));
         } else if waiting {
             rows.push(super::notice_detail(
-                "Checking what would be lost. If nothing would be, the worktree is deleted.",
+                "Checking what would be lost. The worktree is deleted if there is nothing to tell you.",
             ));
         } else if let Some(worktree) = target.worktree {
             let offered = answer

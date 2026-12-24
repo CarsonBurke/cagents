@@ -2017,7 +2017,8 @@ fn a_delete_pressed_as_the_question_opens_is_not_taken_for_an_answer() {
 }
 
 /// Whatever the person hasn't been shown stops it: the question then says it,
-/// the keyboard is on Cancel, and only another press deletes.
+/// and only another press deletes. The keyboard goes to Cancel for a loss, a
+/// refusal or a failed check, and stays on Delete for what is kept.
 #[test]
 fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
     use crate::worktree_content::{Blocker, IgnoredEntry, Verdict};
@@ -2042,9 +2043,10 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
         branch: Some("feature".into()),
         token: "token".into(),
     };
-    for (what, answer) in [
+    for (what, focused, answer) in [
         (
             "changed files",
+            delete_confirm_id(),
             reviewed(|_, inspection| {
                 inspection.modified = 1;
                 inspection.verdict = unsaved.clone();
@@ -2052,10 +2054,12 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
         ),
         (
             "changes, whatever the verdict",
+            delete_confirm_id(),
             reviewed(|_, inspection| inspection.untracked = 1),
         ),
         (
             "commits on no branch",
+            delete_confirm_id(),
             reviewed(|_, inspection| {
                 inspection.verdict = Verdict::Unsaved {
                     uncommitted: false,
@@ -2064,9 +2068,14 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
                 };
             }),
         ),
-        ("a nested repository", losing_a_nested_repository()),
+        (
+            "a nested repository",
+            delete_cancel_id(),
+            losing_a_nested_repository(),
+        ),
         (
             "ignored files",
+            delete_cancel_id(),
             reviewed(|_, inspection| {
                 inspection.ignored = vec![IgnoredEntry {
                     path: ".env".into(),
@@ -2077,10 +2086,12 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
         ),
         (
             "a branch that could go too",
+            delete_confirm_id(),
             reviewed(|_, inspection| inspection.verdict = Verdict::Landed),
         ),
         (
             "a branch that goes by default",
+            delete_confirm_id(),
             reviewed(|review, inspection| {
                 inspection.verdict = Verdict::Landed;
                 review.merged_pull_request = Some(12);
@@ -2088,22 +2099,34 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
         ),
         (
             "an agent at work",
+            delete_cancel_id(),
             reviewed(|review, _| review.sessions = session(SessionKind::Chat, true)),
         ),
         (
             "a terminal",
+            delete_confirm_id(),
             reviewed(|review, _| review.sessions = session(SessionKind::Terminal, false)),
         ),
         (
             "a folder that isn't there",
+            delete_cancel_id(),
             Answer::Reviewed(Arc::new(missing)),
         ),
-        ("a device that doesn't say", Answer::DeviceRemovable(None)),
+        (
+            "a device that doesn't say",
+            delete_cancel_id(),
+            Answer::DeviceRemovable(None),
+        ),
         (
             "a refusal",
+            delete_cancel_id(),
             reviewed(|_, inspection| inspection.verdict = Verdict::Blocked(Blocker::Locked)),
         ),
-        ("a failed check", Answer::unknown("connection lost")),
+        (
+            "a failed check",
+            delete_cancel_id(),
+            Answer::unknown("connection lost"),
+        ),
     ] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();
         let check = press_delete_early(&mut app, project, first.id);
@@ -2116,7 +2139,7 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
                 delete_confirm_id(),
                 task
             ),
-            Some(delete_cancel_id()),
+            Some(focused),
             "{what}"
         );
         // The same press never counts for a later answer either.
