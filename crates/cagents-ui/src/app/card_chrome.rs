@@ -112,6 +112,32 @@ impl Cagents {
             .filter(|session| terminal_ended(session))
     }
 
+    /// Whether something the terminal's program started still runs after it.
+    pub(super) fn program_left_something_running(&self, id: CardId) -> bool {
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id) else {
+            return false;
+        };
+        self.terminal_ui
+            .left_running
+            .get(&id)
+            .is_some_and(|worker| handle.execution_instance() == *worker)
+    }
+
+    /// A terminal whose program finished while something it started still runs.
+    /// Its end is recorded, and a restart offered, once that has ended too. The
+    /// end of a program that failed is recorded at once.
+    pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
+        self.settled_terminal(id)
+            .filter(|session| !terminal_ended(session) && self.program_left_something_running(id))
+    }
+
+    /// Whether a program is there to take what is typed or pasted.
+    pub(super) fn terminal_takes_input(&self, id: CardId) -> bool {
+        self.ended_terminal(id).is_none()
+            && !self.program_left_something_running(id)
+            && !self.terminal_close_pending(id)
+    }
+
     /// Renames a card to the title its own runtime reported, and answers whether
     /// the durable state changed.
     ///

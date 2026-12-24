@@ -925,6 +925,7 @@ impl Cagents {
                     signal,
                     intentional,
                 } => {
+                    self.terminal_ui.left_running.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
@@ -957,6 +958,14 @@ impl Cagents {
                             card, &pane, operation, message,
                         ));
                     }
+                }
+                // The pane keeps its output and says so under it.
+                TerminalEvent::Error {
+                    operation: "wait for processes left running",
+                    ..
+                } => {
+                    metadata_changed = true;
+                    self.terminal_ui.left_running.insert(card, worker);
                 }
                 TerminalEvent::Error { operation, message } => {
                     metadata_changed = true;
