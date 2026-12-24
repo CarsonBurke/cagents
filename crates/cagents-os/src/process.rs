@@ -10,6 +10,8 @@ mod output;
 /// The line that stands for what a command run with
 /// [`CommandSpec::keep_output_ends`] printed and wasn't kept.
 pub use output::DROPPED as OUTPUT_DROPPED;
+/// The lines a program printed, made fit for a person to read.
+pub use output::readable as readable_lines;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]
@@ -784,12 +786,6 @@ impl ProcessFailure {
         output::shorten(&mut lines);
         lines
     }
-}
-
-/// The lines of `printed` that say something, without escape sequences or
-/// credentials, each bounded.
-pub fn readable_lines(printed: &[u8]) -> impl Iterator<Item = String> + '_ {
-    output::readable(printed)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
