@@ -11,32 +11,36 @@ struct Pending<'a> {
     chat: TerminalId,
     instance: uuid::Uuid,
     terminal: TerminalId,
-    generation: u64,
+    handle: Handle,
 }
 
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
         {
             let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.may_still_start(self.terminal) {
-                return;
-            }
+            let running = state.may_still_run(self.terminal);
             let Some(record) = state.chats.get_mut(&self.chat).filter(|record| {
                 record.execution_instance() == self.instance && record.returning_terminal()
             }) else {
                 return;
             };
+            if running {
+                record.wait_for_terminal(self.terminal);
+                return;
+            }
             record.set_returning_terminal(false);
             state.inventory_changed();
         }
-        changed_owned(
-            &Arc::downgrade(self.host),
-            self.chat,
-            self.instance,
-            Update::Observed {
-                generation: self.generation,
-            },
-        );
+        if let Some(snapshot) = self.handle.snapshot(None) {
+            changed_owned(
+                &Arc::downgrade(self.host),
+                self.chat,
+                self.instance,
+                Update::Observed {
+                    generation: snapshot.generation,
+                },
+            );
+        }
     }
 }
 
@@ -65,7 +69,14 @@ pub(super) fn return_terminal(
                 "Too many unacknowledged terminal handoffs; save existing replacements before converting another chat",
             ));
         }
+        // Another beside it would write the same conversation.
+        state.settle_returning_chats();
         let record = attached(&state, client, chat_id)?;
+        if record.returning_to().is_some() {
+            return Err(unavailable(
+                "The terminal from an earlier switch still runs this conversation. Close that terminal, then switch again.",
+            ));
+        }
         if state
             .direct_chat_resumes
             .get(&chat_id)
@@ -174,6 +185,13 @@ pub(super) fn return_terminal(
     // Never start a second writer before teardown has been proved.
     let detached = crate::host::agent_execution::detached_work_on_close(host, chat_id);
     owners.close(host, &closing, Some(detached))?;
+    let _pending = Pending {
+        host,
+        chat: chat_id,
+        instance: owners.target.instance,
+        terminal: terminal_id,
+        handle: handle.clone(),
+    };
     let snapshot = handle.snapshot(None).ok_or_else(|| {
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
@@ -182,13 +200,6 @@ pub(super) fn return_terminal(
             "Provider identity changed during shutdown; retry the exact terminal handoff",
         ));
     }
-    let _pending = Pending {
-        host,
-        chat: chat_id,
-        instance: owners.target.instance,
-        terminal: terminal_id,
-        generation: snapshot.generation,
-    };
     crate::host::agent_execution::stopped(host, &session).map_err(unavailable)?;
     // Autonomous policy changes can arrive while the native writer
     // shuts down. The final confirmed snapshot wins over launch flags.

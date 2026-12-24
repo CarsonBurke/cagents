@@ -888,6 +888,13 @@ impl Cagents {
                     // its answer been lost. What it published was held back
                     // for this switch, and shows now.
                     let shown = self.reconcile_shared_views();
+                    let returned = self
+                        .card_state(target.card)
+                        .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)));
+                    if returned {
+                        self.resolve_notice(NoticeKey::ChatReturn(target.card));
+                        return shown;
+                    }
                     // Its turn may have ended meanwhile.
                     Task::batch([report, shown, self.dispatch_queued(target)])
                 };

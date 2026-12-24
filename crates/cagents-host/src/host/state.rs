@@ -3878,6 +3878,7 @@ impl HostState {
     }
 
     fn inventory_count(&mut self) -> u64 {
+        self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
         let mut completed = 0;
         for record in self.chats.values_mut() {
@@ -4283,11 +4284,37 @@ impl HostState {
         })
     }
 
-    /// Whether a terminal this daemon was asked to start is here, or may be.
-    pub(super) fn may_still_start(&self, id: TerminalId) -> bool {
-        self.terminals.contains_key(&id)
+    /// Whether a terminal this daemon was asked to start runs, or may yet.
+    pub(super) fn may_still_run(&self, id: TerminalId) -> bool {
+        self.terminals
+            .get(&id)
+            .is_some_and(|record| !record.handle.is_completed())
+            || self
+                .publication_pending
+                .get(&id)
+                .is_some_and(|pending| !pending.handle.is_completed())
             || self.spawning.contains(&id)
             || self.startup_custody_contains(id)
+    }
+
+    /// Stops the chats waiting for a terminal that has since ended from
+    /// waiting on.
+    pub(super) fn settle_returning_chats(&mut self) {
+        let ended = self
+            .chats
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .returning_to()
+                    .is_some_and(|terminal| !self.may_still_run(terminal))
+            })
+            .map(|(chat, _)| *chat)
+            .collect::<Vec<_>>();
+        for chat in ended {
+            if let Some(record) = self.chats.get_mut(&chat) {
+                record.set_returning_terminal(false);
+            }
+        }
     }
 
     pub(super) fn may_restore_session_notice(&self, id: TerminalId) -> bool {

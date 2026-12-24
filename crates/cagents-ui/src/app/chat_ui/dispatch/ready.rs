@@ -1105,7 +1105,16 @@ impl Cagents {
                     // back for this switch and shows now.
                     let report =
                         self.report_switch_failed(target.card, failure.message, failure.recovery);
-                    Task::batch([report, self.reconcile_shared_views()])
+                    let shown = self.reconcile_shared_views();
+                    let switched = self
+                        .card_state(target.card)
+                        .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+                    if switched {
+                        self.resolve_notice(NoticeKey::ChatAttach(target.card));
+                        shown
+                    } else {
+                        Task::batch([report, shown])
+                    }
                 };
                 let cleanup = if account_source.is_some() {
                     self.retire_chat(target.card, None, Some(attempt.session.clone()))

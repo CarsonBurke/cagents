@@ -259,7 +259,19 @@ impl Record {
     }
 
     pub(in crate::host) fn set_returning_terminal(&mut self, value: bool) {
-        self.stream().returning_terminal = value;
+        let mut stream = self.stream();
+        stream.returning_terminal = value;
+        stream.returning_to = None;
+    }
+
+    /// The terminal this stopped chat still waits for, where that one started
+    /// and couldn't take the chat's place.
+    pub(in crate::host) fn returning_to(&self) -> Option<TerminalId> {
+        self.stream().returning_to
+    }
+
+    pub(in crate::host) fn wait_for_terminal(&mut self, terminal: TerminalId) {
+        self.stream().returning_to = Some(terminal);
     }
 
     /// The conversation as its actor now holds it: the source it started
@@ -2509,6 +2521,15 @@ fn codex_terminal_view(
     let chat_id = session.id;
     let handle = owners.target.handle.clone();
     let registry = super::agent_execution::registry(host).ok();
+    let previous_console = match session.terminal.clone() {
+        Some(console) => Some(*console),
+        None => registry
+            .as_deref()
+            .map(|registry| ended_codex_console(registry, chat_id))
+            .transpose()
+            .map_err(unavailable)?
+            .flatten(),
+    };
     let completed = {
         // The registry lock and its write turn precede the host lock.
         let mut store = registry
@@ -2591,15 +2612,6 @@ fn codex_terminal_view(
             .expect("attached actor")
             .set_returning_terminal(true);
         completed
-    };
-    let previous_console = match session.terminal.clone() {
-        Some(console) => Some(*console),
-        None => registry
-            .as_deref()
-            .map(|registry| ended_codex_console(registry, chat_id))
-            .transpose()
-            .map_err(unavailable)?
-            .flatten(),
     };
     if let Some((source, terminal, proof)) = completed {
         let release = (|| {
