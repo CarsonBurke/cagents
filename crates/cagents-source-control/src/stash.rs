@@ -12,10 +12,7 @@ use cagents::{
     },
     worktree_cleanup,
 };
-use std::{
-    path::Path,
-    sync::LazyLock,
-};
+use std::{path::Path, sync::LazyLock};
 
 #[cfg(test)]
 mod tests;
@@ -104,10 +101,9 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             "--format=%H%x00%ct%x00%gs",
         ];
         let output = self.repository.run_checked(
-            &self.repository.git_literal_read(
-                self.worktree,
-                arguments.iter().chain(options).copied(),
-            ),
+            &self
+                .repository
+                .git_literal_read(self.worktree, arguments.iter().chain(options).copied()),
             cancellation,
         )?;
         let listed = String::from_utf8_lossy(&output.stdout);
@@ -146,7 +142,10 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         &self,
         cancellation: &CancellationToken,
     ) -> Result<Option<MutationOutcome>, RepositoryError> {
-        if let Some(kind) = self.repository.operation_kind(self.worktree, cancellation)? {
+        if let Some(kind) = self
+            .repository
+            .operation_kind(self.worktree, cancellation)?
+        {
             return Ok(Some(rejected(format!(
                 "Finish or abort the {} first.",
                 kind.noun()

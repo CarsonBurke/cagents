@@ -279,7 +279,7 @@ fn is_join(command: &CommandSpec) -> bool {
 }
 
 impl DeadlineExecutor {
-    /// The limits for `request`, when it waits on the network. Each fits
+    /// The limits for `request`, when it may take long. Each fits
     /// within the window's two-minute wait for the device's answer.
     fn for_request(request: &RepositoryRequest) -> Option<Self> {
         use std::time::Duration;
@@ -291,7 +291,9 @@ impl DeadlineExecutor {
             }
             RepositoryRequest::Commit { .. }
             | RepositoryRequest::Continue { .. }
-            | RepositoryRequest::Skip { .. } => {
+            | RepositoryRequest::Skip { .. }
+            | RepositoryRequest::Stash { .. }
+            | RepositoryRequest::RestoreStash { .. } => {
                 (Duration::from_secs(110), Duration::from_secs(105))
             }
             RepositoryRequest::GitHub { .. } | RepositoryRequest::CreatePullRequest { .. } => {

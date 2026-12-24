@@ -157,6 +157,37 @@ pub enum RepositoryRequest {
         request: PushRequest,
         commit: Oid,
     },
+    /// What the repository's stash holds, newest first. Appended.
+    Stashes {
+        worktree: PathBuf,
+    },
+    /// Puts every change but ignored files aside under `message`. Appended.
+    Stash {
+        worktree: PathBuf,
+        message: String,
+    },
+    /// Takes `stash` back and out of the list. Appended.
+    RestoreStash {
+        worktree: PathBuf,
+        stash: Oid,
+    },
+    /// Deletes `stash`. Appended.
+    DropStash {
+        worktree: PathBuf,
+        stash: Oid,
+    },
+}
+
+/// Work put aside in the stash, which all worktrees of a repository share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stash {
+    /// Its commit. Its place in the list changes with every other stash.
+    pub oid: Oid,
+    /// The branch it was made on.
+    pub branch: Option<String>,
+    /// What the person called it, or else the commit it was made on.
+    pub message: String,
+    pub unix_seconds: i64,
 }
 
 /// How a device's daemon begins its refusal of a request it can't read,
@@ -205,6 +236,7 @@ pub enum RepositoryReply {
     CommitMessage(String),
     PushRemote(Option<String>),
     PushPreview(PushPreview),
+    Stashes(Vec<Stash>),
 }
 
 /// One discard whose files can be put back.
@@ -270,7 +302,11 @@ impl RepositoryRequest {
             | Self::CommitMessage { worktree, .. }
             | Self::Fetch { worktree, .. }
             | Self::Pull { worktree, .. }
-            | Self::PushRemote { worktree, .. } => worktree,
+            | Self::PushRemote { worktree, .. }
+            | Self::Stashes { worktree }
+            | Self::Stash { worktree, .. }
+            | Self::RestoreStash { worktree, .. }
+            | Self::DropStash { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -312,6 +348,7 @@ impl RepositoryRequest {
                 | Self::CommitMessage { .. }
                 | Self::PushRemote { .. }
                 | Self::PushPreview { .. }
+                | Self::Stashes { .. }
         )
     }
 
@@ -337,6 +374,9 @@ impl RepositoryRequest {
             | Self::RestoreDiscarded { worktree, .. }
             | Self::Fetch { worktree, .. }
             | Self::Pull { worktree, .. }
+            | Self::Stash { worktree, .. }
+            | Self::RestoreStash { worktree, .. }
+            | Self::DropStash { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
@@ -355,7 +395,8 @@ impl RepositoryRequest {
             | Self::WorkRange { .. }
             | Self::CommitMessage { .. }
             | Self::PushRemote { .. }
-            | Self::PushPreview { .. } => return,
+            | Self::PushPreview { .. }
+            | Self::Stashes { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -419,6 +460,13 @@ impl RepositoryReply {
         match self {
             Self::History(commits) => Ok(commits),
             _ => Err(unexpected("history")),
+        }
+    }
+
+    pub fn into_stashes(self) -> Result<Vec<Stash>, String> {
+        match self {
+            Self::Stashes(stashes) => Ok(stashes),
+            _ => Err(unexpected("the stash")),
         }
     }
 
