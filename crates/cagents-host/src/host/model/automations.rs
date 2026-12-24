@@ -411,6 +411,59 @@ fn ensure_automation_pane(
     Ok((pane, true))
 }
 
+/// Whether `agent`'s pane is there only because its run, one its automation
+/// keeps in the background, waited for the person. It goes with that run,
+/// unless the person opened it, which makes the pane theirs.
+fn shown_while_waiting(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let crate::agent_execution::Origin::Automation { id } = &agent.origin else {
+        return Ok(false);
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automations a
+             JOIN automation_firings f ON f.id=a.active_firing
+             JOIN agent_runs r ON r.id=f.run_id
+             JOIN automation_auto_panes p ON p.agent=r.agent
+             WHERE a.id=?1 AND r.agent=?2 AND f.auto_open=0 AND p.hidden=0)",
+        params![id.to_string(), agent.id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether `agent` works in a channel kept for automations' own sessions,
+/// which the sidebar has no row for.
+fn in_internal_channel(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let Some(channel) = agent.channel() else {
+        return Ok(false);
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1 AND internal=1)",
+        [channel.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Records that the daemon, not the person, put `agent`'s pane in the
+/// workspace, so the automation keeps the conversation.
+fn record_automatic_pane(tx: &Transaction<'_>, agent: crate::model::AgentId) -> Result<(), String> {
+    tx.execute(
+        "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,0)
+         ON CONFLICT(agent) DO UPDATE SET hidden=0",
+        [agent.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl Registry {
     /// At dispatch the exact hosted conversation (and console, if requested)
     /// is bound. An acceptance snapshot can grant its placement only to the
@@ -474,17 +527,59 @@ impl Registry {
         let published =
             super::views::publish_automation_pane(&tx, &agent, &firing.name, None, &predecessors)?;
         if published.is_some() {
-            tx.execute(
-                "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,0)
-                 ON CONFLICT(agent) DO UPDATE SET hidden=0",
-                [agent.id.to_string()],
-            )
-            .map_err(|error| error.to_string())?;
-            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
-                .map_err(|error| error.to_string())?;
+            record_automatic_pane(&tx, agent.id)?;
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(published)
+    }
+
+    /// Shows the conversation of a run its automation keeps in the background
+    /// once that run waits for the person, who otherwise has nothing in the
+    /// workspace to answer it from. The automation still owns the
+    /// conversation, and [`Self::finish_automation_release`] takes the pane
+    /// away again. Returns whether it added one: a pane that is already
+    /// there, or that the person closed, is left as it is.
+    pub(in crate::host) fn show_waiting_automation_run(
+        &mut self,
+        run: crate::model::RunId,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let waiting: Option<(String, String)> = tx
+            .query_row(
+                "SELECT f.record, g.record FROM automation_firings f
+                 JOIN automations a ON a.id=f.automation AND a.active_firing=f.id
+                 JOIN agent_runs r ON r.id=f.run_id
+                 JOIN agents g ON g.id=r.agent
+                 WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'",
+                [run.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((firing, agent)) = waiting else {
+            return Ok(false);
+        };
+        let firing: Firing = decode(&firing)?;
+        let agent: crate::agent_execution::Agent = decode(&agent)?;
+        if firing.agent != Some(agent.id) {
+            return Err("The waiting automation agent must own this firing".into());
+        }
+        if automation_chat_detached(&tx, agent.id)? || in_internal_channel(&tx, &agent)? {
+            return Ok(false);
+        }
+        // A background run records no console, so even one whose agent works
+        // in a terminal is answered from its conversation.
+        let session = agent.session.as_ref();
+        let shown = super::views::publish_automation_pane(&tx, &agent, &firing.name, session, &[])?
+            .is_some();
+        if shown {
+            record_automatic_pane(&tx, agent.id)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(shown)
     }
 
     /// A saved reader may open only the exact, stopped automation
@@ -1128,12 +1223,13 @@ impl Registry {
 
     /// A fresh run with an exact workspace pane may leave its conversation
     /// there after proving the provider stopped. An explicit Open grants the
-    /// same presentation ownership for a run accepted in the background.
+    /// same presentation ownership for a run accepted in the background; being
+    /// shown while it waited for the person does not.
     pub(crate) fn keeps_automation_pane(
         &self,
         agent: &crate::agent_execution::Agent,
     ) -> Result<bool, String> {
-        super::views::shows_agent(&self.db, agent)
+        Ok(super::views::shows_agent(&self.db, agent)? && !shown_while_waiting(&self.db, agent)?)
     }
 
     /// Release a finished firing after an exact cleanup receipt or after its
@@ -1181,6 +1277,11 @@ impl Registry {
                 return Err(
                     "Automation session changed before its ownership could be released".into(),
                 );
+            }
+            if shown_while_waiting(&tx, &agent)? {
+                super::views::hide_automation_pane(&tx, &agent)?;
+                tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                    .map_err(|error| error.to_string())?;
             }
             let definition = read_definition(&tx, automation.id, firing.revision)?;
             let fresh = definition.session_mode == SessionMode::Fresh;

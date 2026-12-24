@@ -2028,6 +2028,204 @@ fn headless_reuse_hides_its_automatic_pane_without_retiring_the_agent() {
     );
 }
 
+/// Claims a run of `automation` that its provider has started.
+fn started_run(
+    registry: &mut Registry,
+    automation: &Automation,
+    now: u64,
+) -> (
+    Uuid,
+    crate::agent_execution::Agent,
+    crate::agent_execution::Run,
+) {
+    let claim = registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now,
+        )
+        .unwrap();
+    let accepted = claim.accepted.unwrap();
+    let agent = if accepted.agent.session.is_some() {
+        accepted.agent
+    } else {
+        bind_fixture_agent(registry, &accepted.agent)
+    };
+    let run = registry
+        .update_agent_run(
+            accepted.run.id,
+            accepted.run.revision,
+            crate::agent_execution::Update::Started {
+                provider_key: format!("turn-{now}"),
+            },
+            now + 1,
+        )
+        .unwrap();
+    (claim.firing.id, agent, run)
+}
+
+/// Ends `run` and mirrors its result to its firing, as the scheduler does.
+fn succeed_run(registry: &mut Registry, run: &crate::agent_execution::Run, now: u64) {
+    registry
+        .update_agent_run(
+            run.id,
+            run.revision,
+            crate::agent_execution::Update::Finished {
+                state: crate::agent_execution::State::Succeeded,
+                result: Default::default(),
+            },
+            now,
+        )
+        .unwrap();
+    registry.reconcile_automation_run(run.id, now + 1).unwrap();
+}
+
+#[test]
+fn a_background_run_is_shown_only_while_it_needs_the_person() {
+    use crate::{agent_execution::Update, model::CardId};
+    let (mut registry, directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let (firing, agent, run) = started_run(&mut registry, &automation, 200);
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+    assert!(registry.pane_view(card).unwrap().is_none());
+
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Waiting, 210)
+        .unwrap();
+    registry.discard_execution_delta().unwrap();
+    assert!(registry.show_waiting_automation_run(run.id).unwrap());
+    let shown = registry.pane_view(card).unwrap().unwrap();
+    assert_eq!(shown.scope, agent.placement);
+    assert_eq!(shown.panes.len(), 1);
+    assert_eq!(registry.execution_delta().unwrap().1.views.len(), 1);
+
+    // Neither a repeated event nor a restarted daemon adds a second one.
+    assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+    drop(registry);
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+    assert_eq!(registry.pane_view(card).unwrap().unwrap(), shown);
+
+    // Being shown hands nothing to the person.
+    assert!(!registry.automation_chat_detached(agent.id).unwrap());
+    assert!(!registry.agent_is_interactive(agent.id).unwrap());
+
+    // It stays through the answer and a second question, then goes with the run.
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Resumed, 220)
+        .unwrap();
+    assert!(registry.pane_view(card).unwrap().is_some());
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Waiting, 230)
+        .unwrap();
+    assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Resumed, 240)
+        .unwrap();
+    succeed_run(&mut registry, &run, 250);
+    registry.discard_execution_delta().unwrap();
+    registry
+        .finish_automation_release(firing, &agent, 260)
+        .unwrap();
+    assert!(registry.pane_view(card).unwrap().is_none());
+    let (_, effects) = registry.execution_delta().unwrap();
+    assert_eq!(effects.views.len(), 1);
+    assert!(effects.closed.is_empty());
+
+    // The next run has the same conversation, and can be shown again.
+    let (_, next, run) = started_run(&mut registry, &automation, 300);
+    assert_eq!(next.id, agent.id);
+    assert_eq!(next.session, agent.session);
+    assert!(registry.pane_view(card).unwrap().is_none());
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Waiting, 310)
+        .unwrap();
+    assert!(registry.show_waiting_automation_run(run.id).unwrap());
+    assert_eq!(registry.pane_view(card).unwrap().unwrap().panes.len(), 1);
+}
+
+#[test]
+fn a_waiting_background_run_the_person_closed_or_opened_stays_that_way() {
+    use crate::{agent_execution::Update, model::CardId, workspace_model::views::Change};
+    for opened in [false, true] {
+        let (mut registry, _directory, definition) = fixture();
+        let automation = registry
+            .create_automation(definition, 100, test_identity())
+            .unwrap();
+        let (firing, agent, run) = started_run(&mut registry, &automation, 200);
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Waiting, 210)
+            .unwrap();
+        assert!(registry.show_waiting_automation_run(run.id).unwrap());
+        if opened {
+            registry
+                .open_automation_pane(agent.id, agent.session.as_ref().unwrap())
+                .unwrap();
+        } else {
+            let view = registry.pane_view(card).unwrap().unwrap();
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    scope: view.scope,
+                    expected_revision: view.revision,
+                    operation: Uuid::new_v4(),
+                    change: Change::Remove { id: card },
+                })
+                .unwrap();
+        }
+        assert!(!registry.show_waiting_automation_run(run.id).unwrap());
+        assert_eq!(registry.pane_view(card).unwrap().is_some(), opened);
+
+        let run = registry
+            .update_agent_run(run.id, run.revision, Update::Resumed, 220)
+            .unwrap();
+        succeed_run(&mut registry, &run, 230);
+        registry
+            .finish_automation_release(firing, &agent, 240)
+            .unwrap();
+        assert_eq!(registry.pane_view(card).unwrap().is_some(), opened);
+    }
+}
+
+#[test]
+fn a_fresh_background_run_leaves_no_pane_behind_after_it_waited() {
+    use crate::{agent_execution::Update, model::CardId};
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let (firing, agent, run) = started_run(&mut registry, &automation, 200);
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Waiting, 210)
+        .unwrap();
+    assert!(registry.show_waiting_automation_run(run.id).unwrap());
+    assert!(!registry.keeps_automation_pane(&agent).unwrap());
+    let run = registry
+        .update_agent_run(run.id, run.revision, Update::Resumed, 220)
+        .unwrap();
+    succeed_run(&mut registry, &run, 230);
+    registry
+        .stop_agent_process(agent.session.as_ref().unwrap(), 240)
+        .unwrap();
+    registry
+        .finish_automation_release(firing, &agent, 250)
+        .unwrap();
+    assert!(registry.pane_view(card).unwrap().is_none());
+    assert!(registry.agents(None).unwrap().is_empty());
+}
+
 #[test]
 fn explicitly_opening_a_reused_automation_chat_detaches_it() {
     use crate::{agent_execution::Origin, model::CardId};

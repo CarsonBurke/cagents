@@ -1309,6 +1309,13 @@ after the automation. Only where runs are shown is replaced: if the
 directory the automation works in is removed or replaced, it pauses for your
 review.
 
+A run kept in the background is shown in that channel once it waits for you, so
+its row has the usual mark and **Next decision** reaches it. If you leave it
+alone, for example because the question lapsed, the row goes when the run ends
+and the next run continues the same conversation if the automation reuses one.
+Opening it makes the conversation yours: it stays, and the next run starts a new
+one. If you close the row, it does not come back for that conversation.
+
 ### When runs start, wait or are skipped
 
 The daemon runs enabled schedules with every window closed. It must itself be
