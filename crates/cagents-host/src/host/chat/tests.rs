@@ -3385,19 +3385,74 @@ for line in sys.stdin:
             .chat_handoffs
             .contains_key(&session.id)
     );
-    let capability = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .shutdown_preflight(Instant::now())
-        .unwrap()
-        .capability;
-    let failure = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
-    assert!(failure.message.contains("replacement is still pending"));
+    assert!(
+        !host.lock().unwrap_or_else(|p| p.into_inner()).chats[&session.id].returning_terminal(),
+        "a chat whose terminal never came waits for none, or no update could go on"
+    );
     std::fs::rename(
         directory.path().join("held-omp"),
         directory.path().join("omp"),
     )
     .unwrap();
+    // An earlier switch may leave a terminal that started and couldn't take
+    // the chat's place. No pane shows it, so the next switch closes it.
+    let recipe = LaunchRecipe {
+        program: "/usr/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().to_owned(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    };
+    let leftover = crate::model::TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: recipe.clone(),
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe,
+            last_exit: None,
+        },
+        resume_hint: None,
+        transcript_path: None,
+    };
+    crate::host::state::spawn_terminal(
+        &host,
+        1,
+        leftover.clone(),
+        crate::terminal_ipc::TerminalSpawnOptions::default(),
+    )
+    .unwrap();
+    let leftover_worker = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.attach(1, leftover.id).unwrap();
+        let record = state.chats.get_mut(&session.id).unwrap();
+        record.set_returning_terminal(true);
+        record.wait_for_terminal(leftover.id);
+        state.settle_returning_chats();
+        assert!(
+            state.chats[&session.id].returning_terminal(),
+            "the chat waits while that terminal runs"
+        );
+        state.terminals[&leftover.id].handle.clone()
+    };
+    let refused = process(
+        &host,
+        1,
+        ClientRequest::ChatReturnTerminal {
+            chat_id: session.id,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refused.message.contains("open in another pane"),
+        "{refused:?}"
+    );
+    assert!(!leftover_worker.is_completed());
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .detach(1, leftover.id)
+        .unwrap();
     let ServerResponse::ChatTerminal {
         session: terminal, ..
     } = process(
@@ -3412,6 +3467,14 @@ for line in sys.stdin:
         panic!("native chat did not return its terminal");
     };
     assert!(terminal.continuity.live_proof().is_some());
+    assert!(leftover_worker.is_completed());
+    assert!(
+        !host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .terminals
+            .contains_key(&leftover.id)
+    );
     drop(handle);
     assert!(
         !resources_alive(),
