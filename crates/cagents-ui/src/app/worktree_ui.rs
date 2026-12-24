@@ -721,8 +721,20 @@ fn path_sources<'a>(
                 project.repository.as_path(),
             )
         });
+        // Panes from before the main checkout was found started in the key.
+        let main = project
+            .is_relocated()
+            .then(|| project.primary_worktree())
+            .and_then(|primary| project.worktrees.iter().find(|row| row.path == primary))
+            .map(|row| {
+                (
+                    PathSource::Worktree(project.id, row.id, row.checkout_birth_time()),
+                    project.repository.as_path(),
+                )
+            });
         folder
             .into_iter()
+            .chain(main)
             .chain(project.worktrees.iter().map(|worktree| {
                 (
                     PathSource::Worktree(project.id, worktree.id, worktree.checkout_birth_time()),
@@ -921,6 +933,24 @@ pub(super) fn worktree_state(
         }),
         existence,
     }
+}
+
+/// Closes the saved row at `project`'s key, which stood for its main checkout
+/// until that was found elsewhere and got a row of its own. The record stays,
+/// so the panes that name the key still belong to this project.
+pub(super) fn retired_key_row(project: &SidebarProject) -> Option<WorktreeState> {
+    let row = project
+        .worktrees
+        .iter()
+        .find(|row| row.path == project.repository)?;
+    Some(WorktreeState {
+        id: row.id,
+        project_id: project.id,
+        generation: 0,
+        path: row.path.clone(),
+        branch: row.branch.clone(),
+        existence: project_ui::removed_existence("main checkout found in its own folder"),
+    })
 }
 
 /// How a record closes when its checkout left the disk by some other hand: a

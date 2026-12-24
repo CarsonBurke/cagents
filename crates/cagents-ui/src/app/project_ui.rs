@@ -3370,13 +3370,19 @@ fn project_worktree_roots(project: &SidebarProject) -> Vec<PathBuf> {
         .iter()
         .map(|worktree| worktree.path.clone())
         .collect::<Vec<_>>();
-    if let Some(primary) = project
-        .repository
-        .parent()
-        .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-        && !roots.iter().any(|root| root == primary)
+    let primary = project.primary_worktree();
+    // Panes from before the main checkout was found name the key.
+    let saved = project.is_relocated().then_some(&*project.repository);
+    for root in [
+        Some(primary).filter(|root| *root != project.repository),
+        saved,
+    ]
+    .into_iter()
+    .flatten()
     {
-        roots.push(primary.to_path_buf());
+        if !roots.iter().any(|known| known == root) {
+            roots.push(root.to_path_buf());
+        }
     }
     roots
 }

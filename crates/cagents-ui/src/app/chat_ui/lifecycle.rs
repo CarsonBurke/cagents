@@ -1159,6 +1159,13 @@ impl Cagents {
         provider: Provider,
         working_directory: PathBuf,
     ) -> Result<chat::Session, String> {
+        if !crate::device::is_remote()
+            && self.sidebar_model.projects.iter().any(|project| {
+                project.repository == working_directory && project.lacks_main_checkout()
+            })
+        {
+            return Err(crate::project_location::NO_MAIN_CHECKOUT.into());
+        }
         let account = self.default_account_for_directory(provider, &working_directory);
         let movable = self.project_leaves_account(provider, &working_directory);
         let mut session = fresh_chat_session(

@@ -3033,10 +3033,6 @@ fn root_offers(project: &SidebarProject, nav: &NavigationListState) -> RowOffers
     }
 }
 
-pub fn is_primary_worktree(repository: &Path, worktree: &Path) -> bool {
-    crate::workspace_model::primary_checkout(repository) == worktree
-}
-
 /// Stable identity independent of process hashes, theme, load order, and IDs.
 pub(super) fn project_identity(name: &str) -> (String, cosmic::iced::Color) {
     let letters: Vec<_> = name.chars().filter(|ch| ch.is_alphanumeric()).collect();

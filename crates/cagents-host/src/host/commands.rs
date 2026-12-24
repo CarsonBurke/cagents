@@ -220,6 +220,7 @@ pub(super) struct Prepared {
     origin: Origin,
     definition: Definition,
     target: context::Target,
+    launch: execution::Target,
     name: Option<String>,
     prompt: String,
     remembered: Option<GitHubRepoKey>,
@@ -311,7 +312,17 @@ pub(super) fn prepare(
     {
         target.follow_branch(branch);
     }
-    let launch = launch_target(&target);
+    let mut launch = launch_target(&target);
+    match crate::project_location::start_directory(
+        launch.directory.clone(),
+        &launch.repository,
+        request.project.as_deref().unwrap_or(&launch.repository),
+    ) {
+        Ok(directory) => launch.directory = directory,
+        // An existing agent goes on where it already works.
+        Err(_) if request.agent.is_some() => {}
+        Err(error) => return Err(RunError::InvalidRequest(error)),
+    }
     let prompt = definition
         .render_prompt(
             target.subject.as_ref(),
@@ -338,6 +349,7 @@ pub(super) fn prepare(
         origin,
         definition,
         target,
+        launch,
         name,
         prompt,
         remembered,
@@ -424,6 +436,7 @@ pub(super) fn accept(
         origin,
         definition,
         target,
+        launch: place,
         name,
         prompt,
         remembered,
@@ -477,7 +490,7 @@ pub(super) fn accept(
         let (spec, route, reserved) = accounts::select(
             host,
             &definition,
-            &launch_target(&target),
+            &place,
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;

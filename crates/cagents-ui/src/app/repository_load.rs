@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
 use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
-use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
+use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject, SidebarWorktree};
 
 use super::worktree_pr_refresh::LoadedRepository;
 use super::{display_path, review_request_ui, worktree_ui};
@@ -61,6 +61,27 @@ pub(super) fn reconcile_restored_projects(
             worktree.project_id = *project_id;
         }
     }
+}
+
+/// The main checkout of a restored project whose key doesn't name it, among
+/// its saved rows, so that it is never taken for a linked worktree before the
+/// project is read again, or when it can't be.
+pub(super) fn saved_primary(
+    project: &ProjectState,
+    worktrees: &[SidebarWorktree],
+) -> Option<PathBuf> {
+    let repository = &project.repository;
+    if crate::device::is_remote()
+        || project.kind != ProjectKind::Git
+        || crate::workspace_model::primary_checkout(repository) != repository
+    {
+        return None;
+    }
+    worktrees
+        .iter()
+        .map(|worktree| &worktree.path)
+        .find(|path| crate::project_location::is_primary_checkout(path, repository))
+        .cloned()
 }
 
 /// Record a failed repository read on the project it belongs to.
@@ -143,6 +164,7 @@ pub(super) fn load_project(
         },
         name_from_checkout: true,
         repository: None,
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths,
         github: GitHubAvailability::NotAssociated,
@@ -294,12 +316,20 @@ pub(super) fn load_repository_checkout(
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
             format!("Could not read Git metadata for the checkout at {shown}")
         })?;
-    let worktrees = service
+    let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Worktree listing failed");
             format!("Could not list worktrees for the checkout at {shown}")
-        })?
+        })?;
+    let primary = crate::project_location::resolve_primary_row(
+        &mut records,
+        &directory,
+        None,
+        &repository.common_dir,
+        cancellation,
+    );
+    let worktrees = records
         .into_iter()
         .filter(|worktree| worktree_ui::worktree_directory_available(&worktree.path))
         // The local Git worker reads status once the watcher is registered.
@@ -313,20 +343,24 @@ pub(super) fn load_repository_checkout(
             Some((record.id, key))
         })
         .collect();
-    let primary = (!repository.is_bare)
-        .then(|| {
-            crate::project_location::primary_git_checkout(
-                &directory,
-                &repository.common_dir,
-                cancellation,
-            )
-        })
-        .flatten()
-        .filter(|root| {
-            !crate::workspace_model::main_checkout_location(&repository.common_dir, root)
-        });
+    // A repository inside a checkout can still keep its files elsewhere.
+    let named = match &primary {
+        Some(primary) => Some(primary.clone()).filter(|root| *root != repository.common_dir),
+        None => (!repository.is_bare)
+            .then(|| {
+                crate::project_location::primary_git_checkout(
+                    &directory,
+                    &repository.common_dir,
+                    cancellation,
+                )
+            })
+            .flatten()
+            .filter(|root| {
+                !crate::workspace_model::main_checkout_location(&repository.common_dir, root)
+            }),
+    };
     let name =
-        crate::workspace_model::repository_display_name(&repository.common_dir, primary.as_deref());
+        crate::workspace_model::repository_display_name(&repository.common_dir, named.as_deref());
     let canonical_paths = worktrees
         .iter()
         .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
@@ -340,8 +374,9 @@ pub(super) fn load_repository_checkout(
             repository: repository.common_dir.clone(),
             existence: Existence::Open,
         },
-        name_from_checkout: primary.is_some(),
+        name_from_checkout: named.is_some(),
         repository: Some(repository),
+        primary,
         worktrees,
         canonical_paths,
         github: GitHubAvailability::Loading { confirmed: None },

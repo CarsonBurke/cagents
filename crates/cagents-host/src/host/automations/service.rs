@@ -642,7 +642,12 @@ pub(super) fn project_target(repository: std::path::PathBuf) -> crate::agent_exe
     let checkout = crate::workspace_model::primary_checkout(&repository);
     crate::agent_execution::Target {
         directory: if checkout.is_dir() {
-            checkout.to_path_buf()
+            crate::project_location::start_directory(
+                checkout.to_path_buf(),
+                &repository,
+                &repository,
+            )
+            .unwrap_or_else(|_| repository.clone())
         } else {
             repository.clone()
         },

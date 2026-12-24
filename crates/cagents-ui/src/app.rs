@@ -1570,27 +1570,31 @@ impl Application for Cagents {
             .iter()
             .filter(|project| project.existence.is_open())
             .map(|project| {
-                SidebarProject::new(
+                let rows = worktrees
+                    .iter()
+                    .filter(|worktree| {
+                        worktree.project_id == project.id && worktree.existence.is_open()
+                    })
+                    .map(|worktree| {
+                        SidebarWorktree::from_durable(
+                            worktree.id,
+                            worktree.path.clone(),
+                            worktree.branch.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let primary = repository_load::saved_primary(project, &rows);
+                let mut row = SidebarProject::new(
                     project.id,
                     RepositoryId(project.id.as_uuid()),
                     project.name.clone(),
                     project.repository.clone(),
-                    worktrees
-                        .iter()
-                        .filter(|worktree| {
-                            worktree.project_id == project.id && worktree.existence.is_open()
-                        })
-                        .map(|worktree| {
-                            SidebarWorktree::from_durable(
-                                worktree.id,
-                                worktree.path.clone(),
-                                worktree.branch.clone(),
-                            )
-                        })
-                        .collect(),
+                    rows,
                     Vec::new(),
                 )
-                .with_kind(project.kind)
+                .with_kind(project.kind);
+                row.primary = primary;
+                row
             })
             .collect();
         let workspace = Self::rebuild_workspace(&durable);
