@@ -231,8 +231,9 @@ determine which models and permissions are available.
 - To have those keys act in cagents instead, turn off **Settings → Keyboard →
   Terminals keep the keys shells use**. A shortcut you changed always acts in
   cagents.
-- All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
-  pane, **Alt+W** for its width and **Alt+I** for its inspector.
+- Other workspace shortcuts act in a terminal too, such as **Alt+Q** for the
+  previous pane, **Alt+W** for its width and **Alt+I** for its inspector.
+  **Ctrl+P** and the chat, editor and review shortcuts go to its program.
 - **Ctrl+F** finds in the focused chat transcript, editor or web page, in
   settings, and on a board. In any other pane, and in a text field in the
   sidebar or an inspector, it searches projects. The
