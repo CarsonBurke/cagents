@@ -289,6 +289,9 @@ determine which models and permissions are available.
   pane that is out of view.
 - A menu or dialog opened from the keyboard takes it, and gives it back to
   where it was opened from when it closes.
+- Closing a file, a diff, a pull request or a page such as Settings goes back to
+  the pane you came to it from, if that is still in the same strip. Closing any
+  other pane goes to the one beside it.
 - **Ctrl+Tab** previews recently used panes. Release **Ctrl** to focus the
   highlighted pane, or press **Escape** to cancel.
 
@@ -3055,11 +3058,12 @@ preserving the original line wrapping and column coordinates.
   waiting for you first, then the failed ones, then the finished ones you
   haven't read, and around again. `Alt+Shift+Z` goes through them the other way.
   Both keep their place while you read a diff, a file or a pull request in the
-  agent's channel, and start over once you go to another agent, terminal or
-  channel yourself. A finished chat you have read is no longer one to look at, so
-  `Alt+Shift+Z` passes it by: to return to where you were, press `Alt+Tab`, or
-  `Ctrl+Tab` for a tab of the same channel. The command palette has both, as
-  **Next agent to look at** and **Previous agent to look at**.
+  agent's channel and after you close it, and forget it once you go to another
+  agent, terminal or channel yourself. A finished chat you have read is no
+  longer one to look at, so `Alt+Shift+Z` passes it by: to return to where you
+  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The command
+  palette has both, as **Next agent to look at** and **Previous agent to look
+  at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread
   there, and **Mark all as read** in the command palette clears all of it. A
   failure stays until you deal with it.

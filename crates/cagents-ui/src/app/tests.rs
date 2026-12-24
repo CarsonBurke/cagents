@@ -19185,6 +19185,52 @@ fn an_application_page_closes_back_to_where_the_user_last_came_from() {
     assert_eq!(app.workspace.focused(), Some(ids[2]));
 }
 
+/// A pull request or a file closes back to the pane the user last came to it
+/// from, as a page does, whichever pane it was first opened from. A strip built
+/// again on it, as after a restart, has no such pane, so it closes to its
+/// neighbour.
+#[test]
+fn a_pane_to_read_in_closes_back_to_where_the_user_last_came_from() {
+    let close = |app: &mut Cagents, card| {
+        drop(app.update(Message::CloseCard(card)));
+        drop(app.update(Message::CommitClose(card)));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+    };
+    let (mut app, ids) = four_terminals();
+    drop(app.update(Message::FocusCard(ids[1])));
+    drop(app.add_pull_requests_card("/repo".into()));
+    let review = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [ids[0], ids[1], review, ids[2], ids[3]]
+    );
+    drop(app.update(Message::FocusCard(ids[3])));
+    drop(app.update(Message::FocusCard(review)));
+    close(&mut app, review);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let folder = PathBuf::from("/repo");
+    let open = |app: &mut Cagents, opener| {
+        drop(app.add_repository_card(
+            ProjectId::new(),
+            folder.clone(),
+            folder.clone(),
+            Some(opener),
+        ));
+        app.workspace.focused().unwrap()
+    };
+    let file = open(&mut app, ids[0]);
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[3]));
+
+    let file = open(&mut app, ids[1]);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.workspace.resize_viewport(1_000.0);
+    assert_eq!(app.workspace.focused(), Some(file));
+    close(&mut app, file);
+    assert_eq!(app.workspace.focused(), Some(ids[2]));
+}
+
 /// With focus following the mouse, the pointer crosses other panes on its
 /// way to open a page. Closing the page goes back to the pane the user was
 /// working in, not one the pointer passed over.
