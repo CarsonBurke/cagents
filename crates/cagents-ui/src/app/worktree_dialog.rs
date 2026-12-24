@@ -478,9 +478,16 @@ impl Cagents {
         cosmic::task::future(async move {
             let asked = copy.clone();
             let counts = tokio::task::spawn_blocking(move || {
-                RepositoryService::system("git")
-                    .ahead_behind(&directory, &asked.oid, &asked.remote_oid, &token)
-                    .ok()
+                worktree_creation::compare_commits(
+                    &directory,
+                    &asked.oid,
+                    &asked.remote_oid,
+                    &token,
+                )
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "a branch and its remote copy could not be compared");
+                })
+                .ok()
             })
             .await
             .ok()
@@ -1206,16 +1213,13 @@ fn load_worktree_refs_task(
     repository: PathBuf,
     token: CancellationToken,
 ) -> Task<Message> {
-    if crate::device::is_remote() || !repository.exists() {
+    if !crate::device::is_remote() && !repository.exists() {
         return Task::none();
     }
     cosmic::task::future(async move {
         let asked = repository.clone();
         let result = tokio::task::spawn_blocking(move || {
-            RepositoryService::system("git")
-                .worktree_refs(&asked, &token)
-                .map(Box::new)
-                .map_err(|error| error.to_string())
+            worktree_creation::load_branches(&asked, &token).map(Box::new)
         })
         .await
         .map_err(|error| error.to_string())

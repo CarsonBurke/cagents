@@ -5209,6 +5209,8 @@ mod tests {
             WorktreeCreation,
             &[
                 r#"{"Project":{"repository":"/project"}}"#,
+                r#"{"Branches":{"repository":"/project"}}"#,
+                r#"{"Compare":{"repository":"/project","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","with":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
                 r#"{"Resolve":{"input":{"repository":"/project","input":"feature","base":"main","managed_directory":".worktrees","destination":"","operation_id":"00000000-0000-0000-0000-000000000007"},"consent":null}}"#,
                 r#"{"Start":{"request":{"repository":"/project","managed_root":"/project/.worktrees","managed_ignore_root":"/project/.worktrees","destination":"/project/.worktrees/feature","branch":"feature","base":{"kind":"local_branch","value":"main"},"track":false,"operation_id":"00000000-0000-0000-0000-000000000007","setup_intent":null},"consent":null}}"#,
                 r#"{"Follow":{"operation":"00000000-0000-0000-0000-000000000007","seen":"RunningGit"}}"#,
@@ -5218,6 +5220,8 @@ mod tests {
             |text| worktree_creation::Request::decode(text)?.encode(),
             &[
                 r#"{"Project":{"managed_directory":".worktrees","setup":{"Ok":null}}}"#,
+                r#"{"Branches":{"directory":"/project","refs":{"local":[{"name":"refs/heads/main","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","upstream":"refs/remotes/origin/main","head":true}],"remote":[{"name":"refs/remotes/origin/main","oid":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","remote":"origin","branch":"main"}],"remote_heads":[{"remote":"origin","target":"refs/remotes/origin/main"}]},"remotes":[{"name":"origin","fetch_url":null,"push_url":null}],"default_base":{"kind":"remote_ref","value":"refs/remotes/origin/main"}}}"#,
+                r#"{"Compared":{"ahead":0,"behind":2}}"#,
                 r#""Trusted""#,
                 r#"{"Resolved":{"Err":{"Other":"No such branch."}}}"#,
                 r#"{"Progress":{"Running":"RunningGit"}}"#,

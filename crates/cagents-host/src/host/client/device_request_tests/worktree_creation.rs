@@ -199,6 +199,50 @@ fn a_refused_input_names_what_to_correct() {
 }
 
 #[test]
+fn the_dialog_hears_how_far_the_devices_branch_is_from_its_remote_copy() {
+    isolated(|window| {
+        let root = window.root.clone();
+        let branch = git(&root, &["branch", "--show-current"]);
+        git(
+            &root,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:secret@example.invalid/a.git",
+            ],
+        );
+        git(&root, &["commit", "-q", "--allow-empty", "-m", "Theirs"]);
+        let copy = format!("refs/remotes/origin/{branch}");
+        git(&root, &["update-ref", &copy, "HEAD"]);
+        git(&root, &["reset", "-q", "--soft", "HEAD~1"]);
+
+        let reply = window.ask(&Request::Branches { repository: root });
+        assert!(!reply.encode().unwrap().contains("secret"));
+        let Reply::Branches(branches) = reply else {
+            panic!("expected the branches");
+        };
+        let copy = branches
+            .outcome("another", &branch)
+            .unwrap()
+            .local_copy
+            .expect("the remote one is at another commit");
+        assert_eq!(copy.remote, format!("origin/{branch}"));
+        assert_eq!(
+            window.ask(&Request::Compare {
+                repository: branches.directory,
+                commit: copy.oid,
+                with: copy.remote_oid,
+            }),
+            Reply::Compared {
+                ahead: 0,
+                behind: 1
+            }
+        );
+    });
+}
+
+#[test]
 fn the_dialog_reads_and_trusts_the_devices_own_setup() {
     isolated(|window| {
         std::fs::create_dir_all(window.root.join(".cagents")).unwrap();

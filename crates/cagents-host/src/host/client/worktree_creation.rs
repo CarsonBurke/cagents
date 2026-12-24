@@ -11,6 +11,10 @@ use crate::{
 };
 use std::path::Path;
 
+/// The most an answer can take of the frame it goes in: a repository can
+/// have any number of branches.
+const MAX_REPLY_BYTES: usize = crate::terminal_ipc::MAX_FRAME_BYTES - 64 * 1024;
+
 /// Admitted as the ordinary device operation that does the same to the same
 /// repository, so whoever may not create a worktree there may not here.
 fn baseline(request: &Request, root: &Path) -> ClientRequest {
@@ -31,7 +35,9 @@ fn baseline(request: &Request, root: &Path) -> ClientRequest {
 
 fn root(request: &Request) -> &Path {
     match request {
-        Request::Project { repository } => repository,
+        Request::Project { repository }
+        | Request::Branches { repository }
+        | Request::Compare { repository, .. } => repository,
         Request::Trust { primary, .. } | Request::PrepareSetup { primary, .. } => primary,
         Request::Resolve { input, .. } => &input.repository,
         Request::Start { request, .. } => &request.repository,
@@ -100,11 +106,23 @@ pub(super) fn answer(
         Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
             carry_out(request, &CancellationToken::new())
         }
-        Request::Project { .. } | Request::Resolve { .. } | Request::PreparePullRequest(_) => {
+        Request::Project { .. }
+        | Request::Branches { .. }
+        | Request::Compare { .. }
+        | Request::Resolve { .. }
+        | Request::PreparePullRequest(_) => {
             abandonment::while_connected(stream, |cancel| carry_out(request, cancel))
         }
     };
-    reply.and_then(|reply| reply.encode()).map_err(refused)
+    reply
+        .and_then(|reply| reply.encode())
+        .and_then(|reply| {
+            if reply.len() > MAX_REPLY_BYTES {
+                return Err("There is more of this than fits in one answer.".into());
+            }
+            Ok(reply)
+        })
+        .map_err(refused)
 }
 
 /// The steps that keep nothing in the daemon.
@@ -113,6 +131,14 @@ fn carry_out(request: Request, cancel: &CancellationToken) -> Result<Reply, Stri
         Request::Project { repository } => Ok(Reply::Project(Box::new(
             worktree_creation::project(&repository, managed_directory(), cancel),
         ))),
+        Request::Branches { repository } => worktree_creation::branches(&repository, cancel)
+            .map(|branches| Reply::Branches(Box::new(branches))),
+        Request::Compare {
+            repository,
+            commit,
+            with,
+        } => worktree_creation::compare(&repository, &commit, &with, cancel)
+            .map(|(ahead, behind)| Reply::Compared { ahead, behind }),
         Request::Trust { primary, plan } => {
             worktree_creation::trust(&primary, &plan, cancel).map(|()| Reply::Trusted)
         }
