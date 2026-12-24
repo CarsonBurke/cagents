@@ -2595,7 +2595,10 @@ For an unchanged **Same login** row, its menu offers **Archive duplicate**.
 This hides the extra account from choices without signing out or deleting its
 credentials, history, or files. Saved chats keep their original home;
 global and project defaults move to the retained login (preferably the provider's
-own login). To restore an archived account, link its existing home again.
+own login). Archived accounts are listed under **Archived** at the end of the
+pane, folded until you open it, each with its last known login and its home.
+**Restore** lists one again with its saved conversations. `cagents account list --archived` lists
+them too.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
 The account picker compares weekly allowances consistently; the status bar
 shows whichever limit will stop the account first.

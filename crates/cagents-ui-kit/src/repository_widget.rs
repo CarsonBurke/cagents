@@ -97,7 +97,7 @@ use crate::{
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
-    editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
+    editor_history::{Basis, EditBuffer, EditKind, History, Replay, TextChange},
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
@@ -1505,14 +1505,10 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
-    /// The earlier version of the file recovered edits were made to, until
-    /// the reader has chosen between them and the file. It outlasts
-    /// `disk_version`, which follows the file as it changes, goes and returns.
-    superseded: Option<blake3::Hash>,
-    /// Where the history holds edits recovered over a newer file, and that
-    /// file's version. Undoing them settles the choice, and redoing them asks
-    /// for it again.
-    recovered_edits: Option<RecoveredEdits>,
+    /// The newest version of the file the buffer took, or the reader chose
+    /// their text over. Text made from an earlier one is older than the file
+    /// until the reader chooses it over this one.
+    file_basis: Arc<Basis>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,
     /// The reader saved this text to the file it came from although the link
@@ -1524,11 +1520,6 @@ struct EditorDocument {
     /// The bits of the file's mode that let it run, which it gets again when
     /// it is created again.
     executable: u32,
-    /// The history revision a reload from disk replaced, and the disk
-    /// version it took, while that is still the file's version. Undoing back
-    /// to it reverts a change made outside the editor, which autosave must
-    /// not write without the reader choosing to.
-    reload_undo: Option<(u64, blake3::Hash)>,
     error: Option<String>,
     error_from_document_watch: bool,
     /// Why the disk didn't confirm the last save, as it reported it; see
@@ -1694,15 +1685,27 @@ struct DiskVersion {
     origin: DiskVersionOrigin,
 }
 
-/// Edits of an earlier version of a file, put over a newer one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RecoveredEdits {
-    /// The history revision that holds them.
-    revision: u64,
-    /// The version they were made to.
+/// Unsaved text on its way from one opening of a file to another, as when the
+/// file is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedText {
+    pub text: String,
+    /// The version of the file the text was made from.
     base: blake3::Hash,
-    /// The version they were put over.
-    over: blake3::Hash,
+    /// Whether a window that is gone left it, and the reader has not chosen
+    /// it.
+    recovered: bool,
+}
+
+impl UnsavedText {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            base: blake3::hash(b""),
+            recovered: false,
+        }
+    }
 }
 
 /// How the buffer and the file on disk came to differ, with the reader asked
@@ -1711,7 +1714,8 @@ struct RecoveredEdits {
 enum DiskVersionOrigin {
     /// The file changed under unsaved edits.
     Changed,
-    /// The reader undid a reload.
+    /// The reader came back to text from before the file changed, as by
+    /// undoing a reload.
     Undone,
     /// A window that ended before saving them left these edits.
     Recovered,
@@ -1741,6 +1745,8 @@ struct SaveTicket {
     identity: AsyncIdentity,
     revision: u64,
     history_revision: u64,
+    /// What the saved text was made from.
+    basis: Option<Arc<Basis>>,
     snapshot_source: text_editor::TextSnapshot,
     snapshot: String,
 }

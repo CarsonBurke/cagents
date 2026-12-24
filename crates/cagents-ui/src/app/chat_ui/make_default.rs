@@ -67,15 +67,31 @@ pub(super) fn default_model_name(
 
 impl Runtime {
     /// The model and effort this chat runs with, as the settings keep them.
-    fn model_preference(&self) -> ModelPreference {
+    /// `None` where an effort was chosen for a model that Claude's settings
+    /// name and no list has as they spell it, such as `opus[1m]`: they keep an
+    /// effort only with a listed model, and another would take its place.
+    pub(super) fn model_preference(&self) -> Option<ModelPreference> {
         let chosen = self.chosen_model();
-        preference(
+        if self.keeps_configured_model() {
+            let configured = self.configured_model.of(self.session.launch.provider);
+            let model = self
+                .shown_model()
+                .model(&self.snapshot)
+                .filter(|_| configured.is_some_and(|id| !id.contains('[')));
+            return match (model, chosen.reasoning) {
+                (Some(model), effort) => Some(preference(Some(&model.id), effort)),
+                // With nothing kept, the settings go on naming it.
+                (None, None) => Some(None),
+                (None, Some(_)) => None,
+            };
+        }
+        Some(preference(
             chosen
                 .model(&self.snapshot)
                 .map(|model| model.id.as_str())
                 .or(chosen.id),
             chosen.reasoning,
-        )
+        ))
     }
 
     /// The permission mode this chat runs in, where a new chat can start in
@@ -109,6 +125,7 @@ impl Cagents {
         let part = DefaultPart::Model;
         let defaults = self.new_chat_defaults();
         let provider = runtime.session.launch.provider;
+        let own = runtime.model_preference();
         let (text, is_default) = if defaults.sets_start() {
             let starts_on = defaults
                 .chosen_harness()
@@ -121,16 +138,22 @@ impl Cagents {
                     "Default for new chats\n{}",
                     self.default_start(&defaults, starts_on)
                 ),
-                starts_on == provider && kept == runtime.model_preference(),
+                starts_on == provider && own.as_ref() == Some(&kept),
             )
         } else {
             ("New chats start with what you used last.".to_owned(), false)
+        };
+        let press = self.default_press(part, provider, is_default);
+        let (text, press) = if own.is_none() && press == Some(Press::Make) {
+            ("Choose a model to make it the default.".to_owned(), None)
+        } else {
+            (text, press)
         };
         Some(DefaultFooter {
             part,
             text,
             warns: false,
-            press: self.default_press(part, provider, is_default),
+            press,
         })
     }
 
@@ -248,6 +271,10 @@ impl Cagents {
         };
         let provider = runtime.session.launch.provider;
         let chosen = runtime.model_preference();
+        if part == DefaultPart::Model && chosen.is_none() {
+            return Task::none();
+        }
+        let chosen = chosen.flatten();
         let mode = runtime.startable_permission_mode().map(str::to_owned);
         self.change_default(part, provider, |settings| match part {
             DefaultPart::Model => {

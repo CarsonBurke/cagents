@@ -622,7 +622,22 @@ impl Runtime {
                 || (self.connected()
                     && self.snapshot.exited
                     && (self.snapshot.provider_parked
+                        || self.stopped_at_sign_in()
                         || self.session.native_continuity.is_retained_actor())))
+    }
+    /// Whether an ACP agent ended because its sign-in was refused. Its daemon
+    /// starts it again on the same conversation, or on an empty one where it
+    /// never got as far as naming it. A message it refused may be in neither;
+    /// see `keep_unanswered_over_restart`.
+    fn stopped_at_sign_in(&self) -> bool {
+        let provider = self.session.launch.provider;
+        provider.speaks_acp()
+            && self.session.terminal.is_none()
+            && self
+                .snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| chat::requires_sign_in(provider, error))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     pub(in crate::app) fn connected(&self) -> bool {

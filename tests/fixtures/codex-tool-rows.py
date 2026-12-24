@@ -1400,6 +1400,9 @@ def main():
     if not home.is_relative_to(root):
         raise SystemExit("fixture CODEX_HOME must be beneath its private root")
     args = sys.argv[1:]
+    if args[:1] == ["logout"]:
+        with open_fixture_write("CODEX_HOME", home / "fixture-signed-out", "w"):
+            return
     address = next((arg.split("=", 1)[1] for arg in args if arg.startswith("--listen=")), None)
     if "--listen" in args:
         address = args[args.index("--listen") + 1]

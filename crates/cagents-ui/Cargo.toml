@@ -84,7 +84,7 @@ notify.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
 pulldown-cmark.workspace = true
 regex.workspace = true
-rusqlite = { workspace = true, features = ["bundled"] }
+rusqlite.workspace = true
 jiff.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true

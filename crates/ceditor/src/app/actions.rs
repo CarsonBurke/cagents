@@ -2035,7 +2035,7 @@ impl Editor {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::Snapshot(id, result)
+            Message::Snapshot(id, Box::new(result))
         })
     }
 
