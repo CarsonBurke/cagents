@@ -880,7 +880,7 @@ impl Source {
                 return Ok(None);
             };
             let text = reply(after.items.iter());
-            (text, chat::Usage::default(), after.answered)
+            (text, after.usage, after.answered)
         } else {
             return Ok(None);
         };
@@ -1505,19 +1505,33 @@ mod tests {
         let complete = |answer: Option<&str>| {
             event(serde_json::json!({"type":"task_complete","last_agent_message":answer}))
         };
+        let used = |input: u64, output: u64| {
+            event(serde_json::json!({"type":"token_count","info":{
+                "total_token_usage":{"input_tokens":input,"output_tokens":output},
+                "last_token_usage":{"total_tokens":500},
+                "model_context_window":200_000}}))
+        };
         let later = [
             TURN,
             &saved_message("z", "Later."),
+            &used(1_900, 90),
             &complete(Some("Later.")),
         ]
         .concat();
         let read = |ending: &str| {
-            let saved = [TURN, &asked, &saved_message("a", "Done."), ending, &later].concat();
+            let answer = saved_message("a", "Done.");
+            let saved = [TURN, &asked, &answer, &used(900, 40), ending, &later].concat();
             std::fs::write(&path, saved).unwrap();
             let turn = source.turn("codex:run").unwrap().unwrap();
-            (turn.answered, turn.did.text)
+            assert_eq!(turn.did.text, "Done.", "{ending}");
+            assert_eq!(
+                (turn.did.usage.input_tokens, turn.did.usage.output_tokens),
+                (900, 40)
+            );
+            assert_eq!(turn.did.usage.context_tokens, 500);
+            turn.answered
         };
-        assert_eq!(read(&complete(Some("Done."))), (true, "Done.".into()));
+        assert!(read(&complete(Some("Done."))));
         for ending in [
             String::new(),
             complete(None),
@@ -1525,7 +1539,7 @@ mod tests {
             event(serde_json::json!({"type":"error","message":"stream lost"}))
                 + &complete(Some("Done.")),
         ] {
-            assert!(!read(&ending).0, "{ending}");
+            assert!(!read(&ending), "{ending}");
         }
     }
 

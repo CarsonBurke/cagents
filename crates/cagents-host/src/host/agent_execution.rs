@@ -1181,28 +1181,9 @@ fn start_with_interrupt(
         run: run.clone(),
         created: true,
     };
-    let read_cut = || match &agent.session {
-        Some(HostedSession::Chat(session)) if cut_off => {
-            read_cut_turn(host, &registry, id, session)
-        }
-        _ => CutTurn::Unknown,
-    };
     match provider(host, &registry, &agent, interrupt)? {
-        // That may be the very turn it was thought to be cut off in, whose
-        // process outlived the daemon: it is read once it ended.
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
-            match read_cut() {
-                CutTurn::Answered => return Ok((Start::Sent { resumed: false }, None)),
-                // One not ready yet may turn out to be in that turn still.
-                cut => {
-                    if let Some(HostedSession::Chat(session)) = &agent.session
-                        && live_chat(host, session).is_some_and(|handle| handle.is_ready())
-                    {
-                        cut.count(&registry, id);
-                    }
-                }
-            }
             // One queued before the limit was reached is refused as one sent
             // now is. What carries on a stopped turn finds out for itself, and
             // so does an automation's, which its scheduler follows.
@@ -1223,8 +1204,8 @@ fn start_with_interrupt(
             Err(fail("its conversation's process has stopped".into()))
         }
         Some(Provider::Gone(source)) => {
-            let cut = read_cut();
-            if matches!(cut, CutTurn::Answered) {
+            // Its turn was completed after all: nothing to open it for.
+            if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::MayGoOn) {
                 return Ok((Start::Sent { resumed: false }, None));
             }
             // Nothing was ever sent to it, so there is nothing to reopen.
@@ -1246,12 +1227,11 @@ fn start_with_interrupt(
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
                 }
-                cut.count(&registry, id);
+                if cut_off && settle_cut_turn(host, &registry, id, &source, CutTurn::Over) {
+                    return Ok((Start::Sent { resumed: false }, None));
+                }
                 return Err(fail(error));
             }
-            // A process the last daemon left at that turn would have kept the
-            // conversation from being opened again, so it is over.
-            cut.count(&registry, id);
             let agent = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1725,7 +1705,7 @@ fn dispatch_accepted_with_options(
             // never started.
             account_selection::release_run(&worker, run, dispatched.is_ok());
             if let Err((state, diagnostic)) = dispatched {
-                finish_failure(&worker, run, state, diagnostic);
+                fail_dispatch(&worker, &accepted, state, diagnostic);
             }
         })
         .map_err(|error| {
@@ -2384,6 +2364,11 @@ fn dispatch(
         }
     }
     if resumes {
+        // No turn is under way, so the one it was cut off in is over, and
+        // may have been completed by a process that outlived the daemon.
+        if settle_cut_turn(host, &registry, accepted.run.id, &session, CutTurn::Over) {
+            return Ok(());
+        }
         continues_after_update(&registry, accepted)?;
     }
     if !host
@@ -2506,46 +2491,56 @@ fn dispatch(
     Ok(())
 }
 
-/// What the provider saved of the turn a run was cut off in.
-enum CutTurn {
-    /// It completed the turn after all, so the run ended with its answer.
-    Answered,
-    /// As far as it came, with the key that names it.
-    Partial(String, crate::agent_execution::ResultSummary),
-    /// It can't be read, was counted already, or the run wasn't cut off.
-    Unknown,
+/// Ends a run whose prompt wasn't sent, or may not have been, with all it did
+/// before.
+fn fail_dispatch(host: &SharedHost, accepted: &Accepted, state: State, diagnostic: String) {
+    let turn = match state {
+        // It was stopped, so its turn is not what settles it.
+        State::Cancelled => CutTurn::Stopped,
+        // It goes on with the next daemon.
+        _ if diagnostic == SHUT_DOWN => CutTurn::MayGoOn,
+        _ => CutTurn::Over,
+    };
+    if let Some(HostedSession::Chat(session)) = &accepted.agent.session
+        && let Ok(registry) = registry(host)
+        && settle_cut_turn(host, &registry, accepted.run.id, session, turn)
+    {
+        return;
+    }
+    finish_failure(host, accepted.run.id, state, diagnostic);
 }
 
-impl CutTurn {
-    /// Adds what the turn said and used to the result of `run`, once it is
-    /// over: no process is left to report it, and the run's owner hears
-    /// nothing more of it once the run goes on or fails to.
-    fn count(self, registry: &SharedRegistry, run: RunId) {
-        let Self::Partial(key, turn) = self else {
-            return;
-        };
-        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if let Err(error) = registry.count_cut_turn(run, &key, turn) {
-            tracing::warn!(%run, %error, "cannot keep what a run did before it was cut off");
-        }
-    }
+/// What is known of the turn a run was cut off in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CutTurn {
+    /// A process that outlived the daemon may still be at it.
+    MayGoOn,
+    Over,
+    /// Its run was stopped since.
+    Stopped,
 }
 
 /// Reads the turn `run` was cut off in from the conversation its provider
-/// saved. Where the provider completed it, as when its process outlived the
-/// daemon, the run ends with its answer instead of asking the agent to look at
-/// finished work again.
-fn read_cut_turn(
+/// saved, unless it was read before or the run wasn't cut off. Where the
+/// provider completed it, as when its process outlived the daemon, the run
+/// ends with its answer, which this returns, instead of asking the agent to
+/// look at finished work again. Otherwise what the turn said and used is
+/// added to the run's result once it is over: no process is left to report it,
+/// and the run's owner hears nothing more of it.
+///
+/// Where it can't be read, the run goes on without it.
+fn settle_cut_turn(
     host: &SharedHost,
     registry: &SharedRegistry,
     run: RunId,
     chat: &chat::Session,
-) -> CutTurn {
+    turn: CutTurn,
+) -> bool {
     let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
-    let read = (|| {
+    let settled = (|| {
         let uncounted = locked().uncounted_cut_turn(run)?;
         let Some(key) = uncounted else {
-            return Ok(CutTurn::Unknown);
+            return Ok(false);
         };
         // An agent's record keeps the descriptor it launched, which may not
         // name the conversation; the pane that shows it does.
@@ -2558,30 +2553,27 @@ fn read_cut_turn(
             .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
             .unwrap_or(chat);
         // Read outside the registry: a long conversation takes a while.
-        let Some(turn) = transcript::turn(host, chat, &key)? else {
-            return Ok(CutTurn::Unknown);
+        let Some(saved) = transcript::turn(host, chat, &key)? else {
+            return Ok(false);
         };
-        if !turn.answered {
-            return Ok(CutTurn::Partial(key, turn.did));
+        if saved.answered && turn != CutTurn::Stopped {
+            return locked().finish_cut_turn(run, &key, saved.did, now());
         }
-        let ended = locked().finish_cut_turn(run, &key, turn.did, now())?;
-        Ok::<_, String>(if ended {
-            CutTurn::Answered
-        } else {
-            CutTurn::Unknown
-        })
+        if turn != CutTurn::MayGoOn {
+            locked().count_cut_turn(run, &key, saved.did)?;
+        }
+        Ok::<_, String>(false)
     })();
-    match read {
-        Ok(CutTurn::Answered) => {
-            announce(host, registry);
-            // What waits behind it can go now.
-            mailbox::wake(host);
-            CutTurn::Answered
+    match settled {
+        Ok(ended) => {
+            if ended {
+                announce(host, registry);
+            }
+            ended
         }
-        Ok(turn) => turn,
         Err(error) => {
             tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
-            CutTurn::Unknown
+            false
         }
     }
 }
