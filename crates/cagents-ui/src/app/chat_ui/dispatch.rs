@@ -1578,7 +1578,7 @@ impl Cagents {
                 if !action.is_edit()
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer.perform(action);
+                    runtime.composer_action(action);
                 }
             }
             Action::Composer(target, action) => {
