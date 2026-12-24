@@ -970,7 +970,7 @@ impl Cagents {
             None => vec![
                 design::title(format!("New worktree in {project}")).into(),
                 design::caption(
-                    "Create a branch, check out an existing one, or start from a Linear issue ID or URL.",
+                    "A second copy of the project on its own branch, so work here doesn't touch the rest.",
                 )
                 .into(),
             ],
@@ -1040,6 +1040,25 @@ impl Cagents {
         }
         if let Some(outcome) = dialog.outcome() {
             rows.push(outcome_row(&outcome, &dialog.compared, editable));
+            // As the sidebar last read the main checkout.
+            let uncommitted = matches!(outcome.start, WorktreeStart::NewBranch { .. })
+                && self
+                    .sidebar_model
+                    .project(dialog.project_id)
+                    .is_some_and(|project| {
+                        project.worktrees.iter().any(|worktree| {
+                            project.is_primary_worktree(&worktree.path)
+                                && worktree
+                                    .dirty
+                                    .as_ref()
+                                    .is_some_and(crate::repository::DirtyState::is_dirty)
+                        })
+                    });
+            if uncommitted {
+                rows.push(
+                    design::caption("Uncommitted changes in the main checkout stay there.").into(),
+                );
+            }
         }
         if let Some(setup_section) = worktree_setup_section(&dialog.setup, editable) {
             rows.push(setup_section);
@@ -1112,59 +1131,74 @@ impl Cagents {
     }
 }
 
-/// What `outcome` creates, and whether it starts from commits its remote
-/// copy has moved past.
+/// What `outcome` creates and which commits that leaves out, with the base
+/// that has them.
 fn outcome_text(
     outcome: &WorktreeOutcome,
     compared: &HashMap<LocalCopy, Option<(u64, u64)>>,
-) -> (String, Option<LocalCopy>) {
+) -> (String, Option<String>) {
+    let copy = outcome.local_copy.as_ref();
+    let from_remote = matches!(
+        (&outcome.start, copy),
+        (WorktreeStart::NewBranch { base }, Some(copy)) if *base == copy.remote
+    );
     let mut text = match &outcome.start {
-        WorktreeStart::NewBranch { base } if outcome.local_copy.is_some() => {
+        WorktreeStart::NewBranch { base } if copy.is_some() && !from_remote => {
             format!("Creates a new branch from your local {base}")
         }
         WorktreeStart::NewBranch { base } => format!("Creates a new branch from {base}"),
         WorktreeStart::Existing { branch } => format!("Checks out the existing branch {branch}"),
         WorktreeStart::Remote { remote, branch } => format!("Checks out {branch} from {remote}"),
     };
-    let behind = outcome.local_copy.as_ref().and_then(|copy| {
-        let (_, behind) = (*compared.get(copy)?)?;
-        (behind > 0).then_some((copy, behind))
-    });
-    if let Some((copy, behind)) = behind {
-        text.push_str(&format!(
-            ", which is {behind} {} behind {}",
-            if behind == 1 { "commit" } else { "commits" },
-            copy.remote
-        ));
-    }
+    let commits = |count: u64| if count == 1 { "commit" } else { "commits" };
+    let counted = copy.and_then(|copy| Some((copy, (*compared.get(copy)?)?)));
+    let fuller = match counted {
+        Some((copy, (ahead @ 1.., _))) if from_remote => {
+            text.push_str(&format!(
+                ", without {ahead} {} from your local {}",
+                commits(ahead),
+                copy.local
+            ));
+            Some(copy.local.clone())
+        }
+        Some((copy, (_, behind @ 1..))) if !from_remote => {
+            text.push_str(&format!(
+                ", which is {behind} {} behind {}",
+                commits(behind),
+                copy.remote
+            ));
+            Some(copy.remote.clone())
+        }
+        _ => None,
+    };
     text.push('.');
-    (text, behind.map(|(copy, _)| copy.clone()))
+    (text, fuller)
 }
 
-/// The line that says what will be created. A new branch from a stale local
-/// one warns, and offers the remote copy as its base instead.
+/// The line that says what will be created. A new branch that leaves out
+/// commits its base's copy has warns, and offers that copy instead.
 fn outcome_row<'a>(
     outcome: &WorktreeOutcome,
     compared: &HashMap<LocalCopy, Option<(u64, u64)>>,
     editable: bool,
 ) -> Element<'a, Message> {
-    let (text, stale) = outcome_text(outcome, compared);
-    let stale = stale.filter(|_| matches!(outcome.start, WorktreeStart::NewBranch { .. }));
+    let (text, fuller) = outcome_text(outcome, compared);
+    let fuller = fuller.filter(|_| matches!(outcome.start, WorktreeStart::NewBranch { .. }));
     let text = widget::text::caption(text)
         .size(design::TEXT_CAPTION)
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
-        .class(cosmic::theme::Text::Custom(if stale.is_some() {
+        .class(cosmic::theme::Text::Custom(if fuller.is_some() {
             design::warning_text
         } else {
             design::muted_text
         }));
     widget::row::with_capacity(2)
         .push(text)
-        .push_maybe(stale.map(|copy| {
-            crate::ui_controls::button::secondary(format!("Use {}", copy.remote))
-                .id(widget::Id::new("dialog.worktree.use-remote-base"))
-                .on_press_maybe(editable.then_some(Message::UseWorktreeBase(copy.remote)))
+        .push_maybe(fuller.map(|base| {
+            crate::ui_controls::button::secondary(format!("Use {base}"))
+                .id(widget::Id::new("dialog.worktree.use-other-base"))
+                .on_press_maybe(editable.then_some(Message::UseWorktreeBase(base)))
         }))
         .spacing(space::S)
         .align_y(Alignment::Center)
@@ -2229,8 +2263,7 @@ mod tests {
         }));
         let said = |app: &Cagents| {
             let dialog = dialog(app);
-            let (text, stale) = outcome_text(&dialog.outcome().unwrap(), &dialog.compared);
-            (text, stale.map(|copy| copy.remote))
+            outcome_text(&dialog.outcome().unwrap(), &dialog.compared)
         };
         // Nothing is claimed before Git has counted.
         assert_eq!(
@@ -2258,6 +2291,36 @@ mod tests {
         assert_eq!(
             said(app),
             ("Creates a new branch from origin/main.".into(), None)
+        );
+    }
+
+    /// Work committed here and not pushed is missing from a worktree that
+    /// starts at the remote branch, which is what starts one by default.
+    #[test]
+    fn a_remote_base_names_the_commits_it_leaves_out() {
+        let copy = LocalCopy {
+            local: "main".into(),
+            oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            remote: "origin/main".into(),
+            remote_oid: crate::repository::Oid::parse("2".repeat(40)).unwrap(),
+        };
+        let outcome = WorktreeOutcome {
+            start: WorktreeStart::NewBranch {
+                base: "origin/main".into(),
+            },
+            local_copy: Some(copy.clone()),
+        };
+        let said = |counts| outcome_text(&outcome, &HashMap::from([(copy.clone(), counts)]));
+        let plain = "Creates a new branch from origin/main";
+        for counts in [None, Some((0, 2))] {
+            assert_eq!(said(counts), (format!("{plain}."), None));
+        }
+        assert_eq!(
+            said(Some((1, 2))),
+            (
+                format!("{plain}, without 1 commit from your local main."),
+                Some("main".into())
+            )
         );
     }
 

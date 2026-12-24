@@ -702,7 +702,7 @@ completed worktree recovered after a restart, with an **Open worktree** action.
 A worktree is a second checkout of a project, on its own branch. Give each task
 one and its agent can work without touching the files of another.
 
-To create one, right-click the project and choose **New worktree**, or open the
+To create one, right-click the project and choose **New worktree…**, or open the
 Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choose
 **Create worktree**, and start a chat or terminal there. To delete one, open the
 **⋯** menu on its row in the Worktrees pane and choose **Delete worktree…**.
