@@ -269,13 +269,14 @@ fn is_to_go_on(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
 
 impl Registry {
     /// The open agents with a prompt waiting unsent, whose turns are nobody's
-    /// but their owner's.
+    /// but their owner's. An automation's agent is its scheduler's to start.
     pub(in crate::host) fn agents_with_waiting_runs(&self) -> Result<Vec<Agent>, String> {
         let records = self
             .db
             .prepare_cached(&format!(
                 "SELECT DISTINCT a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
                  WHERE {UNSENT} AND a.session_id IS NOT NULL
+                   AND json_extract(a.origin, '$.Automation') IS NULL
                    AND NOT EXISTS(SELECT 1 FROM agent_policies p
                        WHERE p.agent = a.id AND p.interactive = 1)"
             ))
@@ -288,7 +289,7 @@ impl Registry {
         records.iter().map(|record| decode(record)).collect()
     }
 
-    /// Whether the agent of `lineage` is in the turn of an automation's run.
+    /// Whether the agent of `lineage` has a run of its automation to finish.
     pub(in crate::host) fn answers_automation(&self, lineage: Lineage) -> Result<bool, String> {
         let Some(agent) = self.lineage_agent(lineage)? else {
             return Ok(false);
@@ -301,8 +302,8 @@ impl Registry {
 
     /// The prompts of `agent` that can go into the turn under way, oldest
     /// first, as far as nothing ahead of them must go first: a run handed
-    /// over, one that goes on past an update or a usage limit, or one that was
-    /// asked to stop. None while an interruption is to be looked at.
+    /// over, one that waits for its account or goes on past what stopped it,
+    /// or one that was asked to stop. None while an interruption is to be looked at.
     pub(in crate::host) fn steerable_runs(&self, agent: AgentId) -> Result<Vec<Waiting>, String> {
         if self.agent_has_unverified_run(agent)? || self.agent_was_asked_to_stop(agent)? {
             return Ok(Vec::new());

@@ -399,3 +399,50 @@ fn a_turn_asked_to_stop_takes_nothing_more() {
     busy.ask_to_stop();
     assert!(busy.steerable().is_empty());
 }
+
+/// A run stopped at a usage limit is in no turn, so neither it nor what waits
+/// behind it goes into one, such as a turn the person starts meanwhile: also
+/// not once it is told how to go on.
+#[test]
+fn a_run_that_waits_for_its_account_goes_into_no_turn_nor_does_what_is_behind_it() {
+    let mut busy = Busy::new();
+    let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+    let limited = ResultSummary {
+        diagnostic: Some(limit.into()),
+        ..Default::default()
+    };
+    busy.finish(State::Failed, limited);
+    let head = busy.head.run.id;
+    assert!(busy.registry.agent_run_is_held(head).unwrap());
+    assert!(busy.steerable().is_empty());
+    let chat = busy.source.id();
+    assert!(
+        busy.registry
+            .carry_on_held_run(head, chat, "Go on")
+            .unwrap()
+    );
+    assert!(busy.steerable().is_empty());
+    busy.assert_waiting();
+}
+
+/// Its scheduler starts an automation's run, or tries it again: one that waits
+/// for that goes into no turn of its agent's.
+#[test]
+fn a_waiting_run_of_an_automation_goes_into_no_turn() {
+    let mut busy = Busy::new();
+    let agent = busy.head.agent.id;
+    let origin = Origin::Automation {
+        id: uuid::Uuid::from_u128(1),
+    };
+    busy.registry
+        .db
+        .execute(
+            "UPDATE agents SET origin = ?2, record = json_set(record, '$.origin', json(?2))
+             WHERE id = ?1",
+            params![agent.to_string(), serde_json::to_string(&origin).unwrap()],
+        )
+        .unwrap();
+    assert!(busy.registry.agents_with_waiting_runs().unwrap().is_empty());
+    assert!(!busy.claim());
+    busy.assert_waiting();
+}

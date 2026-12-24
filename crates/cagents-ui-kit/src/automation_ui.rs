@@ -1218,10 +1218,10 @@ pub struct State {
     // The newest firing learned from an authoritative first history page.
     // Older pages and detail reads may update it, but cannot replace it.
     last_firings: BTreeMap<Uuid, (u64, Uuid)>,
-    // Automations whose newest firing read, still accepted, waits for an
-    // agent slot. The list's summaries carry only the state, so a row reads
-    // the wait from here until its state moves on.
-    awaiting_slot: Tracked<BTreeSet<Uuid>>,
+    // What each automation's newest firing read, still accepted, waits for:
+    // an agent slot, or its account. The list's summaries carry only the
+    // state, so a row reads the wait from here until its state moves on.
+    waits: Tracked<BTreeMap<Uuid, &'static str>>,
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
@@ -1582,6 +1582,16 @@ impl State {
                 .is_none_or(|(_, pending)| pending.background_read())
     }
 
+    /// Makes way for a notice that opens an automation itself: what was being
+    /// read behind it is let go, and so is an open receipt.
+    pub fn make_way(&mut self) {
+        self.sequence = self.sequence.wrapping_add(1);
+        self.pending = None;
+        self.history_refresh = None;
+        self.lifecycle_notice = None;
+        self.clear_error();
+    }
+
     /// Adopt only the exact authorized historical receipt. No definition or
     /// latest-row fallback is needed, including for a removed automation.
     pub fn show_lifecycle_receipt(
@@ -1772,41 +1782,41 @@ impl State {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
-            if firing.awaits_agent_slot() {
-                self.awaiting_slot.insert(firing.automation);
-            } else {
-                self.end_slot_wait(firing.automation);
+            match firing.waits_for() {
+                Some(label) => {
+                    self.waits.insert(firing.automation, label);
+                }
+                None => self.end_wait(firing.automation),
             }
         }
     }
 
-    fn end_slot_wait(&mut self, automation: Uuid) {
-        if self.awaiting_slot.contains(&automation) {
-            self.awaiting_slot.remove(&automation);
+    fn end_wait(&mut self, automation: Uuid) {
+        if self.waits.contains_key(&automation) {
+            self.waits.remove(&automation);
         }
     }
 
-    /// Forgets a slot wait read earlier once the list says the automation's
+    /// Forgets a wait read earlier once the list says the automation's
     /// newest run is no longer accepted and active: the wait ended, and a later
     /// run must be read again before it reads as one.
-    fn forget_slot_wait(&mut self, row: &Summary) {
+    fn forget_wait(&mut self, row: &Summary) {
         if row.last_state != Some(crate::automations::FiringState::Accepted)
             || row.active_firing.is_none()
         {
-            self.end_slot_wait(row.id);
+            self.end_wait(row.id);
         }
     }
 
-    /// How a list row's newest run reads: a wait for an agent slot this pane
-    /// has read says so; otherwise the summary's state.
+    /// How a list row's newest run reads: a wait this pane has read says what
+    /// for; otherwise the summary's state.
     fn last_label(&self, row: &Summary) -> &'static str {
+        let waits = row
+            .active_firing
+            .filter(|_| row.last_state == Some(crate::automations::FiringState::Accepted))
+            .and_then(|_| self.waits.get(&row.id));
         match row.last_state {
-            Some(crate::automations::FiringState::Accepted)
-                if row.active_firing.is_some() && self.awaiting_slot.contains(&row.id) =>
-            {
-                crate::automations::AWAITING_AGENT_SLOT
-            }
-            Some(state) => state.label(),
+            Some(state) => waits.copied().unwrap_or_else(|| state.label()),
             None => "No runs",
         }
     }
@@ -1840,7 +1850,7 @@ impl State {
         self.rows
             .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            self.forget_slot_wait(&row);
+            self.forget_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
@@ -2779,7 +2789,7 @@ impl State {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
                         self.last_firings.remove(&row.id);
-                        self.forget_slot_wait(&row);
+                        self.forget_wait(&row);
                         if let Some(current) =
                             self.rows.iter_mut().find(|current| current.id == row.id)
                         {
@@ -2957,9 +2967,9 @@ impl State {
                     {
                         self.manual_requests.remove(&firing.automation);
                     }
-                    // A run waiting for an agent slot says what holds it.
+                    // A run that waits says what holds it.
                     self.notice = Some(match &firing.diagnostic {
-                        Some(diagnostic) if firing.awaits_agent_slot() => {
+                        Some(diagnostic) if firing.waits_for().is_some() => {
                             format!("Run requested. {diagnostic}")
                         }
                         _ => format!("Run requested: {}", firing.state_label()),

@@ -211,6 +211,12 @@ if [ -e "$HOME/../takes-steers" ]; then
   confirmed='{"claude_code_version":"2.1.325"}'
   lifecycles=1
 fi
+# Keeps the history a test gives each new conversation, where Claude does.
+if [ -e "$HOME/../new-history" ]; then
+  history="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^[:alnum:]]/-/g')"
+  mkdir -p "$history"
+  [ -e "$history/$session.jsonl" ] || cp "$HOME/../new-history" "$history/$session.jsonl"
+fi
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
@@ -427,6 +433,17 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
+      # Refuses the turn as a provider does for a sign-in that ended, or
+      # a model with no capacity.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+        name=${refusal%% *}
+        case "$frame" in
+          *"$name"*) ;;
+          *) continue ;;
+        esac
+        printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":true,"result":"%s","session_id":"%s","usage":{"input_tokens":0,"output_tokens":0}}\n' "$n" "${refusal#* }" "$session"
+        continue 2
+      done
       case "$frame" in
         # Leaves the turn open for one message.
         *HOLD_FOR_STEER*)
@@ -1944,6 +1961,12 @@ fn exercise_automation_takeover(deferred: bool) {
             .unwrap();
         assert_eq!(next.agent.id, accepted.agent.id);
         dispatch_accepted(&host, next.clone()).unwrap();
+        let why = taken_back(&host, &next.run);
+        assert!(why.contains("automatic dispatch was cancelled"), "{why}");
+        super::super::chat::reconcile_reopened_authority(&host).unwrap();
+        // Its scheduler tries it again, which ends it now that the takeover
+        // is recorded.
+        dispatch_accepted(&host, next.clone()).unwrap();
         let refused = settled(&host, next.run.id);
         assert_eq!(refused.state, State::Failed);
         assert!(
@@ -1954,7 +1977,6 @@ fn exercise_automation_takeover(deferred: bool) {
                 .is_some_and(|diagnostic| diagnostic.contains("automatic dispatch was cancelled")),
             "{refused:?}"
         );
-        super::super::chat::reconcile_reopened_authority(&host).unwrap();
     }
     assert_eq!(
         reconcile_agent_run(&host, &done, true).unwrap(),
@@ -2052,16 +2074,12 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         })
         .unwrap();
     dispatch_accepted(&host, next.clone()).unwrap();
+    let why = taken_back(&host, &next.run);
+    assert!(why.contains("removed"), "{why}");
+    // As its scheduler does once it has tried often enough.
+    give_up_unsent(&host, &next.run, why).unwrap();
     let refused = settled(&host, next.run.id);
     assert_eq!(refused.state, State::Failed);
-    assert!(
-        refused
-            .result
-            .diagnostic
-            .as_deref()
-            .unwrap()
-            .contains("removed")
-    );
     assert_eq!(
         std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
         "prompt\n"
@@ -2071,6 +2089,27 @@ fn removed_selected_account_refuses_a_queued_prompt_on_an_existing_actor() {
         Reconciliation::Closed,
         "removal never blocks exact cleanup"
     );
+}
+
+/// Why the run of an automation that was dispatched went back to its scheduler,
+/// with nothing sent.
+fn taken_back(host: &SharedHost, run: &Run) -> String {
+    let mut why = None;
+    eventually(
+        || {
+            let registry = registry(host).unwrap();
+            let registry = registry.lock().unwrap();
+            why = registry
+                .active_automation_firings()
+                .unwrap()
+                .into_iter()
+                .find(|firing| firing.run == Some(run.id))
+                .and_then(|firing| firing.retry_cause().map(str::to_owned));
+            why.is_some()
+        },
+        "the run was not taken back",
+    );
+    why.unwrap()
 }
 
 fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations::Automation {

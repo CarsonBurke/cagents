@@ -240,6 +240,7 @@ impl Runtime {
                         .as_ref()
                         .and_then(|review| review.note(&request.id)),
                     directory: self.working_directory(),
+                    files: self.patch_place(),
                     width,
                     ceiling: view::REQUEST_CEILING,
                     theme: self.syntax_theme,
