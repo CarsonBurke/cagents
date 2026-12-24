@@ -793,9 +793,11 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder skips the portal, which refuses `file:`
-links, and reaches it directly; a program or another item that could run is
-only selected in the file manager instead. The recorder appends the link to
+fallback. A local item skips the portal, which refuses `file:` links: a folder
+reaches the recorder directly, and a document as the default application for
+its type, which the fixture's `config/mimeapps.list` sets for common types. A
+program, or a file that isn't a document the app recognizes, is only selected
+in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
@@ -2589,7 +2591,8 @@ starts with in a seed: in a running session, copy
 `tests/fixtures/update-review.json` there with mode 0600 (`evidence env` gives
 the path), then `stop`, `save-seed`, and start each side. A window that already
 shows a fixture review picks up a replaced file at its next status poll. The example includes
-running work, a blocked conversation, a daemon notice and a paused terminal.
+running work, a blocked conversation, a daemon notice, a paused terminal and
+two chats with the same title that only their names tell apart.
 The file must contain a job named `fixture-update-review`: either awaiting
 confirmation with a daemon preview, waiting for idle after confirmation
 (`tests/fixtures/update-waiting.json`, which the header shows as a waiting
@@ -2619,8 +2622,7 @@ available and offers "Copy installer command" instead of "Review update".
 This loads data into the actual native dialog and supports scrolling and Copy
 details. It does not run providers, inspect a live update inventory, perform an
 update, or exercise cancellation/recovery. The grouped Paused heading belongs
-to the CLI review. The native dialog currently omits saved stopped panes, so
-the fixture's paused terminal does not appear in that dialog.
+to the CLI review; the native dialog marks each such pane "Comes back paused".
 
 ## An update that stopped work in progress
 

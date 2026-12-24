@@ -4303,7 +4303,7 @@ impl State {
         if let Some(receipt) = &self.lifecycle_notice {
             let mut content = widget::column::with_children(vec![
                 button("Back to automations", Action::Browse, true),
-                crate::design::title("Automation lifecycle receipt").into(),
+                crate::design::title("Change to an automation").into(),
                 crate::design::body(format!(
                     "Automation {} · Receipt {}",
                     receipt.id, receipt.sequence
@@ -4732,13 +4732,13 @@ impl State {
                         content = content.push(crate::design::body(
                             match selected.definition.when.event_summary() {
                                 Some(event) => format!("{state} · {event}"),
-                                None => format!(
-                                    "{state} · Next: {}",
-                                    selected.next.as_ref().map_or_else(
-                                        || "—".to_owned(),
-                                        |next| next_moment(calendar, next, selected_zone.as_ref())
+                                None => match &selected.next {
+                                    Some(next) => format!(
+                                        "{state} · Next: {}",
+                                        next_moment(calendar, next, selected_zone.as_ref())
                                     ),
-                                ),
+                                    None => state,
+                                },
                             },
                         ));
                         let cause = self.pause_cause();
@@ -4964,10 +4964,10 @@ impl State {
                 }
                 if let Some(selected) = &self.selected {
                     let open = self.lifecycle_open == Some(selected.id);
-                    content = content.push(crate::design::title("Lifecycle")).push(
+                    content = content.push(crate::design::title("Changes")).push(
                         crate::ui_controls::button::disclosure(
-                            "Show lifecycle receipts",
-                            "Hide lifecycle receipts",
+                            "Show changes",
+                            "Hide changes",
                             open,
                         )
                         .on_press_maybe((!busy || open).then_some(Action::Lifecycle)),
@@ -4975,8 +4975,7 @@ impl State {
                     if !open {
                     } else if let Some(page) = &self.lifecycle {
                         if page.events.is_empty() {
-                            content =
-                                content.push(crate::design::body("No recorded lifecycle events."));
+                            content = content.push(crate::design::body("No recorded changes."));
                         }
                         for event in &page.events {
                             let actor = event.actor.label();
@@ -4995,23 +4994,19 @@ impl State {
                                 ));
                             }
                         }
-                        if page.earlier_events_unavailable {
-                            content = content.push(crate::design::body(
-                                "Earlier lifecycle events are unavailable. Their actor and cause are unknown.",
-                            ));
+                        // Past the last page, or the button below it leads there.
+                        if page.earlier_events_unavailable && page.next.is_none() {
+                            content = content
+                                .push(crate::design::body("Earlier changes aren't available."));
                         }
                         if page.next.is_some()
                             && page.events.len() < crate::automations::MAX_LIFECYCLE_EVENTS
                         {
-                            content = content.push(button(
-                                "Older lifecycle events",
-                                Action::MoreLifecycle,
-                                !busy,
-                            ));
+                            content =
+                                content.push(button("Older changes", Action::MoreLifecycle, !busy));
                         }
                     } else {
-                        content =
-                            content.push(crate::design::caption("Reading lifecycle receipts…"));
+                        content = content.push(crate::design::caption("Reading changes…"));
                     }
                 }
             }
@@ -5095,8 +5090,18 @@ impl State {
                     }
                 }
                 let open_agent = run_agent_for_open(run);
-                content = content.push(
-                    widget::row::with_children(vec![
+                let mut actions = vec![
+                    crate::ui_controls::button::secondary("Open agent")
+                        .id(open_run_agent_id(run.firing.id))
+                        .on_press_maybe(
+                            (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
+                        )
+                        .into(),
+                ];
+                // It goes with the run, so it is last: nothing moves under
+                // the pointer when the run finishes.
+                if run.firing.state.is_active() {
+                    actions.push(
                         crate::ui_controls::button::secondary("Cancel run")
                             .id(cancel_run_id(run.firing.id))
                             .on_press_maybe((!busy && can_cancel_run(run)).then_some(
@@ -5106,16 +5111,10 @@ impl State {
                                 },
                             ))
                             .into(),
-                        crate::ui_controls::button::secondary("Open agent")
-                            .id(open_run_agent_id(run.firing.id))
-                            .on_press_maybe(
-                                (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
-                            )
-                            .into(),
-                    ])
-                    .spacing(space::S)
-                    .wrap(),
-                );
+                    );
+                }
+                content =
+                    content.push(widget::row::with_children(actions).spacing(space::S).wrap());
                 if run.firing.state.is_active() && run.chat_detached {
                     content = content.push(crate::design::caption(
                         "This chat is now managed from its own pane.",

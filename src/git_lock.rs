@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use cagents_repository::git_read;
+
 use crate::{
     fs_safety,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
@@ -26,13 +28,23 @@ pub(crate) fn git_base(
     }
     command = command
         .args([OsStr::new("-C"), repository.as_os_str()])
-        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", git_read::NO_MONITOR])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat");
     for variable in crate::project_location::GIT_REPOSITORY_ENVIRONMENT {
         command = command.env_remove(variable);
     }
     command
+}
+
+/// [`git_base`] for a command that only reads `repository`.
+pub(crate) fn git_reading(
+    program: impl Into<PathBuf>,
+    repository: &Path,
+    literal_pathspecs: bool,
+) -> CommandSpec {
+    git_base(program, repository, literal_pathspecs)
+        .args(["-c", git_read::bare_repositories(repository)])
 }
 
 #[cfg_attr(
@@ -71,7 +83,7 @@ pub(crate) fn common_dir(
     repository: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", repository, false).args([
+    let spec = git_reading("git", repository, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "rev-parse",
@@ -98,7 +110,7 @@ pub(crate) fn git_dir(
     worktree: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", worktree, false).args([
+    let spec = git_reading("git", worktree, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "rev-parse",
@@ -121,7 +133,7 @@ pub(crate) fn primary_checkout(
     path: &Path,
     cancellation: &CancellationToken,
 ) -> Result<PathBuf, String> {
-    let spec = git_base("git", path, false).args([
+    let spec = git_reading("git", path, false).args([
         "-c",
         "core.hooksPath=/dev/null",
         "worktree",

@@ -538,7 +538,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             if repair_preserving_local && remote_tracking.as_ref() != Some(&request.expected_head) {
                 return Err("Fetch and review the PR first: this config-only action requires an existing direct tracking ref at the reviewed head; no local work or configuration was changed".into());
             }
-            let command = self.git_read(
+            // The list includes Git's command-line settings, and the transaction
+            // compares it with its own, which never uses a monitor.
+            let command = self.git_read_anywhere(
                 &worktree.path,
                 ["config", "--null", "--list", "--show-scope"],
             );

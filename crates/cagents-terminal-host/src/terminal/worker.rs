@@ -2008,6 +2008,32 @@ fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) 
     }
 }
 
+/// Creates `~/.codex` before Codex first runs on this computer. Codex creates
+/// it itself when `CODEX_HOME` is unset, but refuses to start, even to sign
+/// in, when the variable names a folder that doesn't exist, and cagents always
+/// exports it. Any other home was chosen by somebody and may be on a disk
+/// that isn't mounted, so Codex's own refusal stands for those.
+fn create_default_codex_home(command: &CommandBuilder, execution: &LaunchRecipe) {
+    use crate::agent::Provider;
+    use std::os::unix::fs::DirBuilderExt;
+    if !matches!(Provider::launched(execution), Some((Provider::Codex, _))) {
+        return;
+    }
+    let (Some(home), Some(user)) = (command.get_env("CODEX_HOME"), command.get_env("HOME")) else {
+        return;
+    };
+    let home = std::path::Path::new(home);
+    if !home.is_absolute() || home != std::path::Path::new(user).join(".codex") {
+        return;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(home) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            tracing::warn!(%error, "could not create the Codex home");
+        }
+        _ => {}
+    }
+}
+
 /// The foreground group's command name and working directory, read from
 /// /proc, each falling back to the launch's when it cannot be read.
 fn foreground_process(group: Option<libc::pid_t>, launch: &LaunchRecipe) -> (String, PathBuf) {

@@ -1379,6 +1379,7 @@ mod tests {
             Message::DaemonHealth(Health::Unresponsive {
                 since: std::time::SystemTime::now(),
                 timeout: Duration::from_secs(5),
+                disk: false,
             })
         };
         drop(app.update(unresponsive()));
@@ -1646,6 +1647,7 @@ mod tests {
         let slow = Health::Unresponsive {
             since: std::time::SystemTime::now(),
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         // Answering late and catching up gives nothing a new set.
         drop(app.update(health(&[(device, slow.clone()), (other, away())])));
@@ -2063,6 +2065,7 @@ mod tests {
         drop(app.update(Message::DaemonHealth(Health::Unresponsive {
             since: std::time::SystemTime::now(),
             timeout: Duration::from_secs(5),
+            disk: false,
         })));
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         assert!(app.chat_ui.reattach.gave_up(card));
