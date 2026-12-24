@@ -206,11 +206,7 @@ impl Inventory {
                         },
                     )
                 } else {
-                    verify_existing_transcript(
-                        source,
-                        destination,
-                        codex::read_compressed_transcript,
-                    )
+                    verify_existing_transcript(source, destination, codex::decoded)
                 }
                 .map_err(|error| {
                     format!("Could not prepare a transcript on the target account: {error}")
