@@ -20,6 +20,8 @@ pub struct EditorChords {
     pub next_unviewed: Option<String>,
     pub next_change: Option<String>,
     pub previous_change: Option<String>,
+    pub next_file: Option<String>,
+    pub previous_file: Option<String>,
 }
 
 impl EditorChords {
@@ -33,6 +35,8 @@ impl EditorChords {
             next_unviewed: bound(GlobalShortcut::ReviewNextUnviewed),
             next_change: bound(GlobalShortcut::ReviewNextChange),
             previous_change: bound(GlobalShortcut::ReviewPreviousChange),
+            next_file: bound(GlobalShortcut::ReviewNextFile),
+            previous_file: bound(GlobalShortcut::ReviewPreviousFile),
         }
     }
 }

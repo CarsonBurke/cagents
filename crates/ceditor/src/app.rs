@@ -775,6 +775,8 @@ impl crate::preferences::EditorShortcuts {
             next_unviewed: self.chord(EditorShortcut::ReviewNextUnviewed),
             next_change: self.chord(EditorShortcut::ReviewNextChange),
             previous_change: self.chord(EditorShortcut::ReviewPreviousChange),
+            // The editor has no changed-file stepping to bind.
+            ..Default::default()
         }
     }
 

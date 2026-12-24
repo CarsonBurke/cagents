@@ -870,10 +870,10 @@ pub(super) const LINUX_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         font_zoom_delta: None,
     },
     FixedShortcut {
-        label: "Stage / unstage selected lines",
+        label: "Stage / unstage the open file",
         chords: &["Ctrl+Shift+S"],
         scope: "Editor",
-        refusal: "This chord is reserved for Stage / unstage selected lines",
+        refusal: "This chord is reserved for Stage / unstage the open file",
         font_zoom_delta: None,
     },
     FixedShortcut {
@@ -939,10 +939,10 @@ pub(super) const MACOS_FIXED_SHORTCUTS: &[FixedShortcut] = &[
         font_zoom_delta: None,
     },
     FixedShortcut {
-        label: "Stage / unstage selected lines",
+        label: "Stage / unstage the open file",
         chords: &["Cmd+Shift+S"],
         scope: "Editor",
-        refusal: "This chord is reserved for Stage / unstage selected lines",
+        refusal: "This chord is reserved for Stage / unstage the open file",
         font_zoom_delta: None,
     },
     FixedShortcut {

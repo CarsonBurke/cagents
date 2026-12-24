@@ -471,33 +471,68 @@ pub struct ReviewFile {
     pub old_path: Option<RepoPath>,
 }
 
-/// Where a pane's file sits in its [`ReviewScope`], in the panel's order.
+/// A [`ReviewFile`] as its list names it, whichever kind of list that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewEntry<'a> {
+    pub path: &'a RepoPath,
+    pub old_path: Option<&'a RepoPath>,
+}
+
+impl<'a> From<&'a crate::repository::DiffEntry> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::DiffEntry) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::repository::ChangedPath> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::ChangedPath) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl From<ReviewEntry<'_>> for ReviewFile {
+    fn from(entry: ReviewEntry<'_>) -> Self {
+        Self {
+            path: entry.path.clone(),
+            old_path: entry.old_path.cloned(),
+        }
+    }
+}
+
+/// Where a pane's file sits in its [`ReviewScope`], in the panel's order. It
+/// borrows the list: a diff's header asks for it whenever it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewPosition {
-    pub files: Vec<ReviewFile>,
+pub struct ReviewPosition<'a> {
+    pub files: Vec<ReviewEntry<'a>>,
     /// `Ok` with the file's index while the list holds it; once it has left,
     /// as a staged file leaves Unstaged, `Err` with where it would be, so
     /// the files on either side of it are still its neighbours.
     pub at: Result<usize, usize>,
 }
 
-impl ReviewPosition {
+impl<'a> ReviewPosition<'a> {
     /// The pane's file while the list holds it, or the one that took its
     /// place; the last one once it has left the end.
-    pub fn current(&self) -> Option<&ReviewFile> {
+    pub fn current(&self) -> Option<ReviewEntry<'a>> {
         let (Ok(index) | Err(index)) = self.at;
-        self.files.get(index).or_else(|| self.files.last())
+        self.files.get(index).or_else(|| self.files.last()).copied()
     }
 
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
-    pub fn neighbor(&self, forward: bool) -> Option<&ReviewFile> {
+    pub fn neighbor(&self, forward: bool) -> Option<ReviewEntry<'a>> {
         let index = match (self.at, forward) {
             (Ok(index), true) => index.checked_add(1)?,
             (Ok(index) | Err(index), false) => index.checked_sub(1)?,
             (Err(index), true) => index,
         };
-        self.files.get(index)
+        self.files.get(index).copied()
     }
 }
 
@@ -507,13 +542,26 @@ pub(super) fn tree_position(listed: &[&RepoPath], path: &RepoPath) -> Result<usi
     if let Some(index) = listed.iter().position(|listed| *listed == path) {
         return Ok(index);
     }
-    let mut paths: Vec<RepoPath> = listed.iter().map(|path| (*path).clone()).collect();
-    paths.push(path.clone());
-    Err(file_rows(&paths)
-        .iter()
-        .filter(|row| !row.directory)
-        .position(|row| row.path == *path)
-        .unwrap_or(listed.len()))
+    Err(listed.partition_point(|listed| tree_order(listed, path).is_lt()))
+}
+
+/// How a file tree orders two files: in each folder, its folders before its
+/// files.
+fn tree_order(left: &RepoPath, right: &RepoPath) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut left = left.components().peekable();
+    let mut right = right.components().peekable();
+    loop {
+        let (a, b) = match (left.next(), right.next()) {
+            (Some(a), Some(b)) => (a, b),
+            (a, b) => return a.is_some().cmp(&b.is_some()),
+        };
+        let order = (left.peek().is_none().cmp(&right.peek().is_none()))
+            .then_with(|| crate::repository::natural_name_order(a, b));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
