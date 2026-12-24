@@ -653,14 +653,21 @@ Created commit, and a failure to release it is reported rather than hidden.
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
 API, independently of the UI and daemon. It requires `curl` and a personal API
-key in `LINEAR_API_KEY`; create a key in Linear's **Security & access** settings
-with the permissions your workflow needs. Cagents never persists this key or
-puts it in command arguments. OAuth sign-in is not currently supported.
+key, which you create in Linear's **Security & access** settings with the
+permissions your workflow needs. OAuth sign-in is not currently supported.
 
-For multiple workspaces, provide `CAGENTS_LINEAR_API_KEY_WORK` and select it
-with `--workspace WORK`. Aliases contain ASCII letters, digits, and underscores,
-and are case insensitive. Each invocation selects one key; it does not search
-across all workspaces. Commands operate on the local machine's environment and
+`cagents linear key set` asks for the key, checks it with Linear and saves it in
+your desktop keyring, where every session finds it, also agents that the app
+starts without your shell's environment. It needs `secret-tool`
+(libsecret-tools). `cagents linear key remove` removes it. A key in
+`LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
+and never puts it in command arguments.
+
+For multiple workspaces, save each key under a name, with
+`cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
+and select it with `--workspace WORK`. Names contain ASCII letters, digits, and
+underscores, and are case insensitive. Each invocation selects one key; it does
+not search across all workspaces. Commands operate on the local machine's environment and
 checkout; `--device` is not supported for Linear.
 
 ### Read and search tickets

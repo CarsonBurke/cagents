@@ -24,6 +24,7 @@ impl Client {
     pub fn from_workspace(workspace: Option<&str>) -> Result<Self, Error> {
         let variable = workspace_variable(workspace)?;
         let api_key = resolve_key(
+            workspace,
             &variable,
             || std::env::var(&variable),
             || super::credentials::get(workspace),
@@ -126,7 +127,7 @@ impl Client {
     }
 }
 
-pub(crate) fn workspace_variable(workspace: Option<&str>) -> Result<String, Error> {
+pub fn workspace_variable(workspace: Option<&str>) -> Result<String, Error> {
     match workspace {
         None => Ok("LINEAR_API_KEY".to_owned()),
         Some(name)
@@ -148,6 +149,7 @@ pub(crate) fn workspace_variable(workspace: Option<&str>) -> Result<String, Erro
 }
 
 fn resolve_key(
+    workspace: Option<&str>,
     variable: &str,
     environment: impl FnOnce() -> Result<String, std::env::VarError>,
     keyring: impl FnOnce() -> Result<Option<String>, Error>,
@@ -164,7 +166,10 @@ fn resolve_key(
     }
     keyring()?.ok_or_else(|| Error::new(
         "linear_auth_required",
-        format!("Add a Linear key in Accounts or set {variable}; unlock the desktop keyring if a key is already stored"),
+        format!(
+            "No Linear key is saved. The person can save one by running `cagents linear{} key set` in their own terminal, or set {variable}; unlock the desktop keyring if a key is already saved",
+            workspace.map_or_else(String::new, |name| format!(" --workspace {name}")),
+        ),
     ))
 }
 
@@ -508,6 +513,7 @@ mod tests {
     fn environment_overrides_keyring_and_keyring_works_without_environment() {
         assert_eq!(
             resolve_key(
+                None,
                 "LINEAR_API_KEY",
                 || Err(std::env::VarError::NotPresent),
                 || Ok(Some("vault-key".into()))
@@ -517,6 +523,7 @@ mod tests {
         );
         assert_eq!(
             resolve_key(
+                None,
                 "LINEAR_API_KEY",
                 || Ok("env-key".into()),
                 || panic!("keyring must not be touched when overridden")
@@ -526,6 +533,7 @@ mod tests {
         );
         assert_eq!(
             resolve_key(
+                None,
                 "LINEAR_API_KEY",
                 || Err(std::env::VarError::NotPresent),
                 || Ok(None)
@@ -544,6 +552,7 @@ mod tests {
         for workspace in [None, Some("team_2")] {
             let variable = workspace_variable(workspace).unwrap();
             let error = resolve_key(
+                workspace,
                 &variable,
                 || {
                     Err(std::env::VarError::NotUnicode(OsString::from_vec(
