@@ -113,6 +113,8 @@ pub struct Heard {
     pub words: u64,
     /// Whether one message has the query as typed.
     pub whole: bool,
+    /// Whether one message has all of its words.
+    pub together: bool,
     /// What was said around the query as typed, or else around its words, the
     /// first few that were said apart each on its own.
     pub passages: Vec<Passage>,

@@ -63,8 +63,14 @@ impl Candidate {
 
     /// The version of the file it was found as, to tell whether it changed.
     pub(crate) fn stamp(&self) -> Vec<u8> {
-        postcard::to_stdvec(&self.version).unwrap_or_default()
+        self.version.stamp()
     }
+}
+
+/// The [`Candidate::stamp`] of the file `metadata` is of.
+#[cfg(feature = "host")]
+pub(crate) fn stamp(metadata: &std::fs::Metadata) -> Vec<u8> {
+    FileVersion::new(metadata).stamp()
 }
 
 /// A saved conversation as listed, without the session it would resume as.
@@ -107,6 +113,11 @@ struct FileVersion {
     changed: (i64, i64),
 }
 impl FileVersion {
+    #[cfg(feature = "host")]
+    fn stamp(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).unwrap_or_default()
+    }
+
     /// Whether both versions are of the same file, however it changed, so a
     /// transcript replaced at its path is read from its start. Only a
     /// heuristic: a file deleted and created again can reuse the inode, so a

@@ -169,7 +169,7 @@ fn every_message_is_found_and_nothing_else_a_transcript_records() {
 
     let clause = &heard(&store, "marmalade  clause")[0];
     assert_eq!(clause.provider, Provider::Claude);
-    assert!(clause.whole);
+    assert!(clause.whole && clause.together);
     assert_eq!(told(clause), [(true, "Mind the marmalade clause")]);
     assert_eq!(clause.words, 0b11);
 }
@@ -181,7 +181,7 @@ fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first()
     let root = tempfile::tempdir().unwrap();
     let store = root.path().join("messages.sqlite3");
     let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
-    let chats: [&[Value]; 4] = [
+    let chats: [&[Value]; 5] = [
         &[asks("the invoice"), answers("no more to say")],
         &[
             asks("an invoice"),
@@ -189,6 +189,8 @@ fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first()
         ],
         &[asks("so much text\nabout invoice\n  rounding"), asks("bye")],
         &[asks("nothing of the kind")],
+        // The latest, but each word is in a message of its own.
+        &[asks("an invoice"), answers("some rounding")],
     ];
     for (number, records) in chats.iter().enumerate() {
         let path = folder.join(format!("{}.jsonl", id(number)));
@@ -198,14 +200,18 @@ fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first()
     let heard = heard(&store, "Invoice rounding");
     let said: Vec<_> = heard
         .iter()
-        .map(|heard| (heard.conversation.as_str(), heard.words, heard.whole))
+        .map(|heard| {
+            let as_typed = (heard.whole, heard.together);
+            (heard.conversation.as_str(), heard.words, as_typed)
+        })
         .collect();
     assert_eq!(
         said,
         [
-            (id(2).as_str(), 0b11, true),
-            (id(1).as_str(), 0b11, false),
-            (id(0).as_str(), 0b01, false),
+            (id(2).as_str(), 0b11, (true, true)),
+            (id(1).as_str(), 0b11, (false, true)),
+            (id(4).as_str(), 0b11, (false, false)),
+            (id(0).as_str(), 0b01, (false, false)),
         ]
     );
     assert_eq!(
@@ -214,7 +220,11 @@ fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first()
     );
     // The latest message with both words says enough of each.
     assert_eq!(told(&heard[1]), [(false, "its rounding of invoice totals")]);
-    assert_eq!(told(&heard[2]), [(true, "the invoice")]);
+    assert_eq!(
+        told(&heard[2]),
+        [(true, "an invoice"), (false, "some rounding")]
+    );
+    assert_eq!(told(&heard[3]), [(true, "the invoice")]);
 }
 
 /// A title may have one of the words already, so each is told on its own.
@@ -306,8 +316,8 @@ fn a_transcript_is_read_in_stretches_then_only_as_it_grows() {
     assert!(found(&store, "message").is_empty());
 }
 
-/// An editor puts another file in its place, which can be as long and end
-/// alike.
+/// An editor puts another file in its place or writes over it, and what it
+/// then holds can be as long and end alike.
 #[test]
 fn a_transcript_edited_near_its_start_says_only_what_it_says_now() {
     let root = tempfile::tempdir().unwrap();
@@ -327,6 +337,27 @@ fn a_transcript_edited_near_its_start_says_only_what_it_says_now() {
     assert!(found(&store, "secret-plan").is_empty());
     assert_eq!(found(&store, "public-plan"), [id(0)]);
     assert!(!holds(&store, "secret-plan"));
+
+    std::fs::write(&path, text("dinner-plan")).unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert!(found(&store, "public-plan").is_empty());
+    assert_eq!(found(&store, "dinner-plan"), [id(0)]);
+    assert!(!holds(&store, "public-plan"));
+}
+
+/// Reading can stop just where a transcript ends, and is then done with it.
+#[test]
+fn a_stretch_that_stops_at_the_end_is_the_last() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(&path, lines(&[asks("one"), asks("two")])).unwrap();
+    let accounts = [claude];
+    // Each record is a stretch of its own.
+    assert_eq!(read(&store, &accounts, 1), 1);
+    assert_eq!(read(&store, &accounts, 1), 0);
+    assert_eq!(heard(&store, "two").len(), 1);
 }
 
 /// Whether `text` is anywhere in the file at `store`, or beside it.
@@ -480,7 +511,8 @@ fn a_store_found_damaged_while_searching_is_made_again() {
     assert!(matches!(search(), Err(Trouble::Damaged(_))));
     {
         let mut status = keeper.status();
-        assert!(status.damaged && status.failed.is_some());
+        // Nothing keeps the next search from having it made again.
+        assert!(status.damaged && status.failed.is_none());
         status.due = Some(accounts.to_vec());
         status.running = true;
     }
@@ -488,6 +520,24 @@ fn a_store_found_damaged_while_searching_is_made_again() {
     let mended = search().unwrap();
     assert_eq!(mended.heard.len(), 1);
     assert!(!mended.failed && !keeper.status().damaged);
+}
+
+/// Text that was garbled where it lies leaves the file itself in order.
+#[test]
+fn a_store_with_garbled_text_is_damaged() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    std::fs::write(path, lines(&[asks("marmalade")])).unwrap();
+    read(&store, &[claude], STRETCH);
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("UPDATE messages SET text = CAST(x'6dff' AS TEXT)")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let searched = store::search(&store, &Query::new("marmalade"), deadline);
+    assert!(matches!(searched, Err(Trouble::Damaged(_))));
 }
 
 /// What a long history costs to read and to search. Run it alone, optimized:

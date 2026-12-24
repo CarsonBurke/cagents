@@ -43,9 +43,6 @@ struct Unread {
     provider: Provider,
     path: PathBuf,
     modified_ms: i64,
-    /// Its version when it was looked at, and the file that was.
-    stamp: Vec<u8>,
-    device: u64,
     inode: u64,
 }
 
@@ -104,6 +101,9 @@ struct Status {
     failed: Option<Instant>,
     /// Whether the store turned out damaged, and is to be made again.
     damaged: bool,
+    /// How often it was opened to be read into, and so may have been made
+    /// again: damage found by a search that began before says nothing of it.
+    opened: u64,
     /// Transcripts read to their end, of how many there are.
     read: usize,
     total: usize,
@@ -118,6 +118,7 @@ impl Status {
             looked: None,
             failed: None,
             damaged: false,
+            opened: 0,
             read: 0,
             total: 0,
         }
@@ -186,20 +187,25 @@ impl Keeper {
             .unwrap_or_else(PoisonError::into_inner);
         // Taken before the search, so one that says reading had ended looked
         // through everything there was.
-        let messages = {
+        let (messages, opened) = {
             let status = self.status();
-            Messages {
+            let messages = Messages {
                 heard: Vec::new(),
                 read: status.read,
                 total: status.total,
                 reading: status.due.is_some() || status.running,
                 failed: status.failed.is_some(),
-            }
+            };
+            (messages, status.opened)
         };
         let (heard, whole) =
             store::search(path, query, Instant::now() + time).inspect_err(|error| {
-                if matches!(error, Trouble::Damaged(_)) {
-                    self.failed(error);
+                let mut status = self.status();
+                if matches!(error, Trouble::Damaged(_)) && status.opened == opened {
+                    // The next search has it made again, without a wait.
+                    status.damaged = true;
+                    status.looked = None;
+                    status.failed = None;
                 }
             })?;
         Ok(Messages {
@@ -231,19 +237,30 @@ impl Keeper {
         }
     }
 
+    /// Opens the store to read into, made again if it is damaged.
+    fn open(&self, path: &Path) -> Result<Store, Trouble> {
+        if self.status().damaged {
+            store::discard(path)?;
+        }
+        let store = Store::open(path)?;
+        let mut status = self.status();
+        status.damaged = false;
+        status.opened += 1;
+        Ok(store)
+    }
+
     /// Reads until there is nothing left, or the daemon stops.
     fn work(&self, path: &Path) -> Result<(), Trouble> {
         let cancel = AtomicBool::new(false);
-        if self.status().damaged {
-            store::discard(path)?;
-            self.status().damaged = false;
-        }
-        let mut store = Store::open(path)?;
+        let mut store = self.open(path)?;
         let mut left: VecDeque<Unread> = VecDeque::new();
         // Another thread may begin as soon as this one says that it ended, so
         // nothing after that may touch the status.
         while !crate::daemon::termination_requested() {
-            let (due, asked) = {
+            if left.is_empty() {
+                store.wipe_rest()?;
+            }
+            let (due, asked, damaged) = {
                 let mut status = self.status();
                 let due = status.due.take();
                 if due.is_some() {
@@ -252,9 +269,13 @@ impl Keeper {
                     status.running = false;
                     return Ok(());
                 }
-                (due, status.asked)
+                (due, status.asked, status.damaged)
             };
             if let Some(accounts) = due {
+                if damaged {
+                    drop(store);
+                    store = self.open(path)?;
+                }
                 let (unread, total) = look_over(&mut store, &accounts, &cancel)?;
                 left = unread;
                 let mut status = self.status();
@@ -316,8 +337,6 @@ fn look_over(
             provider: accounts[candidate.seed].provider,
             modified_ms: candidate.modified_ms(),
             path: candidate.path,
-            stamp,
-            device,
             inode,
         });
     }

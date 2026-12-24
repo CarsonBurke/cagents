@@ -185,6 +185,8 @@ pub struct Said {
 pub(crate) struct Stretch {
     /// Where it stopped, to go on from.
     pub place: Scan,
+    /// The file as it was opened for this: later versions are to be read again.
+    pub file: std::fs::Metadata,
     pub said: Vec<Said>,
     /// Whether it began at the start, so what was read before no longer counts.
     pub anew: bool,
@@ -204,13 +206,17 @@ pub(crate) fn listen(
     cancel: &AtomicBool,
 ) -> Option<Stretch> {
     let mut file = std::fs::File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let previous = previous.filter(|previous| continues(&mut file, len, previous));
+    let metadata = file.metadata().ok()?;
+    let len = metadata.len();
+    // One that changed without growing was edited, anywhere in it.
+    let previous =
+        previous.filter(|previous| previous.offset < len && continues(&mut file, len, previous));
     let anew = previous.is_none();
     let mut scan = previous.cloned().unwrap_or_default();
     if scan.settled_negative() {
         return Some(Stretch {
             place: scan,
+            file: metadata,
             said: Vec::new(),
             anew,
             ended: true,
@@ -243,8 +249,9 @@ pub(crate) fn listen(
         uncache(&file);
     }
     Some(Stretch {
-        ended: !stopped || place.settled_negative(),
+        ended: !stopped || place.offset >= len || place.settled_negative(),
         place,
+        file: metadata,
         said,
         anew,
     })

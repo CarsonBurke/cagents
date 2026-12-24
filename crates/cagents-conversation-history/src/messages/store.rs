@@ -64,7 +64,15 @@ impl From<rusqlite::Error> for Trouble {
             Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
                 Self::Damaged(error.to_string())
             }
-            _ => Self::Other(error.to_string()),
+            Some(_) => Self::Other(error.to_string()),
+            None => match error {
+                // A row that doesn't hold what is only ever written to one.
+                rusqlite::Error::FromSqlConversionFailure(..)
+                | rusqlite::Error::InvalidColumnType(..)
+                | rusqlite::Error::IntegralValueOutOfRange(..)
+                | rusqlite::Error::Utf8Error(..) => Self::Damaged(error.to_string()),
+                _ => Self::Other(error.to_string()),
+            },
         }
     }
 }
@@ -106,18 +114,27 @@ impl Known {
             std::fs::symlink_metadata(path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         };
-        let device = devices.get(&self.device).unwrap_or(&self.device);
+        let device = match devices.get(&self.device) {
+            Some(now) => *now,
+            // Another file system has that number now.
+            None if devices.values().any(|now| *now == self.device) => return false,
+            None => self.device,
+        };
         gone(path)
             && path
                 .ancestors()
                 .skip(1)
                 .find(|folder| !gone(folder))
                 .and_then(|folder| std::fs::symlink_metadata(folder).ok())
-                .is_some_and(|folder| folder.dev() == *device)
+                .is_some_and(|folder| folder.dev() == device)
     }
 }
 
-pub(super) struct Store(Connection);
+pub(super) struct Store {
+    db: Connection,
+    /// Whether deleted text is still to be overwritten in the file.
+    unwiped: bool,
+}
 
 impl Store {
     /// Opens the file at `path`, creating it for this user alone. One of
@@ -134,7 +151,7 @@ impl Store {
     /// Every transcript something was read of.
     pub(super) fn known(&self) -> Result<HashMap<PathBuf, Known>, Trouble> {
         let mut statement = self
-            .0
+            .db
             .prepare("SELECT path, stamp, device, inode FROM transcripts")?;
         let rows = statement.query_map([], |row| {
             let path: Vec<u8> = row.get(0)?;
@@ -152,7 +169,7 @@ impl Store {
     /// put in its place can differ anywhere.
     pub(super) fn place(&self, unread: &Unread) -> Result<Option<Scan>, Trouble> {
         let place: Option<Vec<u8>> = self
-            .0
+            .db
             .prepare_cached("SELECT place FROM transcripts WHERE path = ?1 AND inode = ?2")?
             .query_row(
                 params![bytes(&unread.path), unread.inode.cast_signed()],
@@ -167,7 +184,7 @@ impl Store {
     pub(super) fn keep(&mut self, unread: &Unread, stretch: &Stretch) -> Result<(), Trouble> {
         let place = postcard::to_stdvec(&stretch.place)?;
         let tx = self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let write = || -> rusqlite::Result<bool> {
             let transcript: i64 = tx
@@ -187,9 +204,9 @@ impl Store {
                         unread.provider.executable(),
                         stretch.place.conversation(),
                         unread.modified_ms,
-                        stretch.ended.then_some(&unread.stamp),
-                        unread.device.cast_signed(),
-                        unread.inode.cast_signed(),
+                        stretch.ended.then(|| crate::catalog::stamp(&stretch.file)),
+                        stretch.file.dev().cast_signed(),
+                        stretch.file.ino().cast_signed(),
                         place,
                     ],
                     |row| row.get(0),
@@ -209,10 +226,8 @@ impl Store {
         };
         let replaced = write()?;
         tx.commit()?;
-        if replaced {
-            self.wipe()?;
-        }
-        Ok(())
+        self.unwiped |= replaced;
+        self.wipe_rest()
     }
 
     /// Forgets what was said in the transcripts at `paths`.
@@ -221,7 +236,7 @@ impl Store {
             return Ok(());
         }
         let tx = self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for path in paths {
             tx.prepare_cached(
@@ -233,13 +248,20 @@ impl Store {
                 .execute([bytes(path)])?;
         }
         tx.commit()?;
-        self.wipe()
+        self.unwiped = true;
+        self.wipe_rest()
     }
 
     /// Has what was deleted overwritten in the file now, rather than when it
-    /// is next tidied. While a search reads the file, that is left for later.
-    fn wipe(&self) -> Result<(), Trouble> {
-        Ok(self.0.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?)
+    /// is next tidied. While a search reads the file, that is left for the
+    /// next call.
+    pub(super) fn wipe_rest(&mut self) -> Result<(), Trouble> {
+        if self.unwiped {
+            self.unwiped = self
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        }
+        Ok(())
     }
 }
 
@@ -275,7 +297,7 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
         _ => return Ok(None),
     }
     tx.commit()?;
-    Ok(Some(Store(db)))
+    Ok(Some(Store { db, unwiped: false }))
 }
 
 /// Removes the file at `path`, and what SQLite keeps beside it.
@@ -426,6 +448,11 @@ impl Match {
     fn whole(&self) -> bool {
         self.best.iter().any(|best| best.0)
     }
+
+    /// The most of the words that one message has.
+    fn together(&self) -> u32 {
+        self.best.iter().map(|best| best.1).max().unwrap_or(0)
+    }
 }
 
 /// The conversations with a message that has any word of `query`, the closest
@@ -469,9 +496,11 @@ pub(super) fn search(
         *modified = (*modified).max(row.get(3)?);
     }
     let mut ranked: Vec<_> = conversations.into_iter().collect();
+    let all = terms.words.len() as u32;
     ranked.sort_by_cached_key(|((_, conversation), (found, modified))| {
         Reverse((
             found.whole(),
+            found.together() == all,
             found.words().count_ones(),
             *modified,
             conversation.clone(),
@@ -495,6 +524,7 @@ pub(super) fn search(
             conversation,
             words: found.words(),
             whole: found.whole(),
+            together: found.together() == all,
             passages,
         });
     }
