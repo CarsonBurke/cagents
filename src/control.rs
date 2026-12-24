@@ -4841,6 +4841,7 @@ pub fn repository_key(directory: &Path) -> Result<PathBuf, String> {
         return Err(format!("`{}` is not a directory", directory.display()));
     }
     let output = Command::new("git")
+        .args(cagents_repository::git_read::locating(directory))
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(directory)
         .stdin(Stdio::null())

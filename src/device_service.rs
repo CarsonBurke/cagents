@@ -1022,12 +1022,11 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
-    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
-        GitOperation::Status => command.args(["status", "--short", "--branch"]),
-        GitOperation::Worktrees => command.args(["worktree", "list"]),
+        GitOperation::Status => git_read_command(&root).args(["status", "--short", "--branch"]),
+        GitOperation::Worktrees => git_read_command(&root).args(["worktree", "list"]),
         GitOperation::CreateWorktree { name, branch } => {
             create_worktree_command(command, &name, &branch, None)?
         }
@@ -1082,7 +1081,12 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             ));
         }
         GitOperation::Diff { staged } => {
-            let command = command.args(["diff", "--no-ext-diff", "--no-textconv"]);
+            let command = git_read_command(&root)
+                .arg("diff")
+                .args(cagents_repository::git_read::PLAIN_DIFF)
+                // `diff.submodule` can ask for a submodule's own patch, which
+                // Git makes without the options above.
+                .arg("--submodule=short");
             if staged {
                 command.arg("--cached")
             } else {
@@ -1117,6 +1121,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             command.args(["commit", "-m"]).arg(message)
         }
     };
+    command.stdout_limit = MAX_TEXT_BYTES as usize;
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
@@ -1314,9 +1319,8 @@ fn ref_format(
     root: &std::path::Path,
     args: &[&str],
 ) -> Result<bool, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut check = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut check = git_read_command(root)
         .args(["check-ref-format"])
         .args(args.iter().copied());
     check.timeout = command.timeout;
@@ -1334,9 +1338,8 @@ fn branch_oid(
     root: &std::path::Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let mut find = CommandSpec::new("git")
-        .cwd(root)
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+    let mut find = git_read_command(root)
         .args(["show-ref", "--hash", "--verify", "--"])
         .arg(format!("refs/heads/{branch}"));
     find.timeout = command.timeout;
@@ -1381,6 +1384,14 @@ fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
         .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+/// [`git_command`] for one that only reads the repository.
+#[cfg(feature = "host")]
+fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::repository::RepositoryService::system("git")
+        .git_read(root, ["--no-pager", "-c", "color.ui=false"])
         .timeout(DEVICE_GIT_TIMEOUT)
 }
 

@@ -71,7 +71,15 @@ impl Cagents {
     pub(in crate::app) fn open_image_externally(&mut self, external: External) -> Task<Message> {
         match external {
             External::Url(url) => cosmic::task::future(async move {
-                Message::ExternalLinkOpened(open_external(url).await)
+                let path = (url.scheme() == "file").then(|| url.to_file_path().ok());
+                match path.flatten() {
+                    Some(path) => Message::SystemFileOpened {
+                        name: super::super::file_ui::file_name(&path),
+                        in_dialog: false,
+                        result: open_external(url).await,
+                    },
+                    None => Message::ExternalLinkOpened(open_external(url).await.map(drop)),
+                }
             }),
             External::Device(path) => self.open_device_file_in_system(path),
             External::Stored { reference, remote } => {
@@ -180,14 +188,17 @@ impl Cagents {
     }
 }
 
-pub(super) async fn open_external(url: Url) -> Result<(), String> {
+pub(super) async fn open_external(url: Url) -> Result<crate::file_manager::Opened, String> {
     open_external_with(url, crate::file_manager::open_system_url).await
 }
 
-async fn open_external_with<F, Fut>(url: Url, opener: F) -> Result<(), String>
+async fn open_external_with<F, Fut>(
+    url: Url,
+    opener: F,
+) -> Result<crate::file_manager::Opened, String>
 where
     F: FnOnce(Url) -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    Fut: std::future::Future<Output = Result<crate::file_manager::Opened, String>>,
 {
     if url.scheme() == "file" {
         let path = url
