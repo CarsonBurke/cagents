@@ -1432,6 +1432,14 @@ impl State {
         self.range.as_ref()
     }
 
+    /// The pull request on show and the commit whose changes are, once they
+    /// have loaded.
+    pub fn shown_commit(&self) -> Option<(&PullRequest, &str)> {
+        let pull_request = &self.target.as_ref()?.pull_request;
+        let range = self.range.as_ref()?;
+        (self.load == LoadState::Ready).then_some((pull_request, range.head.as_str()))
+    }
+
     pub fn selected(&self) -> Option<&RepoPath> {
         self.selected.as_ref()
     }

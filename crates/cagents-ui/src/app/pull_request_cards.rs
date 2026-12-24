@@ -392,6 +392,7 @@ impl Cagents {
         }
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
+        tasks.push(self.pull_request_read(card));
         Task::batch(tasks)
     }
 

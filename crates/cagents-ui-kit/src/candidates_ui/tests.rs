@@ -1262,6 +1262,141 @@ fn a_page_marks_its_candidate_seen_only_past_the_last_view() {
     );
 }
 
+/// The titles of the unread rows, from top to bottom.
+fn unread(state: &State) -> Vec<&str> {
+    let rows = state.lines.iter().filter_map(|line| match line {
+        Line::Row(row) => Some(&state.rows[*row]),
+        Line::Project(_) | Line::Old => None,
+    });
+    rows.filter(|row| state.unread.contains(&row.card))
+        .map(|row| row.title.as_str())
+        .collect()
+}
+
+/// Reads the list again from a daemon that has these looks.
+fn read_looks(state: &mut State, candidates: Vec<Candidate>, looks: Looks) {
+    let effects = state.update(Action::Refresh);
+    let [Effect::List(ticket, _), ..] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let listed = Listed::new(candidates, Vec::new(), None).with_looks(Some(looks));
+    state.update(Action::Listed(ticket, Ok(Some(listed))));
+}
+
+/// Each of these as last looked at an hour and a half ago, at this commit.
+fn looked_at(items: &[Item], commit: &str) -> Looks {
+    let look = Look {
+        at_unix_ms: NOW - 90 * 60 * 1000,
+        head: Some(commit.repeat(40)),
+    };
+    let look = |item| (ItemRef::of(item), Some(look.clone()));
+    items.iter().map(look).collect()
+}
+
+fn show_items(state: &mut State, items: &[Item]) {
+    state.show_board(Some(&Arc::new(board(&["atlas"], items.to_vec()))));
+}
+
+#[test]
+fn work_is_unread_until_opened_and_again_once_it_changes() {
+    let mut items = vec![branch("atlas", "a", "First", 1), {
+        let mut opened = branch("atlas", "b", "wip", 2);
+        opened.pull_request = Some(pull_request(48, "Second"));
+        opened
+    }];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    assert!(unread(&state).is_empty(), "nothing says what was opened");
+
+    let never = items.iter().map(|item| (ItemRef::of(item), None)).collect();
+    read_looks(&mut state, Vec::new(), never);
+    assert_eq!(unread(&state), ["First", "Second"]);
+
+    // A worktree is seen as it opens, and a pull request once it has loaded.
+    let effects = state.update(Action::Click(CardRef::of(&items[0])));
+    let [
+        Effect::LeaveKeyboardOn(_),
+        Effect::Show(_),
+        Effect::Opened(read),
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    let commit = Some("a".repeat(40));
+    assert_eq!(read.items, [(ItemRef::of(&items[0]), commit)]);
+    let effects = state.update(Action::Click(CardRef::of(&items[1])));
+    assert!(
+        matches!(effects[..], [Effect::LeaveKeyboardOn(_), Effect::Show(_)]),
+        "{effects:?}"
+    );
+    assert_eq!(unread(&state), ["Second"]);
+
+    read_looks(&mut state, Vec::new(), looked_at(&items, "a"));
+    assert!(unread(&state).is_empty());
+    // Changes in a worktree show in it, but not on a pull request's page.
+    for item in &mut items {
+        item.dirty = Some(work::Dirty {
+            paths: 1,
+            newest_modified_at_unix_ms: Some(NOW),
+            ..work::Dirty::default()
+        });
+    }
+    show_items(&mut state, &items);
+    assert_eq!(unread(&state), ["First"]);
+    items[0].dirty = None;
+    items[1].pull_request.as_mut().unwrap().head_oid = "b".repeat(40);
+    show_items(&mut state, &items);
+    assert_eq!(unread(&state), ["Second"]);
+}
+
+#[test]
+fn new_work_has_its_last_look_read_though_nothing_was_filed() {
+    let mut items = vec![branch("atlas", "a", "First", 1)];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    read_looks(&mut state, Vec::new(), looked_at(&items, "a"));
+    assert!(!state.list_owed());
+    items.push(branch("atlas", "b", "Second", 2));
+    show_items(&mut state, &items);
+    assert!(state.list_owed());
+    assert!(unread(&state).is_empty(), "not known yet");
+    assert_eq!(state.items().len(), 2);
+    read_looks(&mut state, Vec::new(), looked_at(&items, "b"));
+    assert!(!state.list_owed());
+    assert_eq!(unread(&state), ["First", "Second"]);
+}
+
+#[test]
+fn a_selection_is_marked_as_read() {
+    let items = vec![
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut fresh = candidate(1, "Filed", NOW);
+    fresh.last_viewed_ms = None;
+    let mut state = viewing(board(&["atlas"], items.clone()), vec![fresh.clone()]);
+    let mut looks = looked_at(&items, "a");
+    looks.insert(ItemRef::of(&items[1]), None);
+    read_looks(&mut state, vec![fresh.clone()], looks);
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::ReadSelected);
+    let [Effect::MarkRead(read)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    let commit = Some("a".repeat(40));
+    assert_eq!(read.items, [(ItemRef::of(&items[1]), commit)]);
+    assert_eq!(read.filed, [(fresh.id, fresh.updated_ms)]);
+    assert!(unread(&state).is_empty());
+    assert!(state.update(Action::ReadSelected).is_empty());
+
+    let effects = state.update(Action::MarkedRead(Err("gone".into())));
+    assert!(
+        matches!(
+            effects[..],
+            [Effect::List(..), Effect::Notice { warning: true, .. }]
+        ),
+        "{effects:?}"
+    );
+}
+
 #[test]
 fn the_pull_request_filter_is_remembered() {
     let mut opened = branch("atlas", "b", "wip", 2);

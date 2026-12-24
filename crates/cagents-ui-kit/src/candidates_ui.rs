@@ -38,7 +38,9 @@ use crate::{
     agent::{ActivityState, Provider},
     candidates::{
         Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
-        State as CandidateState, UnsentFeedback, items::ItemRef, steward,
+        State as CandidateState, UnsentFeedback,
+        items::{ItemRef, Look},
+        steward,
     },
     chat::unfinished::{CUT_OFF, Fact},
     design,
@@ -208,6 +210,20 @@ pub struct Listed {
     /// The daemon's revision of the candidates, read before the pages, or
     /// `None` from a daemon that keeps none.
     revision: Option<Revision>,
+    looks: Option<Looks>,
+}
+
+/// The person's last look at each branch and pull request asked about, or
+/// `None` for one they never looked at.
+pub type Looks = HashMap<ItemRef, Option<Look>>;
+
+/// Work the person has seen as it is now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Read {
+    /// Branches and pull requests, each with the commit it was at.
+    pub items: Vec<(ItemRef, Option<String>)>,
+    /// What was filed, each with when it last changed.
+    pub filed: Vec<(CandidateId, u64)>,
 }
 
 impl Listed {
@@ -223,8 +239,30 @@ impl Listed {
             candidates,
             sessions,
             revision,
+            looks: None,
         }
     }
+
+    /// Adds the person's last looks at [`State::items`], or `None` where the
+    /// daemon can't say.
+    pub fn with_looks(self, looks: Option<Looks>) -> Self {
+        Self { looks, ..self }
+    }
+}
+
+/// The commit that opening a row shows: the one pushed to its open pull
+/// request, or else the one its branch is at.
+fn shown_commit<'a>(row: &Row, item: &'a crate::work::Item) -> Option<&'a str> {
+    match &item.pull_request {
+        Some(pull_request) if row.pull_request => Some(&pull_request.head_oid),
+        _ => item.head.as_ref().map(|head| head.oid.as_str()),
+    }
+}
+
+/// A row's work as opening it now shows it.
+fn as_shown(row: &Row, item: &crate::work::Item) -> (ItemRef, Option<String>) {
+    let commit = shown_commit(row, item).map(str::to_owned);
+    (ItemRef::of(item), commit)
 }
 
 /// What a filed candidate's description says first.
@@ -316,6 +354,10 @@ pub enum Action {
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
+    /// The person says they need not open the selected rows.
+    ReadSelected,
+    /// The daemon's answer to that.
+    MarkedRead(Result<(), String>),
     /// Puts the selected rows in the steward queue.
     StewardSelected(steward::Mode),
     /// What a row's menu offers for the steward queue.
@@ -356,7 +398,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. }
+            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. } | Self::MarkedRead(..)
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 
@@ -365,7 +407,7 @@ impl Action {
     /// deleting a dismissed candidate's worktree or saying a dismissal
     /// failed, follows even once the view that asked is gone.
     pub fn answers_change(&self) -> bool {
-        matches!(self, Self::Dismissed { .. })
+        matches!(self, Self::Dismissed { .. } | Self::MarkedRead(..))
             || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.answers_change())
     }
 }
@@ -391,8 +433,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
-    /// one given, every candidate, a page at a time, and the live sessions,
-    /// then answer [`Action::Listed`] with this ticket.
+    /// one given, every candidate, a page at a time, the live sessions and
+    /// the last looks at [`State::items`], then answer [`Action::Listed`] with this ticket.
     List(Ticket, Option<Revision>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
@@ -403,6 +445,10 @@ pub enum Effect {
     OpenChat(TerminalId),
     /// Tell the daemon the person is done with what these chats left.
     Settle(Vec<TerminalId>),
+    /// Remember that the person opened this work. Nothing answers it.
+    Opened(Read),
+    /// Mark this work as read, answering [`Action::MarkedRead`].
+    MarkRead(Read),
     /// Change the steward queue, or open the agent that works on it.
     Steward(steward_ui::Command),
     /// Dismiss each candidate, answering [`Action::Dismissed`].
@@ -453,6 +499,12 @@ pub struct State {
     /// each row's work is.
     steward: steward_ui::Shared,
     stewarded: HashMap<CardRef, usize>,
+    /// The person's last looks, where the daemon keeps them.
+    looks: Option<Looks>,
+    /// The rows that changed since the person last opened them.
+    unread: HashSet<CardRef>,
+    /// Whether the board has work whose last look is yet to be read.
+    unasked: bool,
     facts: Facts,
     /// The facts' projects revision, so they are read again only when the
     /// projects change.
@@ -651,6 +703,96 @@ impl State {
             }
             _ => HashMap::new(),
         };
+    }
+
+    /// Every branch and pull request listed, whose last looks a read of the
+    /// list brings along.
+    pub fn items(&self) -> Vec<ItemRef> {
+        self.rows
+            .iter()
+            .filter_map(|row| Some(ItemRef::of(self.item(row)?)))
+            .collect()
+    }
+
+    /// Finds the rows that changed since the person last opened them, and
+    /// owes a read where the board has work not yet asked about.
+    fn find_unread(&mut self) {
+        let mut unread = HashSet::new();
+        let mut unasked = false;
+        for row in &self.rows {
+            let item = self.item(row).map(|item| (item, ItemRef::of(item)));
+            if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
+                unasked |= !looks.contains_key(item);
+            }
+            // Until it has a pull request, what was filed is read on a page
+            // of its own.
+            let filed = self.filed_page(row);
+            let is_unread = match (filed, item) {
+                (Some(candidate), _) => Seen::of(candidate) != Seen::Current,
+                (None, Some((item, name))) => self.looked(row, item, &name) == Some(false),
+                (None, None) => false,
+            };
+            if is_unread {
+                unread.insert(row.card.clone());
+            }
+        }
+        self.unread = unread;
+        self.unasked = unasked;
+        if unasked {
+            self.list.owe(Instant::now());
+        }
+    }
+
+    /// What was filed from a row's work, while opening the row opens its page.
+    fn filed_page(&self, row: &Row) -> Option<&Candidate> {
+        self.candidates
+            .get(row.filed?)
+            .filter(|candidate| !row.pull_request && rows::is_open(&candidate.state))
+    }
+
+    /// Whether the person's last look at `item` showed what opening its row
+    /// would now, or `None` while that isn't known. A pull request's page
+    /// shows what was pushed, and a worktree its uncommitted changes too.
+    fn looked(&self, row: &Row, item: &crate::work::Item, name: &ItemRef) -> Option<bool> {
+        let Some(look) = self.looks.as_ref()?.get(name)? else {
+            return Some(false);
+        };
+        let same_commit = look
+            .head
+            .as_deref()
+            .zip(shown_commit(row, item))
+            .is_none_or(|(seen, now)| seen == now);
+        let changed_since = !row.pull_request
+            && item
+                .dirty
+                .as_ref()
+                .and_then(|dirty| dirty.newest_modified_at_unix_ms)
+                .is_some_and(|at| at > look.at_unix_ms);
+        Some(same_commit && !changed_since)
+    }
+
+    /// The selected rows that are unread.
+    fn selected_unread(&self) -> impl Iterator<Item = &Row> {
+        self.selected_rows()
+            .into_iter()
+            .filter(move |row| self.unread.contains(&row.card))
+    }
+
+    /// Shows `read` as read at once. The daemon's own account of it follows.
+    fn take_read(&mut self, read: &Read) {
+        let at_unix_ms = self.now_ms;
+        if let Some(looks) = &mut self.looks {
+            looks.extend(read.items.iter().map(|(item, head)| {
+                let head = head.clone();
+                (item.clone(), Some(Look { at_unix_ms, head }))
+            }));
+        }
+        for (id, through_ms) in &read.filed {
+            if let Some(candidate) = self.candidates.iter_mut().find(|filed| filed.id == *id) {
+                candidate.last_viewed_ms = candidate.last_viewed_ms.max(Some(*through_ms));
+            }
+        }
+        self.find_unread();
     }
 
     /// The branch or pull request a row is, while the board has it.
@@ -913,10 +1055,9 @@ impl State {
     /// A read of what was filed, unless one is in flight.
     fn read(&mut self) -> Option<Effect> {
         let ticket = self.list.start()?;
-        Some(Effect::List(
-            ticket,
-            self.list.revision(Instant::now()).copied(),
-        ))
+        // New work on the board moves no revision of what was filed.
+        let known = self.list.revision(Instant::now()).copied();
+        Some(Effect::List(ticket, known.filter(|_| !self.unasked)))
     }
 
     /// A read of what was filed, when none is in flight and one is due: its
@@ -1083,6 +1224,7 @@ impl State {
                     self.candidates = listed.candidates;
                     self.summaries = listed.summaries;
                     self.sessions = listed.sessions;
+                    self.looks = listed.looks;
                     if let Some(page) = &mut self.page {
                         page.set_sessions(self.sessions.clone());
                     }
@@ -1166,6 +1308,31 @@ impl State {
                     return Vec::new();
                 }
                 vec![Effect::Settle(stopped)]
+            }
+            Action::ReadSelected => {
+                let mut read = Read::default();
+                for row in self.selected_unread() {
+                    match (self.filed_page(row), self.item(row)) {
+                        (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
+                        (None, Some(item)) => read.items.push(as_shown(row, item)),
+                        (None, None) => {}
+                    }
+                }
+                if read == Read::default() {
+                    return Vec::new();
+                }
+                self.take_read(&read);
+                vec![Effect::MarkRead(read)]
+            }
+            Action::MarkedRead(Ok(())) => Vec::new(),
+            Action::MarkedRead(Err(error)) => {
+                let mut effects = self.update(Action::Refresh);
+                effects.push(Effect::Notice {
+                    text: "The selected work couldn’t be marked as read.".to_owned(),
+                    details: Some(design::failure_cause(&error).to_owned()),
+                    warning: true,
+                });
+                effects
             }
             Action::StewardSelected(mode) => {
                 let items: Vec<_> = self.stewardable().map(ItemRef::of).collect();
@@ -1491,6 +1658,7 @@ impl State {
         }
         self.arrange(standing);
         self.find_stewarded();
+        self.find_unread();
         // The keyboard stays where it was when its row leaves the board.
         if self.cursor.is_some() && self.cursor_line().is_none() {
             self.cursor = was_at
@@ -1684,12 +1852,28 @@ impl State {
         }
     }
 
-    /// Opens a row's work, leaving the keyboard on the row.
+    /// Opens a row's work, leaving the keyboard on the row. A pull request's
+    /// page says itself what it showed, once it has.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
-        vec![Effect::Show(card)]
+        let opened = self
+            .rows
+            .iter()
+            .find(|row| row.card == card && !row.pull_request)
+            .and_then(|row| Some((row, self.item(row)?)))
+            .filter(|(row, item)| self.looked(row, item, &ItemRef::of(item)) == Some(false))
+            .map(|(row, item)| Read {
+                items: vec![as_shown(row, item)],
+                filed: Vec::new(),
+            });
+        let mut effects = vec![Effect::Show(card)];
+        if let Some(read) = opened {
+            self.take_read(&read);
+            effects.push(Effect::Opened(read));
+        }
+        effects
     }
 
     /// Leaves the keyboard on the row a press just acted on, so that no key

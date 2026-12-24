@@ -16,7 +16,7 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
     candidates, files, old_id, row_id,
     rows::{self, Group, Line, Row},
 };
@@ -608,7 +608,7 @@ impl<'a> View<'a> {
 
         let mut title = vec![
             // What the person hasn't opened as it is now stands out.
-            if entry.unseen() {
+            if state.unread.contains(&row.card) {
                 FadeText::heading(row.title.as_str()).font(cosmic::font::semibold())
             } else {
                 ui_controls::fade_text(row.title.as_str())
@@ -910,6 +910,9 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut name = vec![format!("Open {}", row.title)];
+        if state.unread.contains(&row.card) {
+            name.push("unread".to_owned());
+        }
         if state.several_projects {
             name.push(state.facts.project_name(&row.card.project).into_owned());
         }
@@ -992,6 +995,20 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
+        let unread = state.selected_unread().count();
+        if unread > 0 {
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::Check,
+                    if unread == listed {
+                        "Mark as read".to_owned()
+                    } else {
+                        format!("Mark the {unread} unread as read")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::ReadSelected)),
+            );
+        }
         let dismissable = state.targets(rows::is_open).len();
         if state.dismissing {
             toolbar = toolbar.push(
@@ -1084,14 +1101,6 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    /// Whether it was filed for review and the person hasn't opened it since
-    /// it last changed.
-    fn unseen(&self) -> bool {
-        self.filed.is_some_and(|candidate| {
-            rows::is_open(&candidate.state) && Seen::of(candidate) != Seen::Current
-        })
-    }
-
     /// The agent on it that most needs a look. A terminal without one is
     /// nobody.
     fn agent(&self) -> Option<&'a crate::work::Session> {

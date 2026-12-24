@@ -1153,6 +1153,11 @@ branch; hover its marks to see how much is not committed yet, or that GitHub is
 still checking for merge conflicts. Work nobody touched for as long as makes a
 card **Stale** waits behind one line at the end of the list.
 
+A **bold title** is work you haven't opened since it last changed: since its
+last commit was pushed, or without a pull request, since anything in its branch
+changed. Opening it makes the title regular. To do that without opening it,
+select it and press **Mark as read**.
+
 The same place says when the agent stopped partway through, such as "Cut off 5
 min ago", or is out of usage, and until when if the provider says. Press the
 mark at the row's agent, or `C` on the row, to open its chat and carry on. If
