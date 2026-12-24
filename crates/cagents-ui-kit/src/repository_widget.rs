@@ -95,7 +95,7 @@ use crate::{
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
-    editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
+    editor_history::{Basis, EditBuffer, EditKind, History, Replay, TextChange},
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
@@ -1486,13 +1486,10 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
-    /// What the buffer's text is older than the file by, until the reader has
-    /// chosen between the two. It outlasts `disk_version`, which follows the
-    /// file as it changes, goes and returns.
-    superseded: Option<Superseded>,
-    /// The states in the history that hold such text, by revision, so that
-    /// stepping back to one asks again, whatever took the buffer from it.
-    superseded_states: BTreeMap<u64, Superseded>,
+    /// What the text the file holds was made from: the version last read into
+    /// the buffer, or what the text the reader last saved or chose was made
+    /// from. Text made from an earlier version is older than the file.
+    file_basis: Arc<Basis>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,
     /// The reader saved this text to the file it came from although the link
@@ -1669,17 +1666,6 @@ struct DiskVersion {
     origin: DiskVersionOrigin,
 }
 
-/// Text that was made from an earlier version of its file than the one it
-/// would be saved over, which autosave must not do without the reader
-/// choosing to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Superseded {
-    /// The version it was made from.
-    base: blake3::Hash,
-    /// How it came to be over a newer one.
-    origin: DiskVersionOrigin,
-}
-
 /// How the buffer and the file on disk came to differ, with the reader asked
 /// which to keep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1716,6 +1702,8 @@ struct SaveTicket {
     identity: AsyncIdentity,
     revision: u64,
     history_revision: u64,
+    /// What the saved text was made from.
+    basis: Option<Arc<Basis>>,
     snapshot_source: text_editor::TextSnapshot,
     snapshot: String,
 }

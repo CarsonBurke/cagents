@@ -292,9 +292,7 @@ impl RepositoryRuntime {
         }
         if !overwrite
             && let DocumentState::Editable(document) = &mut self.document
-            && document
-                .superseded
-                .is_some_and(|text| text.origin == DiskVersionOrigin::Recovered)
+            && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
             && document.disk_problem != Some(DiskProblem::Deleted)
         {
             // The edits were made to an older file, so writing them takes a
@@ -340,24 +338,33 @@ impl RepositoryRuntime {
             ),
             _ => (true, 0),
         };
-        let (path, destination, text, disk_hash, revision, history_revision, snapshot_source) =
-            match &self.document {
-                DocumentState::Editable(document)
-                    if (document.dirty || document.durability_warning().is_some() || recreate)
-                        && document.active_save.is_none() =>
-                {
-                    (
-                        document.path.clone(),
-                        document.source.clone(),
-                        document.content.text(),
-                        document.disk_hash,
-                        document.revision,
-                        document.history.revision(),
-                        document.content.text_snapshot(),
-                    )
-                }
-                _ => return Task::none(),
-            };
+        let (
+            path,
+            destination,
+            text,
+            disk_hash,
+            revision,
+            history_revision,
+            basis,
+            snapshot_source,
+        ) = match &self.document {
+            DocumentState::Editable(document)
+                if (document.dirty || document.durability_warning().is_some() || recreate)
+                    && document.active_save.is_none() =>
+            {
+                (
+                    document.path.clone(),
+                    document.source.clone(),
+                    document.content.text(),
+                    document.disk_hash,
+                    document.revision,
+                    document.history.revision(),
+                    document.history.basis().cloned(),
+                    document.content.text_snapshot(),
+                )
+            }
+            _ => return Task::none(),
+        };
         let operation = match crate::operation_recovery::begin_operation(
             &window,
             self.descriptor.worktree.clone(),
@@ -382,6 +389,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };
@@ -536,6 +544,7 @@ impl RepositoryRuntime {
             unconfirmed,
             revision,
             history_revision,
+            basis,
             snapshot_source,
         ) = match &self.document {
             DocumentState::Editable(document)
@@ -564,6 +573,7 @@ impl RepositoryRuntime {
                     document.device_unconfirmed.clone(),
                     document.revision,
                     document.history.revision(),
+                    document.history.basis().cloned(),
                     document.content.text_snapshot(),
                 )
             }
@@ -576,6 +586,7 @@ impl RepositoryRuntime {
             identity: identity.clone(),
             revision,
             history_revision,
+            basis,
             snapshot_source,
             snapshot: text.clone(),
         };

@@ -63,6 +63,7 @@ fn save_warning_fixture(card: CardId) -> (Checkout, RepositoryRuntime) {
         identity: identity.clone(),
         revision: 1,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n").text_snapshot(),
         snapshot: "B\n".into(),
     });
@@ -2806,6 +2807,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3613,6 +3615,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("newest\n")
             .text_snapshot(),
         snapshot: "newest\n".into(),
@@ -3669,6 +3672,7 @@ fn save_in_flight_blocks_navigation_even_when_text_temporarily_matches_old_disk(
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -3734,6 +3738,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("submitted\n")
             .text_snapshot(),
         snapshot: "submitted\n".into(),
@@ -4025,6 +4030,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         } else {
             u64::MAX
         },
+        basis: None,
         snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
             .text_snapshot(),
         snapshot: "after\n".into(),
@@ -4559,6 +4565,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("after\n")
                 .text_snapshot(),
             snapshot: "after\n".into(),
@@ -14700,6 +14707,7 @@ fn a_committed_comparison_is_named_again_once_per_head() {
         identity: identity.clone(),
         revision: document.revision,
         history_revision: u64::MAX,
+        basis: None,
         snapshot_source: document.content.text_snapshot(),
         snapshot: document.content.text(),
     });

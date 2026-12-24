@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,6 @@ pub(super) struct DiskRevision {
 
 pub(super) struct FileHistory {
     pub history: History,
-    pub superseded_states: BTreeMap<u64, super::Superseded>,
     pub line_layout: blake3::Hash,
 }
 
@@ -163,7 +162,6 @@ mod tests {
         );
         FileHistory {
             history,
-            superseded_states: BTreeMap::new(),
             line_layout: blake3::hash(b""),
         }
     }

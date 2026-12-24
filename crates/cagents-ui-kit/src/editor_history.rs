@@ -25,6 +25,10 @@
 //! uses `()`.
 
 use std::collections::VecDeque;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use cosmic::iced::widget::text_editor::{Cursor, Position};
@@ -166,10 +170,74 @@ pub trait EditBuffer<E = ()> {
     fn effect(&mut self, _effect: &E, _undone: bool) {}
 }
 
+/// The version of a file that text was made from. Every edit is made from the
+/// version of the text it edits, until the text is taken from the file again.
+///
+/// Versions are in the order they were read, so text made from an earlier one
+/// than what the file holds is recognized as older whichever way the buffer
+/// comes to it.
+#[derive(Debug)]
+pub struct Basis {
+    order: u64,
+    disk: blake3::Hash,
+    recovered: AtomicBool,
+}
+
+impl Basis {
+    /// The version of the file with the hash `disk`, just read.
+    pub fn read(disk: blake3::Hash) -> Arc<Self> {
+        Self::new(disk, false)
+    }
+
+    /// An earlier version, to which edits were made that a window left
+    /// behind.
+    pub fn recovered(disk: blake3::Hash) -> Arc<Self> {
+        Self::new(disk, true)
+    }
+
+    fn new(disk: blake3::Hash, recovered: bool) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Arc::new(Self {
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+            disk,
+            recovered: AtomicBool::new(recovered),
+        })
+    }
+
+    pub fn disk(&self) -> blake3::Hash {
+        self.disk
+    }
+
+    pub fn precedes(&self, other: &Self) -> bool {
+        self.order < other.order
+    }
+
+    /// Whether the edits made to it were left behind by a window, and the
+    /// reader has not chosen them.
+    pub fn is_recovered(&self) -> bool {
+        self.recovered.load(Ordering::Relaxed)
+    }
+
+    /// The reader chose text made from it.
+    pub fn choose(&self) {
+        self.recovered.store(false, Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Basis {
+    fn eq(&self, other: &Self) -> bool {
+        self.order == other.order
+    }
+}
+
+impl Eq for Basis {}
+
 #[derive(Debug, Clone)]
 struct Transaction<E> {
     before_revision: u64,
     after_revision: u64,
+    before_basis: Option<Arc<Basis>>,
+    after_basis: Option<Arc<Basis>>,
     changes: Vec<TextChange>,
     /// What the step changed beside the text, in the order it was done.
     effects: Vec<E>,
@@ -208,6 +276,9 @@ pub enum Replay {
 pub struct History<E = ()> {
     revision: u64,
     next_revision: u64,
+    /// What the text at `revision` was made from, for a document that has
+    /// a file.
+    basis: Option<Arc<Basis>>,
     undo: VecDeque<Transaction<E>>,
     redo: Vec<Transaction<E>>,
     /// Whether the newest undo step may still absorb the next keystroke.
@@ -237,6 +308,7 @@ impl<E> History<E> {
         Self {
             revision: 0,
             next_revision: 1,
+            basis: None,
             undo: VecDeque::new(),
             redo: Vec::new(),
             open: false,
@@ -283,6 +355,28 @@ impl<E> History<E> {
             transaction.before_revision = known;
         }
         self.revision = known;
+        self.seal();
+    }
+
+    /// What the current text was made from.
+    pub fn basis(&self) -> Option<&Arc<Basis>> {
+        self.basis.as_ref()
+    }
+
+    /// The current text, and edits of it from here, are made from `basis`.
+    /// The states on either side keep their own.
+    pub fn set_basis(&mut self, basis: Arc<Basis>) {
+        if let Some(transaction) = self.undo.back_mut()
+            && transaction.after_revision == self.revision
+        {
+            transaction.after_basis = Some(basis.clone());
+        }
+        if let Some(transaction) = self.redo.last_mut()
+            && transaction.before_revision == self.revision
+        {
+            transaction.before_basis = Some(basis.clone());
+        }
+        self.basis = Some(basis);
         self.seal();
     }
 
@@ -353,6 +447,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 before,
                 changes: vec![change],
                 effects: Vec::new(),
@@ -386,6 +482,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 changes,
                 effects: Vec::new(),
                 before,
@@ -406,6 +504,8 @@ impl<E> History<E> {
             Transaction {
                 before_revision,
                 after_revision,
+                before_basis: self.basis.clone(),
+                after_basis: self.basis.clone(),
                 changes: Vec::new(),
                 effects: vec![effect],
                 before: at,
@@ -440,6 +540,7 @@ impl<E> History<E> {
         }
         buffer.set_cursor(transaction.before);
         self.revision = transaction.before_revision;
+        self.basis.clone_from(&transaction.before_basis);
         self.redo.push(transaction);
         Replay::Applied
     }
@@ -467,6 +568,7 @@ impl<E> History<E> {
         }
         buffer.set_cursor(transaction.after);
         self.revision = transaction.after_revision;
+        self.basis.clone_from(&transaction.after_basis);
         self.undo.push_back(transaction);
         Replay::Applied
     }
@@ -1079,6 +1181,34 @@ mod tests {
         assert_eq!(history.revision(), saved);
         assert_eq!(history.undo(&mut model), Replay::Applied);
         assert_eq!(history.revision(), initial);
+    }
+
+    #[test]
+    fn each_state_keeps_what_its_text_was_made_from() {
+        let (first, second) = (
+            Basis::read(blake3::hash(b"first")),
+            Basis::read(blake3::hash(b"second")),
+        );
+        let mut history = History::default();
+        let mut model = Model::new("");
+        let now = Instant::now();
+        history.set_basis(first.clone());
+        model.type_text(&mut history, "mine", now);
+        history.seal();
+        // Taken from the file again, then edited.
+        model.type_text(&mut history, "!", now);
+        history.set_basis(second.clone());
+        model.type_text(&mut history, "?", now);
+        let mut expected = [&second, &first, &first].into_iter();
+        assert_eq!(history.basis(), Some(&second));
+        while history.undo(&mut model) == Replay::Applied {
+            assert_eq!(history.basis(), expected.next());
+        }
+        let mut expected = [&first, &second, &second].into_iter();
+        while history.redo(&mut model) == Replay::Applied {
+            assert_eq!(history.basis(), expected.next());
+        }
+        assert!(first.precedes(&second) && !second.precedes(&first));
     }
 
     #[test]

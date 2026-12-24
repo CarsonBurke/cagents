@@ -1829,7 +1829,7 @@ fn disk_notice<'a>(
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
         let (heading, detail) = match (version.origin, runtime.auto_save) {
-            (DiskVersionOrigin::Recovered, _) if document.superseded.is_some() => (
+            (DiskVersionOrigin::Recovered, _) if document.older_than_file().is_some() => (
                 if document.error.as_deref() == Some(SAVE_CONFLICT) {
                     "Not saved: choose which version to keep"
                 } else {

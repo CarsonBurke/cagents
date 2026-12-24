@@ -707,6 +707,7 @@ impl RepositoryRuntime {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n")
                 .text_snapshot(),
             snapshot: "B\n".into(),
@@ -1137,7 +1138,6 @@ impl RepositoryRuntime {
         {
             document.history.clear();
             document.saved_history_revision = document.history.revision();
-            document.superseded_states.clear();
         }
     }
 

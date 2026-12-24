@@ -590,7 +590,10 @@ impl RepositoryRuntime {
                     {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
-                        document.superseded_states = retained.superseded_states;
+                        // The history is of a buffer that held the file.
+                        if let Some(basis) = document.history.basis() {
+                            document.file_basis = basis.clone();
+                        }
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
@@ -1460,12 +1463,8 @@ impl RepositoryRuntime {
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
                             document.saved_snapshot = ticket.snapshot_source;
+                            document.file_holds(ticket.basis);
                             document.refresh_dirty();
-                            document.settle_superseded(ticket.history_revision);
-                            // Stepped back past this save while it was
-                            // written: the buffer is still older text, and
-                            // must not be saved over the file unasked.
-                            let superseded = document.superseded;
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
                             if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
@@ -1477,10 +1476,10 @@ impl RepositoryRuntime {
                             // was waiting to be chosen.
                             document.resolve_disk_state();
                             self.disk_comparison = None;
-                            if let Some(superseded) = superseded {
-                                document.superseded = Some(superseded);
-                                document.ask_about(superseded.origin);
-                            }
+                            // Stepped back past this save while it was
+                            // written: the buffer is older text again, and
+                            // must not be saved over the file unasked.
+                            document.ask_if_older();
                             document.durability_warning = match durability {
                                 SaveDurability::Durable => None,
                                 SaveDurability::Unconfirmed { error } => Some(error),
