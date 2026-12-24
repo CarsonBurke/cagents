@@ -890,6 +890,9 @@ struct Submission {
     /// The courier steered it in from another session. It is not the
     /// person's to edit or remove, so it never joins the visible queue.
     courier: bool,
+    /// The run a courier message prompts, or the first of several, and the
+    /// run the turn it was steered into answered.
+    run: Option<SteeredRun>,
     /// A courier message Claude Code left out of what it still holds when
     /// it answered a Stop: it had taken it off its queue for the turn being
     /// stopped. The courier has its answer, and the message no longer keeps
@@ -899,6 +902,13 @@ struct Submission {
     /// A Stop is taking this message out of Claude Code's queue, which would
     /// otherwise start it once the turn ends. It is then [held](Held) here.
     hold: Option<Hold>,
+}
+
+/// See [`Submission::run`].
+#[derive(Clone, Copy)]
+struct SteeredRun {
+    run: crate::model::RunId,
+    into: Option<crate::model::RunId>,
 }
 
 /// What becomes of a message a Stop is taking out of Claude Code's queue.

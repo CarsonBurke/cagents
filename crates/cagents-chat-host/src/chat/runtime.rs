@@ -285,6 +285,9 @@ enum ActorCommand {
     CourierPrompt {
         text: String,
         entry: CourierEntry,
+        /// The runs a steer's prompts are of, in their order; none of a
+        /// message that is no run.
+        runs: Vec<crate::model::RunId>,
         /// Told once a steer is written and its answer is left to the
         /// provider, so the courier need not wait for that answer.
         written: Option<crossbeam_channel::Sender<()>>,
@@ -356,6 +359,13 @@ struct IdleCloseRequest {
 
 /// Where the actor answers a command: taken, or why not.
 type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
+
+/// The runs of a steer the provider has yet to answer, and the run the turn it
+/// was steered into answers.
+struct SteeredRuns {
+    runs: Vec<crate::model::RunId>,
+    into: Option<crate::model::RunId>,
+}
 
 /// How the courier gives a conversation messages from other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1127,6 +1137,8 @@ struct Actor {
     prompt_replies: VecDeque<(String, CommandReply)>,
     /// The courier waiting to hear whether the provider took its steer.
     courier_reply: Option<CommandReply>,
+    /// The runs that steer prompts, until the provider answers it.
+    courier_runs: Option<SteeredRuns>,
     /// The provider's output ended and every frame of it was read, so it
     /// said all it will.
     output_read: bool,

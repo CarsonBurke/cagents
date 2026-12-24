@@ -1846,7 +1846,7 @@ fn steer(acp: &mut Acp, text: &str) -> Step {
 
 /// Steers the courier's `text`, its prompt written in full.
 fn courier_steer(acp: &mut Acp, text: &str) -> Step {
-    let step = acp.courier_steer(courier(text)).unwrap();
+    let step = acp.courier_steer(courier(text), None).unwrap();
     written(acp, step)
 }
 
@@ -3559,6 +3559,52 @@ fn a_courier_steer_is_delivered_when_the_agent_reads_it() {
     assert!(!acp.courier_steer_pending());
     assert_eq!(acp.take_courier_steer(), Some(Ok(())));
     assert!(acp.courier_steers());
+}
+
+/// A turn that answers no run answers the one whose prompt it took in.
+#[test]
+fn a_turn_answers_the_run_it_took_in_once_the_agent_reads_its_prompt() {
+    let run = crate::model::RunId::new();
+    let starts = |step: &Step| {
+        step.events.iter().any(|event| {
+            matches!(event, Event::Execution {
+                run: started,
+                event: crate::agent_execution::ProviderEvent::Started { .. },
+            } if *started == run)
+        })
+    };
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let step = acp
+        .courier_steer(courier("From the lead."), Some(run))
+        .unwrap();
+    let step = written(&mut acp, step);
+    let steered = only_write(&step).clone();
+    assert!(!starts(&step));
+    let read = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "Both, then."}}),
+        ))
+        .unwrap();
+    assert!(starts(&read));
+    assert_eq!(acp.take_courier_steer(), Some(Ok(())));
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let ended = acp
+        .receive(reply(&steered, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(
+        ended
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Execution {
+        run: ended,
+        event: crate::agent_execution::ProviderEvent::Finished { .. },
+    } if *ended == run))
+    );
 }
 
 /// A courier message the agent let go of unread goes back to the courier,

@@ -184,6 +184,10 @@ enum InputPayload {
         text: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steer: bool,
+        /// The runs a steer's prompts are of, in their order. Only a helper
+        /// that publishes [`Resident::steers_runs`] is sent any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<crate::model::RunId>,
     },
     IdleCompact,
     TrackedCompact(uuid::Uuid),
@@ -197,9 +201,12 @@ enum InputPayload {
         text: String,
         // Older resident helpers still use this to verify their live echo.
         evidence: crate::agent_execution::mailbox::FrameEvidence,
-        /// As for [`InputPayload::IdlePrompt`]; never with a run.
+        /// As for [`InputPayload::IdlePrompt`]; never with a `run`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         steer: bool,
+        /// As for [`InputPayload::IdlePrompt`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<crate::model::RunId>,
     },
     /// `by_owner` says someone asked for it; a helper that predates it stops
     /// the turn and leaves the queue as it did.
@@ -328,6 +335,11 @@ pub struct Resident {
     /// helper that predates it reports false, so it is never asked to.
     #[serde(default)]
     pub steers_courier: bool,
+    /// Whether what is steered can be the prompts of runs
+    /// ([`InputPayload::IdlePrompt`]'s `runs`). A helper that predates it
+    /// reports false, and is never sent any.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steers_runs: bool,
     /// Absent on helpers without the idle-checked compaction command.
     #[serde(default)]
     pub compact: Option<bool>,
@@ -988,6 +1000,7 @@ impl RemoteActor {
             scheduled_turn: Some(false),
             parent_turn: Some(false),
             stops_one_turn: true,
+            steers_runs: true,
             ended_turn: None,
             work_hold: None,
             account_reports: Vec::new(),

@@ -933,6 +933,8 @@ enum Pending {
     /// it into that turn.
     CourierSteer {
         turn: String,
+        /// See [`Adapter::courier_steer`].
+        run: Option<crate::model::RunId>,
     },
     SideQuestion {
         id: String,

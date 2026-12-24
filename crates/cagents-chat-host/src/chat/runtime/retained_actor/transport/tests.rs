@@ -1432,7 +1432,7 @@ fn courier_input_completion_persists_uncertainty_and_retains_affected_runs() {
             .journal
             .lock()
             .unwrap()
-            .admit_with_run(&identity, Some(run))
+            .admit_with_runs(&identity, &[run])
             .unwrap();
         let (reply, response) = crossbeam_channel::bounded(1);
         let error = "fixture input failure".to_owned();
@@ -1504,7 +1504,7 @@ fn input_refusal_and_storage_failure_publish_new_resident_revisions() {
         };
         {
             let mut journal = server.journal.lock().unwrap();
-            journal.admit_with_run(&identity, Some(run)).unwrap();
+            journal.admit_with_runs(&identity, &[run]).unwrap();
             if storage_failure {
                 journal.fail_input_storage();
             }
@@ -4629,6 +4629,7 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
     let prompt = InputPayload::IdlePrompt {
         text: "from a peer".into(),
         steer: false,
+        runs: Vec::new(),
     };
     assert_eq!(
         serde_json::to_value(&prompt).unwrap(),
@@ -4642,12 +4643,14 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
             lengths: vec![11],
         },
         steer: false,
+        runs: Vec::new(),
     })
     .unwrap();
     assert!(mailbox["Mailbox"].get("steer").is_none(), "{mailbox}");
     let steered = serde_json::to_value(InputPayload::IdlePrompt {
         text: "from a peer".into(),
         steer: true,
+        runs: Vec::new(),
     })
     .unwrap();
     assert!(matches!(

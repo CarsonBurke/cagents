@@ -465,6 +465,7 @@ impl Claude {
                     deferred_bytes,
                     admitted: false,
                     courier,
+                    run: None,
                     released: false,
                     hold: None,
                 },

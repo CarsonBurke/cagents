@@ -521,9 +521,37 @@ impl Handle {
         wait: std::time::Duration,
     ) -> Result<super::CourierAnswer, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.begin_courier_prompt(text, entry, wait),
-            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, evidence, wait),
+            Owner::Local(local) => local.begin_courier_prompt(text, entry, &[], wait),
+            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, &[], evidence, wait),
         }
+    }
+    /// Steers the prompts of `runs`, one `text` in their order, into the
+    /// running turn, as [`Self::begin_courier_prompt`]. Once the provider
+    /// takes them, each is reported as a run of its own that ended with the
+    /// turn that took it in ([`crate::agent_execution::Run::taken_into`]), or
+    /// the first as the one that turn answers. Only for a conversation that
+    /// [takes them](Self::steers_runs).
+    pub fn begin_run_steer(
+        &self,
+        runs: &[crate::model::RunId],
+        text: String,
+        evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
+        wait: std::time::Duration,
+    ) -> Result<super::CourierAnswer, Rejection> {
+        let entry = CourierEntry::Steer;
+        match &self.0 {
+            Owner::Local(local) => local.begin_courier_prompt(text, entry, runs, wait),
+            Owner::Remote(remote) => remote.begin_courier_prompt(text, entry, runs, evidence, wait),
+        }
+    }
+    /// Whether the running turn takes the prompts of runs now; see
+    /// [`Self::begin_run_steer`]. A helper that predates that never does.
+    pub fn steers_runs(&self) -> bool {
+        self.courier_entry() == Some(CourierEntry::Steer)
+            && match &self.0 {
+                Owner::Local(_) => true,
+                Owner::Remote(remote) => remote.state().steers_runs,
+            }
     }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {

@@ -544,6 +544,8 @@ struct Steered {
     /// The courier's message from another session, not the reader's: it
     /// never joins the reader's queue, and the courier hears whether it ran.
     courier: bool,
+    /// See [`Adapter::courier_steer`].
+    run: Option<crate::model::RunId>,
     /// The reader took it back while the turn was being stopped. Unread, it is
     /// forgotten; should the agent read it after all, it is still shown.
     withdrawn: bool,
@@ -1739,7 +1741,13 @@ impl Acp {
     /// Sends `messages` into the running turn as one prompt, which the agent
     /// goes on with; see [`Profile::steers`]. They wait in the queue until
     /// the agent reads them; see [`Steered`].
-    fn steer(&mut self, messages: Vec<Queued>, courier: bool, step: &mut Step) {
+    fn steer(
+        &mut self,
+        messages: Vec<Queued>,
+        courier: bool,
+        run: Option<crate::model::RunId>,
+        step: &mut Step,
+    ) {
         let blocks = messages
             .iter()
             .flat_map(|message| message.blocks.iter().cloned())
@@ -1760,6 +1768,7 @@ impl Acp {
                 written: false,
                 after_response,
                 courier,
+                run,
                 withdrawn: false,
             }
         }));
@@ -1771,13 +1780,17 @@ impl Acp {
 
     /// A model response began after the messages steered into the turn
     /// before it: the agent has read them, and they join the transcript here.
-    fn read_steered(&mut self, events: &mut Vec<Event>) {
+    ///
+    /// Returns the run the courier's prompts, which [`Self::take_up_run`]
+    /// gives the turn.
+    #[must_use]
+    fn read_steered(&mut self, events: &mut Vec<Event>) -> Option<crate::model::RunId> {
         // This response began without what was not yet written to the agent.
         for steered in &mut self.steered {
             steered.after_response |= !steered.written;
         }
         if self.steered.iter().all(|steered| steered.after_response) {
-            return;
+            return None;
         }
         let (read, waiting) = std::mem::take(&mut self.steered)
             .into_iter()
@@ -1788,6 +1801,7 @@ impl Acp {
         if read.iter().any(|steered| steered.courier) {
             self.courier_steer = Some(Ok(()));
         }
+        let run = read.iter().find_map(|steered| steered.run);
         events.extend(
             read.into_iter()
                 .flat_map(|steered| steered.message.items)
@@ -1795,6 +1809,40 @@ impl Acp {
         );
         if listed {
             events.push(self.queue_listing());
+        }
+        run
+    }
+
+    /// [`Self::read_steered`] during a turn.
+    fn read_into_turn(&mut self, events: &mut Vec<Event>) {
+        let Some(run) = self.read_steered(events) else {
+            return;
+        };
+        if let Some(turn) = &mut self.turn {
+            Self::take_up_run(turn, Some(run), events);
+            events.push(self.capabilities());
+        }
+    }
+
+    /// The run the turn under way answers.
+    fn answered_run(&self) -> Option<crate::model::RunId> {
+        self.turn
+            .as_ref()
+            .and_then(|turn| turn.run)
+            .filter(|_| self.replay.is_none())
+    }
+
+    /// Has `turn` answer `run`, whose prompt it took in, unless it answers
+    /// another already.
+    fn take_up_run(turn: &mut Turn, run: Option<crate::model::RunId>, events: &mut Vec<Event>) {
+        if let Some(run) = run
+            && turn.run.is_none()
+        {
+            turn.run = Some(run);
+            RunActivity::Started {
+                key: turn.key.clone(),
+            }
+            .publish(run, events);
         }
     }
 
@@ -2218,7 +2266,7 @@ impl Acp {
     }
 
     fn end_turn(&mut self, request: u64, kind: Kind, step: &mut Step) {
-        let Some(turn) = self.turn.take() else {
+        let Some(mut turn) = self.turn.take() else {
             return;
         };
         self.activity.end_turn();
@@ -2232,7 +2280,8 @@ impl Acp {
                 steered.written |= answered;
                 steered.after_response = !answered;
             }
-            self.read_steered(&mut step.events);
+            let run = self.read_steered(&mut step.events);
+            Self::take_up_run(&mut turn, run, &mut step.events);
         }
         // A turn the agent finished took what it had yet to read to its end.
         // A stop forgets it, and one that failed may never have reached
@@ -2243,7 +2292,8 @@ impl Acp {
                 steered.written = true;
                 steered.after_response = false;
             }
-            self.read_steered(&mut step.events);
+            let run = self.read_steered(&mut step.events);
+            Self::take_up_run(&mut turn, run, &mut step.events);
             false
         } else {
             let label = self.profile.label;

@@ -1058,6 +1058,7 @@ impl Actor {
                 }
             );
             let mut written = None;
+            let mut steered_runs = None;
             let mut review_note = None;
             let (run, command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
@@ -1240,15 +1241,13 @@ impl Actor {
                 ActorCommand::CourierPrompt {
                     text,
                     entry,
+                    runs,
                     written: courier_written,
                 } => {
                     written = courier_written;
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let refusal = match entry {
                         CourierEntry::Prompt => (!accepts_courier(&state)).then_some(COURIER_BUSY),
-                        // Steered into a turn that answers a correlated run,
-                        // a message would change the reply its caller waits
-                        // for.
                         CourierEntry::Steer => {
                             (!self.courier_may_steer(&state)).then_some(COURIER_NOT_STEERABLE)
                         }
@@ -1257,6 +1256,16 @@ impl Actor {
                     if let Some(refusal) = refusal {
                         let _ = refuse(refusal.into());
                         continue;
+                    }
+                    if !runs.is_empty() {
+                        if entry != CourierEntry::Steer {
+                            let _ = refuse(COURIER_NOT_STEERABLE.into());
+                            continue;
+                        }
+                        steered_runs = Some(SteeredRuns {
+                            runs,
+                            into: self.execution.active(),
+                        });
                     }
                     (None, handle::courier_command(text, entry))
                 }
@@ -1499,7 +1508,10 @@ impl Actor {
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
-                self.adapter.courier_steer(command)
+                let run = steered_runs
+                    .as_ref()
+                    .and_then(|steered: &SteeredRuns| steered.runs.first().copied());
+                self.adapter.courier_steer(command, run)
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
@@ -1544,6 +1556,7 @@ impl Actor {
                     } else if clears_pending_scheduled {
                         self.pending_scheduled_turn = false;
                     }
+                    self.courier_runs = steered_runs.or_else(|| self.courier_runs.take());
                     let result = self.step(step);
                     if result.is_err() {
                         self.pending_scheduled_turn = false;
@@ -1587,6 +1600,9 @@ impl Actor {
                         if let Some(written) = written.take() {
                             let _ = written.send(());
                         }
+                    } else if result.is_ok() && courier_steer {
+                        // Taken as it was sent.
+                        let _ = reply.send(self.settle_courier_runs(Ok(())));
                     } else {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
@@ -2246,6 +2262,18 @@ impl Actor {
         self.execution.settle(run, usage)
     }
 
+    /// Publishes how `run` ended, and with it what its turn took in.
+    fn finish_execution(
+        &mut self,
+        run: crate::model::RunId,
+        outcome: crate::notifications::Kind,
+    ) -> Result<(), String> {
+        for (run, update) in self.execution.finish(run, outcome)? {
+            (self.notify)(Update::Execution { run, update });
+        }
+        Ok(())
+    }
+
     /// Applies one frame. `confirmed` is the conversation identity the
     /// provider left the frame with, when the frame changed it.
     pub(super) fn apply_step(
@@ -2431,9 +2459,8 @@ impl Actor {
                         // Capture the old conversation's usage before a
                         // following Reset or Session can replace it.
                         self.settle_execution(run, step.execution_without_usage)?;
-                        let update = self.execution.finish(run, Kind::Interrupted)?;
                         interrupted_executions.insert(run);
-                        (self.notify)(Update::Execution { run, update });
+                        self.finish_execution(run, Kind::Interrupted)?;
                     }
                     event => execution_events.push((run, event)),
                 }
@@ -2626,8 +2653,7 @@ impl Actor {
                     }
                 }
                 crate::agent_execution::ProviderEvent::Finished { outcome } => {
-                    let update = self.execution.finish(run, outcome)?;
-                    (self.notify)(Update::Execution { run, update });
+                    self.finish_execution(run, outcome)?;
                 }
                 crate::agent_execution::ProviderEvent::Started { .. } => unreachable!(),
                 crate::agent_execution::ProviderEvent::Scope => {}
@@ -2955,10 +2981,40 @@ impl Actor {
             (self.notify)(Update::FailureChanged);
         }
     }
+    /// The provider's answer to the courier's steer, once it has one, after
+    /// the runs it prompts are published as what the answer makes them.
+    pub(super) fn take_courier_answer(&mut self) -> Option<Result<(), Rejection>> {
+        let outcome = self.adapter.take_courier_steer()?;
+        Some(self.settle_courier_runs(outcome))
+    }
+
+    /// Has each run of a steer the provider took end with the turn that took
+    /// it in: the first of them, where that turn answered none or the provider
+    /// kept them for a turn of their own, or the run it answers or answered. A turn nobody can name leaves unknown what became of them.
+    fn settle_courier_runs(&mut self, outcome: Result<(), Rejection>) -> Result<(), Rejection> {
+        let Some(SteeredRuns { runs, into }) = self.courier_runs.take() else {
+            return outcome;
+        };
+        outcome?;
+        let into = [runs.first().copied(), self.execution.active(), into]
+            .into_iter()
+            .flatten()
+            .find(|run| self.execution.knows(*run));
+        let Some(into) = into else {
+            return Err(Rejection::Unacknowledged(
+                "The provider took the prompt into a turn that had already ended".into(),
+            ));
+        };
+        for (run, update) in self.execution.take_into(&runs, into) {
+            (self.notify)(Update::Execution { run, update });
+        }
+        Ok(())
+    }
+
     /// The provider's answer to the courier's steer, once it has one, with
     /// the courier waiting for it.
     pub(super) fn courier_steer_answer(&mut self) -> Option<(CommandReply, Result<(), Rejection>)> {
-        let outcome = self.adapter.take_courier_steer()?;
+        let outcome = self.take_courier_answer()?;
         let Some(reply) = self.courier_reply.take() else {
             // The courier stopped waiting, so it counts the message delivered.
             if let Err(error) = outcome {
@@ -2972,17 +3028,16 @@ impl Actor {
         Some((reply, outcome))
     }
     /// Whether the courier may steer messages into the running turn: the
-    /// snapshot allows it, the provider takes them into this turn, the turn
-    /// answers no correlated run, whose reply they would change, it is
+    /// snapshot allows it, the provider takes them into this turn, it is
     /// neither compacting nor being stopped, and no earlier steer awaits the
     /// provider's answer. What the courier is told and what the actor admits
-    /// are this one judgement.
+    /// are this one judgement. The turn can be answering a run, whose answer
+    /// may then take them into account.
     pub(super) fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
-            && self.execution.active().is_none()
             && self.courier_reply.is_none()
     }
 
@@ -3041,8 +3096,8 @@ impl Actor {
         let courier_released = courier_available && !self.courier_available;
         self.courier_available = courier_available;
         // A running turn can come to take messages with no change of
-        // activity: what the person queued is taken, a question is
-        // answered, or a correlated run's reply is sent.
+        // activity: what the person queued is taken, or a question is
+        // answered.
         let courier_steers = self.courier_may_steer(&state);
         self.courier_steerable
             .store(courier_steers, Ordering::Release);

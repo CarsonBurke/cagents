@@ -358,11 +358,14 @@ fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
     let mut adapter = working();
     confirm_courier_turn(&mut adapter);
     let courier = adapter
-        .courier_steer(Command::Prompt {
-            text: "[Message from Release notes]".into(),
-            attachments: Vec::new(),
-            mode: PromptMode::Steer,
-        })
+        .courier_steer(
+            Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            },
+            None,
+        )
         .unwrap();
     let courier = string(&courier.writes[0], "uuid").to_owned();
     adapter

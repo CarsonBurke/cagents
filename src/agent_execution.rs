@@ -954,9 +954,32 @@ pub struct Run {
     pub started_ms: Option<u64>,
     pub finished_ms: Option<u64>,
     /// Opaque correlation key for the submitted provider request. This is not
-    /// a provider session ID and need not be a provider-generated turn ID.
+    /// a provider session ID and need not be a provider-generated turn ID. A
+    /// prompt the agent took into the turn of another run has the key of that
+    /// run instead; see [`Run::taken_into`].
     pub provider_key: Option<String>,
     pub result: ResultSummary,
+}
+
+/// Begins the provider key of a run whose prompt went into another's turn.
+/// `model::execution` compares stored keys with it.
+pub const TAKEN_INTO: &str = "taken-into:";
+
+/// The provider key of a run whose prompt the agent took into `run`'s turn.
+pub fn taken_into_key(run: RunId) -> String {
+    format!("{TAKEN_INTO}{run}")
+}
+
+impl Run {
+    /// The run whose turn took this one's prompt in while it was under way.
+    /// This one ends with it, as it did, and the answer is that run's.
+    pub fn taken_into(&self) -> Option<RunId> {
+        self.provider_key
+            .as_deref()?
+            .strip_prefix(TAKEN_INTO)?
+            .parse()
+            .ok()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

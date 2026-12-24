@@ -9963,11 +9963,14 @@ fn changing_model_never_sends_control_to_a_running_turn() {
 fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter
-            .courier_steer(Command::Prompt {
-                text: "from a peer".into(),
-                attachments: vec![],
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "from a peer".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Steer,
+                },
+                None,
+            )
             .unwrap()
     };
     let mut adapter = adapter();
@@ -9999,6 +10002,32 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());
+
+    // A turn that answers no run answers the one it took in.
+    let run = crate::model::RunId::new();
+    let sent = adapter
+        .courier_steer(
+            Command::Prompt {
+                text: "a run's prompt".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            },
+            Some(run),
+        )
+        .unwrap();
+    let taken = adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"active"}}))
+        .unwrap();
+    assert!(matches!(
+        taken.events.as_slice(),
+        [Event::Execution { run: started, event: crate::agent_execution::ProviderEvent::Started { .. } }, ..]
+            if *started == run
+    ));
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    assert_eq!(
+        adapter.execution.take().map(|execution| execution.run),
+        Some(run)
+    );
 
     // An app-server overloaded for the moment is asked again.
     let sent = steer(&mut adapter);
@@ -10034,17 +10063,20 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert!(!adapter.courier_steers());
     assert!(
         adapter
-            .courier_steer(Command::Prompt {
-                text: "again".into(),
-                attachments: vec![],
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "again".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Steer,
+                },
+                None
+            )
             .is_err()
     );
     adapter.turn_boundary.confirm_start("next");
     assert!(adapter.courier_steers());
     // Nor is anything but a steering prompt sent as one.
-    assert!(adapter.courier_steer(Command::Interrupt).is_err());
+    assert!(adapter.courier_steer(Command::Interrupt, None).is_err());
     // The person's own steer keeps its error in the conversation.
     let person = adapter
         .command(Command::Prompt {

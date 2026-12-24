@@ -20,6 +20,8 @@ struct Observed {
     echoed: Mutex<Vec<String>>,
     /// How many times the actor told the daemon the courier may try again.
     prompt_available: std::sync::atomic::AtomicUsize,
+    /// What the actor published of runs, in order.
+    executions: Mutex<Vec<(crate::model::RunId, crate::agent_execution::Update)>>,
 }
 
 struct GatedAdapter {
@@ -260,7 +262,11 @@ impl Adapter for GatedAdapter {
         self.steerable && !self.steer_pending
     }
 
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+    fn courier_steer(
+        &mut self,
+        command: Command,
+        _run: Option<crate::model::RunId>,
+    ) -> Result<Step, String> {
         let Some(_) = self.defers_steer else {
             return self.command(command);
         };
@@ -533,12 +539,16 @@ impl RequestRaceFixture {
             initial,
             store,
             None,
-            move |update| {
-                if matches!(update, Update::PromptAvailable) {
+            move |update| match update {
+                Update::PromptAvailable => {
                     available
                         .prompt_available
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                Update::Execution { run, update } => {
+                    available.executions.lock().unwrap().push((run, update));
+                }
+                _ => {}
             },
         )
         .unwrap();
@@ -1099,22 +1109,56 @@ fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_e
 }
 
 #[test]
-fn courier_steers_no_turn_that_answers_a_correlated_run() {
+fn runs_steered_into_a_turn_that_answers_one_are_taken_into_it() {
+    use crate::agent_execution::{Update as Execution, taken_into_key};
+    use crate::model::RunId;
+    let (first, second) = (RunId::new(), RunId::new());
+    for deferred in [false, true] {
+        let mut fixture = RequestRaceFixture::new();
+        fixture.set_state("busy");
+        fixture.set_state("correlated");
+        fixture.set_state(if deferred {
+            "steer-deferred"
+        } else {
+            "steerable"
+        });
+        assert!(fixture.handle.steers_runs());
+        let (answered, _) = fixture.observed.executions.lock().unwrap()[0].clone();
+        let answer = fixture
+            .handle
+            .begin_run_steer(&[first, second], "into the run".into(), None, TIMEOUT)
+            .unwrap();
+        assert_eq!(answer.within(TIMEOUT), Some(Ok(())));
+        assert_eq!(fixture.steered_texts(), ["into the run"]);
+        let taken = |run| {
+            let provider_key = taken_into_key(answered);
+            (run, Execution::Started { provider_key })
+        };
+        assert_eq!(
+            fixture.observed.executions.lock().unwrap()[1..],
+            [taken(first), taken(second)],
+            "deferred: {deferred}"
+        );
+        fixture.close();
+    }
+}
+
+#[test]
+fn a_refused_steer_leaves_its_runs_unsaid() {
     let mut fixture = RequestRaceFixture::new();
     fixture.set_state("busy");
-    fixture.set_state("steerable");
-    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     fixture.set_state("correlated");
-    // Only the actor knows of the run, so the courier is refused there.
-    refused(
-        fixture
+    for state in ["steer-refused", "steer-deferred-refused"] {
+        fixture.set_state(state);
+        let run = crate::model::RunId::new();
+        let answer = fixture
             .handle
-            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
-    );
-    // Nor is the courier woken to try again: the turn is not steerable.
-    assert_eq!(fixture.handle.courier_entry(), None);
-    assert!(fixture.steered_texts().is_empty());
-    assert_eq!(fixture.provider_write_count(), 0);
+            .begin_run_steer(&[run], "refused".into(), None, TIMEOUT)
+            .unwrap();
+        refused(answer.within(TIMEOUT).unwrap());
+    }
+    // Nothing but the turn's own run was published.
+    assert_eq!(fixture.observed.executions.lock().unwrap().len(), 1);
     fixture.close();
 }
 

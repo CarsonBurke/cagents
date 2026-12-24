@@ -870,14 +870,13 @@ impl Adapter for Claude {
     /// Claude Code takes a "next" message into the running turn at its next
     /// step, or starts the next turn with it if none is left, once the
     /// person's turn has started. It says so as it queues the message, which
-    /// stays out of the person's queue. A turn answering a correlated run,
-    /// being stopped, making way for a Send now or compacting takes none.
+    /// stays out of the person's queue. A turn being stopped, making way for
+    /// a Send now or compacting takes none.
     fn courier_steers(&self) -> bool {
         self.ready
             && self.async_input
             && self.activity.is_busy()
             && self.turn_start.is_confirmed()
-            && self.execution.is_none()
             && self.interruption.is_none()
             && self.send_now.is_none()
             && self.hand_over.is_none()
@@ -887,7 +886,11 @@ impl Adapter for Claude {
             && self.courier_refused_turn != Some(self.attention_generation)
     }
 
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+    fn courier_steer(
+        &mut self,
+        command: Command,
+        run: Option<crate::model::RunId>,
+    ) -> Result<Step, String> {
         let Command::Prompt {
             text,
             attachments,
@@ -899,7 +902,15 @@ impl Adapter for Claude {
         if !self.courier_steers() {
             return Err("Claude is not taking messages into this turn".into());
         }
-        self.submit_prompt(text, attachments, PromptMode::Steer, true, None)
+        let id = uuid::Uuid::new_v4();
+        let step = self.submit_prompt(text, attachments, PromptMode::Steer, true, Some(id))?;
+        if let Some(submission) = self.submissions.get_mut(&id.to_string()) {
+            submission.run = run.map(|run| SteeredRun {
+                run,
+                into: self.execution,
+            });
+        }
+        Ok(step)
     }
 
     /// Until Claude Code starts the message or drops it: only then has it

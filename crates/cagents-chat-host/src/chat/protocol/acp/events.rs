@@ -734,7 +734,7 @@ impl Acp {
                     let message = update["messageId"].as_str();
                     let goes_on = message.is_some() && message == self.response_message.as_deref();
                     if !self.responding && !goes_on {
-                        self.read_steered(&mut events);
+                        self.read_into_turn(&mut events);
                     }
                     self.responding = true;
                     self.response_message = message.map(str::to_owned);
@@ -799,7 +799,7 @@ impl Acp {
                     // taken for its own, still began: its call shows it, after
                     // what it read.
                     if live && new_parent_call && self.generating && !self.responding {
-                        self.read_steered(&mut events);
+                        self.read_into_turn(&mut events);
                     }
                     let questions = self
                         .antigravity_records
@@ -921,7 +921,7 @@ impl Acp {
                         // read it. Usage while the agent waits on its tools,
                         // such as a subagent's, says nothing of a response.
                         if began && !self.responding {
-                            self.read_steered(&mut events);
+                            self.read_into_turn(&mut events);
                         }
                         self.response_ended();
                     }

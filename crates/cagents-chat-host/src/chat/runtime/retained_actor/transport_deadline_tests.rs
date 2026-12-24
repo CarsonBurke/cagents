@@ -492,6 +492,7 @@ fn a_retained_input_whose_send_panics_is_left_for_the_pump_to_settle() {
             InputPayload::IdlePrompt {
                 text: "into the turn".into(),
                 steer: true,
+                runs: Vec::new(),
             },
             Duration::ZERO,
         )

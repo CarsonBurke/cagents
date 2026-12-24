@@ -84,7 +84,7 @@ impl Acp {
                         let message =
                             self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
                         let mut step = Step::default();
-                        self.steer(vec![message], false, &mut step);
+                        self.steer(vec![message], false, None, &mut step);
                         step
                     }
                 };
@@ -408,7 +408,7 @@ impl Acp {
                     Some(_) => {
                         if !self.queued.is_empty() {
                             let queued = std::mem::take(&mut self.queued);
-                            self.steer(queued, false, &mut step);
+                            self.steer(queued, false, None, &mut step);
                         }
                     }
                 }
@@ -800,22 +800,26 @@ impl Adapter for Acp {
     }
 
     /// A steer starts a `session/prompt` the agent answers in the running
-    /// turn, once the agent has taken that turn up. A turn answering a
-    /// correlated run, being stopped, or running a slash command such as
-    /// `/compact` takes none.
+    /// turn, once the agent has taken that turn up. A turn being stopped, or
+    /// running a slash command such as `/compact`, takes none.
     /// It waits for the agent to read it, or to let it go, before the
     /// courier counts it delivered, and the turn takes one at a time.
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self.turn.as_ref().is_some_and(|turn| {
-                turn.run.is_none() && turn.phase != TurnPhase::Cancelling && !turn.command
-            })
+            && self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
             && self.courier_steer.is_none()
             && !self.courier_steer_pending()
     }
 
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+    fn courier_steer(
+        &mut self,
+        command: Command,
+        run: Option<crate::model::RunId>,
+    ) -> Result<Step, String> {
         let Command::Prompt {
             text,
             attachments,
@@ -831,7 +835,7 @@ impl Adapter for Acp {
         let prompt = self.prompt(&text, &attachments)?;
         let message = self.message(text, attachments, prompt.blocks, prompt.items);
         let mut step = Step::default();
-        self.steer(vec![message], true, &mut step);
+        self.steer(vec![message], true, run, &mut step);
         Ok(step)
     }
 
@@ -852,11 +856,7 @@ impl Adapter for Acp {
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let mut step = Step::default();
-        let run = self
-            .turn
-            .as_ref()
-            .and_then(|turn| turn.run)
-            .filter(|_| self.replay.is_none());
+        let run = self.answered_run();
         let mut scoped = false;
         match rpc::classify(&frame) {
             rpc::Frame::Request { id, method, params } => match method {
@@ -911,7 +911,8 @@ impl Adapter for Acp {
                 self.respond(id, outcome, &mut step);
             }
         }
-        if scoped && let Some(run) = run {
+        // A turn can come to answer a run as it shows it read its prompt.
+        if scoped && let Some(run) = run.or_else(|| self.answered_run()) {
             RunActivity::Scope.publish(run, &mut step.events);
         }
         self.publish_background(&mut step.events);

@@ -736,6 +736,7 @@ impl RemoteActor {
         self.try_idle_input(InputPayload::IdlePrompt {
             text,
             steer: entry == super::super::super::CourierEntry::Steer,
+            runs: Vec::new(),
         })
     }
     /// Has the helper admit the courier's prompt, waiting for that at most
@@ -746,6 +747,7 @@ impl RemoteActor {
         &self,
         text: String,
         entry: super::super::super::CourierEntry,
+        runs: &[crate::model::RunId],
         evidence: Option<crate::agent_execution::mailbox::FrameEvidence>,
         wait: Duration,
     ) -> Result<super::super::super::CourierAnswer, Rejection> {
@@ -756,8 +758,13 @@ impl RemoteActor {
                 text,
                 evidence,
                 steer,
+                runs: runs.to_vec(),
             },
-            None => InputPayload::IdlePrompt { text, steer },
+            None => InputPayload::IdlePrompt {
+                text,
+                steer,
+                runs: runs.to_vec(),
+            },
         };
         // Its place in the helper's order is taken here, so no later input
         // overtakes it, and what refuses it at once is answered at once.
@@ -866,6 +873,7 @@ impl RemoteActor {
                     text,
                     evidence,
                     steer: false,
+                    runs: Vec::new(),
                 },
                 ACKNOWLEDGEMENT_WAIT,
             )

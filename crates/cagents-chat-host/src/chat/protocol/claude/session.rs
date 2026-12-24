@@ -379,6 +379,24 @@ impl Claude {
         Ok(writes)
     }
 
+    /// Takes the courier's prompts of runs out of Claude Code's queue, ahead
+    /// of the Stop written after it, for the same reason: the daemon decides
+    /// what the agent reads once the turn is over. One Claude Code no longer
+    /// has there is in the turn being stopped.
+    fn take_back_steered_runs(&mut self) -> Result<Vec<Value>, String> {
+        let steered = self.submissions.iter().filter(|(id, submission)| {
+            submission.run.is_some() && !submission.released && !self.taking_back(id)
+        });
+        let mut writes = Vec::new();
+        for id in steered.map(|(id, _)| id.clone()).collect::<Vec<_>>() {
+            let request = self.write_control(json!({
+                "subtype":"cancel_async_message", "message_uuid":id, "_cagents_hold":true
+            }))?;
+            writes.extend(request.writes);
+        }
+        Ok(writes)
+    }
+
     /// The reader asks for a message a Stop is taking out of the queue. It
     /// leaves rather than being held, and the withdrawal already written
     /// answers for them.
@@ -845,10 +863,12 @@ impl Claude {
     /// stopped (Claude Code 2.1.325 lists every one still queued, held for
     /// the turn or being folded into it), so it is not coming later: the
     /// courier counts it delivered rather than wait on a start that may not
-    /// be reported, and never gives it again.
+    /// be reported, and never gives it again. A run it prompts ends with that
+    /// turn, the one of `generation`.
     pub(super) fn release_courier_steer(
         &mut self,
         id: &str,
+        generation: u64,
         still_queued: &Value,
         step: &mut Step,
     ) {
@@ -866,9 +886,47 @@ impl Claude {
                 step.events.extend(items.into_iter().map(Event::Item));
             }
             submission.deferred_bytes = 0;
-            self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                "Claude Code took the message into the turn that was stopped".into(),
-            )));
+            let run = submission.run;
+            self.courier_steer = Some(match run {
+                Some(run) => {
+                    let under_way =
+                        generation == self.attention_generation && self.turn_start.is_started();
+                    let outcome = crate::notifications::Kind::Cancelled;
+                    self.take_up_run(id, run, under_way, outcome, step);
+                    Ok(())
+                }
+                None => Err(crate::chat::runtime::Rejection::Unacknowledged(
+                    "Claude Code took the message into the turn that was stopped".into(),
+                )),
+            });
+        }
+    }
+
+    /// Claude Code took the courier message `id` in, which prompts a run. A
+    /// turn that answers a run already ends this one with it. One `under_way`
+    /// that answers none answers this one from here on, and one that is over
+    /// ended it with `outcome`.
+    pub(super) fn take_up_run(
+        &mut self,
+        id: &str,
+        SteeredRun { run, into }: SteeredRun,
+        under_way: bool,
+        outcome: crate::notifications::Kind,
+        step: &mut Step,
+    ) {
+        if self.execution.is_some() || (!under_way && into.is_some()) {
+            return;
+        }
+        RunActivity::Started {
+            key: format!("claude:{id}"),
+        }
+        .publish(run, &mut step.events);
+        if under_way {
+            self.execution = Some(run);
+        } else {
+            RunActivity::Settled.publish(run, &mut step.events);
+            RunActivity::Finished { outcome }.publish(run, &mut step.events);
+            step.execution_without_usage = Some(run);
         }
     }
     pub(super) fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
@@ -1170,6 +1228,8 @@ impl Claude {
             let withdrawn = self.hold_queue()?;
             step.writes.splice(0..0, withdrawn);
         }
+        let withdrawn = self.take_back_steered_runs()?;
+        step.writes.splice(0..0, withdrawn);
         let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
         if in_courier_gap || !self.activity.is_busy() {
             self.between_turn_stop_generation = Some(generation);

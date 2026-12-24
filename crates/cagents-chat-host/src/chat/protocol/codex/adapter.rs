@@ -200,7 +200,11 @@ impl Adapter for Codex {
             && !self.compaction_admission_pending()
     }
 
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+    fn courier_steer(
+        &mut self,
+        command: Command,
+        run: Option<crate::model::RunId>,
+    ) -> Result<Step, String> {
         let Command::Prompt {
             text,
             attachments,
@@ -222,7 +226,7 @@ impl Adapter for Codex {
             &mut step,
             "turn/steer",
             json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
-            Pending::CourierSteer { turn },
+            Pending::CourierSteer { turn, run },
         )?;
         Ok(step)
     }

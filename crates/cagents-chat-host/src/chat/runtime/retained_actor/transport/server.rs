@@ -22,7 +22,7 @@ pub(super) struct Server {
     pub(super) pending: Vec<(
         InputIdentity,
         crossbeam_channel::Receiver<Result<(), Rejection>>,
-        Option<(crate::model::RunId, Arc<std::sync::atomic::AtomicU8>)>,
+        Option<(Vec<crate::model::RunId>, Arc<std::sync::atomic::AtomicU8>)>,
     )>,
     pub(super) account_reports: Arc<Mutex<Vec<Update>>>,
     pub(super) side_answers: Arc<Mutex<SideAnswers>>,
@@ -514,6 +514,7 @@ impl Server {
             scheduled_turn: Some(scheduled_turn),
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            steers_runs: true,
             ended_turn,
             work_hold: Some(work_hold),
             account_reports,
@@ -653,9 +654,9 @@ impl Server {
             };
             let mut journal = journal.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(&state, InputState::Acknowledged(Err(_)))
-                && let Some((run, effects)) = effects
+                && let Some((runs, effects)) = effects
                 && effects.load(Ordering::Acquire) == 1
-                && let Err(error) = journal.refuse_unexecuted_run(*run)
+                && let Err(error) = journal.refuse_unexecuted_runs(runs)
             {
                 let _ = journal.record_loss(&error);
             }
@@ -1035,26 +1036,28 @@ impl Server {
                         decline_only,
                         effects: state.clone(),
                     };
-                    (command, run, run.map(|run| (run, state)))
+                    (command, run.map(|run| (vec![run], state)))
                 };
-                let (command, run, effects) = match payload {
-                    InputPayload::IdlePrompt { text, steer } => (
-                        super::super::super::ActorCommand::CourierPrompt {
-                            text,
-                            entry: courier_entry(steer),
-                            written: None,
-                        },
-                        None,
-                        None,
-                    ),
-                    InputPayload::IdleCompact => (
-                        super::super::super::ActorCommand::IdleCompact(None),
-                        None,
-                        None,
-                    ),
+                // A refused steer never ran, whoever refused it: the actor
+                // before writing it, or the provider in its answer.
+                let courier = |text, steer, runs: Vec<_>| {
+                    let effects = (!runs.is_empty())
+                        .then(|| (runs.clone(), Arc::new(std::sync::atomic::AtomicU8::new(1))));
+                    let command = super::super::super::ActorCommand::CourierPrompt {
+                        text,
+                        entry: courier_entry(steer),
+                        runs,
+                        written: None,
+                    };
+                    (command, effects)
+                };
+                let (command, effects) = match payload {
+                    InputPayload::IdlePrompt { text, steer, runs } => courier(text, steer, runs),
+                    InputPayload::IdleCompact => {
+                        (super::super::super::ActorCommand::IdleCompact(None), None)
+                    }
                     InputPayload::TrackedCompact(request) => (
                         super::super::super::ActorCommand::IdleCompact(Some(request)),
-                        None,
                         None,
                     ),
                     InputPayload::Command {
@@ -1063,25 +1066,21 @@ impl Server {
                         decline_only,
                     } => provider(run, command, decline_only),
                     InputPayload::Mailbox {
-                        run, text, steer, ..
+                        run,
+                        text,
+                        steer,
+                        runs,
+                        ..
                     } => match run {
                         Some(_) if steer => {
-                            refuse!(UNSUPPORTED_INPUT, "a run's prompt is never steered")
+                            refuse!(UNSUPPORTED_INPUT, "a steer names its runs together")
                         }
                         Some(run) => provider(
                             Some(run),
                             super::super::super::handle::mailbox_command(text),
                             false,
                         ),
-                        None => (
-                            super::super::super::ActorCommand::CourierPrompt {
-                                text,
-                                entry: courier_entry(steer),
-                                written: None,
-                            },
-                            None,
-                            None,
-                        ),
+                        None => courier(text, steer, runs),
                     },
                     InputPayload::Interrupt {
                         run,
@@ -1094,25 +1093,22 @@ impl Server {
                             by_owner,
                         },
                         None,
-                        None,
                     ),
                     InputPayload::InterruptTurn { generation } => (
                         super::super::super::ActorCommand::InterruptTurn { generation },
                         None,
-                        None,
                     ),
-                    InputPayload::Reviewed(review) => (
-                        super::super::super::ActorCommand::Reviewed(review),
-                        None,
-                        None,
-                    ),
-                    InputPayload::Pending(answer) => (
-                        super::super::super::ActorCommand::Pending(answer),
-                        None,
-                        None,
-                    ),
+                    InputPayload::Reviewed(review) => {
+                        (super::super::super::ActorCommand::Reviewed(review), None)
+                    }
+                    InputPayload::Pending(answer) => {
+                        (super::super::super::ActorCommand::Pending(answer), None)
+                    }
                 };
-                let receipt = journal.admit_with_run(&identity, run)?;
+                let runs = effects
+                    .as_ref()
+                    .map_or(&[][..], |(runs, _)| runs.as_slice());
+                let receipt = journal.admit_with_runs(&identity, runs)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1131,8 +1127,8 @@ impl Server {
                         );
                         let reason = unrun_input_outcome(refusal);
                         journal.finish(&identity, InputState::Acknowledged(Err(reason.into())))?;
-                        if let Some(run) = run {
-                            journal.refuse_unexecuted_run(run)?;
+                        if let Some((runs, _)) = &effects {
+                            journal.refuse_unexecuted_runs(runs)?;
                         }
                     }
                 }

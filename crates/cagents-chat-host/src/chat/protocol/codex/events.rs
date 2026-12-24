@@ -166,7 +166,7 @@ impl Codex {
             if let Some(error) = frame.get("error") {
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
-                if let Pending::CourierSteer { turn } = pending {
+                if let Pending::CourierSteer { turn, .. } = pending {
                     // Codex refuses a steer for the rest of a turn it cannot
                     // be steered in (a review, a compaction, another output
                     // schema), so that turn is not asked again. An app-server
@@ -1259,7 +1259,26 @@ impl Codex {
                         self.thread_state(&result["thread"], true, false, &mut step)?;
                     }
                 }
-                Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
+                Pending::CourierSteer { turn, run } => {
+                    // A turn that answers no run answers this one from here
+                    // on. One that ended before this said nothing of it.
+                    if let Some(run) = run
+                        && self.execution.is_none()
+                        && self.confirmed_turn() == Some(turn.as_str())
+                    {
+                        RunActivity::Started {
+                            key: format!("codex-steer:{}", string(&frame, "id")?),
+                        }
+                        .publish(run, &mut step.events);
+                        self.execution = Some(Execution {
+                            run,
+                            request: String::new(),
+                            turn: Some(turn),
+                            early: BTreeMap::new(),
+                        });
+                    }
+                    self.courier_steer = Some(Ok(()));
+                }
                 Pending::Steer => {}
             }
             if let Some(request) = prompt {

@@ -579,8 +579,9 @@ impl Journal {
         }
         Ok(None)
     }
-    fn check_run_capacity(&self, run: crate::model::RunId) -> Result<(), String> {
-        if self.run_ids.len() >= MAX_ENTRIES && !self.run_ids.contains(&run) {
+    fn check_run_capacity(&self, runs: &[crate::model::RunId]) -> Result<(), String> {
+        let new = runs.iter().filter(|run| !self.run_ids.contains(run));
+        if self.run_ids.len() + new.count() > MAX_ENTRIES {
             return Err(
                 "Retained actor run identity capacity reached; outcome continuity is unconfirmed"
                     .into(),
@@ -591,23 +592,28 @@ impl Journal {
     pub fn retained_runs(&self) -> Result<Vec<crate::model::RunId>, String> {
         Ok(self.run_ids.iter().copied().collect())
     }
-    pub fn refuse_unexecuted_run(&mut self, run: crate::model::RunId) -> Result<(), String> {
+    pub fn refuse_unexecuted_runs(&mut self, runs: &[crate::model::RunId]) -> Result<(), String> {
         self.ensure_writable()?;
-        self.db
-            .execute("DELETE FROM retained_runs WHERE run=?1", [run.to_string()])
-            .map_err(|error| error.to_string())?;
-        self.run_ids.remove(&run);
-        self.finished_runs.remove(&run);
+        let tx = self.db.transaction().map_err(|error| error.to_string())?;
+        for run in runs {
+            tx.execute("DELETE FROM retained_runs WHERE run=?1", [run.to_string()])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        for run in runs {
+            self.run_ids.remove(run);
+            self.finished_runs.remove(run);
+        }
         Ok(())
     }
     #[cfg(test)]
     pub fn admit(&mut self, identity: &InputIdentity) -> Result<InputReceipt, String> {
-        self.admit_with_run(identity, None)
+        self.admit_with_runs(identity, &[])
     }
-    pub fn admit_with_run(
+    pub fn admit_with_runs(
         &mut self,
         identity: &InputIdentity,
-        run: Option<crate::model::RunId>,
+        runs: &[crate::model::RunId],
     ) -> Result<InputReceipt, String> {
         if let Some(receipt) = self.input(identity)? {
             return Ok(receipt);
@@ -616,10 +622,8 @@ impl Journal {
         if self.loss()?.is_some() {
             return Err("Actor outcome continuity is unconfirmed; new input is refused".into());
         }
-        if let Some(run) = run {
-            self.check_run_capacity(run)?;
-        }
-        self.record_input(identity, run, InputState::Accepted)
+        self.check_run_capacity(runs)?;
+        self.record_input(identity, runs, InputState::Accepted)
     }
     /// Settle an input this journal never admitted as refused, without
     /// running it. The refusal is its receipt: a copy of the same frame that
@@ -636,7 +640,7 @@ impl Journal {
         self.ensure_writable()?;
         let receipt = self.record_input(
             identity,
-            None,
+            &[],
             InputState::Acknowledged(Err(reason)).bounded(),
         )?;
         self.acknowledged_inputs.insert(identity.sequence);
@@ -646,7 +650,7 @@ impl Journal {
     fn record_input(
         &mut self,
         identity: &InputIdentity,
-        run: Option<crate::model::RunId>,
+        runs: &[crate::model::RunId],
         state: InputState,
     ) -> Result<InputReceipt, String> {
         if identity.sequence
@@ -675,7 +679,7 @@ impl Journal {
             ],
         )
         .map_err(|error| error.to_string())?;
-        if let Some(run) = run {
+        for run in runs {
             tx.execute(
                 "INSERT OR IGNORE INTO retained_runs(run,finished) VALUES(?1,NULL)",
                 [run.to_string()],
@@ -689,9 +693,7 @@ impl Journal {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         self.input_sequence = identity.sequence;
-        if let Some(run) = run {
-            self.run_ids.insert(run);
-        }
+        self.run_ids.extend(runs);
         Ok(InputReceipt {
             identity: identity.clone(),
             state,
@@ -1469,7 +1471,7 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             hash: [7; 32],
         };
-        journal.admit_with_run(&identity, Some(run)).unwrap();
+        journal.admit_with_runs(&identity, &[run]).unwrap();
         assert_eq!(journal.retained_runs().unwrap(), vec![run]);
         journal
             .finish(&identity, InputState::Acknowledged(Ok(())))
@@ -1698,13 +1700,13 @@ mod tests {
         let mut journal = Journal::with_budget(dir.path(), 4096).unwrap();
         let run = crate::model::RunId::new();
         journal
-            .admit_with_run(
+            .admit_with_runs(
                 &InputIdentity {
                     sequence: 1,
                     id: uuid::Uuid::new_v4(),
                     hash: [7; 32],
                 },
-                Some(run),
+                &[run],
             )
             .unwrap();
         journal
@@ -1734,7 +1736,7 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             hash: [3; 32],
         };
-        journal.admit_with_run(&identity, Some(run)).unwrap();
+        journal.admit_with_runs(&identity, &[run]).unwrap();
         assert!(
             journal
                 .append(

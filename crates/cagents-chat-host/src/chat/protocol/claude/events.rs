@@ -664,7 +664,7 @@ impl Claude {
                             let shown = step.events.len();
                             let still_queued = &response["response"]["still_queued"];
                             if let Some(id) = stop.held_message.as_deref() {
-                                self.release_courier_steer(id, still_queued, &mut step);
+                                self.release_courier_steer(id, generation, still_queued, &mut step);
                             }
                             if owns_notice && (pending || still_queued.is_array()) {
                                 let moved = step.events.len() > shown;
@@ -1562,10 +1562,17 @@ impl Claude {
                         // dropped is answered below, and one let go of at a
                         // Stop was answered then.
                         if matches!(state, "started" | "completed")
-                            && self.submissions.get(id).is_some_and(|submission| {
-                                submission.courier && !submission.released
-                            })
+                            && let Some(submission) = self.submissions.get(id)
+                            && submission.courier
+                            && !submission.released
                         {
+                            // One that starts is in the turn under way, or
+                            // starts its own.
+                            if let Some(run) = submission.run {
+                                let under_way = state == "started" || self.turn_start.is_started();
+                                let outcome = crate::notifications::Kind::Succeeded;
+                                self.take_up_run(id, run, under_way, outcome, &mut step);
+                            }
                             self.courier_steer = Some(Ok(()));
                         }
                         if state == "started"

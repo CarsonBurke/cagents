@@ -3325,6 +3325,116 @@ pub(super) fn confirm_courier_turn(adapter: &mut Claude) {
     assert!(adapter.courier_steers());
 }
 
+/// The run a step says the agent began, if it says one.
+fn started_run(step: &Step) -> Option<crate::model::RunId> {
+    step.events.iter().find_map(|event| match event {
+        Event::Execution {
+            run,
+            event: crate::agent_execution::ProviderEvent::Started { .. },
+        } => Some(*run),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_steered_run_is_answered_by_the_turn_that_takes_its_prompt() {
+    let steer = |adapter: &mut Claude, run| {
+        let command = Command::Prompt {
+            text: "From the lead.".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Steer,
+        };
+        let sent = adapter.courier_steer(command, Some(run)).unwrap();
+        sent.writes[0]["uuid"].clone()
+    };
+    let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
+    let working = |execution| {
+        let mut adapter = Claude {
+            ready: true,
+            activity: busy_activity(),
+            async_input: true,
+            execution,
+            ..Default::default()
+        };
+        confirm_courier_turn(&mut adapter);
+        adapter
+    };
+    let run = crate::model::RunId::new();
+
+    // A turn answering a run already goes on answering that one.
+    let answered = crate::model::RunId::new();
+    let mut adapter = working(Some(answered));
+    let id = steer(&mut adapter, run);
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert_eq!(started_run(&started), None);
+    assert_eq!(adapter.execution, Some(answered));
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+
+    // One that answers none answers this one from there on.
+    let mut adapter = working(None);
+    let id = steer(&mut adapter, run);
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert_eq!(started_run(&started), Some(run));
+    assert_eq!(adapter.execution, Some(run));
+
+    // As does the turn Claude Code starts with one it held past the end of
+    // the turn it was sent into.
+    let mut adapter = working(Some(answered));
+    let id = steer(&mut adapter, run);
+    adapter.receive(lifecycle(&id, "queued")).unwrap();
+    adapter
+        .receive(json!({"type":"result","subtype":"success","is_error":false}))
+        .unwrap();
+    assert_eq!(adapter.execution, None);
+    assert_eq!(adapter.take_courier_steer(), None);
+    let started = adapter.receive(lifecycle(&id, "started")).unwrap();
+    assert_eq!(started_run(&started), Some(run));
+    assert_eq!(adapter.execution, Some(run));
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+}
+
+/// Claude Code starts what it still holds as soon as a stopped turn ends,
+/// which would put an older prompt ahead of the one that stopped it.
+#[test]
+fn a_stop_first_takes_back_a_steered_run_the_turn_has_not_taken() {
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        async_input: true,
+        execution: Some(crate::model::RunId::new()),
+        ..Default::default()
+    };
+    confirm_courier_turn(&mut adapter);
+    let command = Command::Prompt {
+        text: "From the lead.".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Steer,
+    };
+    let sent = adapter
+        .courier_steer(command, Some(crate::model::RunId::new()))
+        .unwrap();
+    let id = sent.writes[0]["uuid"].clone();
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let requests = stop
+        .writes
+        .iter()
+        .map(|write| &write["request"])
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0]["subtype"], "cancel_async_message");
+    assert_eq!(requests[0]["message_uuid"], id);
+    assert_eq!(requests[1]["subtype"], "interrupt");
+    adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":id,"state":"cancelled"}))
+        .unwrap();
+    assert!(matches!(
+        adapter.take_courier_steer(),
+        Some(Err(crate::chat::runtime::Rejection::Refused(_)))
+    ));
+}
+
 #[test]
 fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     let mut adapter = Claude {
@@ -3341,11 +3451,11 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Claude Code must confirm the person's turn before the courier can steer.
     assert!(!adapter.courier_steers());
-    assert!(adapter.courier_steer(steer("early")).is_err());
+    assert!(adapter.courier_steer(steer("early"), None).is_err());
     confirm_courier_turn(&mut adapter);
 
     let sent = adapter
-        .courier_steer(steer("[Message from Release notes]"))
+        .courier_steer(steer("[Message from Release notes]"), None)
         .unwrap();
     assert_eq!(sent.writes[0]["priority"], "next");
     assert!(
@@ -3400,7 +3510,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     // turn rather than steer that turn again, and steers the next.
     for state in ["refused", "discarded", "cancelled"] {
         next_turn(&mut adapter);
-        let sent = adapter.courier_steer(steer(state)).unwrap();
+        let sent = adapter.courier_steer(steer(state), None).unwrap();
         let dropped = adapter
             .receive(lifecycle(&sent.writes[0]["uuid"], state))
             .unwrap();
@@ -3418,23 +3528,23 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     // A /clear refuses one it has not taken.
-    adapter.courier_steer(steer("cleared")).unwrap();
+    adapter.courier_steer(steer("cleared"), None).unwrap();
     adapter
         .receive(json!({"type":"conversation_reset"}))
         .unwrap();
     assert!(matches!(adapter.take_courier_steer(), Some(Err(_))));
 
-    // A turn being stopped or answering a correlated run takes none, and
-    // only a prompt is steered.
+    // A turn being stopped takes none, one answering a run does, and only a
+    // prompt is steered.
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
     adapter.execution = Some(crate::model::RunId::new());
-    assert!(!adapter.courier_steers());
+    assert!(adapter.courier_steers());
     adapter.execution = None;
-    assert!(adapter.courier_steer(Command::SendQueuedNow).is_err());
+    assert!(adapter.courier_steer(Command::SendQueuedNow, None).is_err());
     // The person's own steer still joins their queue.
     adapter
         .send_prompt("mine".into(), Vec::new(), PromptMode::Steer)

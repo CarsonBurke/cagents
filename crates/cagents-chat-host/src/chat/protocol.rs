@@ -1074,7 +1074,19 @@ pub trait Adapter: Send {
     /// Steers the courier's `command`, a steering [`Command::Prompt`], into
     /// the running turn. Unlike the person's steer, a provider's refusal is
     /// the courier's to act on, not the conversation's error.
-    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+    ///
+    /// `run` is the first of the runs whose prompts it carries, if any. The
+    /// turn that takes it in can answer a run already, and the actor ends
+    /// what it took in with that one. One that answers none, such as a turn
+    /// the provider started by itself or the next one, which the provider
+    /// held the prompt for, answers `run` from there on: the adapter
+    /// publishes [`RunActivity::Started`] for it before it says the prompt
+    /// was taken.
+    fn courier_steer(
+        &mut self,
+        command: Command,
+        _run: Option<crate::model::RunId>,
+    ) -> Result<Step, String> {
         self.command(command)
     }
     /// The provider has yet to answer whether it took the courier's steer;

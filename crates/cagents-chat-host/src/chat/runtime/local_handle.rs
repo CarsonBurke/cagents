@@ -463,6 +463,7 @@ impl LocalHandle {
                     first_model_reply: None,
                     prompt_replies: VecDeque::new(),
                     courier_reply: None,
+                    courier_runs: None,
                     output_read: false,
                     stdout_reserve: None,
                     offset: 0,
@@ -783,7 +784,7 @@ impl LocalHandle {
                     }
                 }
                 if let Some(reply) = actor.courier_reply.take() {
-                    let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
+                    let outcome = actor.take_courier_answer().unwrap_or_else(|| {
                         Err(
                             if closed
                                 && actor.output_read
@@ -955,7 +956,7 @@ impl LocalHandle {
         entry: CourierEntry,
     ) -> Result<(), Rejection> {
         let began = Instant::now();
-        self.begin_courier_prompt(text, entry, COMMAND_ACKNOWLEDGEMENT)?
+        self.begin_courier_prompt(text, entry, &[], COMMAND_ACKNOWLEDGEMENT)?
             .within(COMMAND_ACKNOWLEDGEMENT.saturating_sub(began.elapsed()))
             .unwrap_or_else(|| Err(unacknowledged_command()))
     }
@@ -963,16 +964,19 @@ impl LocalHandle {
     /// answered it or, for a steer whose provider answers later, written it,
     /// or once `wait` has passed: the answer still comes, for the courier to
     /// take later.
+    /// `runs` are those a steer's prompts are of, in their order.
     pub(crate) fn begin_courier_prompt(
         &self,
         text: String,
         entry: CourierEntry,
+        runs: &[crate::model::RunId],
         wait: Duration,
     ) -> Result<CourierAnswer, Rejection> {
         let (written, deferred) = crossbeam_channel::bounded(1);
         let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
             text,
             entry,
+            runs: runs.to_vec(),
             written: Some(written),
         })?;
         // An answer is sent before the command, and with it `written`, is
