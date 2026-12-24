@@ -2970,6 +2970,7 @@ pub(super) fn adapter() -> Codex {
         thread: Some("thread-exact".into()),
         name_revision: 0,
         start: json!({}),
+        projects: None,
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
@@ -12789,6 +12790,74 @@ fn a_lost_thread_leaves_no_command_running() {
     assert!(codex.snapshot.left_running.is_empty());
     assert!(codex.snapshot.background_commands.is_empty());
     assert_eq!(codex.row("one", "build"), Some(ToolStatus::Stopped));
+}
+
+#[test]
+fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
+    let directory = tempfile::tempdir().unwrap();
+    for session_id in [None, Some("thread".to_owned())] {
+        let method = if session_id.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        for projects in [None, Some(json!({"/work": {"trust_level": "untrusted"}}))] {
+            let launch = Launch {
+                provider: crate::agent::Provider::Codex,
+                session_id: session_id.clone(),
+                recipe: crate::model::LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "codex".into(),
+                    arguments: vec!["--sandbox".into(), "workspace-write".into()],
+                    working_directory: directory.path().into(),
+                    environment: BTreeMap::from([(
+                        "CODEX_HOME".into(),
+                        directory.path().to_str().unwrap().into(),
+                    )]),
+                },
+                draft_model: None,
+            };
+            let (_, mut adapter) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            if let Some(projects) = &projects {
+                adapter.trust_project(crate::project_trust::CodexTrust {
+                    projects: projects.clone(),
+                    modes: BTreeMap::from([
+                        ("sandbox", "read-only"),
+                        ("approvalPolicy", "on-request"),
+                    ]),
+                });
+            }
+            let initialize = adapter.initialize().unwrap();
+            let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+            let sent = step
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == method)
+                .unwrap();
+            assert_eq!(
+                sent["params"]["config"],
+                projects
+                    .as_ref()
+                    .map_or(Value::Null, |projects| json!({ "projects": projects })),
+                "{method}"
+            );
+            // The launch chose the sandbox, and a resumed thread keeps both.
+            let starts = method == "thread/start";
+            let chosen = if starts {
+                json!("workspace-write")
+            } else {
+                Value::Null
+            };
+            assert_eq!(sent["params"]["sandbox"], chosen);
+            let left = if starts && projects.is_some() {
+                json!("on-request")
+            } else {
+                Value::Null
+            };
+            assert_eq!(sent["params"]["approvalPolicy"], left);
+        }
+    }
 }
 
 #[test]

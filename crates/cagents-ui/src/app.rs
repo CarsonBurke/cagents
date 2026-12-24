@@ -212,6 +212,7 @@ mod workspace_switcher;
 mod worktree_deletion;
 mod worktree_dialog;
 mod worktree_operations;
+mod worktree_restore;
 mod worktree_ui;
 pub use daemon_stop::run_daemon_stop_confirmation;
 pub use device_reconnect::{Request as DeviceReconnectRequest, run_device_reconnect};
@@ -1902,6 +1903,7 @@ impl Application for Cagents {
         app.sidebar_state
             .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
+        app.account_ui.start_chart_range(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
         // starts at zero, and `PanSurface` only publishes its real bounds once
         // it has been mounted and redrawn. A strip projected against zero
@@ -2763,6 +2765,7 @@ fn spawn_browser(
                 |draft| BrowserAddress::user_input(draft.to_string()),
             ),
             load_state: None,
+            title: None,
             document: None,
             find: None,
             zoom: cagents_browser::zoom::FULL,

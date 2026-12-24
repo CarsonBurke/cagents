@@ -30,6 +30,10 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
+/// The room a page's title asks for, whatever it says: a page may change its
+/// title every second, and the tabs share the width of the longest.
+pub(super) const PAGE_TITLE_WIDTH: f32 = 180.0;
+
 /// The id of the scrolling row of tabs in the title bar.
 pub(super) fn tabs_id() -> widget::Id {
     widget::Id::new("workspace.tabs")
@@ -640,6 +644,10 @@ pub(super) fn notice_retry_close_id(id: u64) -> String {
 
 pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
+}
+
+pub(super) fn notice_restore_id(id: u64) -> String {
+    format!("chrome.notices.restore.{id}")
 }
 
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
@@ -3134,7 +3142,7 @@ impl Cagents {
         let chrome = self.card_chrome.get(&id);
         let title = chrome.map_or_else(
             || card.map_or("Column", |card| self.card_display_title(card)),
-            |chrome| chrome.title.as_str(),
+            CardChrome::tab_title,
         );
         let focus_id = self.card_header_widget_id(id);
         let caption = chrome

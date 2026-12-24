@@ -27,7 +27,7 @@ use cagents::{
         Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit, Target,
         valid_reasoning_effort,
     },
-    chat::permission_mode,
+    chat::{draft_model, permission_mode},
     control::{ControlClient, ControlError},
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
@@ -865,13 +865,10 @@ impl Accounts {
     /// The models a new agent of `provider` running as `runs_as` can choose
     /// from.
     fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
-        let account = match runs_as {
-            RunsAs::Fixed(account) => Some(account),
-            RunsAs::Switched(accounts) => accounts.first(),
-            RunsAs::Unknown => None,
-        };
         CatalogObservation::for_account(
-            account.and_then(|account| self.account_catalogs.get(&account.id())),
+            runs_as
+                .first()
+                .and_then(|account| self.account_catalogs.get(&account.id())),
             self.catalogs.get(&provider),
         )
     }
@@ -905,6 +902,23 @@ impl RunsAs {
             Self::Fixed(account) => Some(account.id()),
             Self::Switched(_) | Self::Unknown => None,
         }
+    }
+
+    /// The account it runs as, or starts on while that can take work.
+    fn first(&self) -> Option<&Account> {
+        match self {
+            Self::Fixed(account) => Some(account),
+            Self::Switched(accounts) => accounts.first(),
+            Self::Unknown => None,
+        }
+    }
+
+    /// The model `provider`'s own settings start it on in `directory` when
+    /// the start names none, for the account it is expected to run as.
+    fn configured_model(&self, provider: Provider, directory: &std::path::Path) -> Option<String> {
+        let mut recipe = new_agents::policy_recipe(provider, directory);
+        self.first()?.bind_home(&mut recipe).ok()?;
+        draft_model::configured(&recipe, provider)
     }
 
     /// The launches of `provider` in `directory` whose policy applies: one
@@ -1047,6 +1061,16 @@ fn offer(
     let (model, reasoning) = remembered_model(settings, catalog, provider);
     let listed = catalog.map_or(&[][..], |catalog| &catalog.models);
     let lists = |id: &&str| listed.iter().any(|model| model.id == **id);
+    let default_model = match runs_as.configured_model(provider, directory) {
+        // One the list doesn't have is left unsaid, rather than naming the
+        // provider's default in its place.
+        Some(configured) => draft_model::listed(listed, &configured).map(|model| model.id.as_str()),
+        None => catalog
+            .and_then(|catalog| catalog.default_model.as_deref())
+            .filter(lists)
+            // Claude lists its default as a model of its own.
+            .or_else(|| Some("default").filter(lists)),
+    };
     api::StartOffer {
         default_permission_mode: permission.mode.map(str::to_owned),
         permission_mode_replaced,
@@ -1072,12 +1096,7 @@ fn offer(
                     .cloned(),
             })
             .collect(),
-        default_model: catalog
-            .and_then(|catalog| catalog.default_model.as_deref())
-            .filter(lists)
-            // Claude lists its default as a model of its own.
-            .or_else(|| Some("default").filter(lists))
-            .map(str::to_owned),
+        default_model: default_model.map(str::to_owned),
         model,
         reasoning,
     }
@@ -1423,13 +1442,24 @@ fn submission(
         )));
     }
     // An effort the model lists, or, with no list or model to check it
-    // against, the one the desktop would start on.
+    // against, the one the desktop would start on. A start that names no
+    // model runs the settings' one, or else the provider's default.
     if let Some(effort) = &choices.reasoning {
         let checked = catalog.and_then(|catalog| {
+            let configured = runs_as.configured_model(provider, &directory);
             choices
                 .model
-                .as_ref()
-                .or(catalog.default_model.as_ref())
+                .as_deref()
+                .or_else(|| {
+                    draft_model::listed(&catalog.models, configured.as_deref()?)
+                        .map(|model| model.id.as_str())
+                })
+                .or(catalog.default_model.as_deref())
+                // Claude lists its default as a model of its own.
+                .or_else(|| {
+                    let lists = catalog.models.iter().any(|model| model.id == "default");
+                    lists.then_some("default")
+                })
                 .map(|model| catalog.takes_reasoning(provider, model, effort))
         });
         let taken = checked.unwrap_or_else(|| {

@@ -45,6 +45,19 @@ impl ControlClient {
         )
     }
 
+    /// Checks one of the device's accounts; see
+    /// [`crate::terminal_ipc::named::AccountCheck`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn account_check(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountCheck,
+    ) -> Result<Option<crate::terminal_ipc::named::AccountChecked>, ControlError> {
+        let deadline = Instant::now() + super::DEVICE_OPERATION_DEADLINE;
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -542,6 +555,33 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads account usage with why each usage reset can't be used, archived
+    /// accounts included when `archived`.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn account_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::account::info::Query,
+        archived: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::account::info::Report>, ControlError> {
+        use crate::terminal_ipc::named::AccountReport;
+        if !self.supports(AccountReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let request = AccountReport {
+            authority,
+            query,
+            archived,
+        };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(
@@ -913,6 +953,17 @@ mod tests {
         assert_eq!(
             client
                 .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .account_check(crate::terminal_ipc::named::AccountCheck {
+                    id: "claude/system".parse().unwrap(),
+                    home: None,
+                    force: true,
+                    sign_in: crate::terminal_ipc::named::SignIn::Finished,
+                })
                 .unwrap(),
             None
         );

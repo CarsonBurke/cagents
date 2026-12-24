@@ -48,7 +48,7 @@ impl Cagents {
         runtime.restore_unsent_after_recall();
         let text = runtime.composer.text();
         let attachments = runtime.attachments.clone();
-        let unsent = runtime.attachment_inserts.unsent.clone();
+        let unsent = runtime.attachment_inserts.left_unsent();
         let mode_chosen = runtime.draft_mode_chosen;
         let mode_before_plan = runtime.mode_before_plan.clone();
         let may_have_arrived = runtime.may_have_arrived();

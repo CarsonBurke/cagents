@@ -436,6 +436,19 @@ impl<Editor> History<Editor> {
     }
 }
 
+/// Whether `later`, the reader's item right after `earlier`, is another part of
+/// the same message. Where their IDs don't say, a file goes with what it
+/// follows: an agent that speaks ACP shows a message's words, then its files.
+pub fn one_message(provider: Provider, earlier: &chat::Item, later: &chat::Item) -> bool {
+    match (
+        message_key(provider, &earlier.id),
+        message_key(provider, &later.id),
+    ) {
+        (None, None) => matches!(later.content, ItemContent::Image { .. }),
+        (earlier, later) => earlier == later,
+    }
+}
+
 /// The last message the reader sent, as the composer would send it again.
 /// `None` when the conversation no longer has all of it, such as a document
 /// kept only by its title: what is left would be another message.
@@ -444,12 +457,13 @@ pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt
         item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
     };
     let last = items.iter().rposition(|item| typed(item))?;
-    let key = |item: &chat::Item| message_key(provider, &item.id).map(str::to_owned);
-    let carrier = key(&items[last]);
-    let first = items[..last]
-        .iter()
-        .rposition(|item| carrier.is_none() || !typed(item) || key(item) != carrier)
-        .map_or(0, |before| before + 1);
+    let mut first = last;
+    while first > 0
+        && typed(&items[first - 1])
+        && one_message(provider, &items[first - 1], &items[first])
+    {
+        first -= 1;
+    }
     let mut text = None;
     let mut attachments = Vec::new();
     for item in &items[first..=last] {
@@ -535,6 +549,26 @@ mod tests {
             items.insert(5, item("c:3", user, file("", None)));
             assert_eq!(last_sent(Provider::Claude, &items), None);
             assert_eq!(last_sent(Provider::Claude, &[]), None);
+
+            // IDs that don't group a message leave its files with its words.
+            let picture = || {
+                file(
+                    &sent_image.path.to_string_lossy(),
+                    sent_image.reference.clone(),
+                )
+            };
+            let items = [
+                item("acp-1", user, said("Earlier")),
+                item("acp-2", user, said("Look at this")),
+                item("acp-3", user, picture()),
+            ];
+            assert_eq!(
+                last_sent(Provider::Antigravity, &items),
+                Some(Prompt {
+                    text: "Look at this".into(),
+                    attachments: vec![sent_image.clone()],
+                })
+            );
         });
     }
 

@@ -1011,6 +1011,7 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
             self.refresh_settings_feedback();
         }
+        tasks.push(self.settle_project_trust(None));
         Task::batch(tasks)
     }
 
