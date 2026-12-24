@@ -920,21 +920,27 @@ impl State {
                     }
                     // A refused submission is reported where it was made; the
                     // pane's notice would sit underneath the open popover.
-                    Outcome::Refused(message) if self.discussion.submitting => {
+                    Outcome::Declined(message) if self.discussion.submitting => {
                         self.discussion.submit_error =
                             Some(format!("GitHub didn’t accept the review. {message}"))
                     }
-                    Outcome::Unsent(message) if self.discussion.submitting => {
+                    Outcome::Refused(message) | Outcome::Unsent(message)
+                        if self.discussion.submitting =>
+                    {
                         self.discussion.submit_error = Some(format!("Not sent. {message}"))
                     }
                     // Beside what was written, which is still there.
-                    Outcome::Refused(message) | Outcome::Unsent(message)
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message)
                         if self.discussion.sent == Some(cache::Sent::Comment) =>
                     {
                         self.discussion.comment_error = Some(format!("Not posted. {message}"))
                     }
                     // Out from under the popover, where its notice shows.
-                    Outcome::Refused(message) | Outcome::Unsent(message) => {
+                    Outcome::Refused(message)
+                    | Outcome::Declined(message)
+                    | Outcome::Unsent(message) => {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
@@ -1448,6 +1454,7 @@ impl State {
                         Ok(comments) => comments,
                         Err(
                             Outcome::Refused(message)
+                            | Outcome::Declined(message)
                             | Outcome::Unsent(message)
                             | Outcome::Unknown(message),
                         ) => {

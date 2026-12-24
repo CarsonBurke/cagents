@@ -114,7 +114,10 @@ pub struct Authority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Applied,
+    /// The app sent nothing, or can tell that it didn't arrive.
     Refused(String),
+    /// GitHub answered that it won't do it.
+    Declined(String),
     /// GitHub was never asked, because the draft couldn't first be saved as
     /// being sent: another window may have sent it.
     Unsent(String),
@@ -128,6 +131,9 @@ fn outcome<T>(
 ) -> Result<T, Outcome> {
     match result {
         Ok(ReviewMutationOutcome::Applied(value)) => Ok(value),
+        Ok(ReviewMutationOutcome::NotApplied { failure }) if failure.started => {
+            Err(Outcome::Declined(failure.to_string()))
+        }
         Ok(ReviewMutationOutcome::NotApplied { failure }) => {
             Err(Outcome::Refused(failure.to_string()))
         }
@@ -166,7 +172,9 @@ fn mutation_authority(
 ) -> Result<(), Outcome> {
     same_identity(expected, current)?;
     match mutation {
-        Mutation::Submit { .. } => same_authority(expected, current),
+        Mutation::Submit { .. } if expected.head_oid != current.head_oid => Err(Outcome::Refused(
+            "New commits were pushed. Check them, then submit again.".into(),
+        )),
         Mutation::Comment { .. } | Mutation::FileComment { .. } if expected.head_oid != current.head_oid => {
             Err(Outcome::Refused("The pull request changed. Your draft is kept; bring it up to the latest changes before posting.".into()))
         }
@@ -589,6 +597,27 @@ mod tests {
     }
 
     #[test]
+    fn only_github_declines_a_write() {
+        use crate::process::{ProcessFailure, ProcessFailureKind};
+        let not_applied = |started| {
+            outcome::<()>(Ok(ReviewMutationOutcome::NotApplied {
+                failure: ProcessFailure {
+                    kind: ProcessFailureKind::Exit,
+                    program: "gh".into(),
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: "No.".into(),
+                    started,
+                },
+            }))
+        };
+        assert!(matches!(not_applied(true), Err(Outcome::Declined(_))));
+        assert!(matches!(not_applied(false), Err(Outcome::Refused(_))));
+    }
+
+    #[test]
     fn mutation_authority_uses_identity_for_existing_comments_and_head_for_new_anchors() {
         let expected = context();
         let mutations = [
@@ -619,6 +648,16 @@ mod tests {
             body: "comment".into(),
             single: false,
         };
+        let submission = Mutation::Submit {
+            request: SubmitReviewRequest {
+                pull_request_id: expected.pull_request_id.clone(),
+                review_id: Some("REVIEW_1".into()),
+                commit_oid: expected.head_oid.clone(),
+                event: ReviewEvent::Approve,
+                body: String::new(),
+            },
+            comments: Vec::new(),
+        };
         for changed in ["base", "head", "viewer", "pr"] {
             let mut current = expected.clone();
             match changed {
@@ -634,10 +673,13 @@ mod tests {
                     "{changed}: {mutation:?}"
                 );
             }
-            assert_eq!(
-                mutation_authority(&expected, &current, &line).is_ok(),
-                changed == "base"
-            );
+            for mutation in [&line, &submission] {
+                assert_eq!(
+                    mutation_authority(&expected, &current, mutation).is_ok(),
+                    changed == "base",
+                    "{changed}: {mutation:?}"
+                );
+            }
         }
     }
     #[test]

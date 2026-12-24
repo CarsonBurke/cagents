@@ -1707,25 +1707,33 @@ fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
 
 #[test]
 fn a_refused_submission_keeps_the_popover_and_its_draft() {
-    let mut state = ready();
-    drop(state.update_discussion(Action::ToggleReview));
-    state.discussion.summary = text_editor::Content::with_text("Needs work");
-    state.discussion.busy = true;
-    state.discussion.submitting = true;
-    drop(state.update_discussion(Action::Finished {
-        generation: state.generation,
-        outcome: Outcome::Refused("changed".into()),
-    }));
-    assert!(state.discussion.review_open);
-    assert_eq!(state.discussion.summary.text().trim(), "Needs work");
-    assert_eq!(
-        state.discussion.submit_error.as_deref(),
-        Some("GitHub didn’t accept the review. changed")
-    );
-    assert!(
-        state.notice.is_none(),
-        "the refusal belongs in the popover, not under it"
-    );
+    for (outcome, said) in [
+        (
+            Outcome::Declined("No.".into()),
+            "GitHub didn’t accept the review. No.",
+        ),
+        (
+            Outcome::Refused("New commits were pushed.".into()),
+            "Not sent. New commits were pushed.",
+        ),
+    ] {
+        let mut state = ready();
+        drop(state.update_discussion(Action::ToggleReview));
+        state.discussion.summary = text_editor::Content::with_text("Needs work");
+        state.discussion.busy = true;
+        state.discussion.submitting = true;
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome,
+        }));
+        assert!(state.discussion.review_open);
+        assert_eq!(state.discussion.summary.text().trim(), "Needs work");
+        assert_eq!(state.discussion.submit_error.as_deref(), Some(said));
+        assert!(
+            state.notice.is_none(),
+            "the refusal belongs in the popover, not under it"
+        );
+    }
 }
 
 #[test]
