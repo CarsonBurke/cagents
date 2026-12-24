@@ -10450,9 +10450,10 @@ fn upward_reveal_keeps_the_channel_below_its_own_sticky_header_and_preserves_foc
             }),
             "the header's layer holds a focused row's whole ring: {clips:?} {header:?}"
         );
-        assert!(
-            ui.dnd_rectangles(0, &renderer).as_ref().is_empty(),
-            "every message asks the list for drop targets, and it has none"
+        assert_eq!(
+            ui.dnd_rectangles(0, &renderer).as_ref().len(),
+            1,
+            "only the composer takes drops; the list has no target"
         );
         if !focus {
             ui = ui.relayout(Size::new(240.0, 280.0), &mut renderer);

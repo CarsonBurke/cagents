@@ -224,8 +224,8 @@ struct State {
     focus_within: bool,
     /// Whether `focused`, `focus_within` and `selection_area` are
     /// current: they are found again after each event that may move
-    /// focus and each operation, and lapse when the row is rebuilt or
-    /// laid out again.
+    /// focus and each operation that moves it, and lapse when the row is
+    /// rebuilt or laid out again.
     focus_known: bool,
     /// Whether the last layout narrowed the base row for its actions.
     revealed: bool,
