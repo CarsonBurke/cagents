@@ -1260,6 +1260,12 @@ pub fn take_space_press() -> bool {
     SPACE_PRESSED.swap(false, std::sync::atomic::Ordering::AcqRel)
 }
 
+/// Whether the Space held down now pressed a control: what it does until it
+/// is let go is that press's, and never typing.
+pub fn space_press_held() -> bool {
+    SPACE_HELD.get()
+}
+
 fn note_space_press() {
     SPACE_HELD.set(true);
     SPACE_PRESSED.store(true, std::sync::atomic::Ordering::Release);
@@ -1291,7 +1297,9 @@ fn repeats_space_press(event: &Event) -> bool {
 /// pointer, for [`pointer_pressed_last`], wherever in it the press lands.
 /// The application notes every press in its window, and a popover's
 /// surface, which may be drawn apart from it, the press that closes it, so
-/// that only a reader on the keyboard is handed back to its opener.
+/// that only a reader on the keyboard is handed back to its opener. A dialog's
+/// surface does too. In each, Space presses the focused control: see
+/// [`window_input`].
 pub fn notes_input<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -1325,7 +1333,7 @@ pub(crate) fn notes_popover_input<'a, Message: 'a>(
 /// nothing holds focus, an unclaimed Tab can continue from a closed
 /// popover's opener.
 ///
-/// Here, and in a popover's surface, a Space that nothing took presses the
+/// Here, and in a [`notes_input`] surface, a Space that nothing took presses the
 /// focused control, as it does everywhere else on the desktop: buttons
 /// themselves answer only Enter. It reaches them as that Enter, so whatever
 /// holds an Enter back, as an approval request does until all of it has been

@@ -387,30 +387,30 @@ fn space_presses_the_focused_control_and_types_in_a_field() {
         (messages, captured)
     };
 
-    let _ = super::take_space_press();
+    // Other tests press with Space at the same time, so that one is heard of
+    // can be checked here, but not that none is.
     assert_eq!(
         told(&[(button, space(false))]),
         (vec![Told::Pressed], vec![true])
     );
     assert!(super::take_space_press(), "the application hears of it");
-    assert!(!super::take_space_press(), "once");
     assert_eq!(
         told(&[(button, space(false)), (field, space(true))]),
         (vec![Told::Pressed], vec![true, true]),
         "a held Space neither presses again nor types"
     );
-    assert!(super::take_space_press());
+    assert!(super::space_press_held(), "until it is let go");
     assert_eq!(
         told(&[(field, space(false))]),
         (vec![Told::Typed(" ".into())], vec![true])
     );
+    assert!(!super::space_press_held(), "typing presses nothing");
     let (typed, captured) = told(&[(field, space(false)), (field, space(true))]);
     assert_eq!(
         (typed.len(), captured),
         (2, vec![true, true]),
         "held, it repeats"
     );
-    assert!(!super::take_space_press(), "typing presses nothing");
     assert_eq!(
         told(&[(disabled, space(false))]),
         (Vec::new(), vec![false]),

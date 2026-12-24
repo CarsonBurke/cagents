@@ -374,6 +374,14 @@ impl Cagents {
         crate::ui_controls::focus_from(field)
     }
 
+    /// Notes that the palette opened with the keyboard left where it is, so
+    /// that [`Self::leave_window_overlay`] returns it to the focused pane
+    /// rather than to a control an earlier overlay left.
+    pub(super) fn enter_window_overlay_unfocused(&mut self) {
+        self.input_focus.overlay_pane = self.workspace.focused();
+        let _ = crate::ui_controls::take_left();
+    }
+
     /// Gives the keyboard back once the palette or a rename has closed: to the
     /// control it was on, or else to the focused pane, or to the toolbar with
     /// no pane open. A command that went to another pane takes it there, and a

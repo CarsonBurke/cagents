@@ -531,14 +531,19 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
 /// A [`surface_overlay_anchor`]'s overlay, `content` framed as it frames
 /// itself, for the view of the surface it is drawn in, which the interface
 /// scale `scale` enlarges: the surface takes the size it lays out at, made
-/// a whole number of its pixels.
+/// a whole number of its pixels. Input there is noted as the window's is: see
+/// [`crate::interaction::notes_input`].
 pub fn overlay_surface<'a, Message: 'static>(
     content: impl Into<Element<'a, Message>>,
     scale: f32,
 ) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-overlay-surface"));
-    whole_pixel_surface(content, scale, AUTOSIZE.clone())
+    whole_pixel_surface(
+        crate::interaction::notes_input(content),
+        scale,
+        AUTOSIZE.clone(),
+    )
 }
 
 /// How the window keeps a dialog drawn as a surface of its own: see

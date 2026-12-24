@@ -3113,10 +3113,17 @@ impl Cagents {
         // The keyboard asked for this on the channel's own row, which is on
         // its way out, so it goes on to the row beside it. Leaving the channel
         // that is shown takes it to the one shown instead.
-        let next_row =
-            (requested_here && successor.is_none() && !crate::interaction::pointer_pressed_last())
-                .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
-                .flatten();
+        let next_row = (requested_here
+            && successor.is_none()
+            && !crate::interaction::pointer_pressed_last())
+        .then(|| self.sidebar_row_beside(started.iter().map(|(id, ..)| *id)))
+        .flatten()
+        .map(|next| {
+            let leaving = started.iter().map(|(id, ..)| {
+                sidebar::selection_row_focus_id(sidebar::SelectionRow::Channel(*id))
+            });
+            sidebar::hand_on_from_rows(leaving.collect(), sidebar::selection_row_focus_id(next))
+        });
         self.refresh_sidebar_channels();
         let leave = match successor {
             Some((project_id, successor)) => self.land_after_channel(project_id, successor),
@@ -3143,12 +3150,7 @@ impl Cagents {
         for id in closing {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
-        if let Some(row) = next_row {
-            tasks.push(
-                sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row))
-                    .map(cosmic::Action::App),
-            );
-        }
+        tasks.extend(next_row.map(|task| task.map(cosmic::Action::App)));
         Task::batch(tasks)
     }
 
