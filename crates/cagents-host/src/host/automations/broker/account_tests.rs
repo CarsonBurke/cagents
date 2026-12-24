@@ -469,6 +469,7 @@ fn a_waiting_run_advises_only_what_its_automation_offers() {
     let says = |when: When| {
         let mut definition = fixture.automation.definition.clone();
         definition.agent.account = Some(default.id());
+        definition.account_chosen = true;
         definition.when = when;
         match agent_execution::continuation::route(&fixture.host, &definition)
             .unwrap()
