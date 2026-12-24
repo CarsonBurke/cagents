@@ -167,6 +167,7 @@ last column.
 | Rename focused pane | `F2` | `F2` |
 | Command palette | `Ctrl+Shift+P` | `Cmd+Shift+P` |
 | Run a saved command (outside a terminal, which keeps `Ctrl+P` for shell history) | `Ctrl+P` | `Cmd+P` |
+| Search the text of the worktree's files | `Ctrl+Alt+F` | `Cmd+Option+F` |
 | Find in the focused pane | `Ctrl+F` (in a terminal, `Ctrl+Shift+F`) | `Cmd+F` |
 | Copy / paste in a terminal | `Ctrl+Shift+C` / `Ctrl+Shift+V` | `Cmd+C` / `Cmd+V` |
 | Bigger / smaller / normal text in an editor or terminal | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -357,13 +358,14 @@ closes to its rail.
   the pane's controls: a new terminal in its folder, open in your editor, show
   in the file manager, and the inspector toggle. Expand it for the project, its folder and the branch with its
   upstream.
-- **Source control** and **Files** share one section, titled for the view shown,
+- **Source control**, **Files** and **Search** share one section, titled for the view shown,
   behind a switch in its header. In a chat it shows a worktree of the chat's work
   and names its branch, after the number of the pull request in **Work** it
   belongs to. Folding it folds it in every chat in the window. In a
   terminal or an editor, which follows no conversation, it opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree has only **Files**.
+  not a Git worktree has no **Source control**, and a window of another device has
+  no **Search**.
 - **Work** lists what the focused conversation worked on (see
   [A conversation's work](#a-conversations-work)). It appears once there is
   something to list.
@@ -395,12 +397,19 @@ there, the button is **Save and stage**. New files come after the changed ones,
 and after the last file the diff stays open. For a file with conflicts the button
 is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
-The Source control and Files views:
+The Source control, Files and Search views:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
   folder has a dot when something in it changed, or the U of a conflict in it;
   hover either to read it.
+- **Search** finds text in the worktree's files, as you type and with unsaved
+  changes included. **Down** and **Up** move through the matches from the field,
+  and the editor beside shows each; **Enter** goes to it with the match
+  selected, and **Escape** comes back to the list, your place kept. The filter
+  button chooses files by path, such as `src/**, *.rs`, and adds those that are
+  ignored or hidden, which are otherwise left out. When there are more matches
+  than are listed, or files too large to search, it says so.
 - **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
   history. Its views are **Uncommitted** (staged, unstaged, and untracked files), **Branch**
   (everything changed since the merge base with the default branch), and

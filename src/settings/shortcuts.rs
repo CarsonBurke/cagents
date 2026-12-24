@@ -133,9 +133,8 @@ pub struct KeyboardShortcuts {
     pub go_forward: Vec<String>,
     /// Asks for a line of the focused editor's file to go to.
     pub go_to_line: Vec<String>,
-    /// Searches the text of the worktree's files. Unbound by default: the
-    /// chord people try for it, `Ctrl+Shift+F`, opens the project search,
-    /// whose last row leads here.
+    /// Searches the text of the worktree's files. `Ctrl+Shift+F`, the chord
+    /// people try for it, opens the project search, whose last row leads here.
     pub search_files: Vec<String>,
 }
 
@@ -237,7 +236,7 @@ impl KeyboardShortcuts {
                 go_back: chords(&["Alt+Left"]),
                 go_forward: chords(&["Alt+Right"]),
                 go_to_line: chords(&["Ctrl+G"]),
-                search_files: Vec::new(),
+                search_files: chords(&["Ctrl+Alt+F"]),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -316,7 +315,7 @@ impl KeyboardShortcuts {
                 go_back: chords(&["Cmd+Ctrl+Left"]),
                 go_forward: chords(&["Cmd+Ctrl+Right"]),
                 go_to_line: chords(&["Cmd+L"]),
-                search_files: Vec::new(),
+                search_files: chords(&["Cmd+Option+F"]),
             },
         }
     }
