@@ -11,6 +11,7 @@ import dev.cagents.mobile.android.data.StartStore
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.ConnectionLost
+import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RequestFailed
 import dev.cagents.mobile.client.StartMemory
 import dev.cagents.mobile.client.StartPlace
@@ -20,6 +21,7 @@ import dev.cagents.mobile.client.StartedAgent
 import dev.cagents.mobile.client.WorkStarter
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.ErrorCode
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.WorkOptions
@@ -63,7 +65,35 @@ class NewWorkRunTest {
         override suspend fun createChannel(request: Call.CreateChannel) = request.channel.also { channels += it }
         override suspend fun startSession(request: Call.StartSession) =
             CompletableDeferred<StartedAgent>().also { asked += request to it }.await()
+        override suspend fun startAttached(request: Call.StartAttached) =
+            CompletableDeferred<StartedAgent>().also { askedAttached += request to it }.await()
+        override suspend fun <T> staged(
+        files: List<OutgoingFile>,
+        progress: (Float?) -> Unit,
+        lost: (Exception) -> Boolean,
+        then: suspend (uploads: List<String>) -> T,
+    ): T {
+            progress(0f)
+            uploaded.await()
+            progress(null)
+            return then(files.map { it.id })
+        }
     }
+
+    /** The files have reached the computer. */
+    private var uploaded = CompletableDeferred<Unit>()
+    private val askedAttached = mutableListOf<Pair<Call.StartAttached, CompletableDeferred<StartedAgent>>>()
+    private val photo = ImageAttachment("screen.png", "c2NyZWVu")
+
+    /** What the person wrote, with a photo and a file, as it is kept. */
+    private fun withFiles(text: String = PROMPT): Draft {
+        val store = DraftStore(dir)
+        val file = assertNotNull(store.take("build.log", 100, "failed".byteInputStream()))
+        return Draft(text, listOf(photo), files = listOf(file)).also { store.save(DESK, NEW_CHAT, it) }
+    }
+
+    /** What the sheet asks for with [run]'s message. */
+    private fun requestOf(run: NewWorkRun) = request.copy(images = run.attached.images, files = run.attached.outgoing)
     private val disk = object : StartStore {
         val held = mutableMapOf<String, String>()
         override fun all() = held.toMap()
@@ -85,7 +115,7 @@ class NewWorkRunTest {
         private val drafts = Drafts(DraftStore(dir), test, known = { it == DESK }, writer = StandardTestDispatcher(test.testScheduler))
         val runs = NewWorkRuns(StartsUnderWay(disk) { 1 }) { target, kept, finished, keep ->
             NewWorkRun(
-                target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), scope,
+                target.sheet, DraftKeeper(drafts, DESK, target.draft, scope), drafts, scope,
                 WorkStarter(computer, { "id-${++minted}" }, kept?.memory ?: StartMemory()), kept?.error, finished,
                 StartOptions(scope, { _, _ -> WorkOptions().also { optionReads++ } }, { it.message.orEmpty() }), { it.message.orEmpty() },
                 { started, _ -> shown += started.agent }, keep,
@@ -150,6 +180,138 @@ class NewWorkRunTest {
         assertNull(kept())
         assertEquals(listOf("a1"), shown)
         assertEquals(1, asked.size)
+        app.cancel()
+    }
+
+    @Test
+    fun photosAndFilesAreKeptAndGoWithTheAgentTheyStarted() = runTest {
+        val draft = withFiles()
+        val app = app()
+        val run = app.sheet("a")
+        assertEquals(draft.images, run.attached.images)
+        assertEquals(draft.files, run.attached.files)
+        uploaded.complete(Unit)
+        run.start(requestOf(run), "Claude Code")
+        while (askedAttached.isEmpty()) settle()
+        assertEquals(draft.files.map { it.id }, askedAttached[0].first.files)
+        assertEquals(draft.images, askedAttached[0].first.images)
+        askedAttached[0].second.complete(StartedAgent("a1"))
+        while (run.progress.value.started == null) settle()
+        settle()
+        assertNull(kept())
+        app.cancel()
+    }
+
+    @Test
+    fun stoppingTheFilesLeavesTheMessageToChange() = runTest {
+        val draft = withFiles()
+        val app = app()
+        val run = app.sheet("a")
+        run.start(requestOf(run), "Claude Code")
+        while (run.progress.value.filesSent == null) settle()
+        run.stopFiles()
+        while (run.progress.value.busy) settle()
+        assertNull(run.progress.value.filesSent)
+        assertNull(run.progress.value.error)
+        assertFalse(run.progress.value.memory.placeFixed)
+        assertFalse(run.progress.value.memory.agentFixed)
+        assertEquals(emptyList(), channels)
+        assertEquals(draft, kept())
+        app.cancel()
+    }
+
+    @Test
+    fun aStartWithFilesTheAppWasEndedInCarriesOnWithThem() = runTest {
+        withFiles("")
+        val ended = app()
+        val run = ended.sheet("a")
+        uploaded.complete(Unit)
+        val asks = requestOf(run).copy(prompt = "screen.png, build.log")
+        run.start(asks, "Claude Code")
+        while (askedAttached.isEmpty()) settle()
+        ended.cancel()
+        advanceUntilIdle()
+
+        val app = app()
+        val next = app.sheet("b")
+        assertTrue(next.progress.value.memory.agentFixed)
+        assertFalse(next.progress.value.memory.lacksPrompt(next.prompt, next.attached.images, next.attached.outgoing))
+        assertTrue(next.progress.value.memory.lacksPrompt(next.prompt))
+        next.start(requestOf(next).copy(prompt = asks.prompt), "Claude Code")
+        while (askedAttached.size < 2) settle()
+        assertEquals(askedAttached[0].first, askedAttached[1].first)
+        app.cancel()
+    }
+
+    /** Adds a photo to [run]'s message that is read once the answer is completed. */
+    private fun TestScope.reading(run: NewWorkRun): CompletableDeferred<ImageAttachment> {
+        val read = CompletableDeferred<ImageAttachment>()
+        run.attached.addPhotos(listOf("camera"), limit = 5, done = {}) { read.await() }
+        advanceUntilIdle()
+        assertTrue(run.attached.reading)
+        return read
+    }
+
+    private suspend fun TestScope.finish(run: NewWorkRun, read: CompletableDeferred<ImageAttachment>) {
+        read.complete(photo)
+        while (run.attached.reading) settle()
+        Snapshot.sendApplyNotifications()
+        settle()
+    }
+
+    @Test
+    fun aPhotoStillBeingReadAsTheSheetClosesIsKept() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        type(run, PROMPT)
+        val read = reading(run)
+        app.runs.close("a")
+        advanceUntilIdle()
+        finish(run, read)
+        assertEquals(listOf(photo), kept()?.images)
+        val next = app.sheet("b")
+        assertNotSame(run, next)
+        assertEquals(listOf(photo), next.attached.images)
+        assertEquals(PROMPT, next.prompt)
+        app.cancel()
+    }
+
+    @Test
+    fun aSheetOpenedAgainMeanwhileGetsThePhotoBeingRead() = runTest {
+        val app = app()
+        val run = app.sheet("a")
+        val read = reading(run)
+        app.runs.close("a")
+        assertSame(run, app.sheet("b"))
+        finish(run, read)
+        assertEquals(listOf(photo), run.attached.images)
+        // It is still this sheet's: what is typed next is kept.
+        type(run, "Look at this")
+        app.runs.close("b")
+        settle()
+        assertEquals("Look at this", kept()?.text)
+        app.cancel()
+    }
+
+    @Test
+    fun whatWasAddedGoesOnToAnotherSheetWholeOrStays() = runTest {
+        withFiles("Look")
+        val app = app()
+        val from = app.sheet("a")
+        val to = app.sheet("b", channel = "c1")
+        assertTrue(to.take(from.prompt, from.attached))
+        assertEquals("Look", to.prompt)
+        assertEquals(from.attached.files, to.attached.files)
+        repeat(4) { assertTrue(to.take("", from.attached)) }
+        // Five photos go with one message, and none is left behind without a word.
+        assertFalse(to.take("More", from.attached))
+        assertEquals("Look", to.prompt)
+        assertEquals(5, to.attached.images.size)
+        assertEquals("Up to 5 photos go with one message.", to.attached.error)
+        from.handedOver()
+        settle()
+        assertNull(kept())
+        assertTrue(from.attached.isEmpty)
         app.cancel()
     }
 

@@ -139,6 +139,48 @@ impl Handle {
     pub fn fixture_waiting_remote() -> Self {
         Self(Owner::Remote(RemoteActor::open_waiting_fixture()))
     }
+    /// A chat at rest that takes messages from cagents.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_idle_remote() -> Self {
+        Self(Owner::Remote(RemoteActor::current_fixture(Vec::new())))
+    }
+    /// One whose last turn the provider refused with `failure`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_refused_remote(failure: &str) -> Self {
+        Self(Owner::Remote(RemoteActor::refused_fixture(failure)))
+    }
+    /// One at rest in whose background `ends` came.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_ends_remote(ends: Vec<crate::agent::background::End>) -> Self {
+        Self(Owner::Remote(RemoteActor::ends_fixture(ends)))
+    }
+    /// `ends` came in its background, and subagents of it still work if
+    /// `subagents_work`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_background_ends(
+        &self,
+        ends: Vec<crate::agent::background::End>,
+        subagents_work: bool,
+    ) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.publish_ends_fixture(ends, subagents_work),
+            Owner::Local(_) => panic!("background ends fixture requires a retained actor"),
+        }
+    }
+    /// The daemon stopped its idle provider: `parked`, to open it again for
+    /// the next message, or to make room for another chat.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_stop_idle(&self, parked: bool) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.stop_idle_fixture(parked),
+            Owner::Local(_) => panic!("idle stop fixture requires a retained actor"),
+        }
+    }
+    /// One whose provider waits for the answers to `requests`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_asking_remote(requests: Vec<chat::Request>) -> Self {
+        Self(Owner::Remote(RemoteActor::current_fixture(requests)))
+    }
     /// Model the provider naming its conversation after it started, as a new
     /// one does.
     #[cfg(any(test, feature = "test-support"))]
@@ -1426,6 +1468,14 @@ impl Handle {
             Owner::Remote(remote) => remote.state().background_commands.clone(),
         }
     }
+    /// See [`chat::Snapshot::background_ends`]. A helper that predates
+    /// reporting them reports none.
+    pub fn background_ends(&self) -> Vec<crate::agent::background::End> {
+        match &self.0 {
+            Owner::Local(local) => local.background_ends(),
+            Owner::Remote(remote) => remote.state().background_ends.clone(),
+        }
+    }
     /// See [`chat::Snapshot::worked_at_exit`]. A helper that predates
     /// reporting it reports `None` of an ended provider too.
     pub fn worked_at_exit(&self) -> Option<bool> {
@@ -1521,6 +1571,29 @@ impl Handle {
             }
             Owner::Remote(remote) => remote.state().parent_turn,
         }
+    }
+    /// Whether a Stop given at the publication `seen` came late: the turn it
+    /// was for has ended, and a later one has started or, as `next_waiting`
+    /// says, waits to be given its prompt. False wherever that isn't certain,
+    /// such as from a helper that predates reporting it.
+    pub fn stop_came_late(&self, seen: u64, next_waiting: bool) -> bool {
+        let (ended, current) = match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    state.ended_turn.filter(|_| !state.exited),
+                    state.turn_generation,
+                )
+            }
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                (
+                    state.ended_turn.filter(|_| !state.completed),
+                    state.close.turn_generation,
+                )
+            }
+        };
+        ended.is_some_and(|ended| ended.stop_came_late(seen, current, next_waiting))
     }
     pub fn interrupt_subagents(&self) -> Vec<String> {
         match &self.0 {

@@ -1596,6 +1596,47 @@ fn viewport_retention_evicts_old_paths_but_refreshes_revisited_paths() {
     assert_eq!(runtime.diff_viewport.offset, 600.0);
 }
 
+/// #4339: a buffer whose lines a plain-text split would pair differently has
+/// to be rebuilt, and that is still one step Undo takes back, after the steps
+/// before it.
+#[test]
+fn a_rebuilt_buffer_is_one_undo_step() {
+    let saved = "ab\n";
+    let mut document = EditorDocument::unlinked(
+        "live.txt".into(),
+        saved.into(),
+        blake3::hash(saved.as_bytes()),
+        false,
+    );
+    // An LF and a CR typed apart stay two line endings.
+    for (at, text) in [((0, 1), "\n"), ((1, 0), "\r")] {
+        document.content.set_cursor(text_editor::Cursor {
+            position: text_editor::Position {
+                line: at.0,
+                column: at.1,
+            },
+            selection: None,
+        });
+        document.apply(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new(text.into()),
+        )));
+    }
+    let mine = document.content.text();
+    let layout = document.history_line_layout();
+    let before = document.whole_text();
+    document.rebuild("theirs\n", before);
+    assert_eq!(document.content.text(), "theirs\n");
+
+    assert!(document.step_history(false).is_some());
+    assert_eq!(document.content.text(), mine);
+    assert_eq!(document.history_line_layout(), layout);
+    assert!(document.step_history(true).is_some());
+    assert_eq!(document.content.text(), "theirs\n");
+    while document.step_history(false).is_some() {}
+    assert_eq!(document.content.text(), saved);
+    assert!(document.history.can_redo());
+}
+
 #[test]
 fn text_preview_preserves_literal_extensionless_content_and_retains_its_viewport() {
     let card = CardId::new();
@@ -1928,6 +1969,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 new: DiffSide::Text {
                     text: format!("{source}\n"),
                     bytes: source.len() as u64 + 1,
+                    executable: false,
                 },
                 old_label: "old".into(),
                 new_label: "new".into(),
@@ -2966,19 +3008,27 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         );
         assert_eq!(document.saved_text, saved);
         assert_eq!(document.disk_hash, hash);
-        assert_eq!(document.conflict, conflict);
+        assert!(
+            document.conflict,
+            "what is on disk is not this text, so saving waits for a decision"
+        );
         assert!(document.dirty);
         assert!(document.history.can_undo() && !document.history.can_redo());
         let detail = runtime.save_error().unwrap();
-        assert!(detail.contains("your edits were kept"), "{detail}");
+        assert!(detail.contains("Your text is kept here"), "{detail}");
+        let problem = document.disk_problem.as_ref().unwrap();
         let expected = match replacement {
-            "deleted" => "on this device",
+            "deleted" => {
+                assert_eq!(*problem, DiskProblem::Deleted);
+                ""
+            }
             "binary" => "binary data",
             "invalid utf8" => "not valid UTF-8",
             "oversize" => "editable files are limited",
             _ => unreachable!(),
         };
-        assert!(detail.contains(expected), "{replacement}: {detail}");
+        let cause = problem.cause().unwrap_or_default();
+        assert!(cause.contains(expected), "{replacement}: {cause}");
         assert!(runtime.is_dirty() && runtime.blocks_navigation());
         assert!(
             matches!(runtime.take_lsp_intents().as_slice(), [LspIntent::Open { text, version: open_version, .. }] if text == &LspChangeText::from(edited.as_str()) && *open_version == version)
@@ -3397,7 +3447,7 @@ fn reload_and_overwrite_resolve_post_persist_durability_warning_explicitly() {
             .error
             .as_deref()
             .unwrap()
-            .contains("your edits were kept")
+            .contains("Your text is kept here")
     );
 
     let mut reloaded = RepositoryRuntime::post_persist_warning_fixture(card);
@@ -4304,6 +4354,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: Vec::new(),
             split_rows: Vec::new(),
             inline_change_starts: vec![0, 2],
@@ -5900,6 +5951,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![row; 200],
             split_rows: Vec::new(),
             inline_change_starts: vec![5, 100],
@@ -6025,6 +6077,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![inline; 100_000],
             split_rows: vec![split; 100_000],
             inline_change_starts: vec![0, 50_000, 99_999],
@@ -7093,6 +7146,7 @@ fn change_navigation_realizes_far_rows_before_programmatic_scroll() {
             after: Arc::from(""),
             hunks: Vec::new(),
             absent: [false; 2],
+            executable: [false; 2],
             inline_rows: vec![
                 InlineDiffRow {
                     old_line: Some(1),
@@ -9819,6 +9873,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
     let text = || DiffSide::Text {
         text: "a\n".into(),
         bytes: 2,
+        executable: false,
     };
 
     runtime.set_diff_state(
@@ -9930,6 +9985,7 @@ fn model_with(additions: u32) -> DiffModel {
         after: Arc::from(""),
         hunks: Vec::new(),
         absent: [false; 2],
+        executable: [false; 2],
         inline_rows: Vec::new(),
         split_rows: Vec::new(),
         inline_change_starts: Vec::new(),

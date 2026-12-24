@@ -114,38 +114,11 @@ internal fun ComposerSheet(
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = close, sheetState = sheet) {
         Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
-            if (composing && offer.photo) {
-                // Where one photo fits, a new one takes its place.
-                val full = photoLimit > 1 && watch.images.size + watch.preparing >= photoLimit
-                val enabled = !watch.sending && !full
-                Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled) {
-                    close()
-                    photos.takePhoto()
-                }
-                Action(
-                    Icons.Outlined.Image,
-                    if (photoLimit > 1) "Choose photos" else "Choose a photo",
-                    when {
-                        full -> photoLimitNote(photoLimit)
-                        photoLimit > 1 -> "Up to $photoLimit with one message"
-                        else -> "From this phone"
-                    },
-                    enabled = enabled,
-                ) {
-                    close()
-                    photos.choosePhotos()
-                }
-            }
-            if (composing && offer.files) {
-                val full = watch.files.size + watch.preparingFiles >= MAX_UPLOAD_FILES
-                Action(
-                    Icons.Outlined.AttachFile, "Choose files",
-                    if (full) fileLimitNote else "Such as a log or a PDF, up to $MAX_UPLOAD_FILES with one message",
-                    enabled = !watch.sending && !full,
-                ) {
-                    close()
-                    chooseFiles()
-                }
+            if (composing) {
+                AddActions(
+                    watch.attached, photoLimit.takeIf { offer.photo } ?: 0, offer.files, enabled = !watch.sending, photos,
+                    chooseFiles = chooseFiles, onChosen = close,
+                )
             }
             if (composing && offer.typed) {
                 // A command sent while a turn runs would reach the agent as words; skills still load.
@@ -238,6 +211,54 @@ internal fun ComposerSheet(
             offer.photosOn?.takeIf { composing }?.let { SheetHint(photoHint(it)) }
             offer.filesOn?.takeIf { composing }?.let { SheetHint(fileHint(it)) }
             Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+/**
+ * The ways to add to [attached]: up to [photoLimit] photos, or none, and
+ * [files] where the computer takes them. [onChosen] closes what offers them.
+ */
+@Composable
+internal fun AddActions(
+    attached: Attachments,
+    photoLimit: Int,
+    files: Boolean,
+    enabled: Boolean,
+    photos: PhotoSources,
+    chooseFiles: () -> Unit,
+    onChosen: () -> Unit,
+) {
+    if (photoLimit > 0) {
+        // Where one photo fits, a new one takes its place.
+        val full = photoLimit > 1 && attached.images.size + attached.preparing >= photoLimit
+        Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled && !full) {
+            onChosen()
+            photos.takePhoto()
+        }
+        Action(
+            Icons.Outlined.Image,
+            if (photoLimit > 1) "Choose photos" else "Choose a photo",
+            when {
+                full -> photoLimitNote(photoLimit)
+                photoLimit > 1 -> "Up to $photoLimit with one message"
+                else -> "From this phone"
+            },
+            enabled = enabled && !full,
+        ) {
+            onChosen()
+            photos.choosePhotos()
+        }
+    }
+    if (files) {
+        val full = attached.files.size + attached.preparingFiles >= MAX_UPLOAD_FILES
+        Action(
+            Icons.Outlined.AttachFile, "Choose files",
+            if (full) fileLimitNote else "Such as a log or a PDF, up to $MAX_UPLOAD_FILES with one message",
+            enabled = enabled && !full,
+        ) {
+            onChosen()
+            chooseFiles()
         }
     }
 }

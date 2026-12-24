@@ -1,8 +1,10 @@
 mod accessibility;
 #[cfg(test)]
 mod accessibility_tests;
+mod held_keys;
 #[cfg(test)]
 mod key_repeat_tests;
+mod link_destination;
 mod links;
 mod preview;
 pub use accessibility::ReviewInputBarrier;
@@ -1172,7 +1174,7 @@ struct WidgetState {
     escape_cleared: bool,
     /// Keys still down whose press this widget sent the child, which are the
     /// ones whose repeats are the child's too.
-    child_keys: Vec<keyboard::key::Physical>,
+    child_keys: held_keys::HeldKeys,
     /// Ctrl+V presses held back for an image paste. Their owner sends one on
     /// as a whole keystroke when there is no image, so the release is
     /// swallowed here rather than reaching the child ahead of its press.
@@ -1623,6 +1625,7 @@ pub struct TerminalWidget<Message> {
     top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
+    scroll_on_input: bool,
     cursor_style: TerminalCursorStyle,
     scale_factor: f32,
     model_focused: bool,
@@ -1679,6 +1682,7 @@ impl<Message> TerminalWidget<Message> {
             top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
+            scroll_on_input: true,
             cursor_style: TerminalCursorStyle::default(),
             scale_factor: 1.0,
             model_focused: false,
@@ -1925,6 +1929,13 @@ impl<Message> TerminalWidget<Message> {
         self
     }
 
+    /// Whether typing brings a view scrolled into the history back to the
+    /// prompt.
+    pub fn scroll_on_input(mut self, scroll_on_input: bool) -> Self {
+        self.scroll_on_input = scroll_on_input;
+        self
+    }
+
     /// Overrides the application's cursor shape without changing visibility.
     pub fn cursor_style(mut self, cursor_style: TerminalCursorStyle) -> Self {
         self.cursor_style = cursor_style;
@@ -2023,6 +2034,20 @@ impl<Message> TerminalWidget<Message> {
         // The flush rides the frame requested here, so nothing owed is
         // stranded by deferring it.
         shell.request_redraw();
+    }
+
+    /// Brings the view back to where typing lands, when it is scrolled up into
+    /// the history. An alternate screen has no history to return from.
+    fn return_to_prompt(
+        &self,
+        state: &mut WidgetState,
+        scroll: ScrollSnapshot,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let away = scroll.offset < scroll.max_offset() || state.owed_scroll.is_some();
+        if scroll.scrollable() && away {
+            self.defer_scroll(state, ViewportScroll::Bottom, shell);
+        }
     }
 
     fn apply_scroll(&self, scroll: ViewportScroll, shell: &mut Shell<'_, Message>) {
@@ -2654,6 +2679,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 mode: SelectionMode::Line,
             });
         }
+        if (!self.model_focused || matches!(event, Event::Window(window::Event::Unfocused)))
+            && !state.child_keys.release()
+        {
+            // The terminal is momentarily busy; the next frame tries again.
+            shell.request_redraw();
+        }
         self.synchronize_focus(state, shell);
         // Switching to or from the alternate screen replaces the whole grid,
         // and scrollback coordinates do not carry across that swap.
@@ -2832,7 +2863,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // an overlay that has since closed, as Escape closes the
                 // context menu, or a chord or a selection here, the child
                 // holds no press for it and would take the repeat as one.
-                if *repeat && !state.child_keys.contains(physical_key) {
+                if *repeat && !state.child_keys.contains(*physical_key) {
                     shell.capture_event();
                     return;
                 }
@@ -2875,13 +2906,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     shell.publish(callback(ClipboardPaste::Interrupted));
                 }
+                let release = KeyInput {
+                    action: KeyAction::Release,
+                    text: None,
+                    ..input
+                };
+                let returns_to_prompt = self.scroll_on_input && produces_input(&input);
                 match self.handle.key(input) {
                     Ok(()) => {
                         // A hold whose release went elsewhere, as when the
                         // pane lost focus, ends when the child gets the key.
                         state.image_keys.retain(|held| held != physical_key);
-                        if !state.child_keys.contains(physical_key) {
-                            state.child_keys.push(*physical_key);
+                        state.child_keys.press(*physical_key, release, &self.handle);
+                        if returns_to_prompt {
+                            self.return_to_prompt(state, snapshot.scroll, shell);
                         }
                         if state.restart_blink() {
                             shell.request_redraw();
@@ -2901,7 +2939,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // A release whose press never went to the child is still
                 // sent below: the worker drops it, and knows better than this
                 // state which presses it wrote.
-                state.child_keys.retain(|held| held != physical_key);
+                state.child_keys.forget(*physical_key);
                 // Kept before any other early return, so a hold can't
                 // outlive its own release and swallow a later one.
                 if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
@@ -3304,10 +3342,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // bytes a keyboard able to type this would have sent. It
                     // deliberately bypasses key encoding: composed text has no
                     // key of its own to encode.
-                    if !text.is_empty()
-                        && let Err(error) = self.handle.input(text.clone().into_bytes())
-                    {
-                        self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                    if !text.is_empty() {
+                        match self.handle.input(text.clone().into_bytes()) {
+                            Ok(()) if self.scroll_on_input => {
+                                self.return_to_prompt(state, snapshot.scroll, shell);
+                            }
+                            Ok(()) => {}
+                            Err(error) => {
+                                self.publish_error(TerminalWidgetCommand::Input, error, shell);
+                            }
+                        }
                     }
                     state.restart_blink();
                     shell.capture_event();
@@ -3357,6 +3401,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             let Some(content_clip) = geometry.content_bounds.intersection(&widget_clip) else {
                 return;
             };
+            let mut hovered_link = None;
             renderer.with_layer(content_clip, |renderer| {
                 let state = tree.state.downcast_ref::<WidgetState>();
                 let row_limit = usize::from(snapshot.rows.min(geometry.rows));
@@ -3483,6 +3528,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         column,
                         &self.working_directory,
                     ) {
+                        hovered_link = link.labelled.then(|| link.clone());
                         for (row, start, end) in link.spans {
                             if let Some(bounds) =
                                 geometry.run_bounds(start, end.saturating_sub(start), row as u16)
@@ -3597,6 +3643,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         0.2
                     }),
                 );
+            }
+            // A layer of its own: glyphs of a layer draw over its quads.
+            if let Some(link) = hovered_link {
+                renderer.with_layer(content_clip, |renderer| {
+                    link_destination::draw(renderer, theme, &geometry, &link);
+                });
             }
         });
         if let Some(started) = draw_started {
@@ -4324,6 +4376,12 @@ fn opens_links(modifiers: &KeyModifiers) -> bool {
     } else {
         modifiers.control
     }
+}
+
+/// Whether a key press types or does something in the program, as opposed to a
+/// modifier or a media key, which leaves the view where the reader put it.
+fn produces_input(input: &KeyInput) -> bool {
+    input.key != TerminalKey::Unidentified || input.text.is_some()
 }
 
 /// Whether a key event with these modifiers goes to the program in the

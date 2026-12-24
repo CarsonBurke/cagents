@@ -40,9 +40,10 @@ pub use accounts::{
     LimitWaitState, SessionLimit, UsageWindow,
 };
 pub use work::{
-    Check, CheckCounts, CheckState, CommitOffer, FirstStaged, NextStep, NextStepGroup,
-    PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState, SentBack, Work,
-    WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject, WorkPullRequest, WorkSize,
+    Check, CheckCounts, CheckState, CommitOffer, FirstStaged, MergeOffer, MergeWords, NextStep,
+    NextStepGroup, PullRequestOffer, PullRequestPage, PullRequestState, PushOffer, ReviewState,
+    SentBack, Work, WorkChanges, WorkCommit, WorkDone, WorkItem, WorkNext, WorkProject,
+    WorkPullRequest, WorkSize,
 };
 
 /// The newest API version this build speaks.
@@ -236,11 +237,16 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
-    /// Read a stored image named by an item in the watched transcript.
+    /// Read an image an item in the watched transcript holds or shows.
     #[serde(rename = "conversation.image")]
     ReadImage {
         session: String,
         item: String,
+        /// The [`Picture::id`] of one of the item's [`Item::pictures`].
+        /// Without it, the image the item itself is. Under
+        /// [`Feature::Pictures`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
     },
@@ -509,6 +515,15 @@ pub enum Call {
         prompt: String,
         idempotency_key: String,
     },
+    /// Start a chat agent as `session.start` does, whose first message has
+    /// up to [`MAX_UPLOAD_IMAGES`] PNGs and then up to [`MAX_UPLOAD_FILES`]
+    /// files staged on this connection, at least one in all. The start and
+    /// its files are accepted together or not at all. A repeat with the same
+    /// key answers with the agent the first one started, whether or not the
+    /// files are still staged; `not_found` with none started says to stage
+    /// them again. Under [`Feature::StartAttachments`].
+    #[serde(rename = "session.start_attached")]
+    StartAttached(AttachedStart),
     /// Send a [`Event::Work`] now and whenever the work in progress changes.
     /// Under [`Feature::Work`], like the ops below.
     #[serde(rename = "work.watch")]
@@ -579,6 +594,31 @@ pub enum Call {
         body: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         draft: bool,
+    },
+    /// Read what merging a listed pull request would do, and what stands
+    /// against it, from GitHub as it is now: answered with the reply's
+    /// `merge`. `shown` is the commit of it the person was looking at, when
+    /// that is known: commits since then stand against it. Under
+    /// [`Feature::Merge`], like the op below.
+    #[serde(rename = "work.merge_question")]
+    AskMerge {
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shown: Option<String>,
+    },
+    /// Merge what a [`MergeOffer`] described. `seen` is the offer's own;
+    /// `message` is the person's, and there exactly when the offer has one.
+    /// `anyway` is their word to merge despite all of
+    /// [`MergeOffer::against`]. The computer refuses once anything else is so
+    /// than the offer said. Answered with the reply's `done`.
+    #[serde(rename = "work.merge")]
+    MergePullRequest {
+        item: String,
+        seen: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<MergeWords>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anyway: bool,
     },
     /// Find conversations the computer's providers keep, among those that ran
     /// in its open projects or in `project`, by [`Project::id`]. Every word
@@ -697,6 +737,7 @@ impl Call {
         "worktree.create",
         "channel.create",
         "session.start",
+        "session.start_attached",
         "work.watch",
         "work.unwatch",
         "work.pull_request",
@@ -706,6 +747,8 @@ impl Call {
         "work.commit",
         "work.push",
         "work.open_pull_request",
+        "work.merge_question",
+        "work.merge",
         "history.search",
         "history.reopen",
         "history.resume",
@@ -770,6 +813,7 @@ impl Call {
             | Self::CreateWorktree { .. }
             | Self::CreateChannel { .. }
             | Self::StartSession { .. }
+            | Self::StartAttached(_)
             | Self::ReopenConversation { .. }
             | Self::ResumeConversation { .. }
             // Whose accounts the computer has is shown only to a phone that
@@ -784,6 +828,7 @@ impl Call {
             | Self::CommitWork { .. }
             | Self::PushWork { .. }
             | Self::OpenPullRequest { .. } => Access::Publish,
+            Self::AskMerge { .. } | Self::MergePullRequest { .. } => Access::Merge,
         }
     }
 }
@@ -807,6 +852,9 @@ pub enum Access {
     /// Commits, pushes and opens pull requests, and reads what there is to.
     /// Under [`Feature::Publish`].
     Publish,
+    /// Merges pull requests, and reads what that would do. Under
+    /// [`Feature::Merge`].
+    Merge,
 }
 
 /// How a message reaches a conversation that is already working.
@@ -839,6 +887,31 @@ pub enum MessageOutcome {
     /// The conversation may have it, or the outcome is from a newer server.
     #[serde(other)]
     Unknown,
+}
+
+/// A `session.start_attached`: `session.start`'s fields, and what the first
+/// message carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachedStart {
+    pub channel: String,
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Up to [`MAX_IMAGE_TEXT_BYTES`], and not blank: a client whose person
+    /// wrote nothing names what is attached.
+    pub prompt: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageUpload>,
+    /// Each file's [`FilePart::upload`], in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// One PNG of a `conversation.send_images` request.
@@ -951,7 +1024,11 @@ pub struct Reply {
     /// The `work.next` result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Box<WorkNext>>,
-    /// What `work.commit`, `work.push` or `work.open_pull_request` did.
+    /// The `work.merge_question` result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<Box<MergeOffer>>,
+    /// What `work.commit`, `work.push`, `work.open_pull_request` or
+    /// `work.merge` did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub done: Option<Box<WorkDone>>,
     /// The `history.search` result.
@@ -1106,6 +1183,10 @@ pub enum Feature {
     /// for a phone paired to allow [`Feature::StartWork`], and withheld with
     /// it.
     Publish,
+    /// The `work.merge_question` and `work.merge` ops: merging a pull
+    /// request, with all that stands against it shown first. Only for a phone
+    /// allowed to, and otherwise in [`Welcome::withheld`].
+    Merge,
     /// The `history.search`, `history.reopen` and `history.resume` ops:
     /// finding a conversation the computer's providers keep and going on with
     /// it. The last two are for a phone paired to allow
@@ -1133,6 +1214,14 @@ pub enum Feature {
     /// [`Welcome::service`], the messages' `key` and the `message.outcome`
     /// op: finding out what became of a message whose answer was lost.
     MessageKeys,
+    /// The `session.start_attached` op, for a phone paired to allow
+    /// [`Feature::StartWork`]: images and files with a new agent's first
+    /// message.
+    StartAttachments,
+    /// Each [`Item::pictures`], and `conversation.image`'s `picture`: the
+    /// pictures an answer shows and those an agent's tools returned, with
+    /// their sizes, so they show in place.
+    Pictures,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -2201,6 +2290,37 @@ pub struct Item {
     /// deliveries. Sent under [`Feature::StepTitles`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<StepTitle>,
+    /// The pictures the item shows: the files on the computer that an
+    /// agent's text names as Markdown images, or the one an image item is.
+    /// Sent under [`Feature::Pictures`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+}
+
+/// A picture an [`Item`] shows, to read with `conversation.image`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picture {
+    /// Names it within its item.
+    pub id: String,
+    /// The image address in the item's text that it stands for, as written
+    /// there. Empty for an image item's own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub address: String,
+    /// Its size in pixels as it shows, turned as its file says; 0 when the
+    /// computer couldn't tell.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: u32,
+    /// Changes when the file does, so a copy kept under it stays right.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    /// The file was written again after the text that shows it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    /// Why it can't be read, in words for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
 }
 
 /// A step as the desktop's row names it, "Read src/report.rs", and what it

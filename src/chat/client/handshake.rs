@@ -353,7 +353,7 @@ pub(super) fn connect_handshake(
     timeout: Duration,
 ) -> Result<(HostSessionProof, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
-    use ipc::named::{ChatFind, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
 
     let remote = crate::device::remote_handshake(stream);
     if let Some(remote) = &remote {
@@ -369,8 +369,9 @@ pub(super) fn connect_handshake(
         .is_none()
         .then(|| crate::device::local_handshake(stream))
         .flatten();
-    let mut capabilities =
-        Capabilities::only(ResolveExistingChat::CAPABILITY).with(ChatFind::CAPABILITY);
+    let mut capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY)
+        .with(ChatFind::CAPABILITY)
+        .with(ChatStop::CAPABILITY);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }

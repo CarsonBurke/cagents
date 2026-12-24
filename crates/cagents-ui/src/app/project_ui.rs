@@ -1685,7 +1685,14 @@ impl Cagents {
                         });
                         if matches!(command, ProjectCommand::PullRequest) {
                             if let Some(pr) = row.and_then(|row| row.pull_request()) {
-                                return self.open_clicked_link(pr.url.clone());
+                                let (number, url) = (pr.number, pr.url.clone());
+                                return self.dispatch(Message::Sidebar(
+                                    SidebarAction::OpenPullRequest {
+                                        project_id,
+                                        number,
+                                        url,
+                                    },
+                                ));
                             }
                             return self.dispatch(Message::Sidebar(
                                 SidebarAction::CreatePullRequest {
@@ -2199,6 +2206,9 @@ impl Cagents {
                         if capture.device == removal_device_key() {
                             let closed = self.lsp_ui.manager.remove_captured_worktree(capture.lsp);
                             self.clear_removed_lsp_documents(&closed);
+                            // What it was to commit went with it.
+                            self.sidebar_state.forget_unsent_commit(&target.path);
+                            self.device_ui.forget_saved_commits(&target.path);
                         }
                         if let Some(id) = target.worktree {
                             self.project_ui.deletions.remove(&id);
@@ -2932,16 +2942,29 @@ impl Cagents {
         None
     }
 
-    /// Whether an open editor holds edits in `worktrees` that a deletion
-    /// drops.
-    fn unsaved_editors_in(&self, worktrees: &[&Path]) -> bool {
-        self.cards.values().any(|runtime| {
-            matches!(runtime, CardRuntime::Repository(runtime)
-                if runtime.is_dirty()
-                    && worktrees
+    /// What open editors in `worktrees` hold that a deletion drops: edits,
+    /// and saves that never finished.
+    fn unsaved_editors_in(&self, worktrees: &[&Path]) -> impl Iterator<Item = &'static str> {
+        let inside = || {
+            self.cards.values().filter_map(|runtime| match runtime {
+                CardRuntime::Repository(runtime)
+                    if worktrees
                         .iter()
-                        .any(|path| runtime.descriptor.worktree.starts_with(path)))
-        })
+                        .any(|path| runtime.descriptor.worktree.starts_with(path)) =>
+                {
+                    Some(runtime)
+                }
+                _ => None,
+            })
+        };
+        let edits = inside().any(|runtime| runtime.is_dirty());
+        let saves = inside().any(|runtime| !runtime.is_dirty() && runtime.blocks_navigation());
+        [
+            edits.then_some("Unsaved edits in open editors will be lost."),
+            saves.then_some("A save that didn't finish in an open editor will be lost."),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     /// The terminals and chats this window shows inside `worktrees`.
@@ -3003,9 +3026,7 @@ impl Cagents {
         {
             lost.push(worktree_deletion::older_device_note(worktrees.len() > 1));
         }
-        if self.unsaved_editors_in(&paths) {
-            lost.push("Unsaved edits in open editors will be lost.".into());
-        }
+        lost.extend(self.unsaved_editors_in(&paths).map(Into::into));
         let sessions = self.deletion_sessions(&paths, &reviews, place);
         lost.extend(sessions.stopped);
         Some(Costs {

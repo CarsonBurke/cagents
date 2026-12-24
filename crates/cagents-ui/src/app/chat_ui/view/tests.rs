@@ -3609,7 +3609,9 @@ fn a_child_tab_describes_its_reported_model_and_waiting_state() {
     child.detail =
         r#"{"message":"You've hit your limit · resets 1:30pm","type":"rate_limit_error"}"#.into();
     let limited = describe(&runtime, &child);
-    assert!(limited.contains("Claude usage limit reached · resets 1:30pm"));
+    assert!(limited.contains("Claude usage limit reached"));
+    // Nothing says which day's 1:30pm it was.
+    assert!(!limited.contains("1:30pm"));
     assert!(!limited.contains("rate_limit_error"));
     // A finished child's own report is quoted, never read as a failure.
     child.waiting = false;
@@ -3639,7 +3641,8 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
         .push(child.clone());
-    let summary = chat::failure::summary(runtime.session.launch.provider, limit).into_owned();
+    // Its reset is part of them only while it is still to come.
+    let summary = runtime.child_failure_words(&child, limit);
     assert!(summary.contains("weekly limit reached"), "{summary}");
     assert_eq!(
         runtime.timeline_activity(false, Some(&child)),
@@ -6707,6 +6710,28 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
+/// A turn cagents ended is never put on the person.
+#[test]
+fn a_stop_marker_says_when_cagents_ended_the_turn() {
+    let mut item = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    for (notice, earlier) in [
+        (
+            chat::STOPPED_BY_UPDATE_NOTICE,
+            "cagents stopped an earlier turn to update",
+        ),
+        (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+    ] {
+        assert!(chat::explain_stop(&mut item, notice));
+        for (compacting, caption) in [(false, notice), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+        }
+    }
+}
+
 #[test]
 fn transcript_viewport_reaches_pane_edges_with_inset_inside_content() {
     use iced::advanced::widget::{Operation, operation};
@@ -7571,16 +7596,20 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     assert!(laid.controls.contains_key("chat-submit-0"));
     assert!(!laid.controls.contains_key("chat-stop"));
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Steer), false),
+        composer_placeholder(Some(PromptMode::Steer), false, false),
         "Message"
     );
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Steer), true),
+        composer_placeholder(Some(PromptMode::Steer), true, false),
         "Send while it works"
     );
     assert_eq!(
-        composer_placeholder(Some(PromptMode::Queue), false),
+        composer_placeholder(Some(PromptMode::Queue), true, false),
         "Send when it's done"
+    );
+    assert_eq!(
+        composer_placeholder(Some(PromptMode::Queue), true, true),
+        "Send once it has stopped"
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     let laid = lay_out(&runtime, 900.0, None, &roles);
@@ -12656,7 +12685,7 @@ fn submit_tooltips_name_the_chord_the_preference_bound() {
         ),
         (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
-        let (_, tip) = submit_control(mode, alternate, enter_sends, None);
+        let (_, tip) = submit_control(mode, alternate, enter_sends, false, None);
         assert_eq!(
             tip.shortcut_chord(),
             Some(&crate::interaction::KeyChord::new(chord.as_str())),
@@ -12701,28 +12730,49 @@ fn an_empty_refused_composer_says_why_it_cannot_send() {
     ] {
         let unsendable = Some(reopen.unsendable(fresh));
         assert_eq!(
-            composer_hint(false, unsendable, false, Some(PromptMode::Send), false),
+            composer_hint(
+                false,
+                unsendable,
+                false,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             expected,
             "{reopen:?}"
         );
         // The main agent's own label doesn't hide the refusal either.
         assert_eq!(
-            composer_hint(false, unsendable, true, Some(PromptMode::Send), false),
+            composer_hint(
+                false,
+                unsendable,
+                true,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             expected,
             "{reopen:?}"
         );
         assert_eq!(
-            composer_hint(true, unsendable, false, Some(PromptMode::Send), false),
+            composer_hint(
+                true,
+                unsendable,
+                false,
+                Some(PromptMode::Send),
+                false,
+                false
+            ),
             "",
             "{reopen:?}"
         );
     }
     assert_eq!(
-        composer_hint(false, None, false, Some(PromptMode::Send), false),
+        composer_hint(false, None, false, Some(PromptMode::Send), false, false),
         "Message"
     );
     assert_eq!(
-        composer_hint(false, None, true, Some(PromptMode::Send), false),
+        composer_hint(false, None, true, Some(PromptMode::Send), false, false),
         "Message main agent"
     );
 }
@@ -15835,7 +15885,9 @@ fn a_held_queue_row_has_its_own_glyph() {
 fn queued_rows_follow_a_send_now_under_way() {
     use chat::QueueDelivery::{NextStep, NextTurn, WithAgent};
     use chat::SendNow::{Declined, Delivering, Requested, Stopped};
-    let timing = QueueTiming::of_provider_message;
+    let timing = |delivery, recalling, held, send_now, compacting| {
+        QueueTiming::of_provider_message(delivery, recalling, held, send_now, compacting, None)
+    };
     for delivery in [NextStep, NextTurn] {
         assert_eq!(
             timing(delivery, false, false, Some(Delivering), false),
@@ -15889,6 +15941,23 @@ fn queued_rows_follow_a_send_now_under_way() {
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    // A stop decides what happens to the rest, whatever else is under way.
+    for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
+        let stopping = |delivery, recalling| {
+            QueueTiming::of_provider_message(
+                delivery,
+                recalling,
+                false,
+                Some(Delivering),
+                true,
+                Some(after_stop),
+            )
+        };
+        assert_eq!(stopping(NextStep, false), after_stop);
+        assert_eq!(stopping(NextTurn, false), after_stop);
+        assert_eq!(stopping(NextTurn, true), QueueTiming::Returning);
+        assert_eq!(stopping(WithAgent, false), QueueTiming::WithAgent);
+    }
 }
 
 /// While a Send now is under way, which a compaction can make last minutes,
@@ -15975,10 +16044,7 @@ fn a_send_now_under_way_says_how_it_stands() {
 
     // A stop under way says that instead: the turn takes nothing more.
     Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
-    assert_eq!(
-        runtime.queue_title(1),
-        "Queued · 1 · waiting for the turn to stop"
-    );
+    assert_eq!(runtime.queue_title(1), "Queued · 1 · goes after the stop");
 
     // Once the compaction is over, the heading is as before.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -16051,6 +16117,46 @@ fn a_single_queued_message_is_one_line() {
         names.iter().any(|name| name == "Copy queued message"),
         "the keyboard still reaches a sent message's copy: {names:?}"
     );
+}
+
+/// While a turn is being stopped, a queued message says what follows the
+/// stop: it waits for the reader, or, once they have written since, it goes.
+#[test]
+fn a_queued_message_says_what_follows_a_stop() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.detail = chat::TURN_STOPPING.into();
+    snapshot.capabilities.queue = true;
+    let mut message = chat::QueuedMessage::new("a".into(), "Check the build".into());
+    message.delivery = chat::QueueDelivery::NextTurn;
+    snapshot.queued_messages = vec![message];
+    for (holds, says, title) in [
+        (
+            true,
+            "Waits for you after the stop. Goes with your next message, even one you write \
+             now, or with Send now once this turn has stopped",
+            "Queued · 1 · waits for you after the stop",
+        ),
+        (
+            false,
+            "Goes after the stop. Sent once this turn has stopped",
+            "Queued · 1 · goes after the stop",
+        ),
+    ] {
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .queue_holds = holds;
+        assert_eq!(runtime.queue_title(1), title);
+        for width in [320.0, 900.0] {
+            let (_, names) = queue_shown(&runtime, width);
+            assert!(names.iter().any(|name| name == says), "{names:?}");
+            assert!(
+                !names.iter().any(|name| name.contains("Next turn")),
+                "{names:?}"
+            );
+        }
+    }
 }
 
 /// A waiting message shows its own words, with a mark for the lines it
@@ -16477,11 +16583,14 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     assert!(runtime.send_now_control(false, 2, 900.0).is_none());
     assert_eq!(
         runtime.send_now_waits().as_deref(),
-        Some("Claude Code is stopping this turn; send them once it has stopped.")
+        Some(
+            "Claude Code is stopping this turn. They go with your next message, even one you \
+             write now, or with Send now once it has stopped."
+        )
     );
     assert_eq!(
         runtime.queue_title(1),
-        "Queued · 1 · waiting for the turn to stop"
+        "Queued · 1 · waits for you after the stop"
     );
     assert_eq!(runtime.submit_modes(), [PromptMode::Queue]);
     assert_eq!(

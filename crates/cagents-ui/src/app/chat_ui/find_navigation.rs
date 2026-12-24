@@ -95,6 +95,11 @@ impl State {
         self.clock.fetch_add(1, Ordering::AcqRel);
         self.pending = None;
     }
+    /// Ends a navigation that could not bring its match on screen.
+    fn fall_short(&mut self) {
+        self.cancel_navigation();
+        self.whole.fell_short();
+    }
     /// Resumes the pending navigation in a frame's time, once however many
     /// ask for it.
     fn resume_later(&mut self, target: Target, geometry_changed: bool) -> Task<Message> {
@@ -157,6 +162,9 @@ struct Pending {
     /// for. Whatever else asks meanwhile joins it.
     resume: Option<bool>,
     passes: u8,
+    /// How many items came before the window at the last pass. Earlier
+    /// messages that arrive move the match, and don't count against it.
+    before: u64,
     previous: Option<(u8, f32)>,
     realized_pending: Option<(flow_layout::PendingGeometry, Hit)>,
     _deadline: iced::task::Handle,
@@ -269,6 +277,7 @@ impl Cagents {
             wait_for_slot: false,
             resume: Some(false),
             passes: 1,
+            before: runtime.snapshot.history.before,
             previous: None,
             realized_pending: None,
             _deadline: handle.abort_on_drop(),
@@ -341,7 +350,17 @@ impl Cagents {
         }
         let current = match_items(runtime, &pending.key, &pending.item);
         if current.is_empty() {
-            runtime.find_navigation.cancel_navigation();
+            // Its turn goes by another name once earlier messages join it.
+            let renamed = group_of(runtime, &pending.item)
+                .is_some_and(|key| !match_items(runtime, &key, &pending.item).is_empty());
+            let whole = &runtime.find_navigation.whole;
+            let wanted = whole.current().is_some_and(|hit| hit.item == pending.item);
+            if renamed && wanted {
+                runtime.find_navigation.cancel_navigation();
+                runtime.find_navigation.whole.return_to_match();
+                return self.go_to_match(target);
+            }
+            runtime.find_navigation.fall_short();
             return Task::none();
         }
         if pending.sources.is_empty() || !sources_match(runtime, &pending) {
@@ -696,6 +715,9 @@ impl Cagents {
             return Task::none();
         }
         if let Some(key) = key {
+            if runtime.find_navigation.whole.arriving() == Some(at) {
+                runtime.settle_find_seek(at);
+            }
             runtime.find_navigation.whole.arrived();
             runtime.find_index = runtime.find_matches.get_index_of(&key).unwrap_or_default();
             runtime.restore_find_disclosures();
@@ -705,16 +727,30 @@ impl Cagents {
         if runtime.find_navigation.pending.is_some() {
             runtime.find_navigation.cancel_navigation();
         }
+        runtime.find_navigation.whole.await_window(at);
         // A page on its way can move every place, so the window is asked for
         // once it has arrived.
         if !runtime.commands.is_idle()
             || runtime.queued.is_some()
             || !runtime.can_page()
             || runtime.snapshot.history_loading
-            || runtime.sought == Some(at)
-            || find_places(runtime).0.items.contains(&at)
         {
-            runtime.find_navigation.whole.await_window(at);
+            return Task::none();
+        }
+        // One that has arrived since the window was last searched has moved
+        // the match too, so that where it was asked for before says nothing
+        // until then.
+        let (window, places) = find_places(runtime);
+        let whole = &mut runtime.find_navigation.whole;
+        let behind = whole.align(&places);
+        let Some(at) = whole.arriving() else {
+            return Task::none();
+        };
+        if runtime.sought == Some(at)
+            || at
+                .checked_sub(behind)
+                .is_some_and(|at| window.items.contains(&at))
+        {
             return Task::none();
         }
         if !runtime.find_navigation.whole.arrive(at) {
@@ -839,8 +875,12 @@ impl Cagents {
             runtime.find_navigation.pending = Some(pending);
             return Task::none();
         }
+        let before = runtime.snapshot.history.before;
+        if std::mem::replace(&mut pending.before, before) != before {
+            pending.passes = 1;
+        }
         if pending.passes >= 16 {
-            runtime.find_navigation.cancel_navigation();
+            runtime.find_navigation.fall_short();
             return Task::none();
         }
         pending.passes += 1;
@@ -876,7 +916,7 @@ impl Cagents {
                 .as_ref()
                 .is_some_and(|pending| pending.intent.epoch == intent.epoch)
         {
-            runtime.find_navigation.cancel_navigation();
+            runtime.find_navigation.fall_short();
         }
     }
 }
@@ -1379,8 +1419,6 @@ impl Runtime {
             }
         }
     }
-    /// Counts the matches of the last scan of the window among those of the
-    /// whole conversation.
     /// Leaves the reader where they are, though the window may already be on
     /// its way to a match.
     pub(super) fn cancel_find_jump(&mut self) {
@@ -1396,6 +1434,22 @@ impl Runtime {
         }
     }
 
+    /// The match at `at` is loaded. A window asked for before earlier
+    /// messages moved it no longer says where the reader lands, nor is one
+    /// still to be waited for.
+    fn settle_find_seek(&mut self, at: u64) {
+        if !self.commands.is_idle() {
+            return;
+        }
+        self.sought = None;
+        if self.scroll_memory.landing().is_some_and(|land| land != at) {
+            self.scroll_memory
+                .land(at, crate::interaction::OVERFLOW_FADE);
+        }
+    }
+
+    /// Counts the matches of the last scan of the window among those of the
+    /// whole conversation.
     fn take_window_matches(&mut self) {
         let Some(accepted) = self.find_navigation.raw.accepted.clone() else {
             return;

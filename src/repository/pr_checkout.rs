@@ -28,6 +28,8 @@ pub struct ExistingPrCheckoutRequest {
     pub branch: ValidatedBranchName,
     pub head_repository: GitHubRepoKey,
     pub head_branch: ValidatedBranchName,
+    /// The branch is gone from GitHub, so the reviewed commit itself is fetched.
+    pub head_branch_deleted: bool,
     pub expected_head: Oid,
     pub remote: String,
     pub tracking: PrCheckoutTracking,

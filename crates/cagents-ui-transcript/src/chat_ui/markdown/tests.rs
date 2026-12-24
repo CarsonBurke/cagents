@@ -1520,3 +1520,159 @@ fn extracting_a_visible_span_range_does_not_style_the_hidden_paragraph() {
             .is_none_or(|cache| cache.spans.is_empty())
     );
 }
+
+/// Each paragraph's text, and each image as its address, name and place,
+/// within lists too.
+fn shown(items: &[Item]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            Item::Paragraph(text) => out.push(text.plain().to_string()),
+            Item::Image {
+                url, alt, place, ..
+            } => out.push(format!("[{} {url} {place:?}]", alt.plain())),
+            Item::List { bullets, .. } => {
+                for bullet in bullets {
+                    out.extend(shown(bullet.items()));
+                }
+            }
+            Item::Table { .. } => out.push("table".into()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    out
+}
+
+#[test]
+fn a_linked_or_named_picture_is_shown_beneath_the_text_that_names_it() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let committed = format!("https://github.com/o/r/blob/{commit}/after.webp?raw=true");
+    for (source, expected) in [
+        // A path written out in full keeps its text.
+        (
+            "It is in `/tmp/after.png`.".to_owned(),
+            vec![
+                "It is in /tmp/after.png.",
+                "[after.png /tmp/after.png Beneath]",
+            ],
+        ),
+        (
+            "See [the new page](shots/after.webp).".to_owned(),
+            vec![
+                "See the new page.",
+                "[the new page shots/after.webp Beneath]",
+            ],
+        ),
+        // Links alone are the pictures, under the names they were given.
+        (
+            "[Before](/a.png) | [After](file:///b.png)".to_owned(),
+            vec!["[Before /a.png Instead]", "[After file:///b.png Instead]"],
+        ),
+        (
+            "- Before: [before](/a.png)\n- After: [after](/b.png)".to_owned(),
+            vec![
+                "Before: before",
+                "[before /a.png Beneath]",
+                "After: after",
+                "[after /b.png Beneath]",
+            ],
+        ),
+        // Once is enough.
+        (
+            "![Shot](/a.png)\n\nSaved as [the shot](/a.png) and `/a.png`.".to_owned(),
+            vec!["[Shot /a.png Written]", "Saved as the shot and /a.png."],
+        ),
+        // Links keep their words unless every one of them is a picture here.
+        (
+            "[Shot](/a.png)\n\n[Open full size](/a.png)".to_owned(),
+            vec!["[Shot /a.png Instead]", "Open full size"],
+        ),
+        (
+            "[One](/a.png) [Again](/a.png)".to_owned(),
+            vec!["One Again", "[One /a.png Beneath]"],
+        ),
+        // A name without its folder, another kind of file, a web picture.
+        (
+            "`after.png`, `shots/after.png`, [notes](/a.md), [x](https://example.com/x.png)"
+                .to_owned(),
+            vec!["after.png, shots/after.png, notes, x"],
+        ),
+        ("| Shot |\n|---|\n| [x](/a.png) |".to_owned(), vec!["table"]),
+    ] {
+        assert_eq!(shown(Content::parse(&source).items()), expected, "{source}");
+    }
+    let content = Content::parse(&format!("Merged; [after]({committed}) shows it."));
+    assert_eq!(
+        shown(content.items()),
+        [
+            "Merged; after shows it.".to_owned(),
+            format!("[after {committed} Beneath]"),
+        ]
+    );
+    assert!(content.images().contains(committed.as_str()));
+}
+
+#[test]
+fn a_link_beside_its_own_picture_keeps_its_words() {
+    let content = Content::parse("![Shot](/a.png) [Open full size](/a.png)");
+    let items = shown(content.items());
+    assert_eq!(items[0], "[Shot /a.png Written]");
+    assert_eq!(items[1].trim(), "Open full size");
+    assert_eq!(items.len(), 2);
+}
+
+#[test]
+fn links_and_paths_show_eight_pictures_and_images_as_many_as_there_are() {
+    let count = |source: &str, place: Place| {
+        shown(Content::parse(source).items())
+            .iter()
+            .filter(|item| item.ends_with(&format!(" {place:?}]")))
+            .count()
+    };
+    let lines = |line: fn(usize) -> String| (0..10).map(line).collect::<String>();
+    let paths = lines(|index| format!("- `/tmp/{index}.png`\n"));
+    assert_eq!(count(&paths, Place::Beneath), 8);
+    let paragraphs = lines(|index| format!("See /tmp/{index}.png.\n\n"));
+    assert_eq!(count(&paragraphs, Place::Beneath), 8);
+    let images = lines(|index| format!("![{index}](/i/{index}.png)\n\n"));
+    assert_eq!(count(&images, Place::Written), 10);
+    assert_eq!(
+        count(&format!("{images}{paths}"), Place::Beneath),
+        8,
+        "images leave room for links"
+    );
+    // Links that don't all fit keep their words.
+    let links = lines(|index| format!("[{index}](/tmp/{index}.png) "));
+    assert_eq!(count(&links, Place::Instead), 0);
+    assert_eq!(count(&links, Place::Beneath), 8);
+}
+
+#[test]
+fn a_streamed_answer_shows_the_linked_pictures_the_whole_one_does() {
+    let many: String = (0..10)
+        .map(|index| format!("See /tmp/{index}.png.\n\n"))
+        .collect();
+    for source in [
+        many.as_str(),
+        "![Shot](/a.png)\n\nSee [the shot](/a.png) and /tmp/b.png too.\n\nThen /tmp/b.png again.\n",
+        "- one /tmp/a.png\n- two [b](/b.png)\n\nAnd /b.png.\n",
+        "| H | B |\n|---|---|\n| V | /tmp/a.png |\n| [x](/b.png) | W |\n\nOutside /tmp/c.png.\n",
+        "[Before](/a.png)\n\n[After](/b.png)\n",
+    ] {
+        let mut streamed = Content::new();
+        for (end, ch) in source.char_indices() {
+            streamed.push_str(ch.encode_utf8(&mut [0; 4]));
+            let prefix = &source[..end + ch.len_utf8()];
+            assert_eq!(
+                native_outline(streamed.items()),
+                native_outline(Content::parse(prefix).items()),
+                "{prefix:?}"
+            );
+            assert_eq!(
+                shown(streamed.items()),
+                shown(Content::parse(prefix).items()),
+                "{prefix:?}"
+            );
+        }
+    }
+}

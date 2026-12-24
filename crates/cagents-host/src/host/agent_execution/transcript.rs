@@ -10,7 +10,7 @@ use crate::host::file_revision::{FileRevision, modified_unix_ms};
 use crate::{
     agent::Provider,
     agent_execution::{
-        Authority, HostedSession, Placement, Surface,
+        Authority, HostedSession, Placement, ResultSummary, Surface,
         directory::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
@@ -18,7 +18,7 @@ use crate::{
         transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
     },
     chat::{
-        self, Item, ItemContent, Launch,
+        self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
     },
     model::TerminalId,
@@ -26,7 +26,7 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 mod antigravity;
@@ -124,6 +124,69 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     entries.pop().map(|entry| entry.id)
 }
 
+/// What the turn of `chat`'s conversation that the run key `key` names said
+/// and used, as its provider saved it. `None` where the provider doesn't save
+/// which prompt a run sent, or never had this one.
+///
+/// Codex counts what its whole conversation used, and goes on counting there
+/// when it is opened again, so only Claude's tokens are read. No transcript
+/// says what a turn cost.
+pub(super) fn turn(
+    host: &SharedHost,
+    chat: &chat::Session,
+    key: &str,
+) -> Result<Option<ResultSummary>, String> {
+    source(host, chat.id, false, Some(&chat.launch))?.turn(key)
+}
+
+/// `items`, oldest first, as the reply they make: what the agent said without
+/// its reasoning and its notes on the way, as a live turn reports it.
+fn reply<'a>(items: impl Iterator<Item = &'a Item>) -> String {
+    let mut reply = String::new();
+    for item in items {
+        if let ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Final,
+        } = &item.content
+            && item.role == Role::Assistant
+        {
+            if !reply.is_empty() {
+                reply.push_str("\n\n");
+            }
+            reply.push_str(text);
+        }
+    }
+    reply
+}
+
+/// The items after the message `prompt` of a Claude conversation, oldest
+/// first, or `None` if it isn't there.
+fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<Item>>, String> {
+    let mut after = Vec::new();
+    let mut seen = HashSet::new();
+    let (mut items, mut earlier) = history.newest()?;
+    for _ in 0..MAX_PAGES {
+        for item in items.iter().rev() {
+            // Each block of a message is an item under the message's ID.
+            if item.role == Role::User
+                && item.id.split_once(':').is_some_and(|(id, _)| id == prompt)
+            {
+                after.reverse();
+                return Ok(Some(after));
+            }
+            if seen.insert(item.id.clone()) && item.role == Role::Assistant {
+                after.push(item.clone());
+            }
+        }
+        if !earlier {
+            return Ok(None);
+        }
+        (items, earlier) = history.earlier()?;
+    }
+    Ok(None)
+}
+
 /// The conversation a resume hint names, with its provider.
 fn hinted_conversation(hint: &str) -> Option<(Provider, String)> {
     let recipe = crate::model::agent_recovery::recipe_from_hint(hint)?;
@@ -143,6 +206,8 @@ fn page(
     let mut seen = HashSet::new();
     let mut pages = 0;
     let mut exhausted = false;
+    // What the item after this one says of a turn stopped before it.
+    let mut stopped_by = None;
     'pages: loop {
         let skipped = match query.before.as_deref() {
             Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
@@ -164,7 +229,18 @@ fn page(
                 if !seen.insert(item.id.clone()) {
                     continue;
                 }
-                let recognized = recognize(item);
+                let mut recognized = recognize(item);
+                if let Some(notice) = stopped_by
+                    && crate::chat::is_stopped_notice(&item.content)
+                {
+                    crate::chat::explain_stop(
+                        recognized.get_or_insert_with(|| item.clone()),
+                        notice,
+                    );
+                    stopped_by = None;
+                } else if item.role != crate::chat::Role::System {
+                    stopped_by = crate::chat::stop_explained_by(item);
+                }
                 if !builder.push(recognized.as_ref().unwrap_or(item)) {
                     break 'pages;
                 }
@@ -636,16 +712,20 @@ pub(super) fn source(
                 match handle.observe_conversation() {
                     Ok(observation) => {
                         agent_seen = Some(observation.agent.is_some());
+                        // What was recorded before this look can be another
+                        // agent's.
+                        let last = host
+                            .presentation()
+                            .transcript_source(id)
+                            .and_then(|(_, last)| last)
+                            .filter(|hint| hinted_conversation(hint).is_some());
                         // Once the agent has left, only the conversation it
                         // was last seen in is still here to read.
-                        let left = observation.agent.is_none();
-                        let names_conversation =
-                            |hint: &String| hinted_conversation(hint).is_some();
-                        left.then(|| handle.last_agent_hint())
-                            .flatten()
-                            .filter(names_conversation)
-                            .or(observation.hint)
-                            .or_else(|| recorded.filter(names_conversation))
+                        if observation.agent.is_none() {
+                            last.or(observation.hint)
+                        } else {
+                            observation.hint.or(last)
+                        }
                     }
                     Err(_) => recorded,
                 }
@@ -699,11 +779,12 @@ fn terminal_launch(
         .and_then(observed_launch_from_hint)
         .and_then(|recipe| Some((Provider::recognize_launch(&recipe)?, recipe)))
     else {
-        return Err(
-            "No agent is running in this terminal now, so it has no conversation to read. \
-            Retry while its agent is in the foreground."
+        return Err(match terminal.cached_agent_process() {
+            Some(process) => unidentified(process.provider),
+            None => "No agent is running in this terminal now, so it has no conversation to read. \
+                Retry while its agent is in the foreground."
                 .into(),
-        );
+        });
     };
     if observe
         && provider == Provider::Antigravity
@@ -722,11 +803,15 @@ fn terminal_launch(
             ),
         };
     }
-    Err(format!(
+    Err(unidentified(provider))
+}
+
+fn unidentified(provider: Provider) -> String {
+    format!(
         "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
         a message yet, send it one, then retry.",
         provider.label()
-    ))
+    )
 }
 
 impl Source {
@@ -765,6 +850,39 @@ impl Source {
                 Err("This provider's history is read from its event log".into())
             }
         }
+    }
+
+    /// See [`turn`].
+    fn turn(&self, key: &str) -> Result<Option<ResultSummary>, String> {
+        let (text, usage) = if let Some(prompt) = key.strip_prefix("claude:") {
+            let Some(items) = after_prompt(&mut Claude::open(&self.launch)?, prompt)? else {
+                return Ok(None);
+            };
+            let usage = cagents_conversation_history::usage::read::claude_turn(
+                &self.path()?,
+                prompt,
+                &AtomicBool::new(false),
+            );
+            (reply(items.iter()), usage.unwrap_or_default())
+        } else if let Some(message) = key.strip_prefix("codex:") {
+            let rollout = Rollout::open(&self.path()?)?;
+            let Some(items) = rollout
+                .after_message(message)
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            (reply(items.iter()), chat::Usage::default())
+        } else {
+            return Ok(None);
+        };
+        let mut turn = ResultSummary {
+            text,
+            usage,
+            ..Default::default()
+        };
+        turn.bound();
+        Ok(Some(turn))
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
@@ -1328,6 +1446,71 @@ mod tests {
         )
     }
 
+    /// The turn a run was in when it was cut off is read by the message that
+    /// began it, never as the latest one.
+    #[test]
+    fn a_codex_turn_is_what_followed_the_runs_own_message() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let asked = |id: &str| {
+            let item = serde_json::json!({"type":"event_msg","payload":{"type":"item_completed",
+                "item":{"type":"UserMessage","id":"item","client_id":id,"content":[]}}});
+            format!("{item}\n")
+        };
+        let note = saved_message("n", "Looking.").replace(
+            "\"role\":\"assistant\"",
+            "\"role\":\"assistant\",\"phase\":\"commentary\"",
+        );
+        let saved = [
+            TURN,
+            &asked("first"),
+            &saved_message("a", "Before."),
+            TURN,
+            &asked("second"),
+            &saved_message("b", "Half."),
+            &note,
+            &saved_message("c", "More."),
+        ]
+        .concat();
+        std::fs::write(path, saved).unwrap();
+        let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.text);
+        assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
+        assert_eq!(turn("codex:never-saved"), None);
+        // As an older version named it.
+        assert_eq!(turn("codex-request:cagents-3"), None);
+    }
+
+    #[test]
+    fn a_claude_turn_is_what_followed_the_runs_own_prompt() {
+        let text = |id: &str, role, thinking, text: &str| Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        };
+        let mut history = Whole(Arc::new(vec![
+            text("first:0", Role::User, false, "Do it"),
+            text("m1:0", Role::Assistant, false, "Before."),
+            text("second:0", Role::User, false, "Go on"),
+            text("m2:0", Role::Assistant, true, "Hm."),
+            text("m2:1", Role::Assistant, false, "Half."),
+            text("steer:0", Role::User, false, "Also this"),
+            text("m3:0", Role::Assistant, false, "More."),
+        ]));
+        let mut turn = |prompt| {
+            after_prompt(&mut history, prompt)
+                .unwrap()
+                .map(|items| reply(items.iter()))
+        };
+        assert_eq!(turn("second").as_deref(), Some("Half.\n\nMore."));
+        assert_eq!(turn("secon"), None);
+    }
+
     fn saved_message(id: &str, text: &str) -> String {
         format!(
             "{}\n",
@@ -1348,6 +1531,43 @@ mod tests {
             tools: true,
             full: false,
         }
+    }
+
+    /// A saved transcript reads as the window shows it: a turn an update
+    /// stopped isn't the person's stop, and their own stop stays theirs.
+    #[test]
+    fn a_turn_an_update_stopped_is_not_read_as_the_persons_stop() {
+        let asked = |id: &str, text: &str| Item {
+            id: id.into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let items = Arc::new(vec![
+            chat::stopped_notice("theirs".into()),
+            asked("asked", "Try the other way"),
+            chat::stopped_notice("updated".into()),
+            asked("carried-on", chat::CONTINUE_AFTER_UPDATE),
+        ]);
+        let mut query = query(None);
+        query.limit = 10;
+        let (entries, _) = page(&mut Whole(items), &query, |_| None).unwrap();
+        let summary = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| match &entry.content {
+                    Content::Delivery { summary, .. } => Some(summary.as_str()),
+                    _ => None,
+                })
+        };
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
     }
 
     #[test]

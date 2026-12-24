@@ -22,6 +22,9 @@ pub enum Kind {
     /// A path, absolute or relative to the conversation's working directory,
     /// or a `file:` URL.
     Local,
+    /// A picture on GitHub at a full commit, which the conversation's own
+    /// repository may hold. It is never fetched.
+    Committed,
     Web,
     /// Inline data or another scheme, which is not previewed.
     Other,
@@ -34,6 +37,7 @@ impl Kind {
         }
         match Url::parse(url) {
             Ok(parsed) => match parsed.scheme() {
+                "https" if crate::chat_pictures::committed(url).is_some() => Self::Committed,
                 "http" | "https" => Self::Web,
                 "file" if parsed.to_file_path().is_ok() => Self::Local,
                 _ => Self::Other,
@@ -48,6 +52,32 @@ impl Kind {
 /// be read, rather than a one-line link.
 pub fn previewed(url: &str) -> bool {
     Kind::of(url) == Kind::Local
+}
+
+/// Whether a link to `url`, written as `words`, shows the picture it names as
+/// well: a file named in full or a picture at a commit however it is
+/// written, and a relative path only where the author linked it. One merely
+/// mentioned may be from any folder.
+pub fn shows_link(url: &str, words: &str) -> bool {
+    match Kind::of(url) {
+        Kind::Committed => true,
+        Kind::Local => {
+            let named_in_full = Path::new(url).is_absolute() || Url::parse(url).is_ok();
+            crate::chat_pictures::names_picture(url) && (named_in_full || words != url)
+        }
+        Kind::Web | Kind::Other => false,
+    }
+}
+
+/// The last part of `url`, without what follows its path.
+pub fn file_name(url: &str) -> &str {
+    let path = match url.find("://") {
+        Some(_) => url.split(['?', '#']).next().unwrap_or(url),
+        None => url,
+    };
+    path.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or(url)
 }
 
 /// `handle`'s pixels, sized as a conversation draws an image.
@@ -175,6 +205,17 @@ mod tests {
         assert_eq!(Kind::of("file:///var/tmp/a%20b.png"), Kind::Local);
         assert_eq!(Kind::of("https://example.com/x.png"), Kind::Web);
         assert_eq!(Kind::of("HTTP://example.com/x.png"), Kind::Web);
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            Kind::of(&format!(
+                "https://github.com/o/r/blob/{commit}/x.webp?raw=true"
+            )),
+            Kind::Committed
+        );
+        assert_eq!(
+            Kind::of("https://github.com/o/r/blob/main/x.webp"),
+            Kind::Web
+        );
         assert_eq!(Kind::of("data:image/png;base64,AAAA"), Kind::Other);
         assert_eq!(Kind::of("file://host/x.png"), Kind::Other);
         assert_eq!(Kind::of(""), Kind::Other);

@@ -155,6 +155,90 @@ fn a_repeat_whose_press_went_elsewhere_is_not_sent_to_the_program() {
     assert_eq!(keys(&terminal.peer), []);
 }
 
+/// The key-up of a key held while a shortcut moves the focus, or while the
+/// window loses the keyboard, never comes here. The program is told anyway, or
+/// it would take the key for held.
+#[test]
+fn leaving_releases_the_keys_still_held() {
+    use keyboard::key::Code;
+    let plain = keyboard::Modifiers::empty();
+    let j = keyboard::Key::Character("j".into());
+    let pressed = (KeyAction::Press, TerminalKey::Character('j'));
+    let released = (KeyAction::Release, TerminalKey::Character('j'));
+    let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+    let mut terminal = Mounted::new();
+
+    terminal.send(down(j.clone(), Code::KeyJ, plain, false));
+    terminal.widget.model_focused = false;
+    terminal.send(redraw());
+    terminal.send(redraw());
+    assert_eq!(keys(&terminal.peer), [pressed, released]);
+
+    terminal.widget.model_focused = true;
+    terminal.send(redraw());
+    assert_eq!(keys(&terminal.peer), [], "returning presses nothing");
+
+    terminal.send(down(j.clone(), Code::KeyJ, plain, false));
+    terminal.send(Event::Window(window::Event::Unfocused));
+    assert_eq!(keys(&terminal.peer), [pressed, released]);
+
+    // Switching tabs takes the widget down without another event.
+    terminal.send(down(j, Code::KeyJ, plain, false));
+    let Mounted { peer, tree, .. } = terminal;
+    drop(tree);
+    assert_eq!(keys(&peer), [pressed, released]);
+}
+
+/// Typing brings a view scrolled into the history back to the prompt. A
+/// modifier on its own types nothing, an alternate screen has no history, and
+/// the reader can turn this off.
+#[test]
+fn typing_returns_a_scrolled_view_to_the_prompt() {
+    use keyboard::key::{Code, Named};
+    let plain = keyboard::Modifiers::empty();
+    let typed = || {
+        down(
+            keyboard::Key::Character("l".into()),
+            Code::KeyL,
+            plain,
+            false,
+        )
+    };
+    let scrolled = |alternate_screen| {
+        let mut terminal = Mounted::new();
+        let mut snapshot = (*terminal.widget.handle.frame()).clone();
+        snapshot.scroll.total = 100;
+        snapshot.scroll.len = 20;
+        snapshot.scroll.offset = 30;
+        snapshot.scroll.alternate_screen = alternate_screen;
+        terminal.widget.snapshot_override = Some(Arc::new(snapshot));
+        terminal
+    };
+
+    let mut terminal = scrolled(false);
+    terminal.send(down(
+        keyboard::Key::Named(Named::Shift),
+        Code::ShiftLeft,
+        plain,
+        false,
+    ));
+    assert!(terminal.state().owed_scroll.is_none());
+    terminal.send(typed());
+    assert!(matches!(
+        terminal.state().owed_scroll,
+        Some(ViewportScroll::Bottom)
+    ));
+
+    let mut terminal = scrolled(false);
+    terminal.widget.scroll_on_input = false;
+    terminal.send(typed());
+    assert!(terminal.state().owed_scroll.is_none());
+
+    let mut terminal = scrolled(true);
+    terminal.send(typed());
+    assert!(terminal.state().owed_scroll.is_none());
+}
+
 /// The copy chord is the widget's. When its Shift (or Command) comes up first,
 /// the held key repeats as the program's own chord, which for Control+C is an
 /// interrupt: the program never had the press, so it gets no repeat either.
