@@ -271,6 +271,8 @@ pub(super) struct Unsent {
     /// How the message waiting for them was to be sent, if one was. Sending
     /// them again sends it too.
     pub(super) send: Option<PromptMode>,
+    /// What did arrive, for a pane this goes on in after its own is replaced.
+    arrived: Vec<Arrived>,
 }
 
 impl Unsent {
@@ -307,19 +309,13 @@ impl Pending {
         }
     }
 
-    /// Leaves out of a drop the files a device is being sent already. Those
-    /// it didn't receive before go with this drop, not a second time.
-    fn send_once(&mut self, items: &mut Vec<file_drop::Item>) {
+    /// Files a device didn't receive go with a drop that has them, not a
+    /// second time. Answers whether a message was waiting for nothing else.
+    fn take_over_unsent(&mut self, items: &[file_drop::Item]) -> bool {
         use file_drop::Item;
 
-        let on_its_way = |path: &PathBuf| {
-            self.sources
-                .values()
-                .any(|source| matches!(source, Source::Files(files) if files.contains(path)))
-        };
-        items.retain(|item| !matches!(item, Item::File(path) if on_its_way(path)));
         let Some(unsent) = &mut self.unsent else {
-            return;
+            return false;
         };
         unsent.sources.retain_mut(|source| {
             let Source::Files(files) = source else {
@@ -332,13 +328,19 @@ impl Pending {
             });
             !files.is_empty()
         });
-        if unsent.sources.is_empty() {
-            self.unsent = None;
+        if !unsent.sources.is_empty() {
+            return false;
         }
+        self.unsent
+            .take()
+            .is_some_and(|unsent| unsent.send.is_some())
     }
 
     /// The files a device received that are still among `attachments`.
     fn arrived(&mut self, attachments: &[Attachment]) -> Vec<Sent> {
+        if let Some(unsent) = &mut self.unsent {
+            self.arrived.append(&mut unsent.arrived);
+        }
         self.arrived.retain(|arrived| {
             attachments
                 .iter()
@@ -398,9 +400,13 @@ impl Pending {
                 sources: Vec::new(),
                 reason: String::new(),
                 send: None,
+                arrived: Vec::new(),
             });
             kept.sources.extend(self.sources.values().cloned());
             kept.reason = unsent::REOPENED.into();
+        }
+        if let Some(unsent) = &mut unsent {
+            unsent.arrived.extend(self.arrived.iter().cloned());
         }
         unsent
     }
@@ -414,6 +420,7 @@ impl Pending {
             sources: Vec::new(),
             reason: String::new(),
             send: None,
+            arrived: Vec::new(),
         });
         unsent.sources.extend(sources);
         unsent.reason = reason;
@@ -1503,7 +1510,7 @@ impl Cagents {
     fn stage_dropped_files(
         &mut self,
         job: Work<draft_input::Files>,
-        mut dropped: file_drop::Dropped,
+        dropped: file_drop::Dropped,
         provider: Provider,
         permit: Result<OwnedSemaphorePermit, clipboard_image::StagingError>,
         timed_out: &'static str,
@@ -1516,11 +1523,14 @@ impl Cagents {
         let mut arrived = Vec::new();
         if remote
             && permit.is_ok()
-            && let Dropped::Items(items) = &mut dropped
+            && let Dropped::Items(items) = &dropped
             && let Some(runtime) = self.chat_runtime_mut(job.target())
         {
-            runtime.attachment_inserts.send_once(items);
             arrived = runtime.attachment_inserts.arrived(&runtime.attachments);
+            if runtime.attachment_inserts.take_over_unsent(items) {
+                // Its row said that the message waited; it no longer does.
+                runtime.renew_standing(composer_note::Standing::SendAgain, SEND_AGAIN);
+            }
         }
         let fallback = drop_insertion(&dropped, None, unsent::FAILED);
         // Should the pane leave the primary before the files are staged,
@@ -1978,6 +1988,7 @@ impl Cagents {
             return Task::none();
         };
         runtime.drop_attempt_note();
+        runtime.attachment_inserts.arrived.extend(unsent.arrived);
         let provider = runtime.session.launch.provider;
         // Attaching more stops a Send waiting for what is loading already;
         // it goes on waiting, for these too.
@@ -3316,52 +3327,49 @@ pub(super) mod tests {
     #[test]
     fn a_set_dropped_again_sends_a_device_only_what_it_is_missing() {
         let directory = tempfile::tempdir().unwrap();
-        let file = |name: &str| {
+        let [first, second] = ["first.txt", "second.txt"].map(|name| {
             let path = directory.path().join(name);
             std::fs::write(&path, name).unwrap();
             path
-        };
-        let paths = ["first.txt", "second.txt", "third.txt", "new.txt"].map(file);
-        let [first, second, third, new] = &paths;
-        let on_device = Attachment::file("/device/first.txt");
+        });
+        let on_device = [Attachment::file("/device/first.txt")];
         let _admission = attachment_draft::test_admission();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Claude, Some("dropped-again"));
         let target = chat_runtime(&app, card).target;
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        let id = runtime.begin_attachment_insert().id();
-        let pending = &mut runtime.attachment_inserts;
-        pending
-            .sources
-            .insert(id, Source::Files(vec![second.clone()]));
-        pending.keep_unsent(
-            vec![Source::Files(vec![third.clone()])],
-            "Stopped.".into(),
-            None,
-        );
-        pending.arrived = arrivals(
-            vec![Sent::read(first), Sent::read(third)],
-            std::slice::from_ref(&on_device),
-        );
-        assert_eq!(pending.arrived.len(), 1, "the third file never arrived");
+        let pending = &mut app.chat_runtime_mut(target).unwrap().attachment_inserts;
+        pending.arrived = arrivals(vec![Sent::read(&first), Sent::read(&second)], &on_device);
+        assert_eq!(pending.arrived.len(), 1, "the second file never arrived");
+        let missing = |pending: &mut Pending, send| {
+            pending.keep_unsent(
+                vec![Source::Files(vec![second.clone()])],
+                "Stopped.".into(),
+                send,
+            );
+        };
+        missing(pending, Some(PromptMode::Send));
 
-        let mut items = paths.clone().map(file_drop::Item::File).to_vec();
-        pending.send_once(&mut items);
-        let left: Vec<_> = items
-            .iter()
-            .map(|item| match item {
-                file_drop::Item::File(path) => path,
-                _ => panic!("only files were dropped"),
-            })
-            .collect();
-        assert_eq!(left, [first, third, new], "the second is on its way");
-        assert!(pending.unsent.is_none(), "the third goes with this drop");
+        // The pane is replaced, and its draft goes on in another.
+        let left = pending.left_unsent();
+        pending.arrived.clear();
+        pending.unsent = left;
+        let has_first =
+            |arrived: &[Sent]| Sent::read(&first).is_some_and(|file| arrived.contains(&file));
+        assert!(has_first(&pending.arrived(&on_device)));
 
-        let again =
-            |arrived: &[Sent]| Sent::read(first).is_some_and(|file| arrived.contains(&file));
-        assert!(again(&pending.arrived(std::slice::from_ref(&on_device))));
-        std::fs::write(first, "changed since").unwrap();
-        assert!(!again(&pending.arrived(&[on_device])));
+        let item = |path: &PathBuf| file_drop::Item::File(path.clone());
+        assert!(!pending.take_over_unsent(&[item(&first)]));
+        assert!(pending.unsent.is_some(), "the drop was without the second");
+        assert!(
+            pending.take_over_unsent(&[item(&first), item(&second)]),
+            "a message waited for it"
+        );
+        assert!(pending.unsent.is_none(), "the second goes with this drop");
+        missing(pending, None);
+        assert!(!pending.take_over_unsent(&[item(&second)]));
+
+        std::fs::write(&first, "changed since").unwrap();
+        assert!(!has_first(&pending.arrived(&on_device)));
         assert!(pending.arrived(&[]).is_empty(), "taken off the message");
         assert!(pending.arrived.is_empty());
     }
