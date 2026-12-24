@@ -89,6 +89,23 @@ e65cfab6  reviewer  claude    Succeeded  4d29f256
 hint: `cagents agent status AGENT` shows its latest result
 ```
 
+A prompt sent while the agent works waits, unsent, and starts once that work
+ends, in the order things were sent. `agent send --interrupt` stops the work
+instead, and its prompt is what the agent reads next: prompts and messages
+already waiting keep their order behind it. Of two sent this way, the later
+goes first. A run that already began and goes on by itself, such as one a
+usage limit stopped, still finishes first. The command also stops a turn the
+agent started on its own. Where it can't stop anything, as when a message the
+person queued goes next, it fails and says that nothing was stopped; its prompt
+stays accepted, ahead of the others, so don't send it again. With `--json` the
+error's `details.run` is its run. A turn a person started in an agent they took
+over from a session is theirs, so it goes on.
+
+`agent wait AGENT` follows the last run that waits, which can be an older prompt
+once one has gone ahead of it. The command prints
+`agent wait` with the whole ID of the prompt's own run for that reason; a prefix
+finds only the run that `agent list` shows.
+
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
@@ -183,7 +200,7 @@ A conversation that started agents need not wait for them, nor set a timer: once
 
 Waiting commands use exit code **0** for success, **3** for timeout, **4** for failed, cancelled or interrupted work, and **5** for input, approval or an arrived message requiring attention. General errors remain **1** and usage errors **2**. This applies to `agent wait`, `agent spawn --wait`, `agent send --wait`, and `automation propose --wait` / `automation proposal --wait` (pending at the deadline is 3; declined is 4). `terminal wait` timeout also returns 3. An uncompleted wait never returns success. With `--any`, the first ready run in polling order determines the outcome. With all handles, failure outranks input/approval, which outranks timeout, which outranks success. Results retain each run's individual outcome.
 
-`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run. Both act only while the agent's latest run is active, and as its owner rather than as a person taking it over, so the agent stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, they are refused: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
+`requests` lists what an agent is waiting on: each request's ID, its actions, and its fields with their choices. `answer` sends one of the listed actions, with `--field FIELD=VALUE` repeated for several fields or values. A choice is given as `requests` lists it, usually by its label, which the daemon turns into the value the agent named it by; the daemon rejects a request, action, or field the agent did not ask for. Field values are command arguments, visible to other local processes, so do not pass secrets this way. `interrupt` stops the active run and withdraws, unsent, the prompts its owner left waiting behind it, naming them; messages other sessions sent stay, and the earliest runs next. With `--json` these are `data.withdrawn` and `data.next`, run IDs that a daemon older than the command leaves out. Both act only while the agent's latest run is active, and as its owner rather than as a person taking it over, so the agent stays under its owner's control. An agent may refuse its child's tool request or consent request (Claude's `deny`, Codex's `decline`, `cancel` or `deny`), but approves one only when nothing asks the agent itself, as in `bypassPermissions`; otherwise a person answers it in the child's pane or console in cagents. A person's answer to such a request, including an Oh My Pi child's question, doesn't take the child over, so the agent keeps its controls. Questions are answered as before, except that such an agent may only cancel an Oh My Pi child's, since Oh My Pi asks its tool approvals as questions. Once a person has taken the agent over in cagents or its console, they are refused: its turns and the questions they raise are that person's. Secret field values the provider prefilled are never returned.
 
 A run moves from `Accepted` to `Running`, may enter `Waiting`, and finishes as `Succeeded`, `Failed`, `Cancelled`, or `Interrupted`. A provider that exits with a failure status or by a signal before its final result leaves the run `Failed`, shown as `Failed (exit 3)`, with the diagnostic saying so and quoting its last line of stderr. A clean exit without a result, or one cagents could not observe, leaves it `Interrupted`. Waiting returns promptly so a caller can route the approval/question to a person. It is not successful completion. The result contains provider-correlated text, usage, an optional diagnostic, and an explicit truncation flag. Text is bounded to 1 MiB; diagnostics to 16 KiB. Terminal output is never scraped to infer completion.
 

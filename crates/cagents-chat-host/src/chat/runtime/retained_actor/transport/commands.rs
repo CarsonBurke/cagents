@@ -881,13 +881,21 @@ impl RemoteActor {
         including_subagents: bool,
         by_owner: bool,
     ) -> Result<(), Rejection> {
-        let receiver = self
-            .enqueue_payload(InputPayload::Interrupt {
-                run,
-                including_subagents,
-                by_owner,
-            })
-            .map_err(Rejection::Refused)?;
+        self.request_stop(InputPayload::Interrupt {
+            run,
+            including_subagents,
+            by_owner,
+        })
+    }
+
+    /// Stops the parent turn numbered `generation`, for a helper that
+    /// [`stops_one_turn`](super::Resident::stops_one_turn).
+    pub fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
+        self.request_stop(InputPayload::InterruptTurn { generation })
+    }
+
+    fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
+        let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
         receiver
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_STOP.into()))?

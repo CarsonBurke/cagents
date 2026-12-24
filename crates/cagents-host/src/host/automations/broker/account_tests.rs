@@ -205,6 +205,9 @@ impl Fixture {
 
     /// Has the courier look at every held run now.
     fn look(&self) {
+        // A pass under way may have read the runs before they changed, and
+        // would put the next look off for a minute once it is done.
+        self.courier.as_ref().unwrap().wake_and_wait_for_scan();
         self.looked();
         let mailbox = self.host.services().mailbox().unwrap();
         mailbox.continuations().look_now();
