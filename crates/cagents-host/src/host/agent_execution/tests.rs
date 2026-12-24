@@ -5,6 +5,7 @@ mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -460,6 +461,11 @@ while IFS= read -r frame; do
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
           held=1
+          # A tool that outlives its provider, in the provider's group.
+          if [ -e "$HOME/../leave-survivor" ]; then
+            sleep 300 </dev/null >/dev/null 2>&1 &
+            printf '%s\n' "$!" > "$HOME/../survivor-pid"
+          fi
           : > "$HOME/../turn-open"
           continue
           ;;

@@ -2105,6 +2105,9 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
 /// The verified retirement this leaves is what lets a resume prepare a
 /// successor on the same conversation; nothing the actor held is resubmitted.
 ///
+/// An actor whose helper died is settled the same way once nothing it ran is
+/// left, and refused until then.
+///
 /// Returns false, changing nothing, unless `source` names this daemon's
 /// attachment, its actor is retained and its provider has exited. A provider
 /// that is still running is never ended here. An exit the provider did not
@@ -2122,7 +2125,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         if !chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.proof.as_ref() != Some(state.proof())
             || record.handle().actor_identity().is_none()
-            || !record.handle().is_completed()
+            || !(record.handle().is_completed() || record.handle().lost_helper())
             || record.handle().is_close_only()
             || record.returning_terminal()
         {
@@ -2135,7 +2138,9 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         }
         (
             super::CloseTarget::from_record(record),
-            if record.handle().provider_parked() {
+            if record.handle().lost_helper() {
+                Ending::Lost
+            } else if record.handle().provider_parked() {
                 Ending::ReopeningParked
             } else {
                 Ending::Stopped
@@ -2153,6 +2158,46 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     )
     .map_err(chat::protocol::SetupError::Unavailable)?;
     Ok(true)
+}
+
+/// Settles each chat whose helper process died while this daemon kept
+/// running, as a daemon that starts after a crash finds one: its agent goes on
+/// by itself where it can, and a window that shows it opens it again. Returns
+/// whether one is left to look at later, as while something its provider
+/// started still runs.
+pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
+    let mut left = false;
+    for id in host.chat_presentation().lost_helpers() {
+        let found = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .get(&id)
+                .and_then(|record| Some((record.session(), record.handle().actor_identity()?)))
+        };
+        let Some((source, identity)) = found else {
+            continue;
+        };
+        let owner = &identity.record;
+        let settled = chat::runtime::retained_actor_abandoned(&owner.holder, &owner.root)
+            .and_then(|gone| {
+                if !gone {
+                    return Ok(false);
+                }
+                // One being handed to its console is left as it is, and that
+                // can still fail.
+                let ended = finish_exited_attachment_for_start(host, &source)
+                    .map_err(|failure| failure.to_string())?;
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                Ok(ended || !state.chats.contains_key(&id))
+            })
+            .unwrap_or_else(|error| {
+                tracing::warn!(chat = %id, %error, "cannot settle a chat whose helper died");
+                false
+            });
+        left |= !settled;
+    }
+    left
 }
 
 /// [`finish_exited_attachment_for_start`] for the agent in `id` and the console
@@ -3065,6 +3110,9 @@ enum Ending {
     /// A daemon stop ended it: the agent keeps its pane and channel, and its
     /// final attention stays, so the conversation resumes in place.
     Stopped,
+    /// Its helper died and nothing it ran is left. As [`Self::Stopped`], but
+    /// nobody asked for it, so what its agent was doing goes on.
+    Lost,
     /// The already parked resident remains the conversation's logical
     /// attachment until a successor commits its adoption.
     ReopeningParked,
@@ -3074,13 +3122,14 @@ impl Ending {
     fn preflight(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::preflight_retirement(host, source),
-            Self::Stopped | Self::ReopeningParked => Ok(()),
+            Self::Stopped | Self::Lost | Self::ReopeningParked => Ok(()),
         }
     }
 
     fn end(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::retired(host, source),
+            Self::Lost => super::super::agent_execution::lost(host, source),
             Self::Stopped | Self::ReopeningParked => {
                 super::super::agent_execution::stopped(host, source)
             }
@@ -3331,7 +3380,7 @@ fn close_with_target_inner(
                 }
                 Some(owner) if !chat::native_holder::retire_abandoned(owner)? => {}
                 _ => {
-                    let console = settle_lost_actor(host, requested, &proof, || {
+                    let console = settle_lost_actor(host, requested, &proof, ending, || {
                         super::console_relaunch::close_orphaned(host, requested, &proof)
                     })?;
                     if let Some(console) = console {
@@ -3477,8 +3526,9 @@ fn close_with_target_inner(
             RetirementInspection::ExitedUnproved => {
                 // The resident's actor died without its retirement. As with
                 // no resident, a person's Close settles once nothing of it
-                // can still run, and then the resident goes too.
-                if ending != Ending::Closed {
+                // can still run, and then the resident goes too. So does one
+                // found lost, whose agent stays open.
+                if !matches!(ending, Ending::Closed | Ending::Lost) {
                     return Err(RETIREMENT_UNPROVED.into());
                 }
                 if !chat::native_holder::retire_abandoned(&identity.record)? {
@@ -3487,8 +3537,11 @@ fn close_with_target_inner(
                     let holds = super::Holds::Running;
                     return Err(super::lost_execution_refusal(&source, holds));
                 }
-                let console = settle_lost_actor(host, &source, &proof, || {
+                let console = settle_lost_actor(host, &source, &proof, ending, || {
                     let Some((terminal, worker)) = &paired else {
+                        if ending == Ending::Lost {
+                            return Ok(None);
+                        }
                         return super::console_relaunch::close_attached(host, source.id, &proof);
                     };
                     target
@@ -3632,18 +3685,38 @@ fn settle_lost_actor<T>(
     host: &SharedHost,
     source: &Session,
     proof: &HostSessionProof,
+    ending: Ending,
     close_console: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let actor = Session {
         terminal: None,
         ..source.clone()
     };
-    super::refuse_scheduled_agent(host, &actor)?;
+    if ending == Ending::Closed {
+        super::refuse_scheduled_agent(host, &actor)?;
+    }
     if let Some(holds) = super::what_holds(host, &actor, proof)? {
         return Err(super::lost_execution_refusal(source, holds));
     }
     let console = close_console()?;
-    super::settle_lost_execution(host, &actor, proof)?;
+    if ending == Ending::Closed {
+        super::settle_lost_execution(host, &actor, proof)?;
+    } else {
+        ending.end(host, source)?;
+        // An agent held since the last daemon is still bound to the
+        // descriptor that one issued.
+        let bound = super::super::agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retained_agent_sources(source.id)?;
+        for bound in bound {
+            if let crate::agent_execution::HostedSession::Chat(bound) = bound
+                && !crate::agent_execution::same_chat_process(&bound, source)
+            {
+                ending.end(host, &bound)?;
+            }
+        }
+    }
     Ok(console)
 }
 
@@ -3735,6 +3808,17 @@ fn remove_closed_resident(
             state.retire_terminal(terminal.id);
         }
         let removed = state.remove_chat(source.id);
+        // A window left with it would show a conversation nothing runs any
+        // more. One that loses its connection opens the conversation again.
+        if ending == Ending::Lost
+            && let Some(record) = &removed
+        {
+            for client in record.stream().subscribers.keys() {
+                if let Some(delivery) = state.clients.get(client) {
+                    delivery.close_after_drain();
+                }
+            }
+        }
         // Ordinary Close may finish a previously failed initialization too.
         // Clear only the startup captured by this fully retired attachment;
         // a replacement owner or an unproved teardown retains its reservation.
@@ -3757,7 +3841,7 @@ fn remove_closed_resident(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
-                Ending::Stopped | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
                     notifications.clear_session_waiting(source.id)
                 }
             }
@@ -3991,7 +4075,7 @@ fn close_verified_unattached(
         if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
-                Ending::Stopped | Ending::ReopeningParked => {
+                Ending::Stopped | Ending::Lost | Ending::ReopeningParked => {
                     notifications.clear_session_waiting(requested.id)
                 }
             }
