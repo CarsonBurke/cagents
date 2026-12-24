@@ -594,6 +594,7 @@ mod tests {
         let at_home = presence("main", true);
         let mut event = notice(Kind::Succeeded).event;
         event.target = Target::Session(at_home.focused.unwrap());
+        event.source_session = at_home.focused;
         let mut windows = BTreeMap::from([(OWN, at_home.clone())]);
         presenters.attend(&windows, start, false);
         handover.attended = presenters.attended(start);

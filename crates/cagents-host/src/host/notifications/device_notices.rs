@@ -34,8 +34,10 @@ pub(in crate::host) type Outcome = Result<Vec<Uuid>, String>;
 pub(super) struct Posted {
     pub notice: Uuid,
     pub window: String,
-    /// Whether it quotes the conversation.
-    pub quotes: bool,
+    /// Whether it quotes the conversation. `None` for one an earlier daemon
+    /// posted, until this computer's settings, taken to be the ones it was
+    /// posted by, say.
+    pub quotes: Option<bool>,
 }
 
 #[derive(Default)]
@@ -98,7 +100,7 @@ impl DeviceNotices {
                     .or_insert_with(|| Posted {
                         notice: *notice,
                         window: claim.window.clone(),
-                        quotes: event.content.is_some(),
+                        quotes: None,
                     });
             }
         }
@@ -169,34 +171,37 @@ impl DeviceNotices {
         let post = wanted
             .into_iter()
             .filter_map(|(id, (claim, notice, event))| {
-                let posted = Posted {
-                    notice,
-                    window: claim.window.clone(),
-                    quotes: policy.message_previews && event.content.is_some(),
-                };
-                match self.posted.get_mut(&id) {
+                let quotes = policy.message_previews && event.content.is_some();
+                if let Some(current) = self
+                    .posted
+                    .get_mut(&id)
+                    .filter(|current| current.notice == notice)
+                {
+                    let quoted = *current.quotes.get_or_insert(quotes);
                     // Turning previews off, here or there, takes back what a
                     // notice quotes. Turning them on announces nothing again.
-                    Some(current)
-                        if current.notice == notice && (posted.quotes || !current.quotes) =>
-                    {
+                    if quotes || !quoted {
                         // Two windows can work with one device.
-                        current.window = posted.window;
-                        None
+                        current.window.clone_from(&claim.window);
+                        return None;
                     }
-                    _ => Some((
-                        Toast {
-                            id,
-                            opens: id,
-                            message: presentation::device_message(
-                                event,
-                                policy.message_previews,
-                                &claim.device,
-                            ),
-                        },
-                        posted,
-                    )),
                 }
+                Some((
+                    Toast {
+                        id,
+                        opens: id,
+                        message: presentation::device_message(
+                            event,
+                            policy.message_previews,
+                            &claim.device,
+                        ),
+                    },
+                    Posted {
+                        notice,
+                        window: claim.window.clone(),
+                        quotes: Some(quotes),
+                    },
+                ))
             })
             .collect();
         Steps {
@@ -319,7 +324,7 @@ mod tests {
             Some(Posted {
                 notice: first.0,
                 window: "device-build-host".into(),
-                quotes: false,
+                quotes: Some(false),
             })
         );
         // The window heard about the first; nothing is left to do or say.
@@ -388,24 +393,35 @@ mod tests {
 
     #[test]
     fn a_new_daemon_does_not_announce_what_the_last_one_posted() {
-        let mut notices = DeviceNotices::default();
-        let kept = (
-            Uuid::new_v4(),
-            event(Target::Session(TerminalId::new()), Kind::Waiting),
-        );
-        let new = (
-            Uuid::new_v4(),
-            event(Target::Session(TerminalId::new()), Kind::Waiting),
-        );
-        drop(notices.claim(
-            WINDOW,
-            claim("build-host", &[kept.clone(), new.clone()]),
-            &[kept.0],
-        ));
-        let steps = settle(&mut notices, &Preferences::default(), &Snapshot::default());
-        assert_eq!(steps.post.len(), 1);
-        assert_eq!(steps.post[0].1.notice, new.0);
-        assert_eq!(notices.posted.len(), 2);
+        let own = Snapshot::default();
+        let waiting = || {
+            (
+                Uuid::new_v4(),
+                event(Target::Session(TerminalId::new()), Kind::Waiting),
+            )
+        };
+        for message_previews in [false, true] {
+            let mut policy = Preferences {
+                message_previews,
+                ..Default::default()
+            };
+            let mut notices = DeviceNotices::default();
+            let (kept, new) = (waiting(), waiting());
+            drop(notices.claim(
+                WINDOW,
+                claim("build-host", &[kept.clone(), new.clone()]),
+                &[kept.0],
+            ));
+            let steps = settle(&mut notices, &policy, &own);
+            assert_eq!(steps.post.len(), 1, "previews: {message_previews}");
+            assert_eq!(steps.post[0].1.notice, new.0);
+            assert_eq!(notices.posted.len(), 2);
+
+            // What the last one quoted is taken back like this one's own.
+            policy.message_previews = false;
+            let steps = settle(&mut notices, &policy, &own);
+            assert_eq!(steps.post.len(), if message_previews { 2 } else { 0 });
+        }
     }
 
     #[test]
