@@ -128,6 +128,9 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
+    /// The row is a checkout of a project that could not be read, so nothing
+    /// that works in the checkout or on its repository can run.
+    pub(super) unreadable: bool,
     /// The daemon keeps a steward queue to put a worktree's work on.
     pub(super) steward: bool,
 }
@@ -214,10 +217,22 @@ pub(super) fn project_menu_commands(
             ProjectCommand::RepositoryUrl,
         ));
     }
+    if menus.unreadable {
+        // What the row itself says is all there is left to act on.
+        commands.retain(|(_, _, command)| {
+            matches!(
+                command,
+                ProjectCommand::CopyPath | ProjectCommand::CopyBranch
+            )
+        });
+    }
     if selection_count != Some(1) {
         commands.clear();
     }
-    if let Some(count) = selection_count.filter(|count| *count > 1 || !menus.primary) {
+    // A selection may hold rows of other projects, which can still go.
+    if let Some(count) =
+        selection_count.filter(|count| *count > 1 || !(menus.primary || menus.unreadable))
+    {
         // Every row names its own kind, so one label covers both counts.
         let (row, command) = match worktree_id {
             Some(worktree_id) => (
@@ -282,7 +297,7 @@ pub(super) fn context_controls_with_display<'a>(
     use widget::menu::{Item, items};
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
-    let (primary, steward) = (menus.primary, menus.steward);
+    let (primary, unreadable, steward) = (menus.primary, menus.unreadable, menus.steward);
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -296,6 +311,7 @@ pub(super) fn context_controls_with_display<'a>(
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                unreadable,
                 steward,
             },
             selection_count,

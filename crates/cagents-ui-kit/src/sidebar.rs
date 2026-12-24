@@ -534,6 +534,7 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            unreadable: false,
             steward: self.steward_queue,
         }
     }

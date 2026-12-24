@@ -8557,6 +8557,91 @@ fn the_main_checkout_offers_no_deletion() {
     assert!(deletes(true, 2));
 }
 
+/// A checkout of a project that could not be read offers only what needs
+/// neither the checkout nor its repository.
+#[test]
+fn an_unreadable_projects_checkout_offers_only_what_can_work() {
+    let editors = [SidebarEditor {
+        id: "code".into(),
+        name: "Code".into(),
+        icon: "code".into(),
+    }];
+    let offered = |selected| {
+        project_menu_commands(
+            project_id(1),
+            Some(WorktreeId::from_uuid(Uuid::from_u128(2))),
+            true,
+            true,
+            ProjectMenus {
+                editors: &editors,
+                device: None,
+                primary: false,
+                unreadable: true,
+                steward: true,
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .map(|(_, _, command)| command)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        offered(1),
+        [ProjectCommand::CopyPath, ProjectCommand::CopyBranch]
+    );
+    assert_eq!(offered(2), [ProjectCommand::Delete], "others may be fine");
+}
+
+/// Its row says it is unavailable and offers no deletion, but still opens the
+/// panes in it.
+#[test]
+fn an_unreadable_projects_checkout_row_only_opens() {
+    let renderer = headless_renderer();
+    let mut entry = project();
+    let mut merged = entry.pull_requests[0].clone();
+    merged.state = Some(WorktreePullRequestState::Merged);
+    entry.worktrees[1].set_pull_request(merged);
+    let row = |entry: &SidebarProject, compact| {
+        worktree_view(
+            entry,
+            &entry.worktrees[1],
+            false,
+            None,
+            false,
+            true,
+            ProjectMenus::default(),
+            WorktreeRowState::default(),
+            compact,
+            Some(1),
+            "",
+            true,
+        )
+    };
+    let delete = SidebarAction::ProjectCommand {
+        project_id: entry.id,
+        worktree_id: Some(entry.worktrees[1].id),
+        command: ProjectCommand::Delete,
+    };
+    let open = row_open(navigation::Current::Worktree(&entry, &entry.worktrees[1]));
+    let says_so = |entry: &SidebarProject| {
+        accessible_names(&renderer, row(entry, false))
+            .iter()
+            .any(|name| name.ends_with(", unavailable"))
+    };
+    assert!(frame_enter_presses(&renderer, row(&entry, false)).contains(&delete));
+    assert!(!says_so(&entry));
+
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    assert!(says_so(&entry));
+    for compact in [false, true] {
+        assert_eq!(
+            frame_enter_presses(&renderer, row(&entry, compact)),
+            [open.clone()],
+            "compact {compact}"
+        );
+    }
+}
+
 #[test]
 fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
     use crate::candidates::steward::Mode;
@@ -8625,6 +8710,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                unreadable: false,
                 steward: false,
             },
             Some(1),

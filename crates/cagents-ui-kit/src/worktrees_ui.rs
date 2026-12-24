@@ -384,9 +384,9 @@ enum Entry {
         project: usize,
         id: ProjectId,
     },
-    /// A Git project with no checkout to list yet, or a project that could
-    /// not be read.
-    Empty {
+    /// What stands for a Git project with no checkout to list yet, or why a
+    /// project could not be read, over any checkouts it last listed.
+    Note {
         project: usize,
         id: ProjectId,
     },
@@ -405,7 +405,7 @@ impl Entry {
             Self::Worktree {
                 id, worktree_id, ..
             } => (2u8, id, worktree_id).hash(&mut hasher),
-            Self::Empty { id, .. } => (3u8, id).hash(&mut hasher),
+            Self::Note { id, .. } => (3u8, id).hash(&mut hasher),
             Self::Folder { id, .. } => (4u8, id).hash(&mut hasher),
         }
         hasher.finish()
@@ -768,10 +768,13 @@ fn list(projects: &[SidebarProject], query: &str, pull_requests: PullRequestFilt
                 if entity.kind == ProjectKind::Folder && entity.unreachable.is_none() {
                     Entry::Folder { project, id }
                 } else {
-                    Entry::Empty { project, id }
+                    Entry::Note { project, id }
                 },
             );
             continue;
+        }
+        if entity.read_failure().is_some() {
+            entries.push(Entry::Note { project, id });
         }
         // Stable, so creations keep the order they were started in.
         lines.sort_by_key(|(key, _)| *key);
@@ -788,6 +791,7 @@ fn row_name(
     current: bool,
     indicators: &crate::sidebar::WorktreeIndicators<'_>,
     panes: usize,
+    unreadable: bool,
 ) -> String {
     let mut name = match &worktree.deletion {
         // Pressing a row being deleted goes nowhere.
@@ -809,7 +813,10 @@ fn row_name(
     if current {
         name.push_str(", current");
     }
-    if let Some(dirty) = &worktree.dirty
+    if unreadable {
+        name.push_str(", unavailable");
+    }
+    if let Some(dirty) = worktree.dirty.as_ref().filter(|_| !unreadable)
         && dirty.conflicted > 0
     {
         name.push_str(&format!(", {} conflicted", dirty.conflicted));
@@ -1088,7 +1095,7 @@ impl<'a> View<'a> {
             Entry::Folder { project, id } => self
                 .project(project, id)
                 .map_or_else(skipped, |project| self.folder(project)),
-            Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
+            Entry::Note { project, id } => self.project(project, id).map_or_else(skipped, |p| {
                 // On the name column, under the project's name.
                 widget::container(
                     design::caption(match (p.read_failure(), p.stand_in()) {
@@ -1235,7 +1242,8 @@ impl<'a> View<'a> {
                 reviews,
             ));
         }
-        if project.kind == ProjectKind::Git {
+        // A new worktree needs the repository that could not be read.
+        if project.kind == ProjectKind::Git && project.read_failure().is_none() {
             title.push(
                 icon_button(Icon::WorktreeAdd, "New worktree…")
                     .on_press_maybe(self.sidebar(SidebarAction::NewWorktree {
@@ -1283,49 +1291,9 @@ impl<'a> View<'a> {
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
-            let command = |command| {
-                Action::Sidebar(SidebarAction::ProjectCommand {
-                    project_id: project.id,
-                    worktree_id: None,
-                    command,
-                })
-            };
-            let mut items: Vec<Element<'a, Action>> = vec![
-                self.reveal_item(command(ProjectCommand::Reveal)),
-                popover_item(
-                    Icon::CopyPath.handle(),
-                    "Copy path",
-                    crate::ui_controls::display_path(project.folder()),
-                    command(ProjectCommand::CopyPath),
-                )
-                .into(),
-            ];
-            items.extend(self.editor_items(command));
-            if project.kind == ProjectKind::Git && project.github_ready {
-                items.push(
-                    popover_item(
-                        Icon::Browser.handle(),
-                        "Open repository on GitHub",
-                        "In the browser",
-                        command(ProjectCommand::RepositoryUrl),
-                    )
-                    .into(),
-                );
-            }
-            items.push(design::horizontal_rule());
-            items.push(
-                popover_item(
-                    Icon::Delete.handle(),
-                    "Remove project…",
-                    match self.device {
-                        Some(device) => format!("Asks first; its files stay on {device}"),
-                        None => "Asks first; its files stay on disk".to_owned(),
-                    },
-                    command(ProjectCommand::Remove),
-                )
-                .into(),
-            );
-            pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
+            pointer_moves_focus(
+                widget::column::with_children(self.project_items(project)).width(MENU_WIDTH),
+            )
         });
         popover(
             anchor,
@@ -1333,6 +1301,61 @@ impl<'a> View<'a> {
             widget::popover::Position::Bottom,
             self.menu_close(menu),
         )
+    }
+
+    /// What a project's menu offers. One that could not be read keeps its
+    /// path and the way to take it off the list, since the rest works on the
+    /// folder.
+    fn project_items(&self, project: &'a SidebarProject) -> Vec<Element<'a, Action>> {
+        let unreadable = project.read_failure().is_some();
+        let command = |command| {
+            Action::Sidebar(SidebarAction::ProjectCommand {
+                project_id: project.id,
+                worktree_id: None,
+                command,
+            })
+        };
+        let mut items: Vec<Element<'a, Action>> = Vec::new();
+        if !unreadable {
+            items.push(self.reveal_item(command(ProjectCommand::Reveal)));
+        }
+        items.push(
+            popover_item(
+                Icon::CopyPath.handle(),
+                "Copy path",
+                crate::ui_controls::display_path(project.folder()),
+                command(ProjectCommand::CopyPath),
+            )
+            .into(),
+        );
+        if !unreadable {
+            items.extend(self.editor_items(command));
+        }
+        if !unreadable && project.kind == ProjectKind::Git && project.github_ready {
+            items.push(
+                popover_item(
+                    Icon::Browser.handle(),
+                    "Open repository on GitHub",
+                    "In the browser",
+                    command(ProjectCommand::RepositoryUrl),
+                )
+                .into(),
+            );
+        }
+        items.push(design::horizontal_rule());
+        items.push(
+            popover_item(
+                Icon::Delete.handle(),
+                "Remove project…",
+                match self.device {
+                    Some(device) => format!("Asks first; its files stay on {device}"),
+                    None => "Asks first; its files stay on disk".to_owned(),
+                },
+                command(ProjectCommand::Remove),
+            )
+            .into(),
+        );
+        items
     }
 
     /// How a row's menu closes: Escape returns to what opened it, the row
@@ -1530,7 +1553,9 @@ impl<'a> View<'a> {
     }
 
     /// A checkout: its name and the facts about it, then its path and the
-    /// panes working in it. Pressing it opens it.
+    /// panes working in it. Pressing it opens it. One of a project that could
+    /// not be read recedes to its name, path and panes: the rest is what the
+    /// last read found, and nothing brings it up to date.
     fn worktree(
         &self,
         project: &'a SidebarProject,
@@ -1539,7 +1564,12 @@ impl<'a> View<'a> {
         let primary = project.is_primary_worktree(&worktree.path);
         let deletion = worktree.deletion.as_ref();
         let deleting = deletion == Some(&RowDeletion::Deleting);
-        let indicators = crate::sidebar::worktree_indicators(worktree);
+        let unreadable = project.read_failure().is_some();
+        let indicators = if unreadable {
+            crate::sidebar::WorktreeIndicators::default()
+        } else {
+            crate::sidebar::worktree_indicators(worktree)
+        };
         let glyph: Element<'a, Action> = if deleting {
             widget::container(crate::ui_controls::activity_spinner(
                 12.0,
@@ -1557,23 +1587,25 @@ impl<'a> View<'a> {
                 pr.state_words().into_owned(),
             )
         } else {
-            widget::icon(
-                if primary {
-                    Icon::Branch
-                } else {
-                    Icon::Worktree
-                }
-                .handle(),
-            )
-            .size(design::ROW_ICON_SIZE)
-            .into()
+            let icon = if primary {
+                Icon::Branch
+            } else {
+                Icon::Worktree
+            };
+            if unreadable {
+                crate::work_ui::sized_glyph(icon, design::muted_icon_color, design::ROW_ICON_SIZE)
+            } else {
+                widget::icon(icon.handle())
+                    .size(design::ROW_ICON_SIZE)
+                    .into()
+            }
         };
-        let mut title = vec![
-            glyph,
-            design::heading(worktree.label())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
+        let mut label =
+            design::heading(worktree.label()).wrapping(iced::widget::text::Wrapping::None);
+        if unreadable {
+            label = label.class(cosmic::theme::Text::Custom(design::muted_text));
+        }
+        let mut title = vec![glyph, label.into()];
         let current = self.current == Some((project.id, worktree.id));
         if primary {
             title.push(mark(Icon::Home, "Main checkout"));
@@ -1597,7 +1629,9 @@ impl<'a> View<'a> {
                 .into(),
             None => widget::Space::new().width(Length::Fill).into(),
         });
-        title.extend(self.facts(worktree, &indicators));
+        if !unreadable {
+            title.extend(self.facts(worktree, &indicators));
+        }
         title.push(self.worktree_menu(project, worktree, primary));
 
         let mut second = vec![
@@ -1637,10 +1671,13 @@ impl<'a> View<'a> {
                 second.push(badge(said, Tone::Themed(tone)));
                 second.push(
                     crate::ui_controls::button::secondary(again)
-                        .on_press_maybe(self.sidebar(SidebarAction::RetryWorktreeDeletion {
-                            project_id: project.id,
-                            worktree_id: worktree.id,
-                        }))
+                        .on_press_maybe(
+                            self.sidebar(SidebarAction::RetryWorktreeDeletion {
+                                project_id: project.id,
+                                worktree_id: worktree.id,
+                            })
+                            .filter(|_| !unreadable),
+                        )
                         .into(),
                 );
                 if *can_keep {
@@ -1719,6 +1756,7 @@ impl<'a> View<'a> {
                 current,
                 &indicators,
                 agents.len(),
+                unreadable,
             ))
             .id(menu.row_id())
             .class(crate::work_ui::card_style(selected))
@@ -1984,142 +2022,10 @@ impl<'a> View<'a> {
                     .filter(|_| !deleting),
             );
         let content = (open && !self.modal_open && !deleting).then(|| {
-            let git = project.kind == ProjectKind::Git;
-            let branch = worktree.branch.as_deref().filter(|_| !worktree.detached);
-            let command = |command| {
-                Action::Sidebar(SidebarAction::ProjectCommand {
-                    project_id: project.id,
-                    worktree_id: Some(worktree.id),
-                    command,
-                })
-            };
-            let mut items: Vec<Element<'a, Action>> = vec![
-                popover_item(
-                    Icon::Open.handle(),
-                    "Open",
-                    "Show its panes",
-                    Action::Sidebar(SidebarAction::ActivateRow(Activation::open(
-                        Current::Worktree(project, worktree),
-                    ))),
-                )
-                .into(),
-                popover_item(
-                    Icon::Chat.handle(),
-                    "New chat here",
-                    "A chat working in this worktree",
-                    command(ProjectCommand::NewChannel),
-                )
-                .into(),
-                popover_item(
-                    Icon::Terminal.handle(),
-                    "New terminal here",
-                    "A shell in this worktree",
-                    command(ProjectCommand::NewTerminal),
-                )
-                .into(),
-                design::horizontal_rule(),
-            ];
-            if git {
-                let detached = "Detached HEAD has no branch";
-                items.push(
-                    popover_item(
-                        Icon::Branch.handle(),
-                        "Copy branch",
-                        branch.unwrap_or(detached),
-                        command(ProjectCommand::CopyBranch),
-                    )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::CopyBranch)))
-                    .into(),
-                );
-            }
-            items.push(
-                popover_item(
-                    Icon::CopyPath.handle(),
-                    "Copy path",
-                    crate::ui_controls::display_path(&worktree.path),
-                    command(ProjectCommand::CopyPath),
-                )
-                .into(),
-            );
-            if git {
-                items.push(
-                    popover_item(
-                        Icon::WorktreeAdd.handle(),
-                        "New worktree from this branch…",
-                        branch.map_or("Detached HEAD has no branch".into(), |branch| {
-                            format!("Starting at {branch}")
-                        }),
-                        command(ProjectCommand::NewWorktreeFromBranch),
-                    )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
-                    .into(),
-                );
-                if project.github_ready {
-                    let pr = worktree.pull_request();
-                    items.push(
-                        popover_item(
-                            Icon::PullRequest.handle(),
-                            if pr.is_some() {
-                                "Open pull request"
-                            } else {
-                                "Create pull request…"
-                            },
-                            pr.map_or_else(
-                                || "On GitHub".to_owned(),
-                                |pr| format!("#{}", pr.number),
-                            ),
-                            command(ProjectCommand::PullRequest),
-                        )
-                        .on_press_maybe(branch.map(|_| command(ProjectCommand::PullRequest)))
-                        .into(),
-                    );
-                }
-            }
-            items.push(self.reveal_item(command(ProjectCommand::Reveal)));
-            items.extend(self.editor_items(command));
-            // The main checkout is where work lands, not work to take further.
-            if git && !primary && self.state.steward_queue {
-                items.push(design::horizontal_rule());
-                for mode in [Mode::Soft, Mode::Merge] {
-                    items.push(
-                        popover_item(
-                            crate::steward_ui::mode_icon(mode).handle(),
-                            mode.label(),
-                            crate::steward_ui::mode_detail(mode),
-                            command(ProjectCommand::Steward(mode)),
-                        )
-                        .into(),
-                    );
-                }
-            }
-            if git {
-                items.push(design::horizontal_rule());
-                let refusal = if primary {
-                    Some("The main checkout is the repository itself")
-                } else if worktree.locked {
-                    Some("Unlock it with git worktree unlock first")
-                } else {
-                    None
-                };
-                let merged = worktree
-                    .pull_request()
-                    .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
-                items.push(
-                    popover_item(
-                        Icon::Delete.handle(),
-                        "Delete worktree…",
-                        refusal.unwrap_or(if merged {
-                            "Its pull request is merged"
-                        } else {
-                            "Asks first, and checks for unsaved work"
-                        }),
-                        command(ProjectCommand::Delete),
-                    )
-                    .on_press_maybe(refusal.is_none().then(|| command(ProjectCommand::Delete)))
-                    .into(),
-                );
-            }
-            pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
+            pointer_moves_focus(
+                widget::column::with_children(self.worktree_items(project, worktree, primary))
+                    .width(MENU_WIDTH),
+            )
         });
         popover(
             anchor,
@@ -2127,6 +2033,160 @@ impl<'a> View<'a> {
             widget::popover::Position::Bottom,
             self.menu_close(menu),
         )
+    }
+
+    /// What a checkout's menu offers. One of a project that could not be read
+    /// keeps the way to its panes and what its row says, since the rest works
+    /// in the checkout or on its repository.
+    fn worktree_items(
+        &self,
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+        primary: bool,
+    ) -> Vec<Element<'a, Action>> {
+        let unreadable = project.read_failure().is_some();
+        let git = project.kind == ProjectKind::Git;
+        let branch = worktree.branch.as_deref().filter(|_| !worktree.detached);
+        let command = |command| {
+            Action::Sidebar(SidebarAction::ProjectCommand {
+                project_id: project.id,
+                worktree_id: Some(worktree.id),
+                command,
+            })
+        };
+        let mut items: Vec<Element<'a, Action>> = vec![
+            popover_item(
+                Icon::Open.handle(),
+                "Open",
+                "Show its panes",
+                Action::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                    Current::Worktree(project, worktree),
+                ))),
+            )
+            .into(),
+        ];
+        if !unreadable {
+            items.push(
+                popover_item(
+                    Icon::Chat.handle(),
+                    "New chat here",
+                    "A chat working in this worktree",
+                    command(ProjectCommand::NewChannel),
+                )
+                .into(),
+            );
+            items.push(
+                popover_item(
+                    Icon::Terminal.handle(),
+                    "New terminal here",
+                    "A shell in this worktree",
+                    command(ProjectCommand::NewTerminal),
+                )
+                .into(),
+            );
+        }
+        items.push(design::horizontal_rule());
+        if git {
+            let detached = "Detached HEAD has no branch";
+            items.push(
+                popover_item(
+                    Icon::Branch.handle(),
+                    "Copy branch",
+                    branch.unwrap_or(detached),
+                    command(ProjectCommand::CopyBranch),
+                )
+                .on_press_maybe(branch.map(|_| command(ProjectCommand::CopyBranch)))
+                .into(),
+            );
+        }
+        items.push(
+            popover_item(
+                Icon::CopyPath.handle(),
+                "Copy path",
+                crate::ui_controls::display_path(&worktree.path),
+                command(ProjectCommand::CopyPath),
+            )
+            .into(),
+        );
+        if unreadable {
+            return items;
+        }
+        if git {
+            items.push(
+                popover_item(
+                    Icon::WorktreeAdd.handle(),
+                    "New worktree from this branch…",
+                    branch.map_or("Detached HEAD has no branch".into(), |branch| {
+                        format!("Starting at {branch}")
+                    }),
+                    command(ProjectCommand::NewWorktreeFromBranch),
+                )
+                .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
+                .into(),
+            );
+            if project.github_ready {
+                let pr = worktree.pull_request();
+                items.push(
+                    popover_item(
+                        Icon::PullRequest.handle(),
+                        if pr.is_some() {
+                            "Open pull request"
+                        } else {
+                            "Create pull request…"
+                        },
+                        pr.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number)),
+                        command(ProjectCommand::PullRequest),
+                    )
+                    .on_press_maybe(branch.map(|_| command(ProjectCommand::PullRequest)))
+                    .into(),
+                );
+            }
+        }
+        items.push(self.reveal_item(command(ProjectCommand::Reveal)));
+        items.extend(self.editor_items(command));
+        // The main checkout is where work lands, not work to take further.
+        if git && !primary && self.state.steward_queue {
+            items.push(design::horizontal_rule());
+            for mode in [Mode::Soft, Mode::Merge] {
+                items.push(
+                    popover_item(
+                        crate::steward_ui::mode_icon(mode).handle(),
+                        mode.label(),
+                        crate::steward_ui::mode_detail(mode),
+                        command(ProjectCommand::Steward(mode)),
+                    )
+                    .into(),
+                );
+            }
+        }
+        if git {
+            items.push(design::horizontal_rule());
+            let refusal = if primary {
+                Some("The main checkout is the repository itself")
+            } else if worktree.locked {
+                Some("Unlock it with git worktree unlock first")
+            } else {
+                None
+            };
+            let merged = worktree
+                .pull_request()
+                .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
+            items.push(
+                popover_item(
+                    Icon::Delete.handle(),
+                    "Delete worktree…",
+                    refusal.unwrap_or(if merged {
+                        "Its pull request is merged"
+                    } else {
+                        "Asks first, and checks for unsaved work"
+                    }),
+                    command(ProjectCommand::Delete),
+                )
+                .on_press_maybe(refusal.is_none().then(|| command(ProjectCommand::Delete)))
+                .into(),
+            );
+        }
+        items
     }
 }
 
