@@ -178,9 +178,10 @@ impl Cagents {
             return Task::none();
         };
         // A shared pane that took the place of this window's own in the
-        // channel it shows only keeps the keyboard.
+        // channel it shows only keeps the keyboard, as it does in a slot,
+        // whose strip has yet to show it.
         if departure.from == departure.to {
-            return if departure.follow {
+            return if departure.follow && !self.slots_shown() {
                 self.focus_workspace_card(departure.card)
             } else {
                 Task::none()

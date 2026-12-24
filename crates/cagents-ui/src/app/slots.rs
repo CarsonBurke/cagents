@@ -40,7 +40,7 @@ pub(super) struct State {
     /// restored, so the strip may follow it.
     pub(super) ready: bool,
     /// Whether a slot's pane gave way to another that shows the same session,
-    /// which the strip has yet to show; see [`Cagents::replace_slot_pane`].
+    /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
 }
 
@@ -1086,11 +1086,9 @@ impl Cagents {
             return;
         }
         slots.replace(slot, card);
-        if self.slots_shown() {
-            self.slots_ui.replaced = true;
-            if self.workspace.focused() == Some(replaced) {
-                self.slots_ui.arrival = Some(Arrival::Card(card));
-            }
+        self.slots_ui.replaced = true;
+        if self.slots_shown() && self.workspace.focused() == Some(replaced) {
+            self.slots_ui.arrival = Some(Arrival::Card(card));
         }
     }
 
@@ -1110,6 +1108,9 @@ impl Cagents {
                 self.install_slots(),
                 self.save_window_view_soon(),
             ]));
+        }
+        if !on && !self.slots_ui.installed && replaced {
+            return Some(self.save_window_view_soon());
         }
         if on != self.slots_ui.installed {
             return Some(if on {

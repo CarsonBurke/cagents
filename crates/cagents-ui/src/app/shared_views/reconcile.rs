@@ -6,7 +6,6 @@ use super::*;
 /// that takes its place.
 #[derive(Clone)]
 pub(super) struct CarriedName {
-    scope: Scope,
     card: CardId,
     name: String,
 }
@@ -876,7 +875,6 @@ impl Cagents {
                     && let Some(name) = self.chrome_ui.user_titles.get(&alias)
                 {
                     self.shared_views.carried_names.push(CarriedName {
-                        scope: scope.clone(),
                         card: shared.id,
                         name: name.clone(),
                     });
@@ -929,19 +927,17 @@ impl Cagents {
             return;
         };
         for carried in std::mem::take(&mut self.shared_views.carried_names) {
-            let Some(view) = views.iter_mut().find(|view| view.scope == carried.scope) else {
+            // By its pane, which may have moved on while writes were held.
+            let shows = |view: &View| view.panes.iter().any(|pane| pane.id == carried.card);
+            let Some(view) = views.iter_mut().find(|view| shows(view)) else {
                 // This pass may leave its view out.
-                if self
-                    .workspace_model
-                    .views
-                    .iter()
-                    .any(|view| view.scope == carried.scope)
-                {
+                if self.workspace_model.views.iter().any(shows) {
                     self.shared_views.carried_names.push(carried);
                 }
                 continue;
             };
-            let CarriedName { scope, card, name } = carried;
+            let CarriedName { card, name } = carried;
+            let scope = view.scope.clone();
             let revision = view.revision;
             let Some(pane) = view
                 .panes

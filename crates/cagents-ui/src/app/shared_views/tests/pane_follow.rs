@@ -326,7 +326,14 @@ fn a_window_reading_another_pane_hears_where_its_own_went() {
 /// In the workspace view the slot goes on showing the terminal, focused.
 #[test]
 fn a_slot_keeps_a_pane_that_became_shared() {
-    let (mut app, _, destination, [own, stays]) = a_terminal_of_this_windows_own(0);
+    for moves in [true, false] {
+        slot_keeps_shared_pane(moves);
+    }
+}
+
+fn slot_keeps_shared_pane(moves: bool) {
+    let (mut app, source, destination, [own, stays]) = a_terminal_of_this_windows_own(0);
+    let destination = if moves { destination } else { source };
     app.settings
         .set_experiment(crate::settings::Experiment::WorkspaceView, true);
     app.slots_ui.ready = true;
@@ -341,6 +348,9 @@ fn a_slot_keeps_a_pane_that_became_shared() {
     assert!(app.slots_shown());
     assert_eq!(shown(&app), HashSet::from([shared.id, stays.id]));
     assert_eq!(app.workspace.focused(), Some(shared.id));
+    if !moves {
+        assert_eq!(notice(&app), None);
+    }
 }
 
 /// Shared in the channel it is already in, nothing moved: the keyboard stays
