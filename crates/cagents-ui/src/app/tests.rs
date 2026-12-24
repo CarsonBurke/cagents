@@ -923,7 +923,7 @@ fn a_refused_card_is_named_with_its_remedy() {
     let pane = write(WriteSubject::Pane { card });
     let line = quarantined_write_line(&pane, &titled);
     assert!(
-        line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
+        line.starts_with("Latest changes to pane “build” (its last saved state is kept) —"),
         "{line}"
     );
     assert!(
@@ -1940,7 +1940,7 @@ pub(super) fn install_panel(app: &mut Cagents) -> ActiveWorktreeKey {
 }
 
 /// The sidebar's source-control model, which must be bound.
-fn source_control(app: &Cagents) -> &SourceControlModel {
+pub(in crate::app) fn source_control(app: &Cagents) -> &SourceControlModel {
     app.sidebar_model.source_control.as_ref().unwrap()
 }
 
@@ -2839,13 +2839,21 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
 
 pub(super) fn settle_settings_task(app: &mut Cagents, task: Task<Message>) {
     current_thread_runtime().block_on(async {
-        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+        let mut pending = VecDeque::from([task]);
+        while let Some(task) = pending.pop_front() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
             while let Some(action) = stream.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::SettingsSaved { .. },
-                )) = action
-                {
-                    let _ = app.update(message);
+                match action {
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsSaved { .. },
+                    )) => drop(app.update(message)),
+                    // A reset goes on from here to its own save.
+                    iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::SettingsCopyKept(_),
+                    )) => pending.push_back(app.update(message)),
+                    _ => {}
                 }
             }
         }
@@ -3205,6 +3213,420 @@ fn corrupt_settings_protection_retains_save_error_and_reset_cancels_pending_draf
     settle_settings_task(&mut app, task);
     let _ = app.autosave_setting(SettingsField::TerminalFontFamily, stale);
     assert_eq!(settings::load(&path).unwrap(), AppSettings::default());
+    let copy = settings_copies(directory.path());
+    assert_eq!(copy.len(), 1, "{copy:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copy[0])).unwrap(),
+        "not valid toml"
+    );
+}
+
+/// The names of the copies of settings.toml kept in `directory`.
+fn settings_copies(directory: &Path) -> Vec<String> {
+    std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("settings.toml.bak-"))
+        .collect()
+}
+
+#[test]
+fn a_reset_says_where_the_replaced_settings_are_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    let written = "schema_version = 3\nui_scale = 1.25\n# mine\n";
+    std::fs::write(&path, written).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+
+    let copies = settings_copies(directory.path());
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&copies[0])).unwrap(),
+        written
+    );
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(
+        app.notices
+            .recent()
+            .any(|logged| logged.notice.message.contains(&copies[0])),
+        "the notice names the copy"
+    );
+}
+
+#[test]
+fn a_reset_that_cannot_keep_a_copy_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    // A directory in the file's place can be neither copied nor replaced.
+    std::fs::create_dir(&path).unwrap();
+    let task = app.reset_settings();
+    settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings_persistence.save_generation, 0);
+    assert!(app.notices.has(NoticeKey::SettingsReset));
+    assert!(path.is_dir());
+}
+
+/// Delivers what the window's watch reads from its settings file.
+fn read_settings_file(app: &mut Cagents) -> Task<Message> {
+    let read = settings::read_file(app.settings_path.as_ref().unwrap());
+    let generation = app.settings_persistence.ack_generation;
+    drop(app.update(Message::SettingsFileChecked {
+        generation,
+        problem: read.problem,
+    }));
+    read.settings.map_or_else(Task::none, |settings| {
+        app.update(Message::SharedPreferencesObserved {
+            generation,
+            settings: Box::new(settings),
+        })
+    })
+}
+
+#[test]
+fn a_hand_edit_reaches_an_open_window_and_survives_its_next_save() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    // Text waiting in the pane is not lost to the file.
+    drop(app.queue_setting_input(SettingsField::TerminalFontFamily, "Half ty".into()));
+
+    let mut edited = settings::load(&path).unwrap();
+    edited.terminal_font_size = 18.0;
+    edited.keyboard_shortcuts.new_terminal = vec!["Ctrl+Alt+T".into()];
+    settings::save(&path, &edited).unwrap();
+    let saves = app.settings_persistence.save_generation;
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert_eq!(
+        app.settings_persistence.save_generation, saves,
+        "taking the file's settings saves nothing back"
+    );
+    assert_eq!(
+        app.settings_ui
+            .draft
+            .shortcut_value(workspace_widget::GlobalShortcut::NewTerminal),
+        Some("Ctrl+Alt+T")
+    );
+    assert!(
+        app.settings_ui
+            .pending
+            .contains_key(&SettingsField::TerminalFontFamily)
+    );
+
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.panes_side_by_side, 4);
+    assert_eq!(
+        saved.keyboard_shortcuts.new_terminal,
+        edited.keyboard_shortcuts.new_terminal
+    );
+}
+
+#[test]
+fn a_broken_hand_edit_changes_nothing_is_said_once_and_clears_when_mended() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let before = app.settings.clone();
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{good}\nbroken =\n")).unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings, before);
+    let line = format!("Line {}: ", good.lines().count() + 2);
+    let standing: Vec<_> = app
+        .notices
+        .recent()
+        .filter(|logged| logged.notice.key == Some(NoticeKey::SettingsFile))
+        .map(|logged| logged.notice.details.clone().unwrap())
+        .collect();
+    assert_eq!(standing.len(), 1);
+    assert!(standing[0].starts_with(&line), "{standing:?}");
+
+    // Read again unchanged, it is not said again to someone who put it away.
+    app.notices.resolve(NoticeKey::SettingsFile);
+    drop(read_settings_file(&mut app));
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+
+    // A change made meanwhile can't be saved, and is once the file is mended.
+    let task = app.apply_setting_input(SettingsField::PanesSideBySide, "4".into());
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_some());
+    let mended = settings::AppSettings {
+        ui_scale: 1.25,
+        ..Default::default()
+    };
+    std::fs::remove_file(&path).unwrap();
+    settings::save(&path, &mended).unwrap();
+    let task = read_settings_file(&mut app);
+    settle_settings_task(&mut app, task);
+    assert!(app.settings_ui.save_error.is_none());
+    assert_eq!(app.settings.ui_scale, 1.25);
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.ui_scale, 1.25);
+    assert_eq!(saved.panes_side_by_side, 4);
+}
+
+/// A window that started on a file it could not read shows defaults and saves
+/// nothing, until the file is mended.
+#[test]
+fn mending_the_file_a_window_could_not_start_from_brings_its_settings_back() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings_write_blocked = true;
+    std::fs::write(&path, "broken").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(app.settings_write_blocked);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    drop(read_settings_file(&mut app));
+    assert!(!app.settings_write_blocked);
+    assert!(!app.notice_stands(NoticeKey::SettingsFile));
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+}
+
+/// One value that can't be used costs that setting alone, which keeps what
+/// the window had rather than falling to its default.
+#[test]
+fn a_value_that_cannot_be_used_leaves_that_setting_as_the_window_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.panes_side_by_side = 4;
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\npanes_side_by_side = 12\nterminal_font_size = 18.0\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.panes_side_by_side, 4);
+    assert_eq!(app.settings.terminal_font_size, 18.0);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+}
+
+/// What agents may do reaches a window from the file exactly as a window
+/// started on it would read it, and opens no way around a refused value.
+#[test]
+fn a_reload_gives_agents_no_more_than_a_start_does() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = \"bypassPermissions\"\n\n\
+         [new_agents.permission_modes]\nclaude = \"bypassPermissions\"\n",
+    )
+    .unwrap();
+    drop(read_settings_file(&mut app));
+    let started = settings::load(&path).unwrap();
+    assert_eq!(
+        app.settings.chat_permission_modes,
+        started.chat_permission_modes
+    );
+    assert_eq!(app.settings.new_agents, started.new_agents);
+
+    // A mode no agent has is refused by both, and grants nothing.
+    std::fs::write(
+        &path,
+        "schema_version = 3\n\n[chat_permission_modes]\nclaude = 7\n",
+    )
+    .unwrap();
+    let held = app.settings.chat_permission_modes.clone();
+    drop(read_settings_file(&mut app));
+    assert_eq!(app.settings.chat_permission_modes, held);
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+    assert!(
+        settings::load(&path)
+            .unwrap()
+            .chat_permission_modes
+            .is_empty()
+    );
+}
+
+/// A default that skips approvals and was made at the desk is for this
+/// computer's windows alone. Read from the file, taken into another window
+/// with changes of its own and saved again, it reaches no further.
+#[test]
+fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
+    use crate::agent::Provider;
+    use cagents::new_agents::Defaults;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let mut other = settings::load(&path).unwrap();
+    other.make_default_permission_mode(Provider::Claude, "bypassPermissions");
+    other.sidebar_titles = settings::SidebarTitles::OneLine;
+    settings::save(&path, &other).unwrap();
+
+    // Not saved yet when the file is read.
+    app.settings.make_default_model(Provider::Codex, None, None);
+    app.settings
+        .make_default_permission_mode(Provider::Codex, "readOnly");
+    drop(read_settings_file(&mut app));
+    assert_eq!(
+        app.settings.sidebar_titles,
+        settings::SidebarTitles::OneLine
+    );
+    app.save_settings_now().unwrap();
+    for settings in [&app.settings, &settings::load(&path).unwrap()] {
+        assert_eq!(
+            Defaults::of(settings).chosen_permission_mode(Provider::Claude),
+            Some("bypassPermissions")
+        );
+        let elsewhere = Defaults::elsewhere(settings);
+        assert_eq!(elsewhere.chosen_permission_mode(Provider::Claude), None);
+        assert!(!elsewhere.sets_permission_mode(Provider::Claude));
+        assert_eq!(
+            elsewhere.chosen_permission_mode(Provider::Codex),
+            Some("readOnly")
+        );
+    }
+}
+
+/// Saves asked for by a new window or an update report elsewhere than a
+/// changed setting does, and their failure must not stop the window from
+/// following its file.
+#[test]
+fn a_failed_save_leaves_the_window_following_its_file_and_drops_its_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    std::fs::write(&path, "broken").unwrap();
+    assert!(app.capture_settings_save().unwrap().run().is_err());
+    drop(read_settings_file(&mut app));
+    assert!(app.notice_stands(NoticeKey::SettingsFile));
+
+    // A reset that could not be written is over; what is saved next goes into
+    // the mended file rather than replacing it.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    app.settings.terminal_font_size = 20.0;
+    let task = app.reset_settings_keeping(None);
+    settle_settings_task(&mut app, task);
+    assert_eq!(app.settings.terminal_font_size, 20.0, "nothing was reset");
+    app.settings.terminal_font_size = AppSettings::default().terminal_font_size;
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, "schema_version = 3\nterminal_font_size = 18.0\n").unwrap();
+    app.settings.ui_scale = 1.25;
+    app.save_settings_now().unwrap();
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.terminal_font_size, 18.0);
+    assert_eq!(saved.ui_scale, 1.25);
+    assert!(settings_copies(directory.path()).is_empty());
+}
+
+/// A setting changed after a reset failed, but before the window heard so, is
+/// saved among the settings the person had, not among defaults.
+#[test]
+fn a_save_that_overtakes_a_failed_reset_writes_no_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    drop(app.reset_settings_keeping(None));
+    // The reset's own save, whose answer the window has yet to hear.
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    let generation = reset.generation;
+    let failed = reset.run();
+    assert!(failed.is_err());
+
+    std::fs::remove_dir(&path).unwrap();
+    app.settings.ui_scale = 1.25;
+    let overtaking = app.capture_settings_save().unwrap();
+    let overtaking = Message::SettingsSaved {
+        generation: overtaking.generation,
+        result: overtaking.run(),
+    };
+    let saved = settings::load(&path).unwrap();
+    assert_eq!((saved.terminal_font_size, saved.ui_scale), (20.0, 1.25));
+
+    drop(app.update(overtaking));
+    drop(app.update(Message::SettingsSaved {
+        generation,
+        result: failed,
+    }));
+    assert_eq!(app.settings.terminal_font_size, 20.0);
+    assert_eq!(app.settings.ui_scale, 1.25);
+    app.save_settings_now().unwrap();
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, 20.0);
+}
+
+#[test]
+fn a_reset_that_was_made_is_not_undone_when_the_save_after_it_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.settings.terminal_font_size = 20.0;
+    app.save_settings_now().unwrap();
+    let default = AppSettings::default().terminal_font_size;
+    drop(app.reset_settings_keeping(None));
+    app.settings_persistence.mark_reset_pending();
+    let reset = app.capture_settings_save().unwrap();
+    app.settings.ui_scale = 1.25;
+    let later = app.capture_settings_save().unwrap();
+    let reset = Message::SettingsSaved {
+        generation: reset.generation,
+        result: reset.run(),
+    };
+    assert_eq!(settings::load(&path).unwrap().terminal_font_size, default);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let later = Message::SettingsSaved {
+        generation: later.generation,
+        result: later.run(),
+    };
+
+    // Both answers reach the window only now.
+    drop(app.update(reset));
+    let said = app
+        .status
+        .iter()
+        .chain(app.notices.recent().map(|entry| &entry.notice))
+        .map(|notice| notice.message.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        said.iter().any(|said| said.starts_with("Settings reset.")),
+        "{said:?}"
+    );
+    drop(app.update(later));
+    assert_eq!(app.settings.terminal_font_size, default);
+    assert_eq!(app.settings.ui_scale, 1.25);
+}
+
+#[test]
+fn a_custom_terminal_theme_added_by_hand_can_be_chosen_without_a_restart() {
+    use crate::terminal::TerminalTheme;
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let path = writable_settings(&mut app, directory.path());
+    app.save_settings_now().unwrap();
+    let palette = TerminalTheme::Dracula.palette();
+    let mut edited = settings::load(&path).unwrap();
+    edited.custom_terminal_theme = Some(palette);
+    settings::save(&path, &edited).unwrap();
+    drop(read_settings_file(&mut app));
+    drop(app.apply_setting_input(SettingsField::TerminalTheme, "custom".into()));
+    assert!(app.settings_ui.invalid.is_empty());
+    assert_eq!(app.settings.terminal_theme, TerminalTheme::Custom(palette));
 }
 
 #[test]
@@ -3429,7 +3851,9 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
             };
             while let Some(action) = stream.next().await {
                 if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ (Message::Repository(_) | Message::SettingsSaved { .. }),
+                    message @ (Message::Repository(_)
+                    | Message::SettingsCopyKept(_)
+                    | Message::SettingsSaved { .. }),
                 )) = action
                 {
                     diagnostics.before_message(app, card, phase, &message);
@@ -3852,12 +4276,12 @@ fn handler_failures_lead_with_what_happened_not_the_raw_error() {
     }));
     assert_eq!(
         latest_notice(&app).message,
-        "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+        "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
     );
     assert_eq!(
         app.settings_ui.save_error.as_deref(),
         Some(
-            "Couldn't read your settings, so changes aren't saved. Use Reset all settings in Settings > About to start over."
+            "Couldn't read your settings, so changes aren't saved until settings.toml is fixed. Reset all settings in Settings > About starts over."
         )
     );
 
@@ -10253,10 +10677,8 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(card), "the same pane steps");
         assert_shows(&app, card, "other.txt", &unstaged);
-        for _ in 0..2 {
-            let task = step(&mut app, true);
-            settle(&mut app, task).await;
-        }
+        let task = step(&mut app, true);
+        settle(&mut app, task).await;
         assert_shows(&app, card, "z.txt", &unstaged);
         let position = app.review_position(card).unwrap().2;
         assert_eq!(
@@ -10265,6 +10687,12 @@ mod repository_clone_navigation {
             "the last unstaged file, untracked apart"
         );
         assert!(position.neighbor(true).is_none());
+        // New files come after the changed ones.
+        for (forward, shows) in [(true, "new.txt"), (true, "new.txt"), (false, "z.txt")] {
+            let task = step(&mut app, forward);
+            settle(&mut app, task).await;
+            assert_shows(&app, card, shows, &unstaged);
+        }
 
         // m.txt is staged from elsewhere while the pane still shows it.
         for _ in 0..2 {
@@ -10556,6 +10984,263 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert!(app.return_to_review_row().is_none(), "opened from a chat");
+    }
+
+    /// A diff's header says where its file is among its group's, and its
+    /// primary action stages the file and goes on to the next one. After the
+    /// last one the pane stays. A file with unsaved edits is saved first,
+    /// then staged.
+    #[tokio::test]
+    async fn the_diff_header_stages_a_file_and_goes_on_to_the_next() {
+        let fixture = Fixture::new().await;
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("/usr/bin/git")
+                .env_clear()
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(&fixture.root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for name in ["a.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "committed\n").unwrap();
+        }
+        git(&["add", "a.txt", "z.txt"]);
+        git(&["commit", "-qm", "more"]);
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["a.txt", "current.txt", "other.txt", "z.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let read = |app: &mut Cagents| {
+            let snapshot = RepositoryService::system("git")
+                .snapshot_with_options(
+                    &fixture.root,
+                    crate::repository::SnapshotOptions::default(),
+                    &CancellationToken::default(),
+                )
+                .unwrap();
+            app.sidebar_model.source_control =
+                Some(SourceControlModel::ready(key.clone(), &snapshot));
+        };
+        read(&mut app);
+        // `settle`, also finishing the Git mutations the header starts.
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+        let staged = || git(&["diff", "--cached", "--name-only"]);
+        let unstaged = DiffBasis::IndexToWorktree;
+
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let chords = crate::shortcut_hints::EditorChords::default();
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 of 4 unstaged");
+        assert!(stepper.previous.is_some() && stepper.next.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+        assert_eq!(app.workspace.focused(), Some(card), "the same pane goes on");
+        assert_shows(&app, card, "other.txt", &unstaged);
+        read(&mut app);
+        assert_eq!(
+            app.diff_review(card, &chords).stepper.unwrap().position,
+            "2 of 3 unstaged"
+        );
+        // The second press of a double click is not one for the next file.
+        app.review_advanced = Some(Instant::now());
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\n");
+
+        // After the last file the pane stays on it, with nothing to unstage
+        // where the person has just pressed, and the skipped ones behind it.
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: true,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert_eq!(staged(), "current.txt\nz.txt\n");
+        read(&mut app);
+        assert_shows(&app, card, "z.txt", &unstaged);
+        let review = app.diff_review(card, &chords);
+        let stepper = review.stepper.unwrap();
+        assert_eq!(stepper.position, "2 unstaged");
+        assert!(stepper.next.is_none() && stepper.previous.is_some());
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Stage file");
+        assert!(action.message.is_none());
+        let task = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Unsaved edits are saved, then staged.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        let review = app.diff_review(card, &chords);
+        assert!(
+            review.stepper.unwrap().next.is_none(),
+            "unsaved edits keep the pane on its file"
+        );
+        let action = review.action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_some(), "{:?}", action.disabled_reason);
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(!runtime(&app, card).is_dirty());
+        assert_eq!(staged(), "current.txt\nother.txt\nz.txt\n");
+        assert_eq!(
+            git(&["show", ":other.txt"]),
+            std::fs::read_to_string(fixture.root.join("other.txt")).unwrap(),
+            "the saved edits are what is staged"
+        );
+        assert_shows(&app, card, "other.txt", &unstaged);
+
+        // Nothing is staged before its comparison is on screen.
+        read(&mut app);
+        let load = app.update(Message::ReviewStepFile {
+            card,
+            forward: false,
+        });
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_none()
+        );
+        drop(app.update(Message::ReviewFinishFile { card }));
+        settle(&mut app, load).await;
+        assert_shows(&app, card, "a.txt", &unstaged);
+        assert!(!staged().contains("a.txt"));
+        assert!(
+            app.diff_review(card, &chords)
+                .action
+                .unwrap()
+                .message
+                .is_some()
+        );
+
+        // After the last changed file come the new ones. Held down, the
+        // chord goes through none of them.
+        std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+        read(&mut app);
+        let mut chord = KeyPress::character("S")
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        chord.repeat = true;
+        let task = app.update(chord.message(false));
+        finish(&mut app, task).await;
+        assert!(!staged().contains("a.txt"));
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(staged().contains("a.txt"));
+        assert_shows(&app, card, "new.txt", &unstaged);
+        read(&mut app);
+        let stepper = app.diff_review(card, &chords).stepper.unwrap();
+        assert_eq!(stepper.position, "1 of 1 untracked");
+
+        // A save refused because an agent has rewritten the file doesn't
+        // stage what the agent wrote.
+        edit_in_editor(&mut app, card).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        std::fs::write(fixture.root.join("new.txt"), "an agent's\n").unwrap();
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(runtime(&app, card).has_save_conflict());
+        assert!(runtime(&app, card).is_dirty());
+        assert!(!staged().contains("new.txt"));
+        let action = app.diff_review(card, &chords).action.unwrap();
+        assert_eq!(action.label, "Save and stage");
+        assert!(action.message.is_none());
+    }
+
+    /// The palette goes to the line a query names, and back undoes it.
+    #[tokio::test]
+    async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        let key = bind_sidebar(&mut app, &fixture, first);
+        let task = open_file(&mut app, &key, "current.txt");
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let caret = |app: &Cagents| runtime(app, card).caret_status().unwrap().label();
+        assert!(!app.can_travel(repository_widget::Travel::Back));
+        for action in [
+            palette_ui::Action::OpenGoToLine,
+            palette_ui::Action::Query(":42:3".into()),
+            palette_ui::Action::Submit,
+        ] {
+            let task = app.update(Message::Palette(action));
+            settle(&mut app, task).await;
+        }
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 1, Col 1");
+        // As the mouse's forward button does.
+        let task = app.update(Message::Travel(repository_widget::Travel::Forward));
+        settle(&mut app, task).await;
+        assert_eq!(caret(&app), "Ln 42, Col 3");
+        // A compiler's line names the file, and no other file's does.
+        assert!(app.palette_line_result("./current.txt:7:2:").is_some());
+        assert!(app.palette_line_result("other.txt:7").is_none());
     }
 
     /// Four panes, none of them a repository browser, with the first focused
@@ -15601,6 +16286,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),
+        shared_projection: projection_state::SharedProjection::for_window(),
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         input_focus: keyboard_focus::State::default(),
@@ -15744,6 +16430,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         preparing_pr_checkouts: HashMap::new(),
         tab_moves_focus: false,
         pending_panel_open: None,
+        stage_after_save: HashMap::new(),
+        review_advanced: None,
         deferred_navigation: VecDeque::new(),
         owed_projection: None,
         attention_scope_changed: false,
@@ -20933,6 +21621,51 @@ fn a_restored_review_can_read_its_cache_when_the_sidebar_list_is_offline() {
             .repository_key()
             .is_none(),
         "local read identity never grants sidebar mutation authority"
+    );
+}
+
+/// A fork's checkout names the fork until gh says whose pull requests it
+/// shows, and the fork hasn't the one the pane was left on.
+#[test]
+fn a_restored_review_opens_once_a_forks_parent_is_known() {
+    let (mut app, project) = pull_request_test_app(&[7]);
+    let answered = app
+        .repository_load
+        .github_availability
+        .remove(&project)
+        .unwrap();
+    app.repository_load.review_watches.remove(&project);
+    let fork = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    app.repository_load
+        .review_repositories
+        .insert(project, fork.clone());
+    let (card, _) = app.add_pull_requests_card("/repo".into());
+    if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) {
+        pane.pending_number = Some(7);
+    }
+    drop(app.open_pending_pull_requests(project));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.review.unfound(), Some(7), "looked up in the fork");
+
+    app.repository_load
+        .github_availability
+        .insert(project, answered);
+    drop(app.open_pending_pull_requests(project));
+
+    assert_eq!(reviewed_number(&app, card), Some(7));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.pending_number, None);
+    assert!(
+        !pane
+            .review
+            .source()
+            .unwrap()
+            .repository
+            .same_repository(&fork)
     );
 }
 

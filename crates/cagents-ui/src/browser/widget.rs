@@ -8,10 +8,12 @@ use cosmic::iced::{
     Event, Length, Point, Rectangle, Size,
     advanced::{
         Clipboard, Layout, Shell, Widget,
+        clipboard::DndDestinationRectangles,
         input_method::{self, InputMethod, Preedit, Purpose},
         layout, mouse, renderer,
         widget::{Tree, tree},
     },
+    clipboard::dnd::{self, DndAction, DndDestinationRectangle, DndEvent, OfferEvent},
     keyboard,
     mouse::{Button, ScrollDelta},
     touch, window,
@@ -37,6 +39,14 @@ struct WidgetState {
     last_presented: Option<bool>,
     geometry_presented: bool,
     preedit: Option<Preedit>,
+    file_drag: Option<FileDrag>,
+}
+
+/// Files dragged over the page from another application.
+struct FileDrag {
+    at: Point,
+    /// They were let go of there, and what they are is on its way.
+    dropped: bool,
 }
 
 /// Native geometry for one frame: the full buffer the browser renders, the
@@ -131,6 +141,8 @@ pub struct BrowserWidget<'a, Message> {
     obscured: bool,
     inert: bool,
     virtual_offset: f32,
+    /// Names the page as where files may be dropped, if they may.
+    file_drop: Option<u64>,
     on_focus: Option<Message>,
     on_direct_input: Option<Message>,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message> + 'a>>,
@@ -161,6 +173,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             shortcuts_focused: false,
             obscured: false,
             inert: false,
+            file_drop: None,
             on_focus: None,
             on_direct_input: None,
             on_shortcut: None,
@@ -234,6 +247,14 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     /// presses close the popup.
     pub fn inert(mut self, inert: bool) -> Self {
         self.inert = inert;
+        self
+    }
+
+    /// The page takes files dropped from other applications. `key` names it,
+    /// and must be the same every time the pane is built, as for
+    /// [`crate::file_drop::target`].
+    pub fn takes_files(mut self, key: Option<impl std::hash::Hash>) -> Self {
+        self.file_drop = key.map(crate::file_drop::drag_id);
         self
     }
 
@@ -489,6 +510,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 state.cursor_inside = false;
                 self.send(BrowserInput::MouseLeave, shell);
             }
+            if state.file_drag.take().is_some() {
+                self.send(BrowserInput::DragFiles { at: None }, shell);
+            }
             return;
         }
 
@@ -496,7 +520,65 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         // passes down into its content's coordinates, where `bounds` are, but
         // not the points events carry, which stay in the window's.
         let in_layout = |position: Point| position + layout.virtual_offset();
+        // The compositor's points are the surface's, to which a scrollable has
+        // added its translation, in units that the interface scale enlarges.
+        let dragged_to = |x: f64, y: f64| {
+            let offset = layout.virtual_offset();
+            let point = Point::new(x as f32, y as f32) - offset;
+            Point::new(point.x / self.ui_scale, point.y / self.ui_scale) + offset
+        };
+        let mine = |id: &Option<u128>| id.is_some() && *id == self.file_drop.map(u128::from);
         match event {
+            Event::Dnd(DndEvent::Offer(
+                id,
+                OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y },
+            )) if mine(id) => {
+                let at = dragged_to(*x, *y);
+                state.file_drag = Some(FileDrag { at, dropped: false });
+                self.send(
+                    BrowserInput::DragFiles {
+                        at: Some(self.device_point(bounds, at)),
+                    },
+                    shell,
+                );
+                shell.capture_event();
+            }
+            Event::Dnd(DndEvent::Offer(_, OfferEvent::Leave | OfferEvent::LeaveDestination)) => {
+                if state.file_drag.take_if(|drag| !drag.dropped).is_some() {
+                    self.send(BrowserInput::DragFiles { at: None }, shell);
+                }
+            }
+            Event::Dnd(DndEvent::Offer(id, OfferEvent::Drop)) if mine(id) => {
+                if let Some(drag) = &mut state.file_drag {
+                    drag.dropped = true;
+                }
+                shell.capture_event();
+            }
+            Event::Dnd(DndEvent::Offer(id, OfferEvent::Data { data, mime_type })) if mine(id) => {
+                shell.capture_event();
+                let Some(drag) = state.file_drag.take_if(|drag| drag.dropped) else {
+                    return;
+                };
+                let paths = crate::file_drop::Payload::new(mime_type.clone(), data.clone()).files();
+                if paths.is_empty() {
+                    self.send(BrowserInput::DragFiles { at: None }, shell);
+                    return;
+                }
+                // A drop is aimed the way a click is, so what is typed next
+                // is for the page too.
+                if !self.model_focused
+                    && let Some(message) = self.on_focus.clone()
+                {
+                    shell.publish(message);
+                }
+                self.send(
+                    BrowserInput::DropFiles {
+                        point: self.device_point(bounds, drag.at),
+                        paths,
+                    },
+                    shell,
+                );
+            }
             Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => {
                 let position = in_layout(*position);
                 state.last_cursor = Some(position);
@@ -773,6 +855,37 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         }
     }
 
+    fn drag_destinations(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        destinations: &mut DndDestinationRectangles,
+    ) {
+        let Some(id) = self.file_drop else {
+            return;
+        };
+        let bounds = layout.bounds();
+        destinations.push(DndDestinationRectangle {
+            id: id.into(),
+            rectangle: dnd::Rectangle {
+                x: bounds.x.into(),
+                y: bounds.y.into(),
+                width: bounds.width.into(),
+                height: bounds.height.into(),
+            },
+            mime_types: vec![crate::file_drop::URI_LIST.into()],
+            // Offering nothing shows the person dragging that a drop is
+            // refused.
+            actions: if self.refuses_input() {
+                DndAction::empty()
+            } else {
+                DndAction::Copy
+            },
+            preferred: DndAction::Copy,
+        });
+    }
+
     fn draw(
         &self,
         _tree: &Tree,
@@ -1029,6 +1142,84 @@ mod tests {
         // With no button held, the pointer there isn't over the page.
         inputs(moved(seen), seen);
         assert_eq!(inputs(moved(hidden), hidden), [BrowserInput::MouseLeave]);
+    }
+
+    #[test]
+    fn files_dropped_in_a_scrolled_and_enlarged_strip_land_where_they_were_let_go() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        // As above, with the interface at twice its size: on the surface the
+        // pane starts at 400.
+        let node = layout::Node::new(Size::new(400.0, 300.0)).move_to(Point::new(800.0, 0.0));
+        let offset = cosmic::iced::Vector::new(600.0, 0.0);
+        let clip = Rectangle::new(Point::new(600.0, 0.0), Size::new(1000.0, 300.0));
+        let key = Some(("browser", 1));
+        let id = Some(u128::from(crate::file_drop::drag_id(("browser", 1))));
+        let mut messages = Vec::new();
+        let mut drop_on = |covered: bool| {
+            let mut widget = BrowserWidget::<&str>::new(&handle)
+                .scale_factor(2.0)
+                .ui_scale(2.0)
+                .virtual_offset(600.0)
+                .obscured(covered)
+                .takes_files(key)
+                .on_focus("focus");
+            let mut tree = Tree::new(&widget as &dyn Widget<&str, Theme, Renderer>);
+            for event in [
+                // The scrollable adds its translation to the surface's point.
+                OfferEvent::Motion {
+                    x: 500.0 + 600.0,
+                    y: 80.0,
+                },
+                OfferEvent::Drop,
+                OfferEvent::Data {
+                    data: b"file:///tmp/a%20b.txt\r\nhttps://example.com/\r\n".to_vec(),
+                    mime_type: crate::file_drop::URI_LIST.into(),
+                },
+            ] {
+                widget.update(
+                    &mut tree,
+                    &Event::Dnd(DndEvent::Offer(id, event)),
+                    Layout::new(&node).with_virtual_offset(offset),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut cosmic::iced::advanced::clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &clip,
+                );
+            }
+            let sent = std::iter::from_fn(|| handle.mailbox.try_recv())
+                .filter_map(|command| match command {
+                    super::super::handle::Command::Input(input) => Some(input),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // Only the last of the moves waiting is told, and before the drop.
+            let moved = handle.mailbox.drain_coalesced().pointer_motion;
+            moved.into_iter().chain(sent).collect::<Vec<_>>()
+        };
+        assert_eq!(drop_on(true), []);
+        let point = super::super::DevicePoint { x: 100.0, y: 80.0 };
+        assert_eq!(
+            drop_on(false),
+            [
+                BrowserInput::DragFiles { at: Some(point) },
+                BrowserInput::DropFiles {
+                    point,
+                    paths: vec!["/tmp/a b.txt".into()],
+                }
+            ]
+        );
+        assert_eq!(messages, ["focus"]);
     }
 
     #[test]

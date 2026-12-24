@@ -2129,7 +2129,7 @@ fn a_lost_codex_resume_reply_attaches_its_allocated_listener() {
             &mut None,
             &mut None,
             Intent::RetryStart,
-            false,
+            Capabilities::default(),
             None,
             &|_| {},
         );
@@ -2356,7 +2356,7 @@ fn resume_stranded_exchange(
         &mut None,
         &mut resumed,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         wake,
     );
@@ -3323,7 +3323,8 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-            for step in 0..2 {
+            // The inventory alone shows state 2 its transcript, open already.
+            for step in 0..if state == 2 { 1 } else { 2 } {
                 let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
                 let response = match (step, request.request) {
                     (0, ClientRequest::ChatList) => ServerResponse::ChatListed {
@@ -3393,7 +3394,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             &mut None,
             &mut None,
             Intent::RetryStart,
-            false,
+            Capabilities::default(),
             origin.as_ref(),
             &|_| {},
         );
@@ -3402,14 +3403,9 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             0 | 3 => assert!(
                 matches!(result, Ok(ClientRequest::ChatStart { session, source: None, terminate_source: false, .. }) if session == hosted)
             ),
-            1 | 7 => assert!(
+            // Read under an earlier daemon, a transcript opens again as such.
+            1 | 2 | 4 | 7 => assert!(
                 matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == hosted)
-            ),
-            2 | 4 => assert!(
-                result
-                    .unwrap_err()
-                    .message
-                    .contains("changed the explicit retry request")
             ),
             5 | 6 => {
                 let failure = result.unwrap_err();
@@ -3514,7 +3510,7 @@ fn negotiate_with_restore_intent(
         &mut recovery,
         &mut None,
         intent,
-        true,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
         &|_| {},
     );
@@ -4003,7 +3999,7 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
         &mut None,
         &mut None,
         Intent::RestoreExisting,
-        true,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
         None,
         &|_| {},
     )
@@ -4081,7 +4077,7 @@ fn ordinary_restore_stops_if_sending_the_upgrade_lookup_fails() {
         &mut None,
         &mut None,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         &|_| {},
     );
@@ -4553,7 +4549,7 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
         &mut None,
         &mut None,
         Intent::Restore,
-        false,
+        Capabilities::default(),
         None,
         &|_| {},
     )
@@ -10074,7 +10070,8 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     };
     let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
-        .with(ChatStop::CAPABILITY);
+        .with(ChatStop::CAPABILITY)
+        .with(Capability::ChatClaudeSettings);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

@@ -334,7 +334,7 @@ fn session_cleanup_refuses_a_reopen_before_the_window_observes_it() {
     let error = projects_for_session_close(&mut client, &repository, registry).unwrap_err();
     assert_eq!(
         error,
-        "The project was reopened before session cleanup finished."
+        "The project was reopened before its chats and terminals had closed."
     );
     server.join().unwrap();
 }

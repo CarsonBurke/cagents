@@ -1,6 +1,6 @@
 # User guide
 
-- [Workspace](#workspace)
+- [Projects, channels and panes](#projects-channels-and-panes)
 - [Navigation](#navigation)
 - [Inspector and source control](#inspector-and-source-control)
 - [Pull request review](#pull-request-review)
@@ -33,7 +33,7 @@ Launch **cagents** from the application menu, or run `cagents ui`. If you have
 just installed it, [Getting started](getting-started.md) goes from an empty
 window to a first finished piece of work.
 
-Until a project is open, the workspace has the two steps to a first
+Until a project is open, the window has the two steps to a first
 conversation: **Open folder…**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **How to
@@ -42,7 +42,7 @@ Opening a folder with an agent ready starts a conversation in it; without one,
 the conversation opens as soon as an agent is. The latest saved conversations
 are listed there too, if there are any.
 
-## Workspace
+## Projects, channels and panes
 
 ### Open a project or folder
 
@@ -73,7 +73,7 @@ are listed there too, if there are any.
   opens an editor pane on the worktree a new terminal would start in (with a
   single project and no channel open, its main checkout), with its inspector
   showing **Files** to pick one from. **New editor** is also in
-  the command palette, and on the empty workspace of a worktree.
+  the command palette, and on a worktree with nothing open.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
   terminals launch a separate process, native chats start a separate
   conversation, and browser and repository panes open at the same location.
@@ -90,8 +90,8 @@ are listed there too, if there are any.
   Channels have their own sidebar rows and panes. A channel holds the chats
   opened while it was selected, and its row shows how many when there is more
   than one.
-- A new chat names its **project** and **device** above the message, and either
-  can change until the first message is sent. Choosing a project moves the chat
+- A new chat names its **project** above the message, and its **device** once
+  there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
@@ -181,7 +181,7 @@ last column.
 | Move pane left / right | `Alt+Shift+Left` / `Alt+Shift+Right` | `Cmd+Option+Shift+Left` / `Cmd+Option+Shift+Right` |
 | Cycle pane width | `Alt+W` | `Cmd+Option+R` |
 | Fit panes to window | `Alt+Shift+W` | `Cmd+Option+Shift+R` |
-| Previous / next workspace | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
+| Previous / next channel or worktree | `Alt+Shift+Tab` / `Alt+Tab`, or `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` | `Option+Shift+Tab` / `Option+Tab`, or `Cmd+Option+PageUp` / `Cmd+Option+PageDown` |
 | Show or hide Projects | `Ctrl+Shift+B` | `Cmd+Shift+B` |
 | Show or hide the inspector | `Alt+I` | `Cmd+Option+I` |
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
@@ -198,6 +198,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -231,12 +233,13 @@ determine which models and permissions are available.
 - To have those keys act in cagents instead, turn off **Settings → Keyboard →
   Terminals keep the keys shells use**. A shortcut you changed always acts in
   cagents.
-- All other shortcuts act in a terminal too, such as **Alt+Q** for the previous
-  pane, **Alt+W** for its width and **Alt+I** for its inspector.
-- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+- Other workspace shortcuts act in a terminal too, such as **Alt+Q** for the
+  previous pane, **Alt+W** for its width and **Alt+I** for its inspector.
+  **Ctrl+P** and the chat, editor and review shortcuts go to its program.
+- **Ctrl+F** finds in the focused chat transcript, editor, diff or web page, in
   settings, and on a board. In any other pane, and in a text field in the
-  sidebar or an inspector, it searches projects. The
-  review chords act in pull request and local diff panes.
+  sidebar or an inspector, it searches projects. The review chords act in pull
+  request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -260,13 +263,15 @@ determine which models and permissions are available.
 ### Command palette
 
 - Use the command palette to search actions, pages of Settings, saved commands,
-  panes, channels and workspaces. What matches best comes first, and of results
+  panes, channels and worktrees. What matches best comes first, and of results
   that match alike, a command comes before a page of Settings, an open pane and
-  a channel or workspace, in that order: `commit` goes to the commit message,
+  a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  or `:42:7` goes to that line and column of it, and so does its path with them, as
+  a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -294,7 +299,7 @@ determine which models and permissions are available.
 ### Focus and the mouse
 
 - Mouse-wheel and trackpad scrolling stay inside pane content; they do not pan
-  the workspace strip.
+  the row of panes.
 - **Pointing at a pane selects it** is on by default: moving the pointer into a pane
   focuses it at once, without scrolling, and puts the keyboard in its message
   input, terminal or editor. An open chat menu or picker, dialog or palette
@@ -310,15 +315,15 @@ determine which models and permissions are available.
 
 ### Switch between projects, worktrees and channels
 
-- Hold **Alt+Tab** to switch workspace. Recently used worktrees and channels
+- Hold **Alt+Tab** to switch channel or worktree. Recently used worktrees and channels
   come first, then the rest in sidebar order; a quick tap goes back to the
   previous one. **Tab**, **Shift+Tab** and the arrow keys move the selection;
   **Home** and **End** choose the first and last row. Hover selects a row,
   and a click opens it. Release **Alt** or press **Enter** to open the
-  highlighted workspace; **Escape**, leaving the window, or releasing on the
-  workspace already open cancels. Keys pressed while the list is open go to it,
+  highlighted one; **Escape**, leaving the window, or releasing on the
+  one already open cancels. Keys pressed while the list is open go to it,
   not to the pane underneath, and previewing does not start panes in the
-  workspaces you pass. The 128 most recently visited workspaces survive restart.
+  ones you pass. The 128 most recently visited survive restart.
   If your desktop takes **Alt+Tab** itself, use **Ctrl+Alt+PageDown** / **Ctrl+Alt+PageUp**, or
   bind another chord in **Settings → Keyboard**.
 - Switching worktrees remembers each strip's scroll position and focused
@@ -382,6 +387,13 @@ To undo a file's changes instead, point at it and click the undo arrow,
 discard back, choose **Undo** in the panel before you close the window. A file that
 has changed since is left alone. Unstage a staged file with its **−** before you
 discard it.
+
+To read each change before staging it, click a file. Above its diff are where it
+is in the list, arrows to the files before and after it, and **Stage file**, or
+`Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
+there, the button is **Save and stage**. New files come after the changed ones,
+and after the last file the diff stays open. For a file with conflicts the button
+is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
 The Source control and Files views:
 
@@ -1158,8 +1170,17 @@ mark at the row's agent, or `C` on the row, to open its chat and carry on. If
 there is nothing left to do, select the row and press **Mark as done**, and it
 stops saying so. Usage limits show only for chats this window has loaded.
 
+A **bold title** is work you haven't opened since it last changed: since its
+last commit was pushed, or without a pull request, since anything in its branch
+changed. Work an agent filed without a pull request is bold until you open its
+page, and again when the agent updates it. Opening work from this list, or a
+pull request anywhere in cagents, makes its title regular. To do that without
+opening it, select it and press **Mark as read**.
+
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
+its worktree when it has none. A pull request opened with `Enter` leaves the
+keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
+on to the next. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
@@ -1282,7 +1303,7 @@ finishes. Agents may read plans, but only you can remove a worktree.
 `cagents ui --window NAME` opens or activates a named durable window. Plain
 `cagents ui` activates the primary window.
 
-New windows copy the source workspace once, then keep their own selection, pane
+New windows copy the window they came from once, then keep their own selection, pane
 widths, inspector, and scroll positions. Terminal and native-chat sessions are
 owned by the daemon, so input and explicit process closure affect every window
 showing that session. Closing a window leaves its processes running.
@@ -1365,11 +1386,12 @@ nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
-Exit zero permits the prompt; another exit skips it. Cancellation and timeout
+Exit zero permits the prompt; another exit skips it, however much it prints. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
 automatically. Precheck supervision uses two short-lived helper processes per
-active precheck, with at most four prechecks at once.
+active precheck, with at most four prechecks at once. A scheduled run that is due
+while four are running waits for one to end, for up to 15 minutes.
 
 A run that reaches the limit on concurrent agent runs is not failed. It stays
 **Queued** and its details say how many runs hold the slots. It starts when
@@ -1429,12 +1451,12 @@ for the next occurrence. **Start over when idle for** limits how long: once that
 long has passed since its last run finished, cagents stops the idle conversation
 as it would a fresh one's, and the next run starts a new conversation, so earlier
 runs stop costing more with every turn and stop swaying later ones. The old
-conversation stays in run history, and in the workspace while its pane is open.
+conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
@@ -1568,8 +1590,8 @@ The definition is saved separately from schedules. The request appears in the
 conversation that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that conversation,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose conversation isn't open in the window heads the
-workspace while it shows that project. **Review request** opens **Approve scheduled work?** with the saved prompt,
+window shows. A request whose conversation isn't open appears at the top of
+the window while that project is shown. **Review request** opens **Approve scheduled work?** with the saved prompt,
 schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting conversation
@@ -1682,9 +1704,17 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
-A run that waits for your answer keeps its place, so with one **At once** the
-next item waits too. While an item waits you can move it or take it off the queue; while an agent works on
-it, stop its run first. The queue is kept when cagents restarts, and no item is
+One marked **Steward and merge** whose run finished without merging its pull
+request says **Finished · not merged**. Once it merges, its work leaves the list,
+and its pull request says **Merged**.
+A run that waits for your answer doesn't count towards **At once**, so one
+question doesn't hold up the items after it; an automation still has at most 8
+runs open. Answer the question in its chat, or with `cagents agent requests` and
+`cagents agent answer`. An item also waits while another agent is working in its
+worktree, or needs you there. A row that waits for more than its turn says
+**held up**, or **no automation on**, and hovering over it says why. While an
+item waits you can move it or take it off the queue; while an agent works on it,
+choose **Stop its run** first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
 marked finished without a run. Finished items stay listed for 30 days.
 
@@ -1930,6 +1960,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 
@@ -1947,9 +1981,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   **Page Down** move the caret, and select with **Shift**.
 - The changes listed in a chat, and a comparison of two copies of a file, can be
   selected and copied with the pointer in the same way.
-- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
-  sides share counts once. A match among folded lines opens just enough of the
-  fold, and a fold says how many matches it still hides.
+- **Ctrl+F** finds text in a diff, a pull request's included, in removed and
+  added lines alike. A line both sides share counts once. A match among folded
+  lines opens just enough of the fold, and a fold says how many matches it still
+  hides. In a pull request, a commit or a branch's changes, the search goes
+  along to the next file you open.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
@@ -2008,8 +2044,8 @@ which provider CLIs the daemon finds; see
 
 ## Resume a saved conversation
 
-Choose **New tab → Resume chat**, **Resume chat** on an empty
-workspace, or the command of the same name in the command palette. Search by
+Choose **New tab → Resume chat**, **Resume chat** in an empty
+channel, or the command of the same name in the command palette. Search by
 conversation title, provider, project path, or account. Use the arrow keys and
 Enter, or click a conversation to open it.
 
@@ -2236,7 +2272,8 @@ removed but not taken back.
 
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
-wrote them, above anything typed since, with their attachments. What you write
+wrote them, above anything typed since, with their attachments. A message that
+reads **Sent** is already with the agent and can't be taken back. What you write
 after pressing it goes once the turn has stopped: the composer then says **Send
 once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
@@ -2703,6 +2740,10 @@ it, and provider session storage remains the source for resumed history.
 - **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
+- **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
+  **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
+  go to the previous and next command, in a shell that marks its prompts: fish
+  does so by itself, other shells with their OSC 133 integration.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in
@@ -2720,6 +2761,9 @@ it, and provider session storage remains the source for resumed history.
   text. Hold Alt to send a drag to the agent, or Shift to select text in other
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
+
+A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
+marks its pane as having something new until you look at it.
 
 ### Search a finished terminal
 
@@ -2771,7 +2815,7 @@ preserving the original line wrapping and column coordinates.
 ### See which agents are working or waiting
 
 - A row's mark says the most pressing thing about the
-  agents in it, and tabs, the workspace switcher and the narrow sidebar use the
+  agents in it, and tabs, the **Alt+Tab** list and the narrow sidebar use the
   same marks:
   - A **filled yellow box**: an agent waits for you, with a question, an
     approval or a plan.

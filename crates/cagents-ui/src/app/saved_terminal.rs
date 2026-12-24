@@ -135,7 +135,7 @@ pub(super) fn attachment(
                 TerminalContinuity::RelaunchAvailable { .. } | TerminalContinuity::Exited { .. }
             )
         {
-            return Err("The existing terminal has uncertain ownership".into());
+            return Err("cagents can't confirm which pane the running terminal belongs to".into());
         }
         return Ok(Some(hosted.session.clone()));
     }
@@ -214,7 +214,7 @@ fn confirm_disconnected(
                     .iter()
                     .any(|previous| previous.id == source.id))
     }) {
-        return Err("Terminal ownership changed while checking recovery; reconnect again".into());
+        return Err("The terminal changed while cagents was checking it. Reconnect again".into());
     }
     Ok(())
 }
@@ -877,7 +877,7 @@ impl Cagents {
         };
         let relaunch_plan = super::terminal_relaunch_plan(&entry.source);
         let description = if entry.authority.token().is_some() {
-            "Use the original workspace window to reconnect or manage this saved terminal. You can copy its details here."
+            "Reconnect or manage this saved terminal in the window it was opened in. You can copy its details here."
         } else {
             match if pending {
                 entry.previous_disposition.unwrap_or(entry.disposition)
@@ -893,7 +893,7 @@ impl Cagents {
                     "Not connected. The saved command was not restarted. Reconnect checks for the original terminal. Nothing runs again until you choose."
                 }
                 Disposition::Unavailable => {
-                    "The existing terminal could not be verified. Reconnect to check again; the saved command has not been restarted."
+                    "cagents couldn't check whether the terminal is still running. Reconnect to check again; the saved command has not been restarted."
                 }
             }
         };
@@ -945,9 +945,9 @@ impl Cagents {
         }
         let can_create_terminal = allows_command(&entry.authority, Command::NewTerminal);
         let new_terminal =
-            crate::ui_controls::button::secondary("New terminal in selected workspace")
+            crate::ui_controls::button::secondary("New terminal in the selected folder")
                 .id(control_id("new"))
-                .name("Create a separate terminal in the currently selected workspace")
+                .name("Create a separate terminal in the selected folder")
                 .on_press_maybe(
                     (can_create_terminal && wait_reason.is_none())
                         .then(|| action(Command::NewTerminal)),
@@ -959,7 +959,7 @@ impl Cagents {
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
                 .id(control_id("folder"))
-                .name("Choose another workspace folder")
+                .name("Open another project folder")
                 .on_press_maybe(
                     allows_command(&entry.authority, Command::Folder)
                         .then(|| action(Command::Folder)),
@@ -994,7 +994,7 @@ impl Cagents {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
             }
-            Directory::Unknown => "The saved directory has not been verified.",
+            Directory::Unknown => "cagents hasn't confirmed that the saved folder is still there.",
             Directory::Available => {
                 "Opening another folder or terminal does not change this saved command."
             }

@@ -14,6 +14,17 @@ pub enum Message {
         card: CardId,
         collapsed: bool,
     },
+    /// A diff pane's header steps to the file after (`forward`) or before
+    /// its own among the changes it belongs to.
+    ReviewStepFile {
+        card: CardId,
+        forward: bool,
+    },
+    /// A diff pane's header stages or unstages its file and goes on to the
+    /// next one.
+    ReviewFinishFile {
+        card: CardId,
+    },
     ReviewFilePanelResize {
         card: CardId,
         width: f32,
@@ -129,7 +140,15 @@ pub enum Message {
     RetainedTerminalAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, terminal_end_ui::NoRetainedOutput>,
+    },
+    /// A card whose final screen could not be had may ask for it again.
+    RetainedOutputDue(CardId),
+    /// A terminal's program finished a moment ago, and what still used the
+    /// terminal then has had time to end too.
+    TerminalProgramExited {
+        card: CardId,
+        worker: Option<uuid::Uuid>,
     },
     /// A background restore either attached a terminal or checked that its
     /// saved recipe is available to relaunch when someone opens the card.
@@ -247,6 +266,12 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
+    /// The person opened this pane with a key pressed in `list`, which keeps
+    /// the keyboard if all of it is still in view beside what it opened.
+    ShowBeside {
+        card: CardId,
+        list: CardId,
+    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -317,6 +342,16 @@ pub enum Message {
         saved: Result<SettingsSaved, String>,
         result: Result<(), String>,
     },
+    /// What a read of the settings file found wrong with it, ahead of the
+    /// settings it holds.
+    SettingsFileChecked {
+        generation: u64,
+        problem: Option<settings::FileProblem>,
+    },
+    /// The settings file was copied so that a reset may replace it.
+    SettingsCopyKept(Result<Option<PathBuf>, String>),
+    /// The settings file exists and can be opened.
+    SettingsFileReady(Result<PathBuf, String>),
     SharedPreferencesObserved {
         generation: u64,
         settings: Box<AppSettings>,
@@ -410,6 +445,9 @@ pub enum Message {
     /// Reconcile the repositories whose background loads finished since the
     /// last reconciliation; see [`Cagents::defer_repository_reconciliation`].
     RepositoryReconciliationDue,
+    /// Run the full projection the background arrivals before this share;
+    /// see [`projection_state::SharedProjection`].
+    SharedProjectionDue,
     WorkspaceSwitcherSelected {
         since: Instant,
         index: usize,
@@ -609,6 +647,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
+    /// The mouse's back or forward button, for the editor in front.
+    Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,

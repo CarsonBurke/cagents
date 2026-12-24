@@ -147,305 +147,45 @@ pub(super) struct ToolText {
     /// Whether every line can wrap within the pane: a line past
     /// [`prose::CodeBlock::PARAGRAPH`] is shaped whole and only scrolls.
     wraps: bool,
-    syntax: std::cell::RefCell<Option<(crate::settings::SyntaxTheme, prose::CodeBlock)>>,
+    syntax: std::cell::RefCell<Option<(crate::settings::SyntaxTheme, Arc<prose::CodeBlock>)>>,
+    /// Drawn plain while a worker reads its colours, rather than loading the
+    /// grammars to draw it. See [`ToolText::await_colours`].
+    awaits_colours: bool,
+}
+
+/// A text a worker colours, because the grammars are not loaded.
+pub(super) struct Uncoloured {
+    text: Arc<str>,
+    language: &'static str,
+    theme: crate::settings::SyntaxTheme,
+}
+
+impl Uncoloured {
+    pub(super) fn colour(self) -> Coloured {
+        Coloured {
+            block: Arc::new(prose::CodeBlock::new(
+                Some(self.language),
+                &self.text,
+                self.theme,
+            )),
+            text: self.text,
+            theme: self.theme,
+        }
+    }
+}
+
+/// A text's colours as a worker read them.
+#[derive(Clone)]
+pub struct Coloured {
+    text: Arc<str>,
+    theme: crate::settings::SyntaxTheme,
+    block: Arc<prose::CodeBlock>,
 }
 
 /// Whether every line of `text` is short enough to wrap.
 fn wraps(text: &str) -> bool {
     text.split('\n')
         .all(|line| line.len() <= prose::CodeBlock::PARAGRAPH)
-}
-
-/// What a closed step's row says beyond its verb.
-///
-/// `text` is what the step is: the command that ran, the target it was applied
-/// to, a tool's input. `tail` is the last line of what it has printed, which
-/// is how a reader follows a build without opening it. The two are kept
-/// apart because the output used to take the command's place on the row, and
-/// a transcript of `Compiling…` lines no longer said what had been run.
-pub(super) struct Preview {
-    pub(super) text: String,
-    pub(super) tail: String,
-    language: Language,
-    /// The text drawn in each palette, drawn from on every frame.
-    spans: [Arc<[iced::widget::text::Span<'static, markdown::Uri>]>; 2],
-    theme: crate::settings::SyntaxTheme,
-}
-
-/// How far back from the end of a failed command's output its diagnostic is
-/// looked for. A compiler prints its first error well before the summary that
-/// ends the run, but a log that kept going for megabytes after the failure is
-/// not searched in full on the way to drawing one row.
-const DIAGNOSTIC_WINDOW: usize = 16 * 1024;
-
-/// The line of a step's output its closed row shows under what it is.
-///
-/// While a command runs, or once it has worked, that is the last line it
-/// printed: the build's progress, or the summary it ended on. When it failed,
-/// the last line is usually a summary that says only that it failed
-/// ("error: could not compile `app`") or whatever noise followed the failure,
-/// so the row shows the first line in the end of the output that reads as a
-/// diagnostic, `error[E0308]: mismatched types` rather than the summary.
-fn tail_line<'a>(content: &ItemContent, output: &'a str) -> &'a str {
-    let last = || {
-        output
-            .rsplit('\n')
-            .map(str::trim_end)
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or_default()
-    };
-    let failed = match content {
-        ItemContent::Command {
-            status, exit_code, ..
-        } => {
-            matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Stopped)
-                || exit_code.is_some_and(|code| code != 0)
-        }
-        ItemContent::Tool { .. } => true,
-        _ => false,
-    };
-    if !failed {
-        return last();
-    }
-    let mut start = output.len().saturating_sub(DIAGNOSTIC_WINDOW);
-    while !output.is_char_boundary(start) {
-        start += 1;
-    }
-    // A window that begins mid-line would offer a fragment of a line.
-    let window = if start == 0 || output[..start].ends_with('\n') {
-        &output[start..]
-    } else {
-        match output[start..].find('\n') {
-            Some(newline) => &output[start + newline + 1..],
-            None => "",
-        }
-    };
-    window
-        .lines()
-        .map(str::trim_end)
-        .find(|line| is_diagnostic(line))
-        .unwrap_or_else(last)
-}
-
-/// Whether a line of output reads as the reason a command failed.
-///
-/// The test is lexical, as a reader scanning a log would apply it, and it
-/// looks where tools put the reason rather than anywhere in the line, so a
-/// source excerpt (`12 |     error: Option<String>,`) or an application's
-/// log (`ERROR app: retrying`) printed before the failure does not stand in
-/// for it:
-///
-/// - a severity opens the message, after any `path:line:` location
-///   (`error[E0308]:`, `src/a.ts(3,5): error TS2322:`, `fatal: not a git
-///   repository`, `FAILED tests/x.py::t - AssertionError`);
-/// - a thread panicked (`thread 'main' panicked at src/lib.rs:5:9:`);
-/// - an exception was raised and not caught (`ValueError: bad`,
-///   `java.lang.IllegalStateException: closed`, `TypeError: x is undefined`).
-fn is_diagnostic(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    opens_with_severity(after_location(trimmed))
-        || trimmed.contains(" panicked at ")
-        || names_exception(line)
-}
-
-/// The message of a compiler-style line, past the location it starts with:
-/// `src/a.rs:3:5: error: …`, `src/a.ts(3,5): error TS2322: …`, or
-/// `src/a.ts:3:5 - error TS2322: …`.
-fn after_location(line: &str) -> &str {
-    let Some((token, rest)) = line.split_once(' ') else {
-        return line;
-    };
-    let located = token
-        .as_bytes()
-        .windows(2)
-        .any(|pair| matches!(pair[0], b':' | b'(') && pair[1].is_ascii_digit());
-    if !located {
-        return line;
-    }
-    if token.ends_with(':') {
-        rest.trim_start()
-    } else {
-        rest.strip_prefix("- ").unwrap_or(line)
-    }
-}
-
-fn opens_with_severity(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    let after = |word: &str| lower.strip_prefix(word);
-    if let Some(rest) = after("error") {
-        // `error:` and `error[E0308]:`, or a coded `error TS2322:`.
-        return rest.starts_with([':', '['])
-            || rest.strip_prefix(' ').is_some_and(|code| {
-                let code = code.split(|ch: char| !ch.is_ascii_alphanumeric()).next();
-                code.is_some_and(|code| {
-                    code.starts_with(|ch: char| ch.is_ascii_alphabetic())
-                        && code.ends_with(|ch: char| ch.is_ascii_digit())
-                })
-            });
-    }
-    if let Some(rest) = after("fatal") {
-        return rest.starts_with(':') || rest.starts_with(" error");
-    }
-    if let Some(rest) = after("failed").or_else(|| after("failure")) {
-        return rest.starts_with([':', ' ']);
-    }
-    if let Some(rest) = after("exception") {
-        return rest.starts_with(':') || rest.starts_with(" in thread");
-    }
-    after("panic:").is_some()
-}
-
-/// Whether the line is an uncaught exception as runtimes report it: an
-/// exception's name at the start of the line, then its message.
-fn names_exception(line: &str) -> bool {
-    let name = line.split(':').next().unwrap_or(line);
-    let last = name.rsplit('.').next().unwrap_or(name);
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$'))
-        && (last.ends_with("Error") || last.ends_with("Exception"))
-        && (name.len() == line.len() || line[name.len()..].starts_with(": "))
-}
-
-impl Preview {
-    pub(super) fn empty(theme: crate::settings::SyntaxTheme) -> Self {
-        Self {
-            text: String::new(),
-            tail: String::new(),
-            language: Language::Plain,
-            spans: prose::CodeBlock::drawn(None, "", theme),
-            theme,
-        }
-    }
-
-    pub(super) fn retained_bytes(&self) -> usize {
-        self.text.capacity()
-            + self.tail.capacity()
-            + self
-                .spans
-                .iter()
-                .flat_map(|spans| spans.iter())
-                .map(|span| std::mem::size_of_val(span) + span.text.len())
-                .sum::<usize>()
-    }
-
-    /// `title` is what a plain tool call's row says it did, formed once with
-    /// the rest of its presentation; nothing here reads the call's input.
-    pub(super) fn update(
-        previous: Option<Self>,
-        content: &ItemContent,
-        title: Option<&super::tool_title::Title>,
-        theme: crate::settings::SyntaxTheme,
-    ) -> Self {
-        let (source, language, output) = match content {
-            // Only a shell command is shell: a read's or a search's command
-            // is the path or the pattern it was given.
-            // A shell row names the command, as `turn::step_label` does; a
-            // provider's description is only drawn as prose when the command
-            // itself is missing.
-            ItemContent::Command {
-                command,
-                action: chat::CommandAction::Run,
-                output,
-                ..
-            } => (
-                turn::step_label(content),
-                if command.trim().is_empty() {
-                    Language::Plain
-                } else {
-                    Language::Shell
-                },
-                output.as_str(),
-            ),
-            // The last line of a file that was read, or of a search's
-            // matches, says nothing about how the step went.
-            ItemContent::Command { .. } => (turn::step_label(content), Language::Plain, ""),
-            // Unknown tools can carry prompts, entire documents, and protocol
-            // framing. Their raw arguments and successful output belong to
-            // the explicit Input/Output disclosure, not the closed row.
-            ItemContent::Tool { output, status, .. } => (
-                // A tool the row names by what it did already says what it
-                // acted on; any other keeps its input's short target here.
-                Cow::Borrowed(title.map_or("", |title| title.target.as_str())),
-                Language::Plain,
-                if matches!(
-                    status,
-                    chat::ToolStatus::Failed | chat::ToolStatus::Denied | chat::ToolStatus::Stopped
-                ) {
-                    output.as_str()
-                } else {
-                    ""
-                },
-            ),
-            _ => (turn::step_label(content), Language::Plain, ""),
-        };
-        // Bound preview work independently of the complete source kept for
-        // expansion and copying. Layout also caps wrapped text at two rows.
-        let bounded = |source: &str| {
-            let mut chars = source.chars();
-            let mut text: String = chars.by_ref().take(512).collect();
-            if chars.next().is_some() {
-                text.push('…');
-            }
-            text
-        };
-        let text = bounded(&source);
-        let tail = bounded(tail_line(content, output));
-        if let Some(previous) = previous
-            && previous.text == text
-            && previous.language == language
-            && previous.theme == theme
-        {
-            return Self { tail, ..previous };
-        }
-        let spans = prose::CodeBlock::drawn(language.token(), &text, theme);
-        Self {
-            text,
-            tail,
-            language,
-            spans,
-            theme,
-        }
-    }
-
-    pub(super) fn rehighlight(&mut self, theme: crate::settings::SyntaxTheme) {
-        self.theme = theme;
-        self.spans = prose::CodeBlock::drawn(self.language.token(), &self.text, theme);
-    }
-
-    #[cfg(test)]
-    pub(super) fn view(&self) -> Element<'static, Message> {
-        let text =
-            iced::widget::rich_text(self.spans[usize::from(cosmic::theme::is_dark())].clone())
-                .font(iced::Font::MONOSPACE)
-                .size(design::TEXT_BODY)
-                .line_height(1.3)
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .width(Length::Fill)
-                .ellipsize(iced::advanced::text::Ellipsize::End(
-                    iced::advanced::text::EllipsizeHeightLimit::Lines(2),
-                ));
-        // Rich text keeps the full paragraph's intrinsic height even with a
-        // line-count ellipsis. Supply the matching layout limit as well;
-        // Shrink preserves a single row for short previews.
-        widget::container(text)
-            .width(Length::Fill)
-            .max_height(design::TEXT_BODY * 1.3 * 2.0)
-            .clip(true)
-            .into()
-    }
-
-    /// The step's latest output, on one muted line under what it is.
-    #[cfg(test)]
-    pub(super) fn tail_view(&self) -> Option<Element<'static, Message>> {
-        (!self.tail.is_empty()).then(|| {
-            crate::ui_controls::FadeText::caption(self.tail.clone())
-                .font(iced::Font::MONOSPACE)
-                .width(Length::Fill)
-                .into()
-        })
-    }
 }
 
 impl ToolText {
@@ -477,6 +217,7 @@ impl ToolText {
             text: prepared.text.clone(),
             wraps: wraps(&prepared.text),
             syntax: std::cell::RefCell::new(None),
+            awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
         }
     }
     pub(super) fn retained_bytes(&self) -> usize {
@@ -528,6 +269,7 @@ impl ToolText {
             text: Arc::from(text),
             wraps: wraps(text),
             syntax: std::cell::RefCell::new(None),
+            awaits_colours: previous.is_some_and(|previous| previous.awaits_colours),
         }
     }
 
@@ -619,6 +361,60 @@ impl ToolText {
         )
     }
 
+    /// Draws this plain until [`Self::take_colours`], and returns what a
+    /// worker is to colour. `None` for a text with nothing to colour, or one
+    /// that already has its colours.
+    pub(super) fn await_colours(
+        &mut self,
+        theme: crate::settings::SyntaxTheme,
+    ) -> Option<Uncoloured> {
+        let language = self.language.token()?;
+        if self.text.len() > CachedItem::HIGHLIGHT_LIMIT
+            || self
+                .syntax
+                .get_mut()
+                .as_ref()
+                .is_some_and(|(coloured, _)| *coloured == theme)
+        {
+            return None;
+        }
+        self.awaits_colours = true;
+        Some(Uncoloured {
+            text: self.text.clone(),
+            language,
+            theme,
+        })
+    }
+
+    pub(super) fn awaits_colours(&self) -> bool {
+        self.awaits_colours
+    }
+
+    /// Ends the wait, with this text's colours if `coloured` has them. A text
+    /// that changed meanwhile is coloured as it is next drawn, by grammars
+    /// the worker has just loaded. Returns whether it was waiting.
+    pub(super) fn take_colours(&mut self, coloured: &[Coloured]) -> bool {
+        if !std::mem::take(&mut self.awaits_colours) {
+            return false;
+        }
+        if let Some(coloured) = coloured
+            .iter()
+            .find(|coloured| Arc::ptr_eq(&coloured.text, &self.text))
+        {
+            *self.syntax.get_mut() = Some((coloured.theme, coloured.block.clone()));
+        }
+        true
+    }
+
+    /// The colours this draws in, if it has them.
+    #[cfg(test)]
+    pub(super) fn colours(&self) -> Option<Arc<prose::CodeBlock>> {
+        self.syntax
+            .borrow()
+            .as_ref()
+            .map(|(_, block)| block.clone())
+    }
+
     pub(super) fn find_identity(&self) -> u64 {
         self.reader_identity
     }
@@ -637,7 +433,7 @@ impl ToolText {
         let reader =
             Some(reader.unwrap_or_else(|| (scroll::Memory::default(), None, self.reader_identity)));
         let mut syntax = self.syntax.borrow_mut();
-        if self.text.len() > CachedItem::HIGHLIGHT_LIMIT {
+        if self.awaits_colours || self.text.len() > CachedItem::HIGHLIGHT_LIMIT {
             *syntax = None;
         } else if syntax
             .as_ref()
@@ -645,7 +441,11 @@ impl ToolText {
         {
             *syntax = Some((
                 theme,
-                prose::CodeBlock::new(self.language.token(), &self.text, theme),
+                Arc::new(prose::CodeBlock::new(
+                    self.language.token(),
+                    &self.text,
+                    theme,
+                )),
             ));
         }
         let highlight = syntax
@@ -784,24 +584,6 @@ impl ToolText {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A preview as a cached row forms it, its title read once beside it.
-    fn preview_of(
-        previous: Option<Preview>,
-        content: &ItemContent,
-        theme: crate::settings::SyntaxTheme,
-    ) -> Preview {
-        let title = match content {
-            ItemContent::Tool {
-                name,
-                input,
-                status,
-                ..
-            } => Some(super::super::tool_title::Title::of(name, input, *status)),
-            _ => None,
-        };
-        Preview::update(previous, content, title.as_ref(), theme)
-    }
 
     // Geometry fixtures explicitly finish the same preparation stage before
     // inspecting glyphs. Timed frame/native workloads never use this helper.
@@ -1367,247 +1149,6 @@ mod tests {
         }
     }
 
-    fn command(
-        label: &str,
-        command: &str,
-        action: chat::CommandAction,
-        output: &str,
-    ) -> ItemContent {
-        ItemContent::Command {
-            label: label.into(),
-            command: command.into(),
-            working_directory: String::new(),
-            action,
-            status: chat::ToolStatus::Running,
-            exit_code: None,
-            duration_ms: None,
-            output: output.into(),
-        }
-    }
-
-    /// A row goes on saying what ran while its output scrolls past under it.
-    #[test]
-    fn output_follows_a_step_without_replacing_what_it_is() {
-        use chat::CommandAction::{Read, Run};
-        let theme = crate::settings::SyntaxTheme::Auto;
-        for (content, text, language, tail) in [
-            (
-                command("", "cargo test", Run, ""),
-                "cargo test",
-                Language::Shell,
-                "",
-            ),
-            (
-                command(
-                    "",
-                    "cargo test",
-                    Run,
-                    "   Compiling a\n   Compiling b  \n\n",
-                ),
-                "cargo test",
-                Language::Shell,
-                "   Compiling b",
-            ),
-            // A provider's description does not take the command's place.
-            (
-                command("Run the tests", "cargo test", Run, "ok\n"),
-                "cargo test",
-                Language::Shell,
-                "ok",
-            ),
-            // Without a command, the description is all there is to say.
-            (
-                command("Run the tests", "", Run, ""),
-                "Run the tests",
-                Language::Plain,
-                "",
-            ),
-            // A read's command is a path, its output is the file, and a
-            // stored label loses its verb.
-            (
-                command("src/app.rs", "src/app.rs", Read, "fn main() {}\n"),
-                "src/app.rs",
-                Language::Plain,
-                "",
-            ),
-            (
-                command("Read src/app.rs", "sed -n 1,9p src/app.rs", Read, ""),
-                "src/app.rs",
-                Language::Plain,
-                "",
-            ),
-            (tool("{\"query\":\"x\"}"), "x", Language::Plain, ""),
-        ] {
-            let preview = preview_of(None, &content, theme);
-            assert_eq!(
-                (
-                    preview.text.as_str(),
-                    preview.language,
-                    preview.tail.as_str()
-                ),
-                (text, language, tail),
-                "{content:?}"
-            );
-            assert_eq!(preview.tail_view().is_some(), !tail.is_empty());
-        }
-        let mut finished = tool("{\"query\":\"x\"}");
-        if let ItemContent::Tool { output, .. } = &mut finished {
-            *output = "first\nlast\n".into();
-        }
-        // Successful generic output stays in the explicit disclosure.
-        let preview = preview_of(None, &finished, theme);
-        assert_eq!(
-            (
-                preview.text.as_str(),
-                preview.language,
-                preview.tail.as_str()
-            ),
-            ("x", Language::Plain, "")
-        );
-        // New output moves the tail and leaves the highlighted command alone.
-        let before = preview_of(None, &command("", "cargo test", Run, "one\n"), theme);
-        let spans = before.spans[1].clone();
-        let after = preview_of(
-            Some(before),
-            &command("", "cargo test", Run, "one\ntwo\n"),
-            theme,
-        );
-        assert_eq!(after.tail, "two");
-        assert!(Arc::ptr_eq(&spans, &after.spans[1]));
-    }
-
-    /// A failed command's row shows why it failed, not the summary or noise
-    /// it ended on; a running or finished one follows its last line.
-    #[test]
-    fn a_failed_command_previews_its_diagnostic() {
-        let theme = crate::settings::SyntaxTheme::Auto;
-        let cargo = "   Compiling app v0.1.0\n\
-            error[E0308]: mismatched types\n --> src/main.rs:2:18\n\
-            \x20 |\n2 |     let x: u8 = \"a\";\n\n\
-            error: could not compile `app` (bin \"app\") due to 1 previous error\n";
-        let ran = |status, exit_code, output: &str| ItemContent::Command {
-            label: "Build the app".into(),
-            command: "cargo build".into(),
-            working_directory: String::new(),
-            action: chat::CommandAction::Run,
-            status,
-            exit_code,
-            duration_ms: None,
-            output: output.into(),
-        };
-        let tail = |content: &ItemContent| preview_of(None, content, theme).tail;
-        use chat::ToolStatus::{Failed, Running, Succeeded};
-        assert_eq!(
-            tail(&ran(Failed, Some(101), cargo)),
-            "error[E0308]: mismatched types"
-        );
-        // Claude reports a failure without an exit code.
-        assert_eq!(
-            tail(&ran(Failed, None, cargo)),
-            "error[E0308]: mismatched types"
-        );
-        // A nonzero exit is a failure even where the status lags.
-        assert_eq!(
-            tail(&ran(
-                Succeeded,
-                Some(1),
-                "fatal: not a git repository\nusage: git\n"
-            )),
-            "fatal: not a git repository"
-        );
-        // Noise printed after the failure does not hide it.
-        let noisy = format!(
-            "thread 'tests::adds' panicked at src/lib.rs:5:9:\n{}\n",
-            "x".repeat(3000)
-        );
-        assert_eq!(
-            tail(&ran(Failed, Some(101), &noisy)),
-            "thread 'tests::adds' panicked at src/lib.rs:5:9:"
-        );
-        // While it runs, and once it worked, the row follows the last line.
-        assert_eq!(
-            tail(&ran(Running, None, cargo)),
-            "error: could not compile `app` (bin \"app\") due to 1 previous error"
-        );
-        assert_eq!(
-            tail(&ran(
-                Succeeded,
-                Some(0),
-                "running 3 tests\nerrors.rs ok\ntest result: ok\n"
-            )),
-            "test result: ok"
-        );
-        // A failure with nothing that reads as a diagnostic keeps its last line.
-        assert_eq!(
-            tail(&ran(
-                Failed,
-                Some(2),
-                "checked errors.rs\nno failures here\ndone\n"
-            )),
-            "done"
-        );
-        // Only the end of a long log is searched, from a whole line.
-        let early = format!(
-            "error: early\n{}\nlast line\n",
-            "ok\n".repeat(super::DIAGNOSTIC_WINDOW)
-        );
-        assert_eq!(tail(&ran(Failed, Some(1), &early)), "last line");
-        let multibyte = format!("{}\nerror: late\n", "λ".repeat(super::DIAGNOSTIC_WINDOW));
-        assert_eq!(tail(&ran(Failed, Some(1), &multibyte)), "error: late");
-        // A window that starts on a line boundary keeps that line.
-        let aligned = format!(
-            "x\nerror: aligned\n{}\n",
-            "x".repeat(super::DIAGNOSTIC_WINDOW - 16)
-        );
-        assert!(aligned[..aligned.len() - super::DIAGNOSTIC_WINDOW].ends_with('\n'));
-        assert_eq!(tail(&ran(Failed, Some(1), &aligned)), "error: aligned");
-        // Other toolchains put the reason in their own places.
-        for (output, reason) in [
-            (
-                "Traceback (most recent call last):\n  File \"a.py\", line 3, in <module>\n\
-                 \x20   raise ValueError(\"bad\")\nValueError: bad\n",
-                "ValueError: bad",
-            ),
-            (
-                "Exception in thread \"main\" java.lang.IllegalStateException: closed\n\
-                 \tat App.main(App.java:3)\n",
-                "Exception in thread \"main\" java.lang.IllegalStateException: closed",
-            ),
-            (
-                "/app/a.js:2\n  x();\n  ^\n\nTypeError: x is not a function\n    at Object.<anonymous>\n",
-                "TypeError: x is not a function",
-            ),
-            (
-                "> tsc\n\nsrc/a.ts(3,5): error TS2322: Type 'string' is not assignable.\n\
-                 npm error Lifecycle script `build` failed with error:\nnpm error code 2\n",
-                "src/a.ts(3,5): error TS2322: Type 'string' is not assignable.",
-            ),
-            (
-                "src/a.ts:3:5 - error TS2322: Type 'string' is not assignable.\n\n3 x\n\nFound 1 error.\n",
-                "src/a.ts:3:5 - error TS2322: Type 'string' is not assignable.",
-            ),
-            (
-                "a.c:1:10: fatal error: missing.h: No such file or directory\ncompilation terminated.\n",
-                "a.c:1:10: fatal error: missing.h: No such file or directory",
-            ),
-            // Source excerpts and application logs printed before the
-            // failure are not it.
-            (
-                "warning: unused field\n12 |     error: Option<String>,\n   |     ^^^^^\n\
-                 ERROR app: retrying\non_error: cb\n\
-                 thread 'tests::adds' panicked at src/lib.rs:5:9:\n",
-                "thread 'tests::adds' panicked at src/lib.rs:5:9:",
-            ),
-            (
-                "----- Captured log call -----\nERROR root:app.py:10 boom\n\
-                 FAILED tests/test_a.py::test_x - AssertionError: assert 1 == 2\n",
-                "FAILED tests/test_a.py::test_x - AssertionError: assert 1 == 2",
-            ),
-        ] {
-            assert_eq!(tail(&ran(Failed, Some(1), output)), reason, "{output}");
-        }
-    }
-
     #[test]
     fn generic_tool_payloads_stay_in_disclosure_across_streaming_and_completion() {
         let theme = crate::settings::SyntaxTheme::Auto;
@@ -1634,9 +1175,6 @@ mod tests {
                 *current = status;
                 *body = output.into();
             }
-            let preview = preview_of(None, &content, theme);
-            assert_eq!(preview.text, "src/app.rs");
-            assert!(preview.tail.is_empty());
             let closed = CachedItem::updated(&content, theme, None, false, false, None);
             assert!(closed.tool_input.is_none());
             let open = CachedItem::updated(&content, theme, Some(closed), true, false, None);
@@ -1650,21 +1188,6 @@ mod tests {
                 copy_text(CopyPart::Output, &content).as_deref(),
                 Some(output)
             );
-        }
-        // An incomplete JSON prefix never flashes its prompt onto the row.
-        let prefix = tool(r#"{"prompt":"Internal framing"#);
-        assert_eq!(preview_of(None, &prefix, theme).text, "");
-        // Unknown fields and multiline values stay in the disclosure, and the
-        // row says nothing in their place rather than describing them.
-        for (input, expected) in [
-            (r#"{"prompt":"Internal framing","body":"document"}"#, ""),
-            (r#"{"query":"first\nsecond"}"#, ""),
-            (
-                r#"{"skill":"writing-copy","args":"Internal framing"}"#,
-                "writing-copy",
-            ),
-        ] {
-            assert_eq!(preview_of(None, &tool(input), theme).text, expected);
         }
     }
 
@@ -1688,19 +1211,16 @@ mod tests {
         }
         assert_eq!(detail(&done), None);
         let ran = |status, exit_code, duration_ms| {
-            let mut content = command("", "cargo test", chat::CommandAction::Run, "");
-            if let ItemContent::Command {
-                status: current,
-                exit_code: code,
-                duration_ms: elapsed,
-                ..
-            } = &mut content
-            {
-                *current = status;
-                *code = exit_code;
-                *elapsed = duration_ms;
-            }
-            detail(&content)
+            detail(&ItemContent::Command {
+                label: String::new(),
+                command: "cargo test".into(),
+                working_directory: String::new(),
+                action: chat::CommandAction::Run,
+                status,
+                exit_code,
+                duration_ms,
+                output: String::new(),
+            })
         };
         use chat::ToolStatus::{Denied, Failed, Running, Stopped, Succeeded};
         // A running command shows how long it has run, beside "Running".
@@ -1719,25 +1239,6 @@ mod tests {
             Some("Stopped · 1.2s")
         );
         assert_eq!(ran(Denied, None, None).as_deref(), Some("Denied"));
-    }
-
-    #[test]
-    fn generic_tool_failures_keep_actionable_output_visible() {
-        for status in [
-            chat::ToolStatus::Failed,
-            chat::ToolStatus::Denied,
-            chat::ToolStatus::Stopped,
-        ] {
-            let content = ItemContent::Tool {
-                name: "mcp__fixture__inspect".into(),
-                input: r#"{"path":"src/app.rs","prompt":"internal framing"}"#.into(),
-                output: "Attempted read\nPermission denied\n".into(),
-                status,
-            };
-            let preview = preview_of(None, &content, crate::settings::SyntaxTheme::Auto);
-            assert_eq!(preview.text, "src/app.rs");
-            assert_eq!(preview.tail, "Permission denied");
-        }
     }
 
     #[test]
@@ -1767,7 +1268,6 @@ mod tests {
         let cached = CachedItem::updated(&item, theme, None, false, false, None);
         assert!(cached.tool_input.is_none());
         assert!(cached.tool_output.is_none());
-        assert!(cached.preview.text.len() < source.len());
         assert_eq!(
             copy_text(CopyPart::Input, &item).as_deref(),
             Some(shown.as_str())
@@ -1792,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_preview_hides_payload_but_copy_preserves_complete_command() {
+    fn a_shell_commands_copy_and_detail_keep_its_whole_payload() {
         let source = "cat > tests.rs <<'EOF'\nprivate payload\nEOF";
         let content = ItemContent::Command {
             label: source.into(),
@@ -1804,8 +1304,6 @@ mod tests {
             duration_ms: None,
             output: String::new(),
         };
-        let preview = preview_of(None, &content, crate::settings::SyntaxTheme::Auto);
-        assert_eq!(preview.text.as_str(), "cat > tests.rs <<'EOF'");
         assert_eq!(
             copy_text(CopyPart::Input, &content).as_deref(),
             Some(source)
@@ -1819,6 +1317,28 @@ mod tests {
             None,
         );
         assert_eq!(cached.tool_input.as_ref().unwrap().text.as_ref(), source);
+    }
+
+    #[test]
+    fn a_text_that_changed_while_its_colours_were_read_still_gets_colours() {
+        let (runtime, _handle) = view::prepared_runtime_for_test(&[]);
+        let target = runtime.target;
+        let theme = crate::settings::SyntaxTheme::Auto;
+        let mut text = ToolText::update(None, "echo one", Language::Shell);
+        let read = text.await_colours(theme).unwrap().colour();
+        let mut text = ToolText::update(Some(text), "echo one && echo two", Language::Shell);
+        drop(text.view(theme, None, target, None));
+        assert!(text.syntax.get_mut().is_none(), "it still waits");
+        assert!(text.take_colours(&[read]));
+        assert!(
+            text.syntax.get_mut().is_none(),
+            "another text's colours are not its own"
+        );
+        drop(text.view(theme, None, target, None));
+        assert!(text.syntax.get_mut().is_some());
+        assert!(!text.take_colours(&[]), "it no longer waits");
+        let mut plain = ToolText::update(None, "nothing to colour", Language::Plain);
+        assert!(plain.await_colours(theme).is_none());
     }
 
     #[test]
@@ -1837,90 +1357,5 @@ mod tests {
         let block = ToolText::update(None, &large, Language::Json);
         assert_eq!(block.language, Language::Plain);
         assert_eq!(block.text.as_ref(), large);
-        let preview = preview_of(None, &tool(&large), crate::settings::SyntaxTheme::Auto);
-        assert_eq!(preview.text, "");
-        // A partial JSON stream can consist entirely of whitespace; it is
-        // still bounded before inspecting any of those bytes.
-        let whitespace = " ".repeat(CachedItem::HIGHLIGHT_LIMIT + 1);
-        assert_eq!(
-            preview_of(None, &tool(&whitespace), crate::settings::SyntaxTheme::Auto).text,
-            ""
-        );
-        assert!(
-            preview_of(None, &tool(" \n\t"), crate::settings::SyntaxTheme::Auto)
-                .text
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn shell_preview_has_syntax_in_both_palettes_and_rethemes() {
-        let mut preview = preview_of(
-            None,
-            &command("", "cargo test --locked", chat::CommandAction::Run, ""),
-            crate::settings::SyntaxTheme::InspiredGitHub,
-        );
-        assert_eq!(preview.language, Language::Shell);
-        for dark in [false, true] {
-            assert!(preview.spans[usize::from(dark)].len() > 1);
-        }
-        let previous = preview.spans[1].clone();
-        preview.rehighlight(crate::settings::SyntaxTheme::SolarizedDark);
-        assert_ne!(*preview.spans[1], *previous);
-    }
-
-    #[test]
-    fn narrow_preview_is_limited_to_two_visual_lines() {
-        use iced::advanced::{layout, renderer::Headless, widget::Tree};
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("executor")
-            .block_on(cosmic::Renderer::new(
-                iced::Font::MONOSPACE,
-                iced::Pixels(design::TEXT_BODY),
-                Some("tiny-skia"),
-            ))
-            .expect("headless renderer");
-        for text in [
-            "longword".repeat(100),
-            "one two three four five six seven eight nine ten".into(),
-        ] {
-            let preview = preview_of(
-                None,
-                &command("", &text, chat::CommandAction::Run, ""),
-                crate::settings::SyntaxTheme::Auto,
-            );
-            let mut element = preview.view();
-            let mut tree = Tree::new(element.as_widget());
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(110.0, 1000.0)),
-            );
-            assert!(node.size().height > design::TEXT_BODY * 1.3);
-            assert!(
-                node.size().height <= design::TEXT_BODY * 1.3 * 2.0 + 1.0,
-                "{:?}",
-                node.size()
-            );
-        }
-        let preview = preview_of(
-            None,
-            &command("", "short", chat::CommandAction::Run, ""),
-            crate::settings::SyntaxTheme::Auto,
-        );
-        let mut element = preview.view();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(110.0, 1000.0)),
-        );
-        assert!(
-            node.size().height <= design::TEXT_BODY * 1.3 + 1.0,
-            "{:?}",
-            node.size()
-        );
     }
 }

@@ -578,9 +578,10 @@ fn open_recorded(mut text: &str, lengths: &[u32]) -> Option<Vec<Opened>> {
     text.is_empty().then_some(opened)
 }
 
-/// The title heuristic only needs the shape of a frame. Presentation always
-/// requires authenticated evidence.
-pub(crate) fn looks_like_delivery(text: &str) -> bool {
+/// Whether `text` has the shape of a frame. Enough for a title, or to leave
+/// what other sessions sent out of a saved conversation's summary.
+/// Presentation always requires authenticated evidence.
+pub fn looks_like_delivery(text: &str) -> bool {
     looks_like_recorded(text) || open_all(text, &SealShaped).is_some()
 }
 

@@ -1903,6 +1903,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    // Before anything that starts work: it goes by what these say.
+    agent_execution::account_selection::recall_reported_limits(&host);
     let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2593,6 +2595,12 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    if !upgrading && let Some(registry) = host.services().execution_registry() {
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stopping();
+    }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]

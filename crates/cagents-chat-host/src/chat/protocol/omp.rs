@@ -1289,6 +1289,9 @@ impl Omp {
         RunActivity::Interrupted.publish(execution.run, &mut step.events);
     }
 
+    /// The outcome of a prompt from a conversation the pane has left. Only a
+    /// failure is told: work that finished or was stopped there asks nothing of
+    /// the reader, who has moved on.
     fn observe_detached_receipt(&mut self, request: &str, frame: &Value, step: &mut Step) {
         let status = frame["status"].as_str();
         if !matches!(status, Some("completed" | "aborted" | "error"))
@@ -1309,7 +1312,7 @@ impl Omp {
                 frame["error"]["message"].as_str(),
                 pending.assistant_reason.as_deref(),
             );
-            publish_detached_failure(request, reason, step);
+            publish_detached_failure(request, &earlier_chat_failure(reason), step);
         }
     }
 

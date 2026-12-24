@@ -1042,7 +1042,7 @@ impl Cagents {
                     self.project_ui.close_failed.insert(project);
                     self.status = Some(TransientNotice::error(
                         Raised::Asked,
-                        "A project session did not finish starting. Retry removal after resolving its card.",
+                        "A chat or terminal in this project didn't finish starting. Close it, then remove the project again.",
                     ));
                     return Task::none();
                 }
@@ -2532,7 +2532,7 @@ impl Cagents {
                 || held.capture.device != removal_device_key()
             {
                 Some(Failure::reconfirm(
-                    "The workspace changed while the deletion waited, so nothing was deleted.",
+                    "Your projects changed while the deletion waited, so nothing was deleted.",
                 ))
             } else {
                 let original = self.original_removal_cards(&held.target, &held.capture);
@@ -2907,9 +2907,7 @@ impl Cagents {
 
     fn worktree_deletion_blocker(&self, target: &Target) -> Option<String> {
         if self.session.is_none() {
-            return Some(
-                "Session storage is unavailable; deletion cannot be recorded safely.".into(),
-            );
+            return Some("cagents can't save right now, so nothing can be deleted safely.".into());
         }
         let Some(id) = target.worktree else {
             return Some("The primary repository cannot be deleted.".into());
@@ -3410,7 +3408,7 @@ fn close_sessions_in_scope(
         {
             return if project.is_some() {
                 Err(
-                    "Cannot verify project ownership while the background service is unavailable."
+                    "cagents can't check what is running in this project while the background service is unavailable."
                         .into(),
                 )
             } else {
@@ -3543,16 +3541,18 @@ fn projects_for_session_close(
     registry: uuid::Uuid,
 ) -> Result<Vec<crate::workspace_model::ModelProject>, String> {
     let (identity, projects) = client.read_workspace_projects().map_err(|error| {
-        format!("Could not verify project ownership before closing sessions: {error}")
+        format!("Couldn't check what is running in this project before closing it: {error}")
     })?;
     if !registry.is_nil() && identity != registry {
-        return Err("The workspace registry changed before session cleanup finished.".into());
+        return Err(
+            "Your projects changed before this project's chats and terminals had closed.".into(),
+        );
     }
     if projects
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The project was reopened before session cleanup finished.".into());
+        return Err("The project was reopened before its chats and terminals had closed.".into());
     }
     Ok(projects)
 }
@@ -3697,7 +3697,7 @@ fn close_project_sessions(
             only_if_closed: true,
         }))? {
             Reply::SessionsClosed(Some(closure)) => Ok(closure),
-            _ => Err("Unexpected project session close reply".into()),
+            _ => Err("The background service gave an answer cagents doesn't understand".into()),
         };
     }
     let roots = project_session_roots(repository, kind, roots);
@@ -3724,7 +3724,7 @@ fn remove_project_from_cagents(
         && client.workspace_registry_identity().map_err(failed)? != removal.registry
     {
         return Err(ProjectRemovalError::Failed(
-            "The workspace registry changed. Try removing the project again.".into(),
+            "Your projects changed meanwhile. Try removing the project again.".into(),
         ));
     }
     match client.apply_workspace_edit(crate::workspace_model::ModelEdit::CloseConfirmedProject {

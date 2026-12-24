@@ -123,7 +123,7 @@ REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/
                      "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished")))
+                         "unfinished", "automations")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
@@ -331,10 +331,6 @@ JOBS = (
                        "crates/cagents-repository/src/github/issue_status.rs"),
               reads=("tests/fixtures/lib/*",),
               syntax=(("sh", "tests/fixtures/fixture-gh.sh"),)),
-        Suite("ambition run", "tests/ambition_run_fixture.py",
-              sources=("tests/fixtures/ambition-run.py", "tests/fixtures/ambition-forge.py",
-                       "tests/fixtures/fixture-gh.sh", "tests/fixtures/lib/fixture-home.sh",
-                       "scripts/fixture_home.py")),
         Suite("Work board projects fixture", "tests/work_board_projects_fixture.py",
               sources=("tests/fixtures/work-board-projects.py", "tests/fixtures/fixture-gh.sh",
                        "scripts/fixture_home.py", "tests/fixtures/lib/fixture-home.sh"),

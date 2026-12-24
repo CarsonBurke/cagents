@@ -1758,7 +1758,10 @@ for line in sys.stdin:
             # Claude Code's live background tasks, which it reports when they change.
             send({'type':'system','subtype':'background_tasks_changed','uuid':'level-'+received,'session_id':session,'tasks':json.loads(level.read_text())})
             level.unlink()
-        if (root/'without-turn-result').exists():
+        if (root/'fail-turn').exists():
+            (root/'fail-turn').unlink()
+            send({'type':'result','uuid':f'final-{received}','subtype':'error_during_execution','is_error':True,'result':'The fixture turn failed','session_id':session})
+        elif (root/'without-turn-result').exists():
             send({'type':'system','subtype':'session_state_changed','state':'idle','session_id':session})
         else:
             send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
@@ -4843,7 +4846,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_ABANDONED_CLAUDE_CLOSE_TEST";
     if std::env::var_os(MODE).is_none() {
-        for mode in ["abandoned", "survivor", "open", "paired"] {
+        for mode in ["abandoned", "survivor", "open", "paired", "settled"] {
             let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let root = directory.path();
             for path in [
@@ -5039,6 +5042,76 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
             !pair.root.is_current(),
             "closing the pane closes its paired console"
         );
+        return;
+    }
+    if mode == "settled" {
+        // Nobody closes it: the daemon finds the helper dead, and the window
+        // showing the conversation loses its connection, so it opens the
+        // conversation again.
+        let window = {
+            let mut state = host.lock().unwrap();
+            let window = state.register_client(17);
+            state.chats[&id].stream().subscribers.insert(17, false);
+            window
+        };
+        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(
+            host.lock().unwrap().chats.contains_key(&id),
+            "a conversation whose helper runs is left alone"
+        );
+        unsafe { libc::kill(identity.record.holder.pid, libc::SIGKILL) };
+        wait_until(
+            || !identity.record.holder.is_current() && !identity.record.root.is_current(),
+            "the helper and its provider never exited",
+        );
+        wait_until(|| handle.lost_helper(), "the loss was never noticed");
+        drop(handle);
+        assert!(!window.is_closed());
+        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(host.lock().unwrap().chats.is_empty());
+        assert!(window.is_closed());
+        // The conversation starts again where it was, from what the provider
+        // saved of it.
+        let saved = root.join("home/.claude/projects").join(
+            confirmed
+                .launch
+                .recipe
+                .working_directory
+                .to_str()
+                .unwrap()
+                .replace(|character: char| !character.is_ascii_alphanumeric(), "-"),
+        );
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(
+            saved.join(format!(
+                "{}.jsonl",
+                confirmed.launch.session_id.as_deref().unwrap()
+            )),
+            "{}\n",
+        )
+        .unwrap();
+        let ServerResponse::ChatResumePrepared { session } = process(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResume {
+                source: confirmed.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected a prepared resume");
+        };
+        assert_eq!(session.launch.session_id, confirmed.launch.session_id);
+        let reopened = session.id;
+        start_execution(
+            &host,
+            0,
+            session,
+            Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
+        )
+        .expect("a conversation whose helper died can be opened again");
+        let successor = host.lock().unwrap().chats[&reopened].handle();
+        assert_ne!(successor.actor_identity().unwrap(), identity);
+        process(&host, 0, ClientRequest::ChatClose { chat_id: reopened }).unwrap();
         return;
     }
     if mode == "open" {

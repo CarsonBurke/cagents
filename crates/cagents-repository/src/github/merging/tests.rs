@@ -24,6 +24,13 @@ fn run(name: &str, status: &str, conclusion: Option<&str>, started: u8) -> Value
     })
 }
 
+/// A run GitHub has yet to find a runner for.
+fn queued(name: &str) -> Value {
+    let mut run = run(name, "QUEUED", None, 0);
+    run["startedAt"] = Value::Null;
+    run
+}
+
 /// What GitHub says of a pull request that is ready, with these `checks` and
 /// their verdict.
 fn repository(status: &str, verdict: Option<&str>, checks: &[Value]) -> Value {
@@ -153,14 +160,20 @@ fn checks_stand_against_it_by_their_last_run() {
             run("docs", "COMPLETED", Some("CANCELLED"), 1),
             run("test", "IN_PROGRESS", None, 1),
             run("skip", "COMPLETED", Some("SKIPPED"), 1),
+            // Run again, and not started yet.
+            queued("deploy"),
+            run("deploy", "COMPLETED", Some("CANCELLED"), 1),
+            // A run still going hides no failure.
+            run("e2e", "IN_PROGRESS", None, 1),
+            run("e2e", "COMPLETED", Some("FAILURE"), 2),
         ],
     ));
     assert_eq!(read.held, None);
     assert_eq!(
         said(&read.against),
         [
-            "2 checks didn't pass: docs, lint",
-            "1 check is still running: test"
+            "3 checks didn't pass: docs, e2e, lint",
+            "2 checks are still running: deploy, test"
         ]
     );
     // GitHub's own verdict passes the earlier failure over.

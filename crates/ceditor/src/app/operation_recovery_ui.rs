@@ -1,7 +1,72 @@
 use super::*;
-use cagents_ui_kit::operation_recovery;
+use cagents_ui_kit::operation_recovery::{self, Notice};
 
 impl Editor {
+    /// What the window's file changes still need before it can close, above
+    /// the editor.
+    pub(super) fn operation_recovery_strip(&self) -> Option<Element<'static, Message>> {
+        let notice = self
+            .operation_recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .notice()?;
+        let (message, detail, retry) = match notice {
+            Notice::Recovery {
+                message,
+                detail,
+                authority,
+                retrying,
+            } => (
+                message.to_owned(),
+                detail,
+                Some(
+                    ui_controls::button::secondary(if retrying {
+                        "Retrying…"
+                    } else {
+                        "Retry file recovery"
+                    })
+                    .on_press_maybe((!retrying).then_some(
+                        Message::OperationRecovery(operation_recovery::Action::Retry(authority)),
+                    )),
+                ),
+            ),
+            Notice::Unknown { checkout } => (
+                format!(
+                    "ceditor can't tell whether a file change in {} was saved, so this window stays open. Check the file.",
+                    ui_controls::display_path(&checkout)
+                ),
+                String::new(),
+                None,
+            ),
+            Notice::Finishing => (
+                "Finishing a file change. Close the window again once it's done.".to_owned(),
+                String::new(),
+                None,
+            ),
+        };
+        let mut lines: Vec<Element<'static, Message>> = vec![design::body(message).into()];
+        if !detail.is_empty() {
+            lines.push(
+                design::body(detail)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
+        }
+        let mut row: Vec<Element<'static, Message>> = vec![
+            widget::column::with_children(lines)
+                .spacing(design::space::XXS)
+                .width(Length::Fill)
+                .into(),
+        ];
+        row.extend(retry.map(Into::into));
+        Some(
+            widget::container(widget::row::with_children(row).spacing(design::space::S))
+                .padding(design::space::M)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
     pub(super) fn note_operation_recovery_close_blocked(&self) -> bool {
         operation_recovery::note_close_blocked_shared(&self.operation_recovery)
     }

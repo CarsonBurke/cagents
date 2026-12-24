@@ -99,6 +99,8 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
             Target::Automation { .. } if event.evidence.kind == Kind::Waiting => "Open automation",
             Target::Automation { .. } => "Open history",
             Target::MergedWorktree(_) => "Open worktree",
+            // It opens under Automations, which leads on to its conversation.
+            Target::AgentRun(_) => "Open run",
             _ => "Open conversation",
         },
         needs_input: event.evidence.kind.asks(),
@@ -297,6 +299,33 @@ fn bounded_words(text: &str, limit: usize) -> String {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_automations_run_is_named_and_its_action_says_where_it_goes() {
+        let event = crate::notifications::Event {
+            target: crate::notifications::Target::AgentRun(crate::model::RunId::new()),
+            source_session: None,
+            provider: Some(crate::agent::Provider::Claude),
+            directory: Some("/project/atlas".into()),
+            destination: None,
+            evidence: crate::notifications::Evidence {
+                key: "run".into(),
+                kind: crate::notifications::Kind::Failed,
+            },
+            content: Some(crate::notifications::Content {
+                conversation: "Nightly review".into(),
+                ..Default::default()
+            }),
+        };
+        let rich = message(&event, true);
+        assert_eq!(rich.title, "Nightly review");
+        assert_eq!(rich.body, "Run failed · Claude Code · atlas");
+        assert_eq!(rich.action, "Open run");
+        let private = message(&event, false);
+        assert_eq!(private.title, "Claude Code · atlas");
+        assert_eq!(private.body, "Run failed");
+        assert_eq!(private.action, "Open run");
+    }
 
     #[test]
     fn semantic_content_is_opt_in_and_request_actions_never_approve() {

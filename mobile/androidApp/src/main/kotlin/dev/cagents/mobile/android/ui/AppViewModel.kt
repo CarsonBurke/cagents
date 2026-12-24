@@ -47,8 +47,7 @@ data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwa
 
 /**
  * What the app shows across the computers it follows, and what is the
- * phone's own: which computer Projects and Work show, one Attention list,
- * pairing, and the key the phone signs in with. Each computer's own screens
+ * phone's own: which computer was used last, one Attention list, pairing, and the key the phone signs in with. Each computer's own screens
  * have a [MainViewModel], kept for as long as the computer is.
  */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -72,7 +71,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.Main.immediate) { graph.computers.all.collect(::hold) }
     }
 
-    /** The computer Projects and Work show; null before any is set up. */
+    /** The computer used last, where a new chat starts out; null before any is set up. */
     val current: StateFlow<MainViewModel?> = combine(computers, graph.settings.computers) { all, saved -> shown(all, saved.current) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, shown(computers.value, graph.settings.computers.value.current))
 
@@ -91,6 +90,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal val attention: StateFlow<MergedAttention> = standings
         .map(MergedAttention::of)
         .stateIn(viewModelScope, SharingStarted.Eagerly, MergedAttention.of(standings.value))
+
+    /** The projects several of them have; see [LocalRepeatedProjects]. */
+    val repeated: StateFlow<Set<String>> = standings
+        .map { all -> repeatedProjects(all.map { one -> one.link.projects.orEmpty().map { it.name } }) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
+    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
+
+    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
+    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
+
+    fun showBranches(show: Boolean) {
+        _showsBranches.value = show
+        workPrefs.edit().putBoolean("branches", show).apply()
+    }
 
     /** Has one [MainViewModel] for each of [links], and lets go of the rest. */
     private fun hold(links: List<ComputerLink>) {
@@ -120,8 +135,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() = held.forEach(::letGo)
 
-    /** Shows [computer]'s projects and work. */
-    fun show(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
+    /** A chat was started on [computer], where the next one starts out too. */
+    fun usedLast(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
 
     /** Calls [computer] [name] on this phone. */
     fun rename(computer: String, name: String) = graph.computers.update { all -> all.byId(computer)?.let { all.naming(it.key, name) } ?: all }
@@ -174,14 +189,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var handovers = emptyList<Handover>()
 
     /**
-     * [target]'s sheet goes on with on [computer], with what was written in
-     * it, which stays here until it is kept there. Null when that computer is
-     * no longer on the phone.
+     * [target]'s sheet goes on with in [project] on [computer], with what was
+     * written in it, which stays here until it is kept there. Null when that
+     * computer is no longer on the phone.
      */
-    internal fun startOn(target: NewWorkTarget, computer: String): NewWorkTarget? {
+    internal fun startOn(target: NewWorkTarget, computer: String, project: String): NewWorkTarget? {
         val to = byId(computer) ?: return null
         val from = byId(target.computer)
-        val next = NewWorkTarget.of(to.projectToStartIn(), kind = target.kind, computer = computer)
+        val next = NewWorkTarget.of(project, computer = computer)
         val left = from?.newWork(target)
         val run = to.newWork(next)
         // Back where a message hasn't left yet, it stays there.
@@ -220,14 +235,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         graph.conversationLinks.request(computer, session)
     }
 
+    /** [projectToBeginIn] on the computers that can start a chat now, [first] before the others, or on that one [alone]. */
+    internal fun projectToBeginIn(first: String, alone: Boolean = false): PlacedProject? = projectToBeginIn(
+        computers.value.filter { vm -> (!alone || vm.id == first) && vm.standing.value.run { link.canStartChat && !away } }
+            .map { vm -> vm.remote.value.let { OpenWork(vm.id, it.projects.orEmpty(), it.sessions.orEmpty()) } },
+        first,
+    )
+
     /**
-     * A new chat on [computer] whose first message has the words and files of [shared];
+     * A new chat whose first message has the words and files of [shared], on
+     * [computer] or on another where it has no project to start in;
      * null when the last one's message is still on its way there, or the
      * computer is no longer on the phone.
      */
     internal suspend fun startWithShared(shared: Shared, computer: String): NewWorkTarget? {
-        val vm = byId(computer) ?: return null
-        val target = NewWorkTarget.of(vm.projectToStartIn(), computer = computer)
+        val used = byId(computer) ?: return null
+        val last = used.projectToStartIn()
+        val place = if (last != null) PlacedProject(computer, last) else projectToBeginIn(computer)
+        val vm = place?.let { byId(it.computer) } ?: used
+        val target = NewWorkTarget.of(place?.project, computer = vm.id)
         val run = vm.newWork(target)
         if (!run.take(shared.text)) return null
         run.attached.addFiles(getApplication(), shared.files.map(Uri::parse), MAX_UPLOAD_IMAGES) { rest ->

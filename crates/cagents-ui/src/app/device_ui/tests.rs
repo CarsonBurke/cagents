@@ -1754,7 +1754,7 @@ fn a_device_discovery_cannot_open_its_result_in_a_replacement_registry() {
         assert_eq!(app.device_ui.choosing, choosing);
         assert_eq!(
             app.device_ui.notice.as_deref(),
-            Some("The workspace changed. Open the project again.")
+            Some("Your projects changed meanwhile. Open the project again.")
         );
         if choosing {
             assert_eq!(app.device_ui.path, "/remote/project");
@@ -2725,7 +2725,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
             size,
         );
         nodes.extend(super::super::tests::accessible_nodes(
-            &mut app.removed_body(&missing),
+            &mut app.removed_body(CardId::new(), &missing),
             &renderer,
             size,
         ));
@@ -3455,7 +3455,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert!(app.status.is_none(), "{:?}", app.status);
     assert!(
-        format!("{:?}", app.project_ui).contains("Session storage is unavailable"),
+        format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
         app.project_ui
     );
@@ -5426,7 +5426,7 @@ fn a_workspace_change_while_held_drops_the_device_project_entry() {
     assert_eq!(app.active_workspace, workspace_before);
     assert!(noticed(
         &app,
-        "The workspace changed. Open the project again."
+        "Your projects changed meanwhile. Open the project again."
     ));
 }
 

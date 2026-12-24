@@ -2,27 +2,16 @@ package dev.cagents.mobile.android.ui
 
 import android.Manifest
 import android.content.ClipData
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import dev.cagents.mobile.android.push.PushRegistrar
-import dev.cagents.mobile.android.push.PushStatus
-import android.content.Intent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.layout.Column
-import dev.cagents.mobile.client.ConnectionState
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.runtime.produceState
-import androidx.compose.material3.ListItem
-import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,13 +22,22 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.QrCodeScanner
@@ -51,6 +49,8 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -58,6 +58,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -65,36 +66,45 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.BuildConfig
 import dev.cagents.mobile.android.data.ConnectionSettings
-import dev.cagents.mobile.android.ssh.PhoneKeyUnusable
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.Switch
-import androidx.compose.ui.semantics.Role
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.PromptOutcome
 import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.lock.openScreenLockSettings
 import dev.cagents.mobile.android.lock.rememberUnlockPrompt
 import dev.cagents.mobile.android.lock.unlockRequest
+import dev.cagents.mobile.android.push.PushRegistrar
+import dev.cagents.mobile.android.push.PushStatus
+import dev.cagents.mobile.android.ssh.PhoneKeyUnusable
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.protocol.Feature
 import kotlinx.coroutines.launch
@@ -145,7 +155,7 @@ fun SettingsScreen(
                         supportingContent = { Text(standingText(one)) },
                         leadingContent = { Icon(Icons.Outlined.Computer, null) },
                         trailingContent = { Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null) },
-                        modifier = Modifier.clickable(role = Role.Button) { onComputer(one.id) },
+                        modifier = Modifier.edgeToEdge().clickable(role = Role.Button) { onComputer(one.id) },
                     )
                 }
                 PairAnother(onPair)
@@ -445,13 +455,22 @@ private fun SettingsPage(title: String, snackbar: SnackbarHostState, onBack: (()
                 .verticalScroll(rememberScrollState())
                 .wrapContentWidth(Alignment.CenterHorizontally)
                 .widthIn(max = 640.dp)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = PageMargin, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             content()
             Spacer(Modifier.height(16.dp))
         }
     }
+}
+
+private val PageMargin = 16.dp
+
+/** Lets a list row, which brings margins of its own, reach over the page's: its content then lines up with the headings. */
+private fun Modifier.edgeToEdge() = layout { measurable, constraints ->
+    val margin = PageMargin.roundToPx()
+    val row = measurable.measure(constraints.offset(horizontal = 2 * margin))
+    layout(row.width - 2 * margin, row.height) { row.place(-margin, 0) }
 }
 
 /** Why the phone's key didn't load, where it didn't. */
@@ -758,4 +777,48 @@ private fun NotificationsSection(push: PushRegistrar) {
 @Composable
 private fun SectionTitle(text: String) {
     Text(text, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+}
+
+/** The way to add a computer, beneath the ones there are. */
+@Composable
+private fun PairAnother(onPair: () -> Unit) {
+    ListItem(
+        headlineContent = { Text("Pair another computer", color = MaterialTheme.colorScheme.primary) },
+        leadingContent = { Icon(Icons.Outlined.Add, null, tint = MaterialTheme.colorScheme.primary) },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+        modifier = Modifier.edgeToEdge().clickable(role = Role.Button, onClick = onPair),
+    )
+}
+
+/** How a computer stands: that it can't be reached, or what waits and works there. */
+@Composable
+private fun standingText(one: Standing): AnnotatedString {
+    val status = LocalStatusColors.current
+    val error = MaterialTheme.colorScheme.error
+    val age = one.link.lastHeard?.takeIf { one.away }?.let { ageOf(it) }
+    return buildAnnotatedString {
+        when {
+            one.away -> {
+                withStyle(SpanStyle(color = error)) {
+                    append(
+                        when (one.link.connection) {
+                            ConnectionState.Offline -> "This phone is offline"
+                            is ConnectionState.NeedsAction -> "Can’t connect"
+                            else -> "Can’t be reached"
+                        },
+                    )
+                }
+                age?.let { append(" · last heard from $it") }
+            }
+            !one.link.loaded -> append("Connecting…")
+            else -> {
+                if (one.needsYou > 0) {
+                    withStyle(SpanStyle(color = status.attention, fontWeight = FontWeight.Medium)) { append(if (one.needsYou == 1) "1 needs you" else "${one.needsYou} need you") }
+                } else {
+                    append("Nothing needs you")
+                }
+                if (one.working > 0) append(" · ${one.working} working")
+            }
+        }
+    }
 }

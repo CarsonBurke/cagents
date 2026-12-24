@@ -212,7 +212,7 @@ fn agent_owned_conversation() -> String {
 }
 
 fn captured_chat_changed() -> String {
-    "The hosted chat does not match the exact saved chat".into()
+    "The running chat isn't the one saved in this pane".into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1041,7 +1041,7 @@ impl Removal {
         match self {
             Self::Here | Self::Elsewhere => "channel deleted by user",
             Self::Unused => "empty channel removed by cagents",
-            Self::Missing => "channel no longer in the workspace",
+            Self::Missing => "channel no longer exists",
         }
     }
 }
@@ -1977,7 +1977,7 @@ impl Cagents {
         }
         let mut tasks = Vec::new();
         for (id, write) in std::mem::take(&mut self.channel_ui.deferred_writes) {
-            let changed = "The channel changed while waiting for the shared workspace. Review it before deleting again.";
+            let changed = "The channel changed while your projects were loading. Review it before deleting again.";
             match write {
                 DeferredChannelWrite::CloseAccepted(operation) => tasks
                     .push(self.handle_channel_ui(Action::SessionsClosed(id, operation, Ok(())))),
@@ -2032,7 +2032,7 @@ impl Cagents {
             } else {
                 self.fail_channel_reopen(
                     id,
-                    "The workspace changed. Reopen this pane again if it is still available.",
+                    "Your projects changed meanwhile. Reopen this pane again if it is still available.",
                 );
             }
         }

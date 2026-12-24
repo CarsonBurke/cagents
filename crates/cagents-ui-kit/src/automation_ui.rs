@@ -926,9 +926,13 @@ impl Draft {
             builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
                 .then_some(self.reuse_minutes);
         let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let provider = self.provider;
         self.fill(&default);
-        self.account = account;
-        self.account_chosen = chosen;
+        // An account belongs to one provider.
+        if self.provider == provider {
+            self.account = account;
+            self.account_chosen = chosen;
+        }
         self.visibility = visibility;
         if let Some(minutes) = reuse_minutes
             && self.reuse
@@ -999,11 +1003,27 @@ impl Draft {
         let DraftAccount::Listed(account) = self.account else {
             return false;
         };
-        let default = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .and_then(|target| target.defaults.get(&provider(self.provider)));
-        self.account_chosen || self.accounts.get(account).map(|account| &account.id) != default
+        self.account_chosen
+            || self.accounts.get(account).map(|account| &account.id) != self.default_account()
+    }
+
+    /// The account its target starts the chosen provider's work on.
+    fn default_account(&self) -> Option<&AccountId> {
+        self.targets
+            .get(self.target?)?
+            .defaults
+            .get(&provider(self.provider))
+    }
+
+    /// The models its runs can choose from: those of the account it names, or
+    /// of its target's own under Auto.
+    fn models<'a>(&self, models: &'a Models) -> &'a [crate::chat::Model] {
+        let account = match self.account {
+            DraftAccount::Listed(index) => self.accounts.get(index).map(|account| &account.id),
+            DraftAccount::Auto => self.default_account(),
+            DraftAccount::Gone => None,
+        };
+        models.of(provider(self.provider), account)
     }
 
     /// The accounts offered for the chosen provider, after Auto.
@@ -1043,7 +1063,7 @@ impl Draft {
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
-        self.launch.check(provider(self.provider), models).is_err()
+        self.launch.check(self.models(models)).is_err()
             || (!self.prompt.text().trim().is_empty()
                 && self.target.is_some()
                 && (self.trigger != 0 || self.schedule().is_ok()))
@@ -1051,16 +1071,17 @@ impl Draft {
 
     #[cfg(test)]
     fn custom(&self, models: &Models) -> bool {
-        self.launch.is_custom(provider(self.provider), models)
+        self.launch.is_custom(self.models(models))
     }
 
     #[cfg(test)]
     fn efforts(&self, models: &Models) -> Vec<String> {
-        self.launch.efforts(provider(self.provider), models)
+        self.launch.efforts(self.models(models))
     }
 
     fn choose_model(&mut self, choice: ModelChoice, models: &Models) {
-        self.launch.choose(choice, provider(self.provider), models);
+        let models = self.models(models);
+        self.launch.choose(choice, models);
     }
 
     /// The schedule as entered, with a timezone the database knows. The daemon
@@ -1115,7 +1136,7 @@ impl Draft {
     }
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
-        self.launch.check(provider(self.provider), models)?;
+        self.launch.check(self.models(models))?;
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
@@ -1431,6 +1452,12 @@ pub struct State {
     /// The automation the user last opened from the list, until the
     /// application takes it; see [`State::take_opened`].
     opened: Option<Uuid>,
+    /// The runs listed since the application last took them; see
+    /// [`State::take_listed_runs`].
+    listed_runs: Vec<crate::model::RunId>,
+    /// Whether the user came back to the runs shown since they were last
+    /// read, so that what the next read adds is seen too.
+    returned: bool,
     /// The selected automation's decisions about permission prompts, when
     /// one starts it.
     decisions: Option<Decisions>,
@@ -1449,6 +1476,47 @@ pub struct State {
     unconfirmed: Option<Uuid>,
     /// The list may have changed likewise.
     list_unconfirmed: bool,
+}
+
+/// The run that keeps a blocked `automation` from starting others. Of several
+/// it holds, nothing says which.
+fn blocking_run(automation: &Automation) -> Option<Uuid> {
+    let mut held = automation.held();
+    let run = held.next().filter(|_| held.next().is_none());
+    run.filter(|_| automation.blocked.is_some())
+}
+
+/// Why `automation`, paused by `cause`, can't be run by hand or removed yet,
+/// and what to do.
+fn held_reason(
+    automation: &Automation,
+    cause: Option<crate::automations::LifecycleCause>,
+) -> Option<&'static str> {
+    if automation.blocked.is_some() {
+        Some(match cause {
+            // It has no session to close, and only a restart proves that a
+            // command nobody heard from again has ended.
+            Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
+                "cagents can't tell whether its first command has ended. Restarting the computer clears this"
+            }
+            _ => "See to the run it is stopped at first",
+        })
+    } else if automation.active_firing.is_some() {
+        Some("Wait for its current run to end, or cancel it on the run's page")
+    } else {
+        None
+    }
+}
+
+/// `button`, saying `reason` while it can't be pressed.
+fn explained<'a>(
+    button: crate::ui_controls::button::Button<'a, Action>,
+    reason: Option<&'static str>,
+) -> Element<'a, Action> {
+    match reason {
+        Some(reason) => button.disabled_reason(reason).into(),
+        None => button.into(),
+    }
 }
 
 impl State {
@@ -1570,6 +1638,7 @@ impl State {
             self.list_unconfirmed = true;
         }
         self.changed = true;
+        self.returned = true;
     }
 
     /// Whether the open automation is only shown until it is read again.
@@ -1617,13 +1686,14 @@ impl State {
     /// Whether what is shown is to be read again with [`Action::Tick`] now:
     /// it may be out of date, and no read is in flight, nor an editor or a
     /// question open, which a read would wait for anyway. An automation whose
-    /// controls wait to be read is owed that once no run covers it, however
-    /// the run was left.
+    /// controls wait to be read, or a run history the user came back to, is
+    /// owed that once no run covers it, however the run was left.
     pub fn read_owed(&self) -> bool {
         !self.shows_commands()
             && (self.changed
                 || self.list_pages_owed
-                || (self.run.is_none() && self.selected_unconfirmed()))
+                || (self.run.is_none()
+                    && (self.selected_unconfirmed() || (self.returned && self.is_all_history()))))
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2504,6 +2574,13 @@ impl State {
         self.opened.take()
     }
 
+    /// The runs that failed or were cut off among those a page the user
+    /// opened, or came back to, has just listed. Those that only join it while
+    /// it is open are left out: nobody need be looking then.
+    pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
+        std::mem::take(&mut self.listed_runs)
+    }
+
     /// The reads expected to follow the one in flight, which the application
     /// makes at the same time, to have their replies on the way by when they
     /// are asked for. On a link with a long round trip an automation and its
@@ -2804,6 +2881,8 @@ impl State {
                     Ok(Response::History(page)) if self.valid_history_page(scope, None, page) => {}
                     Err(_) => {}
                     _ => {
+                        // Its error is left to be read, not read over.
+                        self.returned = false;
                         let error = "The newest run history reply was inconsistent".to_owned();
                         self.history_status = HistoryStatus::Failed(error.clone());
                         self.set_error(error, false);
@@ -3031,7 +3110,17 @@ impl State {
                         self.refresh_last_outcome(firing, newest_page);
                     }
                     self.history_status = HistoryStatus::Loaded;
-                    if matches!(pending, Pending::RefreshHistory { .. }) {
+                    let refreshes = matches!(pending, Pending::RefreshHistory { .. });
+                    if std::mem::take(&mut self.returned) || !refreshes {
+                        use crate::automations::FiringState::{Failed, Interrupted};
+                        self.listed_runs.extend(
+                            page.firings
+                                .iter()
+                                .filter(|firing| matches!(firing.state, Failed | Interrupted))
+                                .filter_map(|firing| firing.run),
+                        );
+                    }
+                    if refreshes {
                         // New runs join the loaded pages at the top; older
                         // pages are read again below for runs still settling.
                         let newest = page.firings.iter().map(history_key).min();
@@ -3215,14 +3304,16 @@ impl State {
             return None;
         }
         if let Some((_, pending)) = self.pending {
-            if !pending.background_read() || matches!(action, Action::Tick) {
+            let chooses_another = self.fills_page()
+                && matches!(&action, Action::Select(id) if self.current_row() != Some(*id));
+            if !(pending.background_read() || chooses_another) || matches!(action, Action::Tick) {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
             // request) fences off the superseded read's eventual response;
-            // what that read was for is read once the input's own is done.
+            // what a refresh was for is read once the input's own is done.
             self.pending = None;
-            self.changed = true;
+            self.changed |= pending.background_read();
         }
         if matches!(action, Action::Tick) {
             if self.shows_commands() || self.draft.is_some() || self.confirmation.is_some() {
@@ -3521,6 +3612,10 @@ impl State {
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
                     } = value;
+                    if matches!(field, Field::Model) {
+                        // It stays typed while it is cleared for another.
+                        draft.launch.custom = true;
+                    }
                     if matches!(field, Field::Timezone) {
                         draft.refresh_timezone_matches();
                     }
@@ -3807,6 +3902,17 @@ impl State {
         match self.pending {
             Some((_, Pending::Show { id })) => Some(id),
             _ => None,
+        }
+    }
+
+    /// Whether what is being read only fills the page of the automation just
+    /// chosen, first itself and then its runs. Another can be chosen
+    /// meanwhile, which leaves that page.
+    fn fills_page(&self) -> bool {
+        match self.pending {
+            Some((_, Pending::Show { .. })) => true,
+            Some((_, Pending::History { append: false })) => self.selected.is_some(),
+            _ => false,
         }
     }
 
@@ -4170,7 +4276,7 @@ impl State {
                         )
                     } else if stewards {
                         format!(
-                            "{}, it takes them in order, up to {} at once, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
+                            "{}, it takes them in order, up to {} at once besides runs that wait for you, those already waiting first. Each run works in its item's worktree on your prompt as written, with its placeholders filled in. Where your prompt holds {{mode}}, an item you marked “{}” reads “{}” there, and the agent may then merge it. {permissions} Confirm only this displayed launch configuration.",
                             when.event_summary().unwrap_or_default(),
                             when.at_once(),
                             crate::candidates::steward::Mode::Merge.label(),
@@ -4261,7 +4367,11 @@ impl State {
                     let proposal_entries = listing.len();
                     let rows = self.automation_rows(calendar);
                     if !rows.is_empty() {
-                        listing.push(rows::automations(rows, self.current_row(), busy));
+                        listing.push(rows::automations(
+                            rows,
+                            self.current_row(),
+                            busy && !self.fills_page(),
+                        ));
                     }
                     if listing.len() == proposal_entries
                         && (!self.rows.is_empty()
@@ -4440,26 +4550,52 @@ impl State {
                                 ),
                             },
                         ));
+                        let cause = self.pause_cause();
+                        let held = held_reason(selected, cause);
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
+                            // It may be far down the history.
+                            if let Some(run) = blocking_run(selected).filter(|_| {
+                                cause
+                                    != Some(crate::automations::LifecycleCause::PrecheckInterrupted)
+                            }) {
+                                content =
+                                    content.push(button("See the run", Action::Run(run), !busy));
+                            }
+                        } else if held.is_none()
+                            && matches!(
+                                cause,
+                                Some(
+                                    crate::automations::LifecycleCause::ReleaseBlocked
+                                        | crate::automations::LifecycleCause::RunInterrupted
+                                        | crate::automations::LifecycleCause::PrecheckInterrupted
+                                )
+                            )
+                        {
+                            content = content.push(crate::design::body(
+                                "Nothing holds this automation up any more. Enable it to carry on.",
+                            ));
                         }
                         let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
                             // Pausing, enabling or running relabels its
                             // button; the buttons after it stay put.
-                            crate::ui_controls::button::secondary("Pause")
-                                .instead("Enable…", !selected.enabled)
-                                .id(question_opener_id(Question::EnableAutomation))
-                                .on_press_maybe(if selected.enabled {
-                                    (!busy).then_some(Action::Pause(selected.id))
-                                } else {
-                                    (!busy && selected.blocked.is_none()).then_some(Action::Enable)
-                                })
-                                .into(),
+                            explained(
+                                crate::ui_controls::button::secondary("Pause")
+                                    .instead("Enable…", !selected.enabled)
+                                    .id(question_opener_id(Question::EnableAutomation))
+                                    .on_press_maybe(if selected.enabled {
+                                        (!busy).then_some(Action::Pause(selected.id))
+                                    } else {
+                                        (!busy && selected.blocked.is_none())
+                                            .then_some(Action::Enable)
+                                    }),
+                                held.filter(|_| selected.blocked.is_some()),
+                            ),
                         ];
                         // An event starts it; nothing runs it by hand.
                         if !evented {
-                            actions.push(
+                            actions.push(explained(
                                 crate::ui_controls::button::secondary("Run now…")
                                     .id(question_opener_id(Question::RunAutomationNow))
                                     .instead(
@@ -4471,25 +4607,19 @@ impl State {
                                         ),
                                     )
                                     .on_press_maybe(
-                                        (!busy
-                                            && selected.active_firing.is_none()
-                                            && selected.blocked.is_none())
-                                        .then_some(Action::RunNow),
-                                    )
-                                    .into(),
-                            );
+                                        (!busy && held.is_none()).then_some(Action::RunNow),
+                                    ),
+                                held,
+                            ));
                         }
-                        actions.push(
+                        actions.push(explained(
                             crate::ui_controls::button::secondary("Remove…")
                                 .id(question_opener_id(Question::RemoveAutomation))
                                 .on_press_maybe(
-                                    (!busy
-                                        && selected.active_firing.is_none()
-                                        && selected.blocked.is_none())
-                                    .then_some(Action::Remove),
-                                )
-                                .into(),
-                        );
+                                    (!busy && held.is_none()).then_some(Action::Remove),
+                                ),
+                            held,
+                        ));
                         if selected.definition.builtin.is_some()
                             && !builtin::unedited(&selected.definition)
                         {
@@ -4730,9 +4860,15 @@ impl State {
                     )));
                 }
                 if run.firing.release_pending {
-                    content = content.push(crate::design::body(
-                        "Session release pending. New runs cannot start until cleanup finishes.",
-                    ));
+                    // Where that got stuck, what to do about it.
+                    let stuck = self
+                        .selected
+                        .as_ref()
+                        .filter(|selected| blocking_run(selected) == Some(run.firing.id))
+                        .and_then(|selected| selected.blocked.as_deref());
+                    content = content.push(crate::design::body(stuck.unwrap_or(
+                        "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+                    )));
                 }
                 if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
                     content = content.push(crate::design::body(on));
@@ -4789,7 +4925,7 @@ impl State {
                 );
                 if run.firing.state.is_active() && run.chat_detached {
                     content = content.push(crate::design::caption(
-                        "This chat is now managed from the workspace.",
+                        "This chat is now managed from its own pane.",
                     ));
                 }
                 if let Err(Some(reason)) = open_agent {

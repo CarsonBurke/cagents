@@ -38,15 +38,31 @@ impl HeldKeys {
             .map(|held| &held.release)
     }
 
-    /// Notes a press, or a repeat of one, that `terminal` accepted.
-    pub fn press(&mut self, physical: Physical, release: KeyInput, terminal: &TerminalSurface) {
-        if !self.contains(physical) {
-            self.0.push(HeldKey {
-                physical,
-                release,
-                terminal: terminal.clone(),
-            });
+    /// Notes a press, or a repeat of one, that `terminal` accepted. A new press
+    /// of a key held already means that its release was never heard, so what the
+    /// earlier press named is let go, unless this press names it again.
+    pub fn press(
+        &mut self,
+        physical: Physical,
+        release: KeyInput,
+        repeat: bool,
+        terminal: &TerminalSurface,
+    ) {
+        let held = self.0.iter().position(|held| held.physical == physical);
+        if repeat && held.is_some() {
+            return;
         }
+        if let Some(old) = held.map(|index| self.0.swap_remove(index))
+            && (old.release.key != release.key
+                || old.terminal.terminal_id() != terminal.terminal_id())
+        {
+            let _ = old.terminal.key(old.release);
+        }
+        self.0.push(HeldKey {
+            physical,
+            release,
+            terminal: terminal.clone(),
+        });
     }
 
     /// Sends the release of a key that came up, or returns `None` when the

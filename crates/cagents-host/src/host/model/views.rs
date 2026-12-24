@@ -9,6 +9,7 @@ mod compaction;
 mod foreign_proof;
 mod resumed_pane;
 pub(super) use resumed_pane::migrate_chat_pane_successions;
+pub(in crate::host) use resumed_pane::shows_resumed;
 pub(in crate::host::model) mod store;
 pub(super) use store::{all, occupied, occupied_for_start, operation_seen, read};
 
@@ -1065,9 +1066,9 @@ pub(super) fn apply_with_chat_source(
                             ) = (previous.as_ref(), current)
                         {
                             let resumed = matches!(chat_source,
-                                Some(ChatSourceEdit::RetainedResume { previous: captured, started })
+                                Some(ChatSourceEdit::Resumed { previous: captured, started })
                                     if previous == captured && current == started)
-                                && super::pane_chat_starts::holds_current_allocation(
+                                && super::pane_chat_starts::may_show_allocation(
                                     transaction,
                                     pane.id,
                                     current.id,
@@ -1333,7 +1334,7 @@ impl Registry {
         }
     }
 
-    pub(in crate::host) fn guard_paneless_chat_insert(
+    pub(in crate::host) fn guard_paneless_insert(
         db: &Connection,
         session: crate::model::TerminalId,
     ) -> Result<(), EditError> {
@@ -1347,7 +1348,7 @@ impl Registry {
     }
 
     pub(in crate::host) const CHAT_PANE_ALREADY_SAVED: &str =
-        "This conversation already has a saved pane. Move it from the window or name its pane ID.";
+        "This session already has a saved pane. Move it from the window or name its pane ID.";
 
     pub(crate) fn view_revision(&self, scope: &Scope) -> Result<u64, String> {
         store::revision(&self.db, scope)

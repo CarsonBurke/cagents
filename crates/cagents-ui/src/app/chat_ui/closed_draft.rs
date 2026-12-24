@@ -91,9 +91,7 @@ impl Cagents {
             return Task::none();
         }
         let Some(runtime) = self.chat_runtime_mut(target).filter(|runtime| {
-            runtime.closed_elsewhere
-                && runtime.revision == revision
-                && runtime.closed_draft_can_discard()
+            runtime.closed_elsewhere && runtime.revision == revision && runtime.draft_is_settled()
         }) else {
             return Task::none();
         };
@@ -115,7 +113,9 @@ impl Runtime {
             && error == "Exact native chat is not hosted; explicit recovery is required"
     }
 
-    fn closed_draft_can_discard(&self) -> bool {
+    /// Whether everything unsent here is in the composer, with nothing still
+    /// on its way into or out of it.
+    pub(super) fn draft_is_settled(&self) -> bool {
         self.commands.is_idle()
             && self.queued.is_none()
             && self.followups.is_empty()
@@ -138,7 +138,7 @@ impl Runtime {
                     .into(),
                 widget::button::custom(design::caption("Discard draft text"))
                     .class(crate::ui_controls::control_style(false, None))
-                    .on_press_maybe((has_text && !transitioning && self.closed_draft_can_discard()).then(|| Message::ChatUi(Action::DiscardClosedDraft(target, revision))))
+                    .on_press_maybe((has_text && !transitioning && self.draft_is_settled()).then(|| Message::ChatUi(Action::DiscardClosedDraft(target, revision))))
                     .into(),
             ]).spacing(space::S as u16).into(),
         ]).spacing(space::S).into()
@@ -267,10 +267,7 @@ mod tests {
         assert!(runtime.closed_elsewhere);
         assert_eq!(runtime.unsent_text(), "unsent\nkeep exact spaces  ");
         assert!(Arc::ptr_eq(&runtime.snapshot.items[0], &report));
-        assert_eq!(
-            runtime.conversation_status(false).1,
-            "Closed · draft retained"
-        );
+        assert_eq!(runtime.conversation_status(false).1, "Closed · draft kept");
         assert!(runtime.expected_remote_close_error(
             "Exact native chat is not hosted; explicit recovery is required"
         ));
@@ -282,7 +279,7 @@ mod tests {
         let text = visible_text(&app, target.card).join("\n");
         // The footer no longer repeats the state; the closed card says it.
         assert!(text.contains("Closed in another window"), "{text}");
-        assert!(!text.contains("Closed · draft retained"), "{text}");
+        assert!(!text.contains("Closed · draft kept"), "{text}");
         assert!(
             text.contains("Copy draft") && text.contains("Discard draft text"),
             "{text}"

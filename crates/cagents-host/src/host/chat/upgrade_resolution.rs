@@ -190,6 +190,62 @@ enum MissingProvider {
     LeaveStopped,
 }
 
+/// How long a finished run waits for what keeps its transcript from opening
+/// but passes by itself: another window opening it, or an account operation.
+const FINISHED_RUN_WAIT: Duration = Duration::from_secs(2);
+
+/// Opens a finished automation run as its saved transcript. False when
+/// `source` is no such run.
+///
+/// A window takes most refusals for leave to resume the conversation, which
+/// here would start a provider nobody asked for and mark an unread result
+/// read. `TerminalNotFound` with a retry instead says the conversation
+/// stopped, and only the person starts it again.
+fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
+    let deadline = Instant::now() + FINISHED_RUN_WAIT;
+    let mut again = true;
+    loop {
+        let failure = match super::capacity::restore_automation_history(host, 0, source) {
+            Ok(opened) => return Ok(opened.is_some()),
+            Err(failure) => failure,
+        };
+        let opening = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.chats.contains_key(&source.id) {
+                return Ok(true);
+            }
+            state.chat_spawning.contains_key(&source.id)
+        };
+        let finished = super::super::agent_execution::registry(host)
+            .map_err(retryable_unavailable)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stopped_automation_history(source)
+            .map_err(retryable_unavailable)?;
+        if !finished {
+            return Ok(false);
+        }
+        // What refused it may have passed since, so any failure that can pass
+        // gets one more try.
+        let passes = failure.retryable
+            && (std::mem::take(&mut again)
+                || opening
+                || super::super::account_lifecycle::ensure_idle(host).is_err());
+        if !passes || Instant::now() >= deadline {
+            tracing::warn!(chat = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                format!(
+                    "This run finished, but its transcript could not be opened. {}",
+                    failure.message
+                ),
+                true,
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn resolve_with_policy(
     host: &SharedHost,
     client: ClientId,
@@ -233,7 +289,7 @@ fn resolve_with_policy(
         && crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(source).is_some())
     {
         super::floor_history::recover(host, source).map_err(unavailable)?;
-    } else if missing && super::capacity::restore_automation_history(host, 0, source)?.is_none() {
+    } else if missing && !open_finished_run(host, source)? {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {

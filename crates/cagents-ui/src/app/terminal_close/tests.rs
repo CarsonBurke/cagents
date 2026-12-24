@@ -3064,6 +3064,22 @@ fn a_close_queued_behind_another_says_what_it_waits_for() {
     );
 }
 
+/// Two terminals titled alike are told apart in a notice by the number on
+/// their tabs, and an untitled one is still named.
+#[test]
+fn a_notice_names_a_terminal_by_its_tab() {
+    let (mut app, card) = retry_close_fixture();
+    app.card_state_mut(card).unwrap().title = "zsh".into();
+    app.chrome_ui.terminal_ordinals.insert(card, 2);
+    app.chrome_ui.ambiguous_terminals.insert(card);
+    let name = app.pane_name(card);
+    assert!(name.starts_with("“zsh") && name.ends_with("(2)”"), "{name}");
+
+    app.card_state_mut(card).unwrap().title.clear();
+    let name = app.pane_name(card);
+    assert!(name != "another pane" && !name.starts_with("“”"), "{name}");
+}
+
 /// A removal reserved for a pane whose commit never arrives would hold
 /// every later close in the window. The pane waiting behind it says so,
 /// and closing it again gives the stranded reservation up: that pane

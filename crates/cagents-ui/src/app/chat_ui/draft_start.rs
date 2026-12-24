@@ -621,8 +621,7 @@ impl Cagents {
             SendRefusal::StorageUnavailable.record(target.card, target.generation);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some(
-                    "Session storage is unavailable. Nothing was started; your draft is retained."
-                        .into(),
+                    "cagents can't save right now. Nothing was started; your draft is kept.".into(),
                 );
             }
             return Task::none();
@@ -1308,7 +1307,7 @@ impl Cagents {
     ) -> String {
         use crate::session::PaneSaveRefusal;
         const LEAD: &str =
-            "The chat could not be saved, so nothing was started. Your draft is retained.";
+            "The chat could not be saved, so nothing was started. Your draft is kept.";
         match error {
             PaneSaveRefusal::Unsaved(reason) => {
                 let mut letters = reason.chars();
@@ -1328,7 +1327,7 @@ impl Cagents {
             // The storage rule and category stay in the log: "saved state is
             // invalid" would suggest the reader's data is damaged.
             PaneSaveRefusal::Identity { .. } => format!(
-                "{LEAD} Copy it into a new chat and send it there. Storage won't let this pane start one, so sending here fails again."
+                "{LEAD} Move it to a new chat and send it there. Sending it here will fail again."
             ),
             PaneSaveRefusal::Refused { pane, category, .. } => {
                 let label = category.label();
@@ -1517,9 +1516,9 @@ impl Cagents {
                 return adopted;
             };
             runtime.error = Some(if source_matches {
-                "The workspace changed while saving. Nothing was started; your draft is retained, so send it again when ready.".into()
+                "Your projects changed while saving. Nothing was started; your draft is kept, so send it again when ready.".into()
             } else {
-                "This draft changed in another window while saving. Nothing was started; your draft is retained, so review it and send again.".into()
+                "This draft changed in another window while saving. Nothing was started; your draft is kept, so review it and send again.".into()
             });
             // The same draft keeps the keyboard; another conversation's reader
             // in this card owns its own.
@@ -1534,7 +1533,7 @@ impl Cagents {
         if creation_revoked {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some("This pane was closed or its creation was refused. Nothing was started. Your draft is retained; copy it before closing this pane.".into());
+                runtime.error = Some("This pane was closed or its creation was refused. Nothing was started. Your draft is kept; copy it before closing this pane.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
@@ -1545,7 +1544,7 @@ impl Cagents {
         {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
+                runtime.error = Some("The draft or its channel changed while saving. Nothing was started; review it and send again.".into());
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
@@ -1564,6 +1563,9 @@ impl Cagents {
             tracing::warn!(card = %target.card, %error, "First chat checkpoint did not complete");
             let message = self.draft_start_save_failure(target.card, &error);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.identity_refusal =
+                    matches!(error, crate::session::PaneSaveRefusal::Identity { .. })
+                        .then(|| message.clone());
                 runtime.error = Some(message);
             }
             return self.restore_failed_draft_start_focus(target, &source);
@@ -3004,7 +3006,7 @@ impl Cagents {
         }
         if runtime.disconnected
             || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped() && !runtime.silently_parked())
+            || (permissions && runtime.provider_stopped() && !runtime.can_send_after_idle_resume())
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {

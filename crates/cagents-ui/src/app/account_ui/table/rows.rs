@@ -745,10 +745,13 @@ pub(super) fn row<'a>(
         lines.push(beneath(if retry_offered || refreshing {
             caption
         } else {
-            widget::row::with_children(vec![caption, super::retry_failed_check(account, now)])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into()
+            widget::row::with_children(vec![
+                caption,
+                super::retry_failed_check(account, now).into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into()
         }));
     }
     if let Some(resets) = app.usage_reset_controls(account) {
@@ -1338,7 +1341,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         0 => iced::widget::Space::new().into(),
         count => design::caption(if linked {
             format!(
-                "{count} open {} this home. The background service refuses to forget it while a hosted process uses it.",
+                "{count} open {} this home. It can't be removed while in use.",
                 if count == 1 { "card uses" } else { "cards use" }
             )
         } else {

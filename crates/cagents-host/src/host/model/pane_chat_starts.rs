@@ -525,16 +525,18 @@ fn local_candidate_known(
     .map_err(|error| error.to_string())
 }
 
-pub(super) fn holds_current_allocation(
+/// Whether no other pane, and no newer process of this one, holds
+/// `allocation`. A pane saved without a start of its own has no binding.
+pub(super) fn may_show_allocation(
     db: &Connection,
     pane: CardId,
     allocation: TerminalId,
 ) -> Result<bool, String> {
-    Ok(allocation_binding(db, allocation)?
-        == Some(AllocationBinding {
-            pane,
-            current: allocation,
-        }))
+    let binding = AllocationBinding {
+        pane,
+        current: allocation,
+    };
+    Ok(allocation_binding(db, allocation)?.is_none_or(|held| held == binding))
 }
 
 pub(super) fn allocation_in(
@@ -1127,7 +1129,7 @@ mod tests {
         assert!(placement.predecessor);
         assert_eq!(placement.panes, [card].into());
         assert!(matches!(
-            Registry::guard_paneless_chat_insert(&registry.db, successor),
+            Registry::guard_paneless_insert(&registry.db, successor),
             Err(EditError::RevisionConflict)
         ));
     }

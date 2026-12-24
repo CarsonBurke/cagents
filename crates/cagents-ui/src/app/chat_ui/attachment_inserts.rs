@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::app::device_refusals::{computer_name, elsewhere_notice};
 use crate::device::DeviceKey;
 
-const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
+pub(super) const SEND_AGAIN: &str = "Your message is kept. Send it again when it is ready.";
 const ATTACHMENT_WORKERS_BUSY: &str =
     "Two attachments are already loading. Wait for them before attaching more.";
 const PASTED_WITHOUT_IMAGES: &str =
@@ -250,11 +250,18 @@ impl Runtime {
     }
 
     pub(super) fn mutate_attachment_draft(&mut self, mutation: Mutation<'_>) {
-        let measured_edit = matches!(&mutation, Mutation::Text(_));
-        let cleanup = self
-            .attachment_inserts
-            .admission
-            .mutate(mutation, attachment_draft::mapped);
+        let measured_edit = matches!(&mutation, Mutation::Text(_) | Mutation::Inserted(..));
+        let side = match &mutation {
+            Mutation::Inserted(_, side) => Some(*side),
+            _ => None,
+        };
+        let cleanup =
+            self.attachment_inserts
+                .admission
+                .mutate(mutation, |caret, change| match side {
+                    Some(side) => attachment_draft::mapped_beside(caret, change, side),
+                    None => attachment_draft::mapped(caret, change),
+                });
         if measured_edit && !cleanup.cancelled.is_empty() && cleanup.retry.is_none() {
             self.note_attempt(
                 "The image insertion point changed while loading. Attach the image again at the new caret.",
@@ -856,7 +863,7 @@ impl Runtime {
         }
     }
 
-    fn apply_attachment_insert(
+    pub(super) fn apply_attachment_insert(
         &mut self,
         caret: text_editor::Cursor,
         text: &str,
@@ -904,7 +911,7 @@ impl Runtime {
                 text_editor::Edit::Paste(Arc::new(insertion)),
             );
             if let Some(change) = edited {
-                self.dictation_edited(&change);
+                self.dictation_joined(&change);
                 if current != caret
                     && let Some(mapped) = attachment_draft::mapped(current, &change)
                 {
@@ -1534,11 +1541,10 @@ impl Cagents {
                     return settled;
                 };
                 let latest = runtime.latest_snapshot();
-                if latest.exited && latest.provider_parked && !runtime.snapshot.exited {
+                if latest.exited && !runtime.snapshot.exited {
                     runtime.refresh();
                 }
-                let stopped =
-                    latest.exited && !(latest.provider_parked && runtime.silently_parked());
+                let stopped = latest.exited && !runtime.can_send_after_idle_resume();
                 if !runtime.composer_submit_available()
                     || (!runtime.is_draft() && (stopped || latest.read_only_reason.is_some()))
                 {

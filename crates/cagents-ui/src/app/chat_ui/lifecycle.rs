@@ -1309,7 +1309,11 @@ impl Cagents {
         {
             self.retain_local_pane(card_id);
         }
-        self.register_channel_card(card_id);
+        match beside {
+            // The window's workspace shows panes of several channels.
+            Some((source, _)) if self.slots_shown() => self.file_beside(card_id, source),
+            _ => self.register_channel_card(card_id),
+        }
         let initial_title = self.card_display_title(&card).to_owned();
         let update = self
             .workspace
@@ -1571,8 +1575,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_subscription(&self) -> Subscription<Message> {
-        let wakes = Subscription::run_with(Source(self.chat_ui.receiver.clone()), stream)
-            .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
+        let wakes =
+            Subscription::run_with(wakes::Source(self.chat_ui.receiver.clone()), wakes::stream)
+                .map(|(target, wake)| Message::ChatUi(Action::Wake(target, wake)));
         let mut subscriptions = vec![wakes, self.dictation_subscription()];
         if let Some(deadline) = self.chat_ui.reopening_deadline {
             subscriptions.push(Subscription::run_with(
@@ -2711,7 +2716,7 @@ impl Cagents {
     /// Says `note` in `card`'s chat pane, at its composer, where the person
     /// pressed what it answers. A card with no chat pane here says it in
     /// the status bar.
-    pub(super) fn say_in_chat(&mut self, card: CardId, note: impl Into<String>) {
+    pub(in crate::app) fn say_in_chat(&mut self, card: CardId, note: impl Into<String>) {
         let note = note.into();
         match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.note_attempt(note),
@@ -2874,7 +2879,7 @@ impl Cagents {
             {
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    "The shared workspace changed. Review the chat before trying again.",
+                    "Your projects changed meanwhile. Review the chat before trying again.",
                 ));
             }
         }
@@ -2967,9 +2972,7 @@ impl Cagents {
                     "Saving this chat before connecting."
                 }
                 Phase::Starting(_) => "Connecting to chat. Wait for the connection to finish.",
-                Phase::Returning { .. } => {
-                    "Returning to the terminal. Wait for the handoff to finish."
-                }
+                Phase::Returning { .. } => "Returning to the terminal. Wait for it to finish.",
                 Phase::Closing { .. } => "The chat is closing. Wait for it to finish.",
             }));
         }
@@ -3647,7 +3650,7 @@ impl Cagents {
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("the chat connection panicked");
                 Err(chat::StartFailure::retry(format!(
-                    "Native chat failed to start: {detail}"
+                    "The chat failed to start: {detail}"
                 )))
             }
         }

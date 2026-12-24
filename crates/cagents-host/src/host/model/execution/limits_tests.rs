@@ -403,6 +403,28 @@ fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
     assert!(!registry.give_up_held_run(head.run.id, 7).unwrap());
 }
 
+/// One whose channel the person deleted meanwhile says that, not that its
+/// account ran out.
+#[test]
+fn a_waiting_run_whose_channel_is_deleted_says_so() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
+    let channel = head.agent.channel().unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+        .unwrap();
+    assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
+    let ended = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(
+        ended.result,
+        ResultSummary {
+            diagnostic: Some("Its channel was deleted while it waited to go on".into()),
+            ..limited()
+        }
+    );
+}
+
 /// The owner's interrupt ends the wait, before anything was sent and after.
 #[test]
 fn an_interrupt_ends_a_run_a_limit_stopped() {

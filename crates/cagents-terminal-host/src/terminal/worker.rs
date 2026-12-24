@@ -98,6 +98,10 @@ const PTY_READ_SIZE: usize = 16 * 1024;
 /// more, since cutting a copy short would lose the rest unseen.
 const PROGRAM_CLIPBOARD_BYTES: usize = 1024 * 1024;
 const PROGRAM_CLIPBOARD_INTERVAL: Duration = Duration::from_millis(250);
+/// How soon, and then at most how often, a terminal looks whether what its
+/// ended program left running has ended too.
+const LEFT_RUNNING_CHECK: Duration = Duration::from_secs(1);
+const LEFT_RUNNING_CHECK_MAX: Duration = Duration::from_secs(8);
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
 /// Encoded ordinary input plus pre-reserved physical-release capacity.
 const PTY_WRITE_CAPACITY: usize = admission::ORDINARY_BYTES + admission::CLEANUP_LIMIT * 512 + 128;
@@ -1438,7 +1442,7 @@ impl PublishedState {
 }
 
 struct HandleInner {
-    commands: Sender<Command>,
+    commands: CommandSender,
     events: Receiver<TerminalEvent>,
     published: Arc<PublishedState>,
     worker: Arc<joins::JoinOwner>,
@@ -1749,8 +1753,29 @@ fn is_cancelable_input_before(command: &Command, boundary: u64) -> bool {
     }
 }
 
-fn command_channel(capacity: usize) -> (Sender<Command>, Receiver<Command>) {
-    crossbeam_channel::bounded(capacity.max(1))
+/// The handles' end of a worker's command queue. The worker's end drops every
+/// command still queued as it goes, with the reply its caller waits on. A
+/// bounded crossbeam channel would keep them for as long as a handle lives, and
+/// a caller waiting on one would never return. So the queue has no bound of its
+/// own: [`TerminalHandle::command_budget`] admits `capacity` commands.
+struct CommandSender {
+    queue: Sender<Command>,
+    capacity: usize,
+}
+
+impl CommandSender {
+    /// Queues an admitted command, unless the worker is gone.
+    fn send(&self, command: Command) -> Result<(), TerminalSendError> {
+        self.queue
+            .send(command)
+            .map_err(|_| TerminalSendError::Closed)
+    }
+}
+
+fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
+    let (queue, commands) = crossbeam_channel::unbounded();
+    let capacity = capacity.max(1);
+    (CommandSender { queue, capacity }, commands)
 }
 
 struct WorkerCompletion {
@@ -1788,8 +1813,9 @@ struct Worker {
     terminal_id: crate::model::TerminalId,
     launch: LaunchRecipe,
     resume_hint: Option<String>,
-    /// The agent `resume_hint` was observed for.
-    resume_hint_process: Option<crate::model::agent_recovery::AgentProcessIdentity>,
+    /// The last hint a look found and the agent it was for, kept through a look
+    /// that found none.
+    last_named: Option<(String, crate::model::agent_recovery::AgentProcessIdentity)>,
     conversation_reports: Option<conversation_reports::Reports>,
     reported_session: Option<reports::ReportedSession>,
     resume_foreground: Option<libc::pid_t>,

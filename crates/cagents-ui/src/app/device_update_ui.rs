@@ -456,15 +456,12 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     // Nothing to dismiss while the update runs: it cannot be stopped
     // from here.
     if let Some(dismiss) = dismiss {
-        row = row.push(crate::interaction::tooltip(
-            widget::button::icon(Icon::Close)
+        row = row.push(
+            crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                 .id(widget::Id::new("device-update.dismiss"))
                 .name(format!("Dismiss the offer for {device}"))
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
                 .on_press_maybe(dismiss),
-            "Dismiss",
-        ));
+        );
     }
     widget::container(row)
         .padding(space::M)

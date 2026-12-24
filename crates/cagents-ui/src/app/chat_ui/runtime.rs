@@ -110,11 +110,13 @@ impl Runtime {
     }
 
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
-    /// history browsing and invalidates attachment positions read before it.
+    /// history browsing.
     pub(in crate::app) fn apply_completion(&mut self, token: &completion::Token, insertion: &str) {
         let before = self.composer.selection_span();
         let inline = self.inline_references();
         if let Some(change) = completion::apply(&mut self.composer, token, insertion) {
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+            self.dictation_edited(&change);
             self.composer_undo.record(
                 change,
                 crate::editor_history::EditKind::Other,
@@ -127,13 +129,10 @@ impl Runtime {
         self.named_in_draft();
     }
 
-    /// Settles the draft after a name was put in it: the edit moved text
-    /// under any attachment placed by position, ends the completion and
+    /// Settles the draft after a name was put in it: ends the completion and
     /// history walk it came from, and leaves the tray marking the image the
     /// caret is now on.
     pub(in crate::app) fn named_in_draft(&mut self) {
-        self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.dictation_lost_place();
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -855,7 +854,7 @@ impl Runtime {
         }
         let mut composer = quotes::Composer::from(composer);
         composer.gather();
-        self.replace_draft(composer);
+        self.insert_in_draft(composer, 0, attachment_draft::Side::After);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
         let shown = self.replace_attachments(attachments);
@@ -1007,7 +1006,7 @@ impl Runtime {
             }
             let mut draft = self.unsent_text();
             let existing = self.unsent_attachments().to_vec();
-            let (offset, file_offset) = match self.queue_draft_position {
+            let (offset, file_offset, side) = match self.queue_draft_position {
                 QueueDraftPosition::AfterRecovered {
                     revision,
                     bytes,
@@ -1016,11 +1015,11 @@ impl Runtime {
                     && draft.is_char_boundary(bytes)
                     && files <= existing.len() =>
                 {
-                    (bytes, files)
+                    (bytes, files, attachment_draft::Side::After)
                 }
                 // An edit can replace the old prefix. Preserve the complete
                 // draft and put the new receipt after whatever remains.
-                _ => (draft.len(), existing.len()),
+                _ => (draft.len(), existing.len(), attachment_draft::Side::Before),
             };
             let mut end = offset;
             if !text.is_empty() {
@@ -1055,7 +1054,8 @@ impl Runtime {
                 // What comes next goes after all of it.
                 end = composer.text().len();
             }
-            self.replace_edited_draft(composer);
+            self.insert_in_draft(composer, offset, side);
+            self.end_history_walk();
             let previous_count = existing.len();
             self.replace_attachments(existing);
             self.merge_attachments(attachments);
@@ -1583,7 +1583,8 @@ impl Runtime {
             },
             selection: None,
         });
-        self.replace_edited_draft(composer);
+        self.insert_in_draft(composer, bytes, attachment_draft::Side::After);
+        self.end_history_walk();
         self.replace_attachments(files);
         // The text and images both changed: what `[Image N]` names is read
         // again from both, so deleting one's reference lets the image go.
@@ -1901,6 +1902,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
@@ -1916,9 +1918,39 @@ impl Runtime {
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
     pub(in crate::app) fn replace_draft(&mut self, composer: impl Into<quotes::Composer>) {
-        self.opening_attachment = None;
         self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.composer = composer.into();
+        self.set_draft(composer.into());
+    }
+
+    /// Puts `composer` in place: the unsent draft with text from elsewhere,
+    /// such as a message that waited, put in at byte `at`. What is still
+    /// loading into the draft keeps its place there, on that `side` of the
+    /// text where it was at `at` itself.
+    pub(super) fn insert_in_draft(
+        &mut self,
+        composer: impl Into<quotes::Composer>,
+        at: usize,
+        side: attachment_draft::Side,
+    ) {
+        let composer = composer.into();
+        if self.history.is_browsing() {
+            // The composer shows a sent prompt, not the draft.
+            self.replace_draft(composer);
+            return;
+        }
+        let change = self.composer.inserted_change(&composer, at);
+        // Quoted lines or files alone leave the words as they were, but a
+        // Send that waits was not for them either.
+        self.mutate_attachment_draft(match &change {
+            Some(change) => draft_input::Mutation::Inserted(change, side),
+            None => draft_input::Mutation::Attachments,
+        });
+        self.set_draft(composer);
+    }
+
+    fn set_draft(&mut self, composer: quotes::Composer) {
+        self.opening_attachment = None;
+        self.composer = composer;
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
@@ -2052,6 +2084,7 @@ impl Runtime {
             pull_request_labels_built_from: None,
             turns: Revised::default(),
             reports: HashMap::new(),
+            held_results: Revised::default(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
             transcript_memo: Default::default(),
@@ -2128,6 +2161,7 @@ impl Runtime {
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
+            identity_refusal: None,
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
@@ -2194,6 +2228,7 @@ impl Runtime {
         self.turns = Revised::default();
         self.settled_folds.clear();
         self.reports.clear();
+        self.held_results = Revised::default();
         self.selected_subagent = None;
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
@@ -2281,6 +2316,7 @@ impl Runtime {
     /// Groups the installed snapshot's items again, for a change to what
     /// grouping reads beside them, carrying the reader's disclosures over.
     pub(in crate::app) fn regroup(&mut self) {
+        self.hold_results_in_view();
         let mut turns = self.transcript_turns(&self.snapshot);
         self.keep_folds_in_view(&mut turns, &self.snapshot.items);
         carry_step_disclosures(
@@ -2468,7 +2504,7 @@ impl Runtime {
         };
         let mut composer = quotes::Composer::from(text_editor::Content::with_text(&text));
         composer.gather();
-        self.replace_draft(composer);
+        self.insert_in_draft(composer, 0, attachment_draft::Side::After);
         let written = self.replace_attachments(std::mem::take(&mut queued.prompt.attachments));
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
@@ -2615,7 +2651,7 @@ impl Runtime {
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {
-            return Err("A hosted chat became an unstarted draft".into());
+            return Err("The chat came back as an unsent draft".into());
         }
         if self.disconnected {
             return Err(self
@@ -2690,8 +2726,13 @@ impl Runtime {
     /// transparently on the next user action without showing stopped/resume
     /// recovery controls.
     pub(in crate::app) fn silently_parked(&self) -> bool {
-        self.snapshot.provider_parked
-            && self.resumes_in_place()
+        self.snapshot.provider_parked && self.resumes_on_send()
+    }
+
+    /// Whether nothing but its provider being started again stands between
+    /// this conversation and a message.
+    fn resumes_on_send(&self) -> bool {
+        self.resumes_in_place()
             && !self.resume_failed
             && !self.disconnected
             && !self.closed_elsewhere
@@ -2704,8 +2745,19 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
+    /// Whether sending starts the provider again and then delivers the
+    /// message: once it was parked, or ended without anything going wrong, as
+    /// a finished automation run's does. After a failure, or with messages
+    /// still waiting from before, starting it again is the reader's to choose.
     pub(in crate::app) fn can_send_after_idle_resume(&self) -> bool {
         self.silently_parked()
+            || (self.resumes_on_send()
+                && self.snapshot.error.is_none()
+                && !self.snapshot.busy
+                && self.snapshot.requests.is_empty()
+                && self.queued.is_none()
+                && self.followups.is_empty()
+                && self.commands.unsent().next().is_none())
     }
 
     pub(in crate::app) fn observed_activity(&self, state: crate::agent::ActivityState) -> Activity {
@@ -2763,7 +2815,7 @@ impl Runtime {
     /// press is never dropped for a reason they don't show.
     pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
@@ -2781,7 +2833,7 @@ impl Runtime {
         transitioning: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         let available = self.composer_available(transitioning);
         let commands = available
             && (snapshot.ready || parked)
@@ -3018,6 +3070,8 @@ impl Runtime {
         // Like any other edit, the name is one undo step, and a reference it
         // splits takes its image out with it.
         if let Some(change) = edited {
+            self.mutate_attachment_draft(draft_input::Mutation::Text(&change));
+            self.dictation_lost_place();
             self.composer_undo.record(
                 change,
                 crate::editor_history::EditKind::Other,
@@ -3089,6 +3143,13 @@ impl Runtime {
     pub(in crate::app) fn capacity_refused(&self) -> bool {
         self.capacity_refusal.is_some() && self.capacity_refusal == self.error
     }
+
+    /// Whether storage's refusal of this pane's identity is still what it
+    /// shows, so its draft can only be sent from another chat.
+    pub(super) fn identity_refused(&self) -> bool {
+        self.identity_refusal.is_some() && self.identity_refusal == self.error
+    }
+
     /// The draft's own model and effort, once chosen or restored. A draft
     /// still on its provider's remembered choice keeps following that.
     pub(in crate::app) fn draft_model(&self) -> Option<ChatDraftModel> {
@@ -3775,6 +3836,9 @@ impl Runtime {
 
     pub(in crate::app) fn note_disclosure_item(&mut self, item: &chat::Item) {
         if self.selected_subagent.is_none() {
+            if self.held_results.contains_key(&item.id) {
+                self.held_results.edit().remove(&item.id);
+            }
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if let Some(index) = self
                 .snapshot
@@ -4692,6 +4756,55 @@ impl Runtime {
             }
             preparation::Settled::Pending(task) => task,
         }))
+    }
+
+    /// Draws an opened step in the colours a worker read, wherever the step is
+    /// now: the reader may have gone to a subagent's conversation or left it.
+    pub(super) fn detail_coloured(&mut self, key: &str, coloured: &[tool_text::Coloured]) {
+        let mut waited = false;
+        for cache in std::iter::once(&mut self.child_cache)
+            .chain(self.kept_children.iter_mut().map(|child| &mut child.cache))
+        {
+            waited |= cache
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured));
+        }
+        if self.cache.contains_key(key) {
+            self.ensure_cache_synced();
+            if self
+                .cache
+                .edit()
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured))
+            {
+                waited = true;
+                let mut dirty = self.dirty_transcript_items.borrow_mut();
+                for (index, item) in self.snapshot.items.iter().enumerate() {
+                    if row_cache_key(&self.parent_cache_keys, item) == key {
+                        dirty.mark_item(index);
+                    }
+                }
+            }
+            self.mark_cache_synced();
+        }
+        if waited {
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
+    }
+
+    /// Steps still waiting for their colours read them as they are next
+    /// drawn, because the worker's answer will not find this runtime.
+    fn end_colour_waits(&mut self) {
+        let waiting: HashSet<String> = std::iter::once(&*self.cache)
+            .chain(std::iter::once(&self.child_cache))
+            .chain(self.kept_children.iter().map(|child| &child.cache))
+            .flatten()
+            .filter(|(_, cached)| cached.awaits_colours())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in waiting {
+            self.detail_coloured(&key, &[]);
+        }
     }
 
     pub(in crate::app) fn markdown_prepared(

@@ -5,6 +5,7 @@ mod browser_panes;
 mod file_opens;
 mod full_access;
 mod late_stop;
+mod lost_helper;
 mod new_chat_defaults;
 mod observation_retry;
 #[cfg(target_os = "linux")]
@@ -189,6 +190,23 @@ pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 # Refuses to run under an account a test spoils, or waits there.
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
+# As above under any account, but only the first time.
+if [ -e "$HOME/../refuse-start-once" ]; then
+  rm "$HOME/../refuse-start-once"
+  exit 4
+fi
+# Starts something that outlives it, but only the first time.
+if [ -e "$HOME/../outlive-start-once" ]; then
+  rm "$HOME/../outlive-start-once"
+  sleep 300 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$HOME/../survivor-pid"
+fi
+# Never gets ready, and ends with whatever ran it, but only the first time.
+if [ -e "$HOME/../hold-start-once" ]; then
+  mv "$HOME/../hold-start-once" "$HOME/../start-held"
+  cat > /dev/null
+  exit 4
+fi
 n=0
 held=0
 lifecycles=0
@@ -455,6 +473,11 @@ while IFS= read -r frame; do
         # Leaves the turn open until it is interrupted.
         *HOLD_UNTIL_INTERRUPT*)
           held=1
+          # A tool that outlives its provider, in the provider's group.
+          if [ -e "$HOME/../leave-survivor" ]; then
+            sleep 300 </dev/null >/dev/null 2>&1 &
+            printf '%s\n' "$!" > "$HOME/../survivor-pid"
+          fi
           : > "$HOME/../turn-open"
           continue
           ;;
@@ -642,6 +665,42 @@ fn candidate_feedback_starts_one_session_in_its_channel_with_only_the_users_text
         serde_json::json!([{"type": "text", "text": text}])
     );
     close(&host, &Authority::default(), agent).unwrap();
+}
+
+/// Where nobody chose an agent, one that needs signing in again gives way to
+/// one that can answer.
+#[test]
+fn new_candidate_feedback_starts_on_an_agent_that_is_signed_in() {
+    use crate::account::{
+        UsageSnapshot, UsageStatus,
+        cache::{Cache, Entry},
+    };
+
+    if isolated("new_candidate_feedback_starts_on_an_agent_that_is_signed_in").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let codex = root.join("bin/codex");
+    std::fs::write(&codex, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (candidate, _) = candidate_in_a_channel(&host, &root.join("project"));
+    let signed = |provider, status| {
+        let now = crate::chat::now_ms().unwrap();
+        let entry = Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(status, "", now),
+            inventory_observed_at: None,
+        };
+        let cache = Cache::installation().unwrap();
+        (cache.store_account(&Account::system(provider), entry)).unwrap();
+    };
+    let chosen = || candidates::choose_provider(&host, &candidate, None, None).unwrap();
+    signed(Provider::Claude, UsageStatus::NeedsLogin);
+    assert_eq!(chosen(), Provider::Codex);
+    signed(Provider::Claude, UsageStatus::Ok);
+    signed(Provider::Codex, UsageStatus::NeedsLogin);
+    assert_eq!(chosen(), Provider::Claude);
 }
 
 #[test]
@@ -5541,8 +5600,10 @@ fn a_prompt_for_a_held_agent_waits_until_its_console_reconnects() {
 }
 
 #[test]
-fn only_an_agents_owner_reads_its_requests_and_controls_it() {
-    if isolated("only_an_agents_owner_reads_its_requests_and_controls_it").is_some() {
+fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests() {
+    if isolated("only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests")
+        .is_some()
+    {
         return;
     }
     let (host, request, _) = fixture();
@@ -5598,18 +5659,31 @@ fn only_an_agents_owner_reads_its_requests_and_controls_it() {
     child_request.idempotency_key = "child".into();
     let child = submit(&host, &child_authority, child_request).unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    // The person may read what any agent asks, since they may answer it.
+    // Everything else stays with the agent that owns it, and an agent reads
+    // only its own.
+    assert!(
+        requests(&owner, Operation::Requests(child.agent.id))
+            .unwrap()
+            .is_empty()
+    );
     for operation in [
-        Operation::Requests(child.agent.id),
-        Operation::Control {
-            agent: child.agent.id,
-            command: Control::Interrupt {
-                including_subagents: false,
-            },
-        },
+        Operation::Status(child.agent.id),
+        Operation::Run(child.run.id),
     ] {
-        let error = requests(&owner, operation).unwrap_err();
-        assert!(error.contains("does not own"), "{error}");
+        let reply = process(&host, owner.clone(), operation);
+        assert!(matches!(reply, Ok(Reply::Status { .. })), "{reply:?}");
     }
+    let interrupt = Operation::Control {
+        agent: child.agent.id,
+        command: Control::Interrupt {
+            including_subagents: false,
+        },
+    };
+    let error = requests(&owner, interrupt).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+    let error = requests(&child_authority, Operation::Requests(agent)).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
     assert!(
         close(&host, &child_authority, child.agent.id)
             .unwrap()
@@ -6018,6 +6092,42 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
             .unwrap()
     );
 
+    // The person answers another agent's child from the CLI too, as a console
+    // that refuses an answer tells them to. Another agent can't.
+    let followup = submit(
+        &host,
+        &lead,
+        Submit {
+            name: None,
+            destination: Destination::Existing(child.agent.id),
+            prompt: "ASK_PERMISSION from the CLI".into(),
+            idempotency_key: "from-the-cli".into(),
+        },
+    )
+    .unwrap();
+    let asked = pending(&host, &lead, child.agent.id);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    let answer = |authority: Authority| {
+        process(
+            &host,
+            authority,
+            Operation::Control {
+                agent: child.agent.id,
+                command: Control::Answer {
+                    request_id: asked.id.clone(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                },
+            },
+        )
+    };
+    let refused = answer(agent_authority(&host, child.agent.id)).unwrap_err();
+    assert!(refused.contains("does not own the agent"), "{refused}");
+    answer(Authority::default()).unwrap();
+    assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+
     // The agent still answers and refuses its child's next request itself.
     let followup = submit(
         &host,
@@ -6050,7 +6160,7 @@ fn a_person_approving_a_limited_agent_s_child_leaves_the_child_with_it() {
     assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),
-        "allow\ndeny\n"
+        "allow\nallow\ndeny\n"
     );
 }
 
@@ -6071,6 +6181,160 @@ fn pending(host: &SharedHost, authority: &Authority, agent: AgentId) -> Vec<chat
     }
 }
 
+/// Nobody owns an automation's run but the automation, so the person answers
+/// what it asks from a shell as they would in a window. No agent may.
+#[test]
+fn the_person_answers_what_an_automations_run_asks() {
+    if isolated("the_person_answers_what_an_automations_run_asks").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let person = Authority::default();
+    let Destination::New(mut spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let mut bystander = request.clone();
+    bystander.idempotency_key = "bystander".into();
+    let bystander = submit(&host, &person, bystander).unwrap();
+    assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
+    let bystander = agent_authority(&host, bystander.agent.id);
+    spec.permission_mode = Some("default".into());
+    let automation = crate::host::automations::service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Asks".into(),
+            prompt: "ASK_PERMISSION".into(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: None,
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let agent = accepted.agent.id;
+    let asked = pending(&host, &person, agent);
+    let [asked] = asked.as_slice() else {
+        panic!("{asked:?}")
+    };
+    for operation in [Operation::Status(agent), Operation::Run(accepted.run.id)] {
+        let reply = process(&host, person.clone(), operation.clone());
+        assert!(matches!(reply, Ok(Reply::Status { .. })), "{reply:?}");
+        let refused = process(&host, bystander.clone(), operation).unwrap_err();
+        assert!(refused.contains("does not own"), "{refused}");
+    }
+    let answer = |authority: &Authority, command| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control { agent, command },
+        )
+    };
+    let allow = || Control::Answer {
+        request_id: asked.id.clone(),
+        action: "allow".into(),
+        answers: Vec::new(),
+    };
+    let refused = answer(&bystander, allow()).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
+    // Stopping it goes through its automation, whose history then says so.
+    let interrupt = Control::Interrupt {
+        including_subagents: false,
+    };
+    let refused = answer(&person, interrupt).unwrap_err();
+    assert!(refused.contains("automation cancel"), "{refused}");
+    // A shell the person opened in cagents is theirs too, unless an agent
+    // runs in it.
+    let launch = crate::model::LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: path.parent().unwrap().join("project"),
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(1);
+    let spawn = ClientRequest::Spawn {
+        session: crate::model::TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: crate::model::TerminalId::new(),
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+        },
+        options: crate::terminal_ipc::TerminalSpawnOptions::default(),
+    };
+    let shell = match crate::host::client::process_request(&host, 1, spawn) {
+        Ok((ServerResponse::Spawned { terminal }, ..)) => terminal.session.id,
+        Ok((reply, ..)) => panic!("{reply:?}"),
+        Err(error) => panic!("{error:?}"),
+    };
+    let presented = |person| {
+        let mut authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(shell)
+            .unwrap();
+        authority.presented_by(Arc::new(crate::agent_execution::Presenter {
+            terminal: shell,
+            agents: vec![],
+            root_is_agent: false,
+            person,
+        }));
+        authority
+    };
+    let refused = answer(&presented(false), allow()).unwrap_err();
+    assert!(refused.contains("does not own"), "{refused}");
+    let answered = answer(&presented(true), allow());
+    assert!(matches!(answered, Ok(Reply::Requests(_))), "{answered:?}");
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("decisions")).unwrap(),
+        "allow\n"
+    );
+    assert!(
+        !registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_is_interactive(agent)
+            .unwrap(),
+        "it is still the automation's"
+    );
+}
+
 #[test]
 fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it() {
     if isolated("an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approve_it")
@@ -6079,7 +6343,17 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
         return;
     }
     let (host, mut request, path) = fixture();
-    let owner = Authority::default();
+    // Nothing asks this owner, so only its settled run holds it back.
+    let mut parent = request.clone();
+    let Destination::New(spec) = &mut parent.destination else {
+        unreachable!()
+    };
+    spec.permission_mode = Some("bypassPermissions".into());
+    parent.prompt = "parent".into();
+    parent.idempotency_key = "parent".into();
+    let parent = submit(&host, &Authority::default(), parent).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let owner = agent_authority(&host, parent.agent.id);
     request.prompt = "BACKGROUND_PERMISSION while the turn ends".into();
     let accepted = submit(&host, &owner, request).unwrap();
     let agent = accepted.agent.id;
@@ -6667,8 +6941,8 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
     .unwrap_err();
     assert!(error.contains("no active run"), "{error}");
 
-    // Once a person takes the agent over, the question its next turn raises
-    // is theirs, though its owner may still see it.
+    // Once a person takes the agent over, its turns are theirs to stop. Its
+    // owner may still see the question the next one raises.
     let followup = submit(
         &host,
         &owner,
@@ -6687,34 +6961,15 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         .unwrap()
         .claim_agent_interaction(agent, None)
         .unwrap();
-    for command in [
-        answer(&asked[0].id, "deny", Vec::new()),
-        Control::Interrupt {
-            including_subagents: false,
-        },
-    ] {
-        let error = control(command).unwrap_err();
-        assert!(error.contains("took this agent over"), "{error}");
-    }
+    let error = control(Control::Interrupt {
+        including_subagents: false,
+    })
+    .unwrap_err();
+    assert!(error.contains("took this agent over"), "{error}");
     assert_eq!(pending_requests(&host, agent), asked);
     assert_eq!(status(&host, &owner, agent).unwrap().1.id, followup.run.id);
-    // The person answers it at the agent's own controls.
-    let (agent_record, _) = status(&host, &owner, agent).unwrap();
-    let handle = host
-        .lock()
-        .unwrap()
-        .chats
-        .get(&agent_record.session.as_ref().unwrap().id())
-        .unwrap()
-        .handle()
-        .clone();
-    handle
-        .command(Command::Answer {
-            request_id: asked[0].id.clone(),
-            action: "deny".into(),
-            answers: Vec::new(),
-        })
-        .unwrap();
+    // The person answers it, since this owner is one.
+    control(answer(&asked[0].id, "deny", Vec::new())).unwrap();
     assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
     assert_eq!(
         std::fs::read_to_string(root.join("decisions")).unwrap(),
@@ -7163,11 +7418,11 @@ fn a_linked_computers_session_owns_the_agents_it_starts_on_the_device() {
         )
     };
     assert!(requests(&remote).is_ok());
-    // Neither the session's own capability nor the device's person owns it.
-    for other in [&local, &Authority::default()] {
-        let error = requests(other).unwrap_err();
-        assert!(error.contains("does not own"), "{error}");
-    }
+    // The session's own capability here doesn't own it. The device's person
+    // doesn't either, but may answer any agent on their computer.
+    let error = requests(&local).unwrap_err();
+    assert!(error.contains("does not own"), "{error}");
+    assert!(requests(&Authority::default()).is_ok());
 
     // A person stops sessions here using the device. This computer no longer
     // vouches for the session, so the open connection cannot prove itself

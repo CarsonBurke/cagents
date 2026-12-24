@@ -35,6 +35,10 @@
 //! disruption, counting the conversations already on each account that an
 //! exhaustion would stall.
 //!
+//! Beside the forecast, [`Window::used_up_at`] says when the work on an
+//! account uses it up if it simply goes on as it does now, which work that
+//! runs unattended is kept from adding to.
+//!
 //! Rates come from the caller as a [`Rate`] per window: the priors, updated
 //! by what [`learning`] finds in the account's own history. Everything here is pure
 //! arithmetic over the supplied evidence and Unix milliseconds.
@@ -205,6 +209,18 @@ impl Default for Behavior {
     }
 }
 
+/// How many subagents the agents among `sessions` that are at work run on
+/// average. `None` where none is.
+pub fn subagents_per_agent<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Option<f64> {
+    let (agents, subagents) = sessions
+        .into_iter()
+        .filter(|session| session.working && session.autonomous)
+        .fold((0_u32, 0_u64), |(agents, subagents), session| {
+            (agents + 1, subagents + u64::from(session.subagents))
+        });
+    (agents > 0).then(|| subagents as f64 / f64::from(agents))
+}
+
 /// One conversation's work, as far as its account's allowance is concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Session {
@@ -317,8 +333,8 @@ pub struct Window {
     /// outside cagents, in fractions of the window.
     pub background_per_hour: f64,
     /// How much allowance saved from expiring here counts: one for the
-    /// budget, [`PACING_WEIGHT`] for a shorter window that paces it, and
-    /// nothing for a limit that can only stop work.
+    /// budget, at most [`PACING_WEIGHT`] for a shorter window that paces it,
+    /// and nothing for a limit that can only stop work.
     pub weight: f64,
 }
 
@@ -350,6 +366,38 @@ impl Window {
                 mean: background,
                 variance: background * background,
             }
+    }
+
+    /// How long, in milliseconds, what is left at `now` lasts the
+    /// conversations at work and other use of the account at their present
+    /// pace, subagents included. `None` where nothing is at work.
+    fn lasts_ms(&self, sessions: &[Session], behavior: &Behavior, now: u64) -> Option<f64> {
+        let load: f64 = sessions
+            .iter()
+            .filter(|session| session.working)
+            .map(|session| session.load(behavior))
+            .sum();
+        let per_hour = self.rate.per_hour * load;
+        (per_hour > 0.0).then(|| {
+            // A horizon of nothing leaves what was spent since the reading.
+            let spent = self.demand(sessions, behavior, now, 0.0).mean;
+            (self.remaining - spent).max(0.0) / (per_hour + self.background_per_hour) * HOUR_MS
+        })
+    }
+
+    /// When the work on the account now, subagents included, uses this
+    /// window up at its present pace, in Unix milliseconds. `None` where it
+    /// lasts until its reset, or where that is unknown.
+    pub fn used_up_at(&self, sessions: &[Session], behavior: &Behavior, now: u64) -> Option<u64> {
+        let at = now.saturating_add(self.lasts_ms(sessions, behavior, now)? as u64);
+        self.reset_ms.is_some_and(|reset| at < reset).then_some(at)
+    }
+
+    /// Whether what is left lasts `sessions` for `ms`, or until its reset
+    /// where that is sooner, at their present pace.
+    pub fn lasts(&self, sessions: &[Session], behavior: &Behavior, now: u64, ms: u64) -> bool {
+        self.lasts_ms(sessions, behavior, now)
+            .is_none_or(|lasts| lasts >= self.horizon_ms(now).min(ms as f64))
     }
 
     /// Expected hours spent exhausted before the reset.

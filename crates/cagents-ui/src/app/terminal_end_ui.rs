@@ -26,20 +26,35 @@ const RETAINED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// must not launch a new one.
 const ENTER_RELAUNCH_GRACE_MS: i64 = 750;
 
+/// How long a program's last output and anything it started get to end after
+/// it, before the pane says that something still runs.
+const EXIT_SETTLES: Duration = Duration::from_secs(1);
+
 /// Where a restored ended card stands in getting its final screen back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RetainedOutput {
-    Attaching,
+    /// Asked for; `again`, after an answer the card keeps showing meanwhile.
+    Attaching { again: Option<NoRetainedOutput> },
     /// The daemon no longer holds the screen.
     Discarded,
-    /// The daemon could not be asked, or could not hand the screen back. The
-    /// card asks again once `retry_at` has passed and it is in view.
-    Unreachable {
+    /// The card asks again once `retry_at` has passed and it is in view.
+    Missing {
+        why: NoRetainedOutput,
         retry_at: Instant,
     },
     /// A sign-in's screen is never attached: it can hold a pasted
     /// authorization code.
     Withheld,
+}
+
+/// Why an ended card has no final screen yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoRetainedOutput {
+    /// The daemon could not be asked, or could not hand the screen back.
+    Unreachable,
+    /// Something the program started still runs, and the daemon hands the
+    /// screen over once that ends.
+    StillRunning,
 }
 
 /// The relaunch an ended terminal's card offers as its primary action.
@@ -251,6 +266,23 @@ pub(super) fn terminal_end_report(session: &TerminalSession) -> TerminalEndRepor
     }
 }
 
+/// Looks again at a terminal whose program just finished. An ordinary end
+/// completes the terminal meanwhile.
+pub(super) fn look_after_exit(card: CardId, worker: Option<uuid::Uuid>) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(EXIT_SETTLES).await;
+        Message::TerminalProgramExited { card, worker }
+    })
+}
+
+/// Has `card` ask for its final screen again at `at`.
+fn ask_again(card: CardId, at: Instant) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep_until(at.into()).await;
+        Message::RetainedOutputDue(card)
+    })
+}
+
 /// Attaches to the final screen the daemon kept for an ended terminal, or
 /// `None` when it kept none. Attaching grants nothing: the daemon refuses
 /// input, resizing and scrolling for a terminal whose process has ended.
@@ -259,29 +291,37 @@ fn attach_retained(
     card: CardId,
     session: &TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
-) -> Result<Option<TerminalSurface>, String> {
-    let endpoint = endpoint.map_err(|unavailable| unavailable.to_string())?;
+) -> Result<Option<TerminalSurface>, NoRetainedOutput> {
+    let unreachable = |error: String| {
+        tracing::debug!(terminal = %session.id, %error, "final terminal screen could not be attached");
+        NoRetainedOutput::Unreachable
+    };
+    let endpoint = endpoint.map_err(|unavailable| unreachable(unavailable.to_string()))?;
     let (socket, proof, terminals) = {
         let crate::terminal::ReadyDaemon { socket, mut client } =
             crate::terminal::connect_ready_daemon_at(
                 endpoint,
                 crate::notifications::Application::Cagents,
             )
-            .map_err(|error| error.to_string())?;
-        let terminals = client.list().map_err(|error| error.to_string())?;
+            .map_err(|error| unreachable(error.to_string()))?;
+        let terminals = client
+            .list()
+            .map_err(|error| unreachable(error.to_string()))?;
         (socket, client.proof().clone(), terminals)
     };
-    let retained = terminals.iter().any(|terminal| {
+    let Some(retained) = terminals.iter().find(|terminal| {
         terminal.session.id == session.id
             && terminal.session.launch == session.launch
             && !terminal.screen_lost_after_crash
-            && matches!(
-                terminal.session.continuity,
-                TerminalContinuity::RelaunchAvailable { .. }
-            )
-    });
-    if !retained {
+    }) else {
         return Ok(None);
+    };
+    match retained.session.continuity {
+        TerminalContinuity::RelaunchAvailable { .. } => {}
+        TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. } => {
+            return Err(NoRetainedOutput::StillRunning);
+        }
+        _ => return Ok(None),
     }
     let handle = HostedTerminalHandle::connect_at(socket, session.id, Some(proof), move |wake| {
         let _ = sender.try_send(TerminalWakeup {
@@ -289,8 +329,10 @@ fn attach_retained(
             generation: wake.generation,
         });
     })
-    .map_err(|error| error.to_string())?;
-    handle.wait_until_attached(RETAINED_ATTACH_TIMEOUT)?;
+    .map_err(|error| unreachable(error.to_string()))?;
+    handle
+        .wait_until_attached(RETAINED_ATTACH_TIMEOUT)
+        .map_err(unreachable)?;
     Ok(Some(TerminalSurface::from(handle)))
 }
 
@@ -394,6 +436,10 @@ pub(super) struct EndedTerminalFooterProps {
     pub(super) ended_time: Option<EndedTimeCaption>,
     pub(super) output_intent: Option<OutputIntent>,
     pub(super) actions: Option<EndedTerminalActionsProps>,
+    /// Something the program started still runs.
+    pub(super) left_running: bool,
+    /// Whether closing the pane asks before stopping that.
+    pub(super) close_asks: bool,
 }
 
 pub(super) fn ended_terminal_footer_view<'a>(
@@ -467,6 +513,15 @@ pub(super) fn ended_terminal_footer_view<'a>(
         .align_y(Alignment::Center)
         .into(),
     ];
+    if props.left_running {
+        rows.push(
+            design::caption(format!(
+                "Something it started is still running. {}",
+                closing_stops(props.close_asks)
+            ))
+            .into(),
+        );
+    }
     // The pane's own controls draw the same named diagnostics; drawn
     // twice in one tree, their state would be shared between both.
     if let Some(action_props) = &props.actions {
@@ -476,7 +531,55 @@ pub(super) fn ended_terminal_footer_view<'a>(
         ));
     }
 
-    widget::container(widget::column::with_children(rows).spacing(space::S))
+    footer_surface(widget::column::with_children(rows).spacing(space::S).into())
+}
+
+/// What closing the pane does to what the program left running.
+fn closing_stops(asks: bool) -> &'static str {
+    if asks {
+        "Closing the pane asks before stopping it."
+    } else {
+        "Closing the pane stops it."
+    }
+}
+
+/// `fish ended. Something it started is still running.`
+pub(super) fn left_running_headline(session: &TerminalSession) -> String {
+    format!(
+        "{} ended. Something it started is still running.",
+        terminal_process_name(session)
+    )
+}
+
+/// The footer of a terminal whose program finished before what it started. It
+/// wraps in a narrow pane, as its second sentence is the news.
+pub(super) fn left_running_footer_view<'a>(
+    headline: String,
+    close_asks: bool,
+) -> Element<'a, Message> {
+    footer_surface(
+        widget::row::with_children(vec![
+            crate::ui_controls::badge("ended".to_owned(), TerminalOutcome::Unknown.tone()),
+            widget::column::with_children(vec![
+                design::heading(headline).width(Length::Fill).into(),
+                design::caption(format!(
+                    "You can restart here once it ends. {}",
+                    closing_stops(close_asks)
+                ))
+                .into(),
+            ])
+            .spacing(space::XXS)
+            .width(Length::Fill)
+            .into(),
+        ])
+        .spacing(space::M)
+        .align_y(Alignment::Center)
+        .into(),
+    )
+}
+
+fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
+    widget::container(content)
         .padding([space::S, space::L])
         .width(Length::Fill)
         // A narrow card gives the summary up first, then clips the actions
@@ -598,14 +701,14 @@ impl Cagents {
                     .or_insert(RetainedOutput::Withheld);
                 continue;
             }
-            match self.terminal_recovery.retained_outputs.get(&session.id) {
-                None => {}
-                Some(RetainedOutput::Unreachable { retry_at }) if *retry_at <= now => {}
+            let again = match self.terminal_recovery.retained_outputs.get(&session.id) {
+                None => None,
+                Some(RetainedOutput::Missing { why, retry_at }) if *retry_at <= now => Some(*why),
                 Some(_) => continue,
-            }
+            };
             self.terminal_recovery
                 .retained_outputs
-                .insert(session.id, RetainedOutput::Attaching);
+                .insert(session.id, RetainedOutput::Attaching { again });
             let sender = self.terminal_adoption.wake_tx.clone();
             let endpoint = self.card_endpoint(card);
             tasks.push(cosmic::task::future(async move {
@@ -614,8 +717,7 @@ impl Cagents {
                     attach_retained(endpoint, card, &session, sender)
                 })
                 .await
-                .map_err(|error| format!("terminal worker join failed: {error}"))
-                .and_then(|result| result);
+                .unwrap_or(Err(NoRetainedOutput::Unreachable));
                 Message::RetainedTerminalAttached {
                     card,
                     terminal,
@@ -630,7 +732,7 @@ impl Cagents {
         &mut self,
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, NoRetainedOutput>,
     ) -> Task<Message> {
         // The card may have been closed, restarted or already given a surface
         // while the daemon answered; then this screen belongs to nobody.
@@ -667,11 +769,18 @@ impl Cagents {
                 return Task::none();
             }
             Ok(None) => RetainedOutput::Discarded,
-            Err(error) => {
-                tracing::debug!(%terminal, %error, "final terminal screen could not be attached");
-                RetainedOutput::Unreachable {
-                    retry_at: Instant::now() + RETAINED_RETRY_INTERVAL,
-                }
+            Err(why) => {
+                let retry_at = Instant::now() + RETAINED_RETRY_INTERVAL;
+                self.terminal_recovery
+                    .retained_outputs
+                    .insert(terminal, RetainedOutput::Missing { why, retry_at });
+                // What still runs ends by itself, with nothing else happening
+                // in a pane left in view. A daemon out of reach is asked with
+                // the next sweep instead: asking may start one.
+                return match why {
+                    NoRetainedOutput::StillRunning => ask_again(card, retry_at),
+                    NoRetainedOutput::Unreachable => Task::none(),
+                };
             }
         };
         self.terminal_recovery
@@ -679,6 +788,23 @@ impl Cagents {
             .insert(terminal, outcome);
         // The primary action stays mounted when the screen is unavailable.
         Task::none()
+    }
+
+    /// Asks again for a final screen a card in view could not have. One out of
+    /// view asks when it comes back.
+    pub(super) fn retained_output_due(&mut self, card: CardId) -> Task<Message> {
+        // The strip's own visibility, as in a sweep: a card with nothing
+        // running has no exposure kept up to date.
+        if self.workspace.visibility(card) != Some(VisibilityClass::Visible)
+            && self.chrome_ui.workspace_switcher_preview != Some(card)
+        {
+            return Task::none();
+        }
+        // The close may yet be called off.
+        if self.terminal_close_pending(card) {
+            return ask_again(card, Instant::now() + RETAINED_RETRY_INTERVAL);
+        }
+        self.attach_retained_outputs([card])
     }
 
     pub(super) fn ended_terminal_footer_props(
@@ -725,6 +851,8 @@ impl Cagents {
             ended_time,
             output_intent,
             actions,
+            left_running: self.program_left_terminal(card),
+            close_asks: self.asks(super::terminal_close::QUESTION),
         }
     }
 
@@ -762,12 +890,20 @@ impl Cagents {
             Some(RetainedOutput::Withheld) => {
                 "Sign-in output is not kept, so codes are not left on screen."
             }
-            Some(RetainedOutput::Unreachable { .. }) => {
-                "Its final screen could not be loaded from the terminal host."
-            }
+            Some(
+                RetainedOutput::Missing { why, .. }
+                | RetainedOutput::Attaching { again: Some(why) },
+            ) => match why {
+                NoRetainedOutput::Unreachable => {
+                    "Its final screen could not be loaded from the terminal host."
+                }
+                NoRetainedOutput::StillRunning => {
+                    "Something it started is still running. Its final screen shows once that ends."
+                }
+            },
             // Not asked for yet, or on its way: usually answered within a
             // frame or two, so a message that flashes up and away is noise.
-            Some(RetainedOutput::Attaching) | None => {
+            Some(RetainedOutput::Attaching { again: None }) | None => {
                 return iced::widget::Space::new()
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1015,7 +1151,7 @@ mod tests {
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
             app.terminal_recovery.retained_outputs.get(&terminal),
-            Some(&RetainedOutput::Attaching)
+            Some(&RetainedOutput::Attaching { again: None })
         );
 
         let _ = app.update(Message::RetainedTerminalAttached {
@@ -1045,11 +1181,11 @@ mod tests {
         let _ = app.update(Message::RetainedTerminalAttached {
             card,
             terminal,
-            result: Err("daemon unreachable".into()),
+            result: Err(NoRetainedOutput::Unreachable),
         });
         assert!(matches!(
             app.terminal_recovery.retained_outputs.get(&terminal),
-            Some(RetainedOutput::Unreachable { .. })
+            Some(RetainedOutput::Missing { .. })
         ));
         assert!(matches!(app.cards.get(&card), Some(CardRuntime::Completed)));
         // The end is already reported in the card; a missing old screen is
@@ -1064,26 +1200,75 @@ mod tests {
         let _ = app.update(Message::RetainedTerminalAttached {
             card,
             terminal,
-            result: Err("daemon unreachable".into()),
+            result: Err(NoRetainedOutput::Unreachable),
         });
         // The next visibility pass, moments later, does not ask again.
         drop(app.attach_retained_outputs([card]));
         assert!(matches!(
             app.terminal_recovery.retained_outputs.get(&terminal),
-            Some(RetainedOutput::Unreachable { .. })
+            Some(RetainedOutput::Missing { .. })
         ));
 
         // Once the pause has passed, it does.
         app.terminal_recovery.retained_outputs.insert(
             terminal,
-            RetainedOutput::Unreachable {
+            RetainedOutput::Missing {
+                why: NoRetainedOutput::Unreachable,
                 retry_at: Instant::now(),
             },
         );
         drop(app.attach_retained_outputs([card]));
         assert_eq!(
             app.terminal_recovery.retained_outputs.get(&terminal),
-            Some(&RetainedOutput::Attaching)
+            Some(&RetainedOutput::Attaching {
+                again: Some(NoRetainedOutput::Unreachable)
+            })
+        );
+    }
+
+    /// A reopened window has only the timer to ask again: nothing else
+    /// happens in a pane left in view.
+    #[tokio::test(start_paused = true)]
+    async fn a_card_in_view_asks_again_by_itself_once_what_was_left_running_may_have_ended() {
+        use cosmic::iced::futures::StreamExt;
+
+        let (mut app, card, terminal) = restored_ended_card();
+        app.workspace.resize_viewport(1_200.0);
+        drop(app.attach_retained_outputs([card]));
+        let retry = app.update(Message::RetainedTerminalAttached {
+            card,
+            terminal,
+            result: Err(NoRetainedOutput::StillRunning),
+        });
+        assert!(matches!(
+            app.terminal_recovery.retained_outputs.get(&terminal),
+            Some(RetainedOutput::Missing {
+                why: NoRetainedOutput::StillRunning,
+                ..
+            })
+        ));
+        let mut actions = cosmic::iced::runtime::task::into_stream(retry).expect("a retry");
+        let mut due = None;
+        while let Some(action) = actions.next().await {
+            if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                due = Some(message);
+            }
+        }
+        let due = due.expect("it asks again");
+        // The clock the pause is kept by isn't the paused one.
+        app.terminal_recovery.retained_outputs.insert(
+            terminal,
+            RetainedOutput::Missing {
+                why: NoRetainedOutput::StillRunning,
+                retry_at: Instant::now(),
+            },
+        );
+        drop(app.update(due));
+        assert_eq!(
+            app.terminal_recovery.retained_outputs.get(&terminal),
+            Some(&RetainedOutput::Attaching {
+                again: Some(NoRetainedOutput::StillRunning)
+            })
         );
     }
 

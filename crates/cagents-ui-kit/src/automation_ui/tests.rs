@@ -388,14 +388,14 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             selected: Some(existing.clone()),
             ..State::default()
         };
-        state.set_choices(vec![target], vec![account], Models::new());
+        state.set_choices(vec![target], vec![account], Models::default());
         state.update(Action::Edit);
         // A refresh may remove or reorder the live catalog while the editor
         // is open; its numeric selections must retain their original meaning.
-        state.set_choices(Vec::new(), Vec::new(), Models::new());
+        state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(
-            draft.definition(&Models::new()).unwrap(),
+            draft.definition(&Models::default()).unwrap(),
             existing.definition
         );
         assert_eq!(draft.accounts[0].label, "Original account");
@@ -408,7 +408,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&Models::new())
+            .definition(&Models::default())
             .unwrap();
         assert_eq!(renamed.name, "Renamed review");
         assert_eq!(renamed.agent, existing.definition.agent);
@@ -750,6 +750,98 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
         [newer.id],
         "a complete page that no longer lists a settled run drops it"
     );
+
+    // A run that joined an open page may have gone unseen, unlike those the
+    // user asks for or comes back to.
+    newer.run = Some(crate::model::RunId::new());
+    let mut refresh = |sequence, returned| {
+        if returned {
+            state.reopened();
+        }
+        state.pending = Some((sequence, Pending::RefreshHistory { scope: None }));
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![newer.clone()],
+                next: None,
+            }))),
+        });
+        state.take_listed_runs()
+    };
+    assert!(refresh(3, false).is_empty());
+    assert_eq!(refresh(4, true), newer.run.as_slice());
+    assert!(refresh(5, false).is_empty());
+    state.pending = None;
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
+        panic!("history request expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+            firings: vec![newer.clone()],
+            next: None,
+        }))),
+    });
+    assert_eq!(state.take_listed_runs(), newer.run.as_slice());
+    assert!(state.take_listed_runs().is_empty());
+}
+
+#[test]
+fn runs_behind_an_open_run_are_seen_once_it_is_closed_after_coming_back() {
+    use crate::automations::{FiringState, HistoryPage};
+    let automation = automation();
+    let mut shown = history_firing(100, FiringState::Succeeded);
+    let mut failed = history_firing(200, FiringState::Failed);
+    shown.automation = automation.id;
+    failed.automation = automation.id;
+    failed.run = Some(crate::model::RunId::new());
+    let detail = RunDetail {
+        chat_detached: false,
+        definition: automation.definition.clone(),
+        firing: shown.clone(),
+        agent: None,
+        run: None,
+    };
+    for (selected, left) in [
+        (None, Action::CloseRun),
+        (None, Action::New),
+        (Some(automation.clone()), Action::CloseRun),
+    ] {
+        let mut state = State {
+            run: Some(detail.clone()),
+            history: vec![shown.clone()].into(),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        match selected {
+            Some(selected) => state.selected = Some(selected),
+            None => state.set_section(Section::RunHistory),
+        }
+        state.reopened();
+        // Only the open run is read, so nothing behind it was seen.
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("run read expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail.clone())))),
+        });
+        assert!(state.take_listed_runs().is_empty());
+
+        assert!(state.update(left).is_none());
+        state.draft = None;
+        assert!(state.read_owed(), "the runs behind it are read again");
+        let scope = state.selected.as_ref().map(|selected| selected.id);
+        state.pending = Some((90, Pending::RefreshHistory { scope }));
+        state.update(Action::Received {
+            sequence: 90,
+            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+                firings: vec![failed.clone(), shown.clone()],
+                next: None,
+            }))),
+        });
+        assert_eq!(state.take_listed_runs(), failed.run.as_slice());
+    }
 }
 
 #[test]
@@ -1915,7 +2007,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         for text in [
             "Retained partial result",
             "This result was shortened to keep history bounded.",
-            "Session release pending. New runs cannot start until cleanup finishes.",
+            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
             "Cancel run",
             "Open agent",
             "Run history",
@@ -2844,6 +2936,54 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
 }
 
+/// A wrong click doesn't cost its whole wait: another automation can be chosen
+/// while one is read, and the late reply for the first changes nothing.
+#[test]
+fn another_automation_can_be_chosen_while_one_is_read() {
+    let first = automation();
+    let mut second = automation();
+    second.definition.name = "Weekly audit".into();
+    let mut state = State {
+        rows: vec![first.summary(None), second.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        ..Default::default()
+    };
+    let asked = |effect| match effect {
+        Some(Effect::Request {
+            sequence,
+            request: Request::Show { id },
+        }) => (sequence, id),
+        _ => panic!("expected a read of one automation"),
+    };
+    let (late, id) = asked(state.update(Action::Select(first.id)));
+    assert_eq!(id, first.id);
+    assert!(state.update(Action::Select(first.id)).is_none());
+    assert!(state.update(Action::New).is_none());
+    let (sequence, id) = asked(state.update(Action::Select(second.id)));
+    assert_eq!((id, state.current_row()), (second.id, Some(second.id)));
+
+    let reply = |sequence, automation: &Automation| Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation.clone())))),
+    };
+    state.update(reply(late, &first));
+    assert!(state.selected.is_none());
+    let runs = state.update(reply(sequence, &second));
+    assert!(matches!(
+        runs,
+        Some(Effect::Request {
+            request: Request::History { .. },
+            ..
+        })
+    ));
+    assert_eq!(state.selected.as_ref().map(|it| it.id), Some(second.id));
+
+    // Nor does it cost the wait for its runs.
+    assert!(state.update(Action::Select(second.id)).is_none());
+    let (_, id) = asked(state.update(Action::Select(first.id)));
+    assert_eq!((id, state.current_row()), (first.id, Some(first.id)));
+}
+
 #[test]
 fn stale_response_cannot_replace_the_current_automation_view() {
     let mut state = State::default();
@@ -2864,14 +3004,17 @@ fn models() -> Models {
         label: id.to_uppercase(),
         reasoning: reasoning.iter().map(|&effort| effort.into()).collect(),
     };
-    Models::from([(
-        Provider::Codex,
-        vec![
-            model("luna", &["low", "medium", "high"]),
-            model("sol", &["medium", "xhigh"]),
-            model("plain", &[]),
-        ],
-    )])
+    Models {
+        latest: BTreeMap::from([(
+            Provider::Codex,
+            vec![
+                model("luna", &["low", "medium", "high"]),
+                model("sol", &["medium", "xhigh"]),
+                model("plain", &[]),
+            ],
+        )]),
+        accounts: BTreeMap::new(),
+    }
 }
 
 /// An editor open on a saved Codex definition with every choice present.
@@ -2903,6 +3046,50 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
     );
     state.update(Action::Edit);
     (state, existing)
+}
+
+/// The models offered are those of the account the runs use: the one chosen, or
+/// the project's own under Auto. A saved model it doesn't list stays as saved.
+#[test]
+fn the_models_offered_are_the_accounts_own() {
+    let own: AccountId = "codex/6f0a5e54-6b0c-4a5c-9a7e-0f8f2f1f7a11"
+        .parse()
+        .unwrap();
+    let (mut state, existing) = editing(Some("sol"), Some("xhigh"));
+    let project = existing.definition.agent.account.clone().unwrap();
+    let mut targets = state.targets.clone();
+    targets[0].defaults = BTreeMap::from([(Provider::Codex, project.clone())]);
+    let mut accounts = state.accounts.clone();
+    accounts.push(AccountChoice {
+        label: "Other".into(),
+        provider: Provider::Codex,
+        id: own.clone(),
+    });
+    let mut models = models();
+    let latest = models.latest[&Provider::Codex].clone();
+    models.accounts = BTreeMap::from([(own, latest[..1].to_vec())]);
+    state.set_choices(targets, accounts, models);
+    state.draft = None;
+    state.update(Action::Edit);
+    let offered = |state: &State| {
+        let draft = state.draft.as_ref().unwrap();
+        let models = draft.models(&state.models);
+        (models.len(), draft.custom(&state.models))
+    };
+    assert_eq!(offered(&state), (3, false), "its own list isn't known");
+
+    let choices = state.draft.as_ref().unwrap().account_choices();
+    let other = choices.len() - 1;
+    state.update(Action::Account(other));
+    assert_eq!(offered(&state), (1, true));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.launch.model, "sol");
+    assert_eq!(saved_effort(&state).unwrap().as_deref(), Some("xhigh"));
+
+    state.update(Action::Account(0));
+    assert_eq!(offered(&state), (3, false));
+    state.models.accounts.insert(project, latest[1..].to_vec());
+    assert_eq!(offered(&state), (2, false));
 }
 
 fn saved_effort(state: &State) -> Result<Option<String>, String> {
@@ -3214,6 +3401,46 @@ fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
     }
 }
 
+/// The default may name another provider than the one chosen since, whose
+/// account can't run it.
+#[test]
+fn restoring_a_built_in_leaves_another_providers_account() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.accounts.push(account("Claude", Provider::Claude));
+    for provider in [existing.definition.agent.provider, Provider::Claude] {
+        let mut selected = existing.clone();
+        let mut definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            2,
+            existing.definition.agent.target.clone(),
+        )
+        .unwrap();
+        let default = definition.agent.provider;
+        definition.agent.provider = provider;
+        let account = state
+            .accounts
+            .iter()
+            .find(|account| account.provider == provider)
+            .map(|account| account.id.clone());
+        definition.agent.account = account.clone();
+        selected.definition = definition;
+        state.selected = Some(selected);
+        state.update(Action::RestoreDefault);
+        let restored = state
+            .draft
+            .take()
+            .unwrap()
+            .definition(&state.models)
+            .unwrap();
+        assert_eq!(restored.agent.provider, default);
+        assert_eq!(
+            restored.agent.account,
+            account.filter(|_| provider == default)
+        );
+    }
+}
+
 #[test]
 fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
     let (mut state, existing) = editing(None, None);
@@ -3355,6 +3582,9 @@ fn efforts_follow_the_models_the_composer_lists() {
     state.update(Action::Model(ModelChoice::Custom));
     state.update(Action::Field(Field::Model, "gpt-future".into()));
     assert_eq!(saved_effort(&state), Ok(Some("high".into())));
+    // Its field stays while the ID is cleared for another.
+    state.update(Action::Field(Field::Model, String::new()));
+    assert!(state.draft.as_ref().unwrap().custom(&state.models));
     // Model IDs and efforts belong to the provider they were chosen for.
     state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
     let draft = state.draft.as_ref().unwrap();
@@ -3411,7 +3641,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     state.set_choices(
         vec![target],
         vec![codex, work, personal.clone()],
-        Models::new(),
+        Models::default(),
     );
     state.update(Action::New);
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -3533,7 +3763,7 @@ fn absent_saved_account_cannot_silently_switch_to_auto() {
     let draft = Draft::new(&[], &[claude], Some(&selected));
     assert!(
         draft
-            .definition(&Models::new())
+            .definition(&Models::default())
             .unwrap_err()
             .contains("Choose Auto or another account")
     );
@@ -5950,6 +6180,64 @@ fn a_run_that_could_not_open_says_why_until_the_next_choice() {
 }
 
 #[test]
+fn an_automation_stopped_at_a_run_leads_to_that_run() {
+    let mut stuck = automation();
+    stuck.active_firing = Some(Uuid::new_v4());
+    let shown = |automation: &Automation| {
+        let state = State {
+            selected: Some(automation.clone()),
+            ..Default::default()
+        };
+        buttons(&state, 900.0)
+            .into_iter()
+            .any(|button| button == ("See the run".into(), true))
+    };
+    assert!(!shown(&stuck), "a run that goes on is in the history");
+    stuck.blocked = Some("Its session could not be closed".into());
+    assert!(shown(&stuck));
+    assert_eq!(blocking_run(&stuck), stuck.active_firing);
+    stuck.also_active = vec![Uuid::new_v4()];
+    assert!(!shown(&stuck), "nothing says which of them it is");
+}
+
+#[test]
+fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
+    use crate::automations::LifecycleCause;
+    let mut held = automation();
+    assert_eq!(held_reason(&held, None), None);
+    held.active_firing = Some(Uuid::new_v4());
+    assert!(held_reason(&held, None).unwrap().contains("cancel it"));
+    held.blocked = Some("Its session could not be closed".into());
+    assert!(held_reason(&held, None).unwrap().contains("stopped at"));
+    let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
+    assert!(cleaning.unwrap().contains("Restarting the computer"));
+
+    let resumes = |blocked: bool, cause| {
+        let mut paused = automation();
+        paused.enabled = false;
+        paused.blocked = blocked.then(|| "Its session could not be closed".into());
+        let state = State {
+            pause_cause: Some(PauseCause {
+                id: paused.id,
+                updated_ms: paused.updated_ms,
+                cause: Some(cause),
+            }),
+            selected: Some(paused),
+            ..Default::default()
+        };
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
+    };
+    assert!(resumes(false, LifecycleCause::ReleaseBlocked));
+    assert!(resumes(false, LifecycleCause::RunInterrupted));
+    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
+    assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
+    assert!(!resumes(false, LifecycleCause::ProjectClosed));
+}
+
+#[test]
 fn active_detached_chat_disables_cancellation_in_run_history() {
     let mut detail = run_of(&automation());
     detail.firing.state = crate::automations::FiringState::Running;
@@ -5960,7 +6248,7 @@ fn active_detached_chat_disables_cancellation_in_run_history() {
         ..Default::default()
     };
     assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
-    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
+    Outline::of(&state, 900.0, 700.0).text("This chat is now managed from its own pane.");
     assert!(state.update(cancelled).is_none());
     assert!(state.pending.is_none());
 }

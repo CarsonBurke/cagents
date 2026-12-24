@@ -880,6 +880,10 @@ pub struct State {
     /// Monotonic start instant of the in-flight review load, used to abandon
     /// hung loads after [`crate::live_read::ABANDON_AFTER`].
     load_started: Option<Instant>,
+    /// When the review on show was asked for, by the clock on the wall. What
+    /// was pushed later may not be in it.
+    shown_as_of_ms: Option<u64>,
+    load_asked_ms: u64,
     /// Local wall-clock timestamp (Unix ms) of the last successful review load.
     review_read_ms: Option<u64>,
     /// True after wake, reconnect, or a rate-limited load so an open review
@@ -1170,6 +1174,8 @@ impl State {
             load_generation: 0,
             last_refresh: None,
             load_started: None,
+            shown_as_of_ms: None,
+            load_asked_ms: 0,
             review_read_ms: None,
             review_catch_up_owed: false,
             review_catch_up_due: None,
@@ -1361,7 +1367,7 @@ impl State {
         self.list_request.loading
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether what is shown of the open pull request is being read again.
     pub fn review_is_refreshing(&self) -> bool {
         self.refreshing
     }
@@ -1432,6 +1438,16 @@ impl State {
         self.range.as_ref()
     }
 
+    /// The pull request on show, the commit whose changes are and when GitHub
+    /// was asked for them. A cached review, which can be older than what
+    /// the person was told of, has none until it does.
+    pub fn shown_commit(&self) -> Option<(&PullRequest, &str, u64)> {
+        let pull_request = &self.target.as_ref()?.pull_request;
+        let range = self.range.as_ref()?;
+        let as_of = self.shown_as_of_ms?;
+        (self.load == LoadState::Ready).then_some((pull_request, range.head.as_str(), as_of))
+    }
+
     pub fn selected(&self) -> Option<&RepoPath> {
         self.selected.as_ref()
     }
@@ -1445,6 +1461,14 @@ impl State {
             (None, Some(number)) => Some((&self.source.as_ref()?.repository, number)),
             (None, None) => None,
         }
+    }
+
+    /// The pull request asked for by number that the source hasn't given:
+    /// still looked up, or not found there.
+    pub fn unfound(&self) -> Option<u64> {
+        self.opening
+            .or_else(|| self.open_error.as_ref().map(|(number, _)| *number))
+            .filter(|_| self.target.is_none())
     }
 
     /// Whether the pane is on a pull request rather than its list.
@@ -1875,6 +1899,7 @@ impl State {
                 match result {
                     Ok(loaded) => {
                         self.review_read_ms = Some(crate::live_read::now_ms());
+                        self.shown_as_of_ms = Some(self.load_asked_ms);
                         let unchanged_conversation = !self.force_conversation
                             && loaded.context.pending.is_none()
                             && self.discussion.has_conversation()
@@ -2568,6 +2593,7 @@ impl State {
             return ActionTask::none();
         }
         let was_open = self.target.is_some();
+        self.open_error = None;
         self.reset_target();
         if was_open {
             self.effects.push(Effect::SelectionChanged(None));
@@ -2605,6 +2631,7 @@ impl State {
         self.last_refresh = None;
         self.load_started = None;
         self.review_read_ms = None;
+        self.shown_as_of_ms = None;
         self.review_catch_up_owed = false;
         self.review_catch_up_due = None;
         self.target = None;
@@ -2785,6 +2812,7 @@ impl State {
         let now = Instant::now();
         self.last_refresh = Some(now);
         self.load_started = Some(now);
+        self.load_asked_ms = crate::live_read::now_ms();
         self.review_catch_up_owed = false;
         self.review_catch_up_due = None;
         self.load_generation = self.load_generation.wrapping_add(1);

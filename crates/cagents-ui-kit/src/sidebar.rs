@@ -3050,7 +3050,7 @@ use source_control_model::*;
 #[allow(unused_imports)]
 pub use source_control_model::{
     BranchChangeRow, BranchChanges, BranchChangesModel, ChangeGroup, ChangeRow, CommitChanges,
-    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewFile,
+    CommitRow, FileRow, FileSearch, FileTree, FolderListing, PublishDraft, ReviewEntry, ReviewFile,
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
@@ -3913,9 +3913,9 @@ pub struct SidebarState {
     /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
     /// How many automations the system paused until the user acts on them,
-    /// such as when their project closed or a precheck stopped them.
-    /// Automations counts them, since no channel row can, and its list says
-    /// which: each reads Paused.
+    /// such as when their project closed or a precheck stopped them, and how
+    /// many of their runs failed out of sight. Automations counts them, since
+    /// no channel row can, and its list and Run history say which.
     automation_attention: usize,
     /// A press asked to fold Working, and the fold waits on a probe of
     /// where keyboard focus is; see [`Self::toggle_in_progress`].

@@ -3486,7 +3486,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::WaitingForWorkspace => {
-                "This chat is waiting for the shared workspace. Try sending in a moment; your message is kept."
+                "This chat is waiting for your projects to load. Try sending in a moment; your message is kept."
                     .into()
             }
             // The composer still holds the message being sent.

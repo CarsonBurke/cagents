@@ -1,7 +1,7 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{ChatSourceEdit, DeltaApplied, EditError, Registry},
+    model::{ChatSourceEdit, DeltaApplied, EditError, Registry, shows_resumed},
     state::{ClientId, SharedHost},
 };
 use crate::{
@@ -413,10 +413,10 @@ fn commit_then_guarded<T, G>(
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
-    // Classifying a named retained resume may read durable recovery records.
+    // Classifying a named resume may read durable recovery records.
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.
-    let retained_resume = retained_resume_update(&edit);
+    let resume = resume_update(&edit);
     // Transferring a canonical automation chat takes that pane over, so
     // serialize the transfer with decisions to stop the actor.
     // Agent gates must be acquired before the workspace writer.
@@ -527,7 +527,7 @@ fn commit_then_guarded<T, G>(
             }
             Ok((Some((state, recovery)), None))
         })?
-    } else if let Some((source, successor)) = retained_resume {
+    } else if let Some((source, successor)) = resume {
         apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             let extra = guard(seen, sql)?;
             if seen {
@@ -540,7 +540,7 @@ fn commit_then_guarded<T, G>(
                 .chats
                 .get(&successor.id)
                 .is_some_and(|record| record.current_session() == *successor)
-                .then_some(ChatSourceEdit::RetainedResume {
+                .then_some(ChatSourceEdit::Resumed {
                     previous: source,
                     started: successor,
                 });
@@ -608,9 +608,10 @@ fn announce_applied_edit(
     );
 }
 
-fn retained_resume_update(
-    edit: &ModelEdit,
-) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
+/// The process a window saves over the one its pane showed, where both could
+/// run one conversation: resumed as it was, or on another account. Whether the
+/// daemon started the one from the other is for the transaction to prove.
+fn resume_update(edit: &ModelEdit) -> Option<(&crate::chat::Session, &crate::chat::Session)> {
     let ModelEdit::ChangeView {
         change: Change::Update { before, pane },
         ..
@@ -621,8 +622,10 @@ fn retained_resume_update(
     let (CardKind::Chat(source), CardKind::Chat(successor)) = (&before.kind, &pane.kind) else {
         return None;
     };
-    (source.id != successor.id && crate::chat::is_retained_resume_commit(source, successor))
-        .then_some((source, successor))
+    (source.id != successor.id
+        && (shows_resumed(source, successor)
+            || crate::chat::is_retained_resume_commit(source, successor)))
+    .then_some((source, successor))
 }
 
 fn apply_title(

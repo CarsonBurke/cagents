@@ -805,6 +805,20 @@ impl SyntaxCache {
         SyntaxLease(syntaxes, self.clone())
     }
 
+    /// Whether a lease taken now joins a loaded grammar, which then stays for
+    /// the linger period. One that another thread is loading is not loaded
+    /// yet, and is not waited for.
+    fn is_loaded(self: &Arc<Self>) -> bool {
+        let Ok(mut current) = self.current.try_lock() else {
+            return false;
+        };
+        let Some(syntaxes) = current.shared.upgrade() else {
+            return false;
+        };
+        self.keep(&mut current, &syntaxes);
+        true
+    }
+
     /// Hold `syntaxes` for the linger period from now, which a lease taken
     /// or returned extends.
     fn keep(self: &Arc<Self>, current: &mut Retained, syntaxes: &Arc<parsing::SyntaxSet>) {
@@ -882,6 +896,12 @@ fn syntax_cache() -> &'static Arc<SyntaxCache> {
 
 pub fn syntax_lease() -> SyntaxLease {
     syntax_cache().acquire()
+}
+
+/// Whether highlighting can start without loading the grammars, which takes
+/// long enough to drop frames on the UI thread.
+pub fn syntaxes_loaded() -> bool {
+    syntax_cache().is_loaded()
 }
 
 fn syntax_for<'a>(syntaxes: &'a parsing::SyntaxSet, token: &str) -> &'a parsing::SyntaxReference {
@@ -1499,6 +1519,13 @@ pub fn build_document_diff(
     Some(model)
 }
 
+/// The lines of two short texts compared, without syntax colors or widths,
+/// for a surface that wraps them as prose.
+pub fn compare_text(before: &str, after: &str) -> DiffModel {
+    build_diff_rows(&before.into(), &after.into(), &CancellationToken::new())
+        .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"))
+}
+
 #[inline]
 fn is_printable_ascii(text: &str) -> bool {
     text.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
@@ -1947,6 +1974,62 @@ impl<'a> LineMeasurer<'a> {
     }
 }
 
+/// The rows of `model` in `mode` that take more than one line when their code
+/// wraps at `width`, each with how many more.
+///
+/// Lines are broken by the shaper that draws them, at the size they are drawn
+/// at, so the rows are exactly as tall as their text.
+pub(crate) fn wrapped_rows(
+    model: &DiffModel,
+    mode: DiffMode,
+    font: cosmic::iced::Font,
+    size: f32,
+    width: f32,
+    dark: bool,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(usize, u16)>, Cancelled> {
+    use cosmic::iced::advanced::graphics::text::cosmic_text;
+    let mut measurer = LineMeasurer::default();
+    let mut wrapping = WorkerShaper::new();
+    wrapping.buffer = cosmic_text::Buffer::new(
+        wrapping.system.as_mut().expect("active worker font system"),
+        cosmic_text::Metrics::new(size, size),
+    );
+    wrapping.buffer.set_wrap(cosmic_text::Wrap::WordOrGlyph);
+    wrapping.buffer.set_size(Some(width), None);
+    // A line this much narrower than the width is one line without asking
+    // where it breaks: advances scale with the size.
+    let fits = (width - 1.0) * DIFF_FONT_SIZE / size;
+    let mut known: HashMap<ShapeKey<'_>, u16> = HashMap::new();
+    let mut rows = Vec::new();
+    for row in 0..model.row_count(mode) {
+        check_cancelled(cancellation)?;
+        let mut lines = 1;
+        for (old, line, text) in model.row_sides(mode, row) {
+            let Some(text) = text.filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let syntax = model.syntax.line(old, line, dark);
+            if measurer.width(text, syntax, font) <= fits {
+                continue;
+            }
+            let key = ShapeKey::new(text, syntax, font);
+            let taken = known.get(&key).copied().unwrap_or_else(|| {
+                key.native_width(&mut wrapping, font);
+                let taken =
+                    u16::try_from(wrapping.buffer.layout_runs().count()).unwrap_or(u16::MAX);
+                known.insert(key, taken);
+                taken
+            });
+            lines = lines.max(taken);
+        }
+        if lines > 1 {
+            rows.push((row, lines - 1));
+        }
+    }
+    Ok(rows)
+}
+
 fn measure_diff(
     model: &mut DiffModel,
     font: cosmic::iced::Font,
@@ -2042,6 +2125,43 @@ impl DiffModel {
     #[inline]
     pub fn split_new_text<'a>(&'a self, row: &'a SplitDiffRow) -> Option<&'a str> {
         row.new_text.as_ref().map(|text| self.line_text(text))
+    }
+
+    /// The texts `row` shows in `mode`, each with whether it is the old
+    /// side's and its line there.
+    fn row_sides(
+        &self,
+        mode: DiffMode,
+        row: usize,
+    ) -> impl Iterator<Item = (bool, Option<u32>, Option<&str>)> {
+        match mode {
+            DiffMode::Inline => {
+                let row = &self.inline_rows[row];
+                [
+                    Some((
+                        row.new_line.is_none(),
+                        row.new_line.or(row.old_line),
+                        Some(self.inline_text(row)),
+                    )),
+                    None,
+                ]
+            }
+            DiffMode::Split => {
+                let row = &self.split_rows[row];
+                [
+                    Some((true, row.old_line, self.split_old_text(row))),
+                    Some((false, row.new_line, self.split_new_text(row))),
+                ]
+            }
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    /// The texts `row` shows in `mode`.
+    pub(crate) fn row_texts(&self, mode: DiffMode, row: usize) -> [Option<&str>; 2] {
+        let mut sides = self.row_sides(mode, row).map(|(_, _, text)| text);
+        [sides.next().flatten(), sides.next().flatten()]
     }
 
     /// Names hunk `index` of this comparison for an action to carry.

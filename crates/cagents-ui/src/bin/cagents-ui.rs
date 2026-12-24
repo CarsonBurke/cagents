@@ -995,12 +995,12 @@ impl cosmic::Application for StartupWait {
         let (title, detail, note) = match &self.kind {
             StartupWaitKind::Daemon => (
                 "Starting cagents".to_owned(),
-                "The background service is still starting. Your workspace opens as soon as it is ready.".to_owned(),
-                "Starting can take longer while it restores your sessions. Hiding this message does not stop cagents from opening.",
+                "The background service is still starting. Your window opens as soon as it is ready.".to_owned(),
+                "Starting can take longer while it restores your chats and terminals. Hiding this message does not stop cagents from opening.",
             ),
             StartupWaitKind::Update => (
                 "Finishing the update".to_owned(),
-                "Your workspace will open after cagents restores your sessions.".to_owned(),
+                "Your window will open after cagents restores your chats and terminals.".to_owned(),
                 "The update continues if you hide this window.",
             ),
             StartupWaitKind::Device(name) => (

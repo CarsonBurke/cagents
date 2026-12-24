@@ -838,6 +838,29 @@ impl Handle {
             .collect()
     }
 
+    /// The unread notices of automations' runs that failed or were interrupted.
+    pub(in crate::host) fn unread_run_failures(&self) -> Vec<(Uuid, crate::model::RunId)> {
+        self.0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .iter()
+            .filter_map(|notice| match notice.event.target {
+                Target::AgentRun(run)
+                    if !notice.acknowledged
+                        && matches!(
+                            notice.event.evidence.kind,
+                            Kind::Failed | Kind::Interrupted
+                        ) =>
+                {
+                    Some((notice.id, run))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(in crate::host) fn purge_queued_merged_worktrees(&self) {
         self.change(|pending| {
             pending

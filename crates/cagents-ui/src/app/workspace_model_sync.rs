@@ -1560,7 +1560,7 @@ fn publish_with_mirror(
             let _ = updates.send_blocking(ModelUpdate::ViewRefused {
                 scope: scope.clone(),
                 operation: *operation,
-                error: "The workspace registry changed before the pane could be removed".into(),
+                error: "Your projects changed before the pane could be removed".into(),
             });
             continue;
         }

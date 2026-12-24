@@ -109,7 +109,7 @@ data class AgentChoice(
 )
 
 /** What [this] start's agent is, apart from its first message. */
-private val StartRequest.agent: AgentChoice
+val StartRequest.agent: AgentChoice
     get() = AgentChoice(surface, provider, permissionMode, model, reasoning, account)
 
 /**
@@ -495,63 +495,30 @@ fun StartFailed.describe(computer: String, withheld: Boolean = false): String {
 // The sheet's choices
 // ---------------------------------------------------------------------------
 
-/** The longest channel name the computer takes, in characters. */
-const val MAX_CHANNEL_TITLE = 200
-
 /** The longest first message the computer takes, in UTF-8 bytes. */
 const val MAX_PROMPT_BYTES = 256 * 1024
 
 /** The longest one it takes with photos or files, in UTF-8 bytes. */
 const val MAX_ATTACHED_PROMPT_BYTES = 64 * 1024
 
-/** The kinds of agent the sheet offers, in its order. */
-val StartKinds = listOf(Surface.Chat, Surface.Terminal)
+/** The longest word taken into a branch's name; longer ones are rarely words, and may be keys. */
+private const val MAX_BRANCH_WORD = 12
+
+/** How many words it takes: with the longest, still within the 80 characters of a worktree's folder. */
+private const val MAX_BRANCH_WORDS = 5
 
 /**
- * What the person typed as a channel's name, as the computer takes it: one
- * line, at most [MAX_CHANNEL_TITLE] characters, without what the computer
- * refuses because it shows nothing or reorders the text around it, which
- * could make a name read otherwise than it is: bidirectional marks and
- * overrides, format characters other than the joiners emoji need, Hangul
- * fillers and tag characters.
+ * The branch of a new worktree for the chat [message] starts: its first
+ * plain words, to know it by on the computer, and [id], which tells it from
+ * any other's. Anything with digits in it stays out, as a key or token would
+ * otherwise end up in a name that is pushed.
  */
-fun channelTitleInput(text: String): String {
-    val kept = StringBuilder()
-    var i = 0
-    while (i < text.length) {
-        val c = text[i]
-        if (c.isHighSurrogate() && i + 1 < text.length && text[i + 1].isLowSurrogate()) {
-            val point = 0x10000 + ((c.code - 0xD800) shl 10) + (text[i + 1].code - 0xDC00)
-            if (!isSupplementaryFormat(point)) kept.append(c).append(text[i + 1])
-            i += 2
-            continue
-        }
-        when {
-            isBidiControl(c) || c in HangulFillers -> {}
-            c.category == CharCategory.FORMAT && c != '\u200C' && c != '\u200D' -> {}
-            c.isISOControl() || c.category == CharCategory.LINE_SEPARATOR || c.category == CharCategory.PARAGRAPH_SEPARATOR -> kept.append(' ')
-            else -> kept.append(c)
-        }
-        i++
-    }
-    return kept.toString().take(MAX_CHANNEL_TITLE).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+fun worktreeBranch(message: String, id: String): String {
+    val words = message.lowercase().replace("'", "").replace("\u2019", "").split(Regex("[^\\p{L}\\p{N}_]+"))
+        .filter { word -> word.length <= MAX_BRANCH_WORD && word.isNotEmpty() && word.all { it in 'a'..'z' } }
+        .take(MAX_BRANCH_WORDS)
+    return (words.ifEmpty { listOf("chat") } + id).joinToString("-")
 }
-
-/**
- * The format characters beyond the Basic Multilingual Plane, as of Unicode
- * 16, which a [Char] can't tell: Kaithi and Egyptian format controls,
- * shorthand format controls, musical symbol formatting and the tags.
- */
-private fun isSupplementaryFormat(point: Int): Boolean =
-    point == 0x110BD || point == 0x110CD || point in 0x13430..0x1343F || point in 0x1BCA0..0x1BCA3 ||
-        point in 0x1D173..0x1D17A || point == 0xE0001 || point in 0xE0020..0xE007F
-
-/** Letters that show as blank space, which the computer refuses in names. */
-private const val HangulFillers = "\u115F\u1160\u3164\uFFA0"
-
-/** U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069, which the computer refuses in names. */
-private fun isBidiControl(c: Char): Boolean =
-    c == '\u061C' || c == '\u200E' || c == '\u200F' || c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
 
 /**
  * Why [branch] can't name a new worktree's branch, in the computer's words,
@@ -602,38 +569,80 @@ sealed interface CheckoutChoice {
 }
 
 /** The model and reasoning effort the person chose, each null for the provider's own default. */
+@Serializable
 data class ModelPick(val model: String?, val reasoning: String?)
 
+/** The permission mode the person chose, null for the one the provider's own settings choose. */
+data class ModePick(val mode: String?)
+
 /**
- * What the person chose in the sheet, each null until they choose: the
- * computer's defaults fill in the rest once its options arrive.
+ * What the phone last started on a computer in place of what the computer
+ * would have, which the next chat there starts as: the provider, and with
+ * each provider its model and effort. Each holds for as long as the
+ * computer would still start the same thing, so a default made there since
+ * comes first. Permissions are never kept: the computer says which it used
+ * last, and leaves out those that let an agent act without asking.
+ */
+@Serializable
+data class LastStart(val provider: Used<String>? = null, val models: Map<String, Used<ModelPick>> = emptyMap()) {
+    /** [choice], used where the computer would have started [instead]. */
+    @Serializable
+    data class Used<T>(val choice: T, val instead: T?)
+
+    /** After [agent] started too, where the computer offered [options]. */
+    fun then(agent: AgentChoice, options: WorkOptions): LastStart {
+        val own = options.providers.firstOrNull { it.id == agent.provider }?.usual?.pick
+        val model = ModelPick(agent.model, agent.reasoning)
+        return LastStart(
+            Used(agent.provider, options.defaultProvider).takeIf { it.choice != it.instead },
+            if (own == null || model == own) models - agent.provider else models + (agent.provider to Used(model, own)),
+        )
+    }
+
+    /** The provider used last, unless [options] would start another one than then. */
+    internal fun provider(options: WorkOptions): String? = provider?.takeIf { it.instead == options.defaultProvider }?.choice
+
+    /** The model [provider] was used with last, unless the computer would start it on another one than then. */
+    internal fun model(provider: StartProvider?): ModelPick? =
+        models[provider?.id]?.takeIf { it.instead == provider?.usual?.pick }?.choice
+
+    fun encode(): String = MemoryJson.encodeToString(serializer(), this)
+
+    companion object {
+        /** What [encode] gave; nothing when it can't be read, as from another version of the app. */
+        fun decode(text: String): LastStart = try {
+            MemoryJson.decodeFromString(serializer(), text)
+        } catch (_: IllegalArgumentException) {
+            LastStart()
+        }
+    }
+}
+
+/**
+ * What the person chose in the sheet, each null until they choose: what
+ * they used last and the computer's defaults fill in the rest once its
+ * options arrive.
  */
 data class StartChoices(
-    val kind: Surface? = null,
+    /** Chosen with its model. */
     val provider: String? = null,
-    val permissionMode: String? = null,
+    val permissionMode: ModePick? = null,
     val checkout: CheckoutChoice = CheckoutChoice.Main,
     /** By its ID; null leaves it to the computer, which may pick one as the agent starts. */
     val account: String? = null,
     val model: ModelPick? = null,
 ) {
-    /** Chooses [kind]; a provider chosen that can't start as it gives way to the default. */
-    fun withKind(kind: Surface, options: WorkOptions): StartChoices {
-        val chosen = options.providers.firstOrNull { it.id == provider }
-        return if (chosen == null || kind in chosen.surfaces) copy(kind = kind) else forProvider(null).copy(kind = kind)
-    }
-
-    /** Chooses [provider]; the kind follows it when it can't start as the kind chosen. */
-    fun withProvider(provider: StartProvider, options: WorkOptions): StartChoices {
-        val shown = resolve(options)
-        val kind = shown.kind
-        // The provider shown already keeps what was chosen of it.
-        val kept = if (provider.id == shown.provider?.id) copy(provider = provider.id) else forProvider(provider.id)
-        return kept.copy(kind = if (kind != null && kind in provider.surfaces) kind else provider.kinds.firstOrNull())
-    }
-
-    /** An account, mode and model are one provider's own, so another starts from its defaults. */
-    private fun forProvider(provider: String?) = copy(provider = provider, permissionMode = null, account = null, model = null)
+    /**
+     * Chooses [provider], on the model it would start with. An account, mode
+     * and model are one provider's own, so another starts from its own;
+     * the one [shown] already keeps what was chosen of it.
+     */
+    fun withProvider(provider: StartProvider, shown: ResolvedStart): StartChoices =
+        if (provider.id == shown.provider?.id) {
+            copy(provider = provider.id)
+        } else {
+            copy(provider = provider.id, permissionMode = null, account = null, model = null)
+        }
 
     /**
      * Chooses the model of [row], keeping the reasoning effort [shown] where
@@ -645,33 +654,35 @@ data class StartChoices(
     /** Chooses the reasoning effort [level] of the model [shown], or with null that model's own. */
     fun withReasoning(level: String?, shown: ResolvedStart): StartChoices = copy(model = ModelPick(shown.modelRow.id, level))
 
-    /** What starts, by these choices and [options]'s defaults. */
-    fun resolve(options: WorkOptions): ResolvedStart {
-        val providers = options.providers.filter { it.kinds.isNotEmpty() }
-        val kinds = StartKinds.filter { kind -> providers.any { kind in it.surfaces } }
-        val chosen = providers.firstOrNull { it.id == provider }
-        val kind = kind?.takeIf { it in kinds } ?: chosen?.kinds?.firstOrNull() ?: kinds.firstOrNull()
-        val starts = providers.filter { kind != null && kind in it.surfaces }
-        val agent = chosen?.takeIf { it in starts }
-            ?: starts.firstOrNull { it.id == options.defaultProvider }
-            ?: starts.firstOrNull()
+    /**
+     * What starts: these choices, else what was used [last] where [options]
+     * still offers it, else the computer's defaults.
+     */
+    fun resolve(options: WorkOptions, last: LastStart = LastStart()): ResolvedStart {
+        val providers = options.providers.filter { Surface.Chat in it.surfaces }
+        val named = providers.firstOrNull { it.id == provider } ?: last.provider(options)?.let { used -> providers.firstOrNull { it.id == used } }
+        val agent = named ?: providers.firstOrNull { it.id == options.defaultProvider } ?: providers.firstOrNull()
+        val used = last.model(agent)
         val accounts = agent?.accounts.orEmpty()
         val account = accounts.firstOrNull { it.id == account } ?: accounts.firstOrNull { it.id == agent?.defaultAccount }
         val offer = account?.offer ?: agent?.offer ?: StartOffer()
         val modes = offer.permissionModes
-        val chosenMode = modes.firstOrNull { it.id == permissionMode }
-        val mode = chosenMode ?: modes.firstOrNull { it.id == offer.defaultPermissionMode }
+        val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
+        val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
+        val mode = modes.firstOrNull { it.id == modeId }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
         val chosenModel = model?.takeIf { pick -> pick.model == null || pick.model == offer.model || offer.models.any { it.id == pick.model } }
-            ?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
-        val pick = chosenModel ?: ModelPick(offer.model, offer.reasoning)
+            // Without a list, only the computer knows whether it still has the one used last.
+            ?: used?.takeIf { it.model == null && offer.models.isNotEmpty() || offer.models.any { model -> model.id == it.model } }
+        val pick = chosenModel?.let { pick -> pick.copy(reasoning = pick.reasoning?.takeIf { it in offer.modelRow(pick.model).reasoning }) }
+            ?: offer.pick
         // Each says why a default isn't what was chosen for new chats, until the person chooses here.
         val replaced = listOfNotNull(
-            options.defaultProviderReplaced.takeIf { agent != chosen && agent?.id == options.defaultProvider },
+            options.defaultProviderReplaced.takeIf { agent != named && agent?.id == options.defaultProvider },
             offer.modelReplaced.takeIf { chosenModel == null },
-            offer.permissionModeReplaced.takeIf { chosenMode == null },
+            offer.permissionModeReplaced.takeIf { picked == null },
         )
         val checkout = when (checkout) {
             CheckoutChoice.Main -> CheckoutChoice.Main
@@ -680,49 +691,60 @@ data class StartChoices(
         }
         val preferred = if (account == null) accounts.firstOrNull { it.id == agent?.preferredAccount } else null
         return ResolvedStart(
-            providers, kinds, kind, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred,
+            providers, agent, mode, checkout, account, offer, pick.model, pick.reasoning, preferred,
             replaced, mustChoosePermissions = offer.mustChoosePermissionMode && mode == null,
         )
     }
+
+    /** The one list of models: each provider with its own, since choosing a model decides who runs it. */
+    fun modelGroups(options: WorkOptions, last: LastStart = LastStart()): List<ModelGroup> {
+        val now = resolve(options, last)
+        return now.providers.map { provider ->
+            val choices = withProvider(provider, now)
+            ModelGroup(provider, choices, choices.resolve(options, last), selected = provider.id == now.provider?.id)
+        }
+    }
+}
+
+/** The models of one [provider] to start on. */
+class ModelGroup(
+    val provider: StartProvider,
+    /** What choosing the provider alone asks for, as where the computer can't list its models. */
+    val choices: StartChoices,
+    /** What would start then. */
+    val shown: ResolvedStart,
+    /** Whether it is the one that starts now. */
+    val selected: Boolean,
+) {
+    val rows: List<ModelRow> get() = shown.offer.modelRows(shown.model)
+
+    /** What starts now, if it is one of these. */
+    val selectedRow: ModelRow? get() = shown.modelRow.takeIf { selected }
+
+    fun choose(row: ModelRow): StartChoices = choices.withModel(row, shown)
 }
 
 /**
- * What the person chose besides the project and agent, for the one button
- * those choices are behind: whatever isn't as these choices would have it
- * with none of them made. The [title] is the channel's and the [branch] a
- * new worktree's.
+ * What starts otherwise than [options] would have it, of what the sheet
+ * doesn't show by itself: its permissions, account and worktree.
  */
-fun ResolvedStart.changes(options: WorkOptions, title: String, branch: String): List<String> {
-    val usual = StartChoices(kind = kind, provider = provider?.id).resolve(options)
+fun ResolvedStart.changes(options: WorkOptions): List<String> {
+    val usual = StartChoices(provider = provider?.id).resolve(options)
     return listOfNotNull(
+        permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
+        account?.label?.takeIf { account.id != usual.account?.id },
         when (checkout) {
             CheckoutChoice.Main -> null
-            CheckoutChoice.New -> branch.ifBlank { "New worktree" }
+            CheckoutChoice.New -> "New worktree"
             is CheckoutChoice.Worktree -> checkout.name
         },
-        title.trim().ifEmpty { null },
-        modelRow.label.takeIf { model != usual.model },
-        "Effort: ${reasoning?.let(::reasoningLabel) ?: modelRow.defaultReasoningLabel}".takeIf { reasoning != usual.reasoning },
-        account?.label?.takeIf { account.id != usual.account?.id },
-        permissionMode?.label?.takeIf { permissionMode.id != usual.permissionMode?.id },
     )
-}
-
-/** What has to be chosen behind that button before anything starts, if anything has. */
-fun ResolvedStart.missing(branch: String): String? = when {
-    mustChoosePermissions -> "Choose permissions"
-    checkout == CheckoutChoice.New && branchProblem(branch) != null -> "Fix the branch name"
-    checkout == CheckoutChoice.New && branch.isBlank() -> "Name the branch"
-    else -> null
 }
 
 /** What starts, once the computer's options fill in what the person left. */
 data class ResolvedStart(
-    /** The providers that can start something here. */
+    /** The providers that can start a chat here. */
     val providers: List<StartProvider>,
-    /** The kinds any of them can start as. */
-    val kinds: List<Surface>,
-    val kind: Surface?,
     val provider: StartProvider?,
     /** Null when the provider takes none, or leaves it to its own default. */
     val permissionMode: PermissionMode?,
@@ -740,6 +762,8 @@ data class ResolvedStart(
     val replaced: List<String> = emptyList(),
     /** The person has to choose [permissionMode] before anything starts: every one offered allows more than they chose for new chats. */
     val mustChoosePermissions: Boolean = false,
+    /** A chat, unless a start kept by an earlier version of the app asked for a terminal agent. */
+    val kind: Surface = Surface.Chat,
 ) {
     /** The row of [StartOffer.modelRows] that starts. */
     val modelRow: ModelRow get() = offer.modelRow(model)
@@ -760,7 +784,6 @@ data class ResolvedStart(
         files: List<OutgoingFile> = emptyList(),
     ): StartRequest? {
         val provider = provider ?: return null
-        val kind = kind ?: return null
         if (mustChoosePermissions) return null
         val attached = images.isNotEmpty() || files.isNotEmpty()
         if (attached && kind != Surface.Chat) return null
@@ -796,7 +819,6 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
     val mode = agent.permissionMode?.let { id -> offer.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
     return copy(
         providers = providers + listOfNotNull(provider.takeIf { listed == null }),
-        kinds = (kinds + agent.surface).distinct(),
         kind = agent.surface,
         provider = provider,
         permissionMode = mode,
@@ -816,8 +838,17 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
 // Models and accounts, as the desktop's pickers name them
 // ---------------------------------------------------------------------------
 
+/** What a provider's default is called while it hasn't said which model that is. */
+private const val UNNAMED_DEFAULT = "Default model"
+
 /** Claude lists its default as a model of its own, under this ID. */
 private const val DEFAULT_ALIAS = "default"
+
+/** What the computer would start on when nothing is chosen. */
+private val StartOffer.pick: ModelPick get() = ModelPick(model, reasoning)
+
+/** What [this] starts with when no account is chosen. */
+private val StartProvider.usual: StartOffer get() = accounts.firstOrNull { it.id == defaultAccount }?.offer ?: offer
 
 /** One row of the model list: a model by its [id], or with none the provider's own default. */
 data class ModelRow(
@@ -842,7 +873,7 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
     val alias = models.firstOrNull { it.id == DEFAULT_ALIAS }
     val default = alias ?: models.firstOrNull { it.id == defaultModel }
     val label = when {
-        default == null -> "Default model"
+        default == null -> UNNAMED_DEFAULT
         default.label.startsWith("default", ignoreCase = true) -> default.label
         else -> "Default (${default.label})"
     }
@@ -859,6 +890,17 @@ fun StartOffer.modelRows(chosen: String?): List<ModelRow> {
 
 /** The row of [StartOffer.modelRows] for the model [id], or the default's for null. */
 fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> rows.firstOrNull { it.id == id } ?: rows.first() }
+
+/** Whether [this] is a default its provider hasn't named, which says nothing without the provider beside it. */
+val ModelRow.unnamed: Boolean get() = isDefault && label == UNNAMED_DEFAULT
+
+/** What starts, as the button that changes it says: the model, or the agent on a default it doesn't name, and the effort where that isn't the model's own. */
+val ResolvedStart.modelLabel: String
+    get() = modelLabel(if (modelRow.unnamed) provider?.label.orEmpty() else modelRow.label, reasoning, modelRow.defaultReasoning)
+
+/** A model's button: its [name], and [effort] unless that is its [usual] one. */
+fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
+    listOfNotNull(name, effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String
@@ -879,9 +921,15 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
 /** Whether [this] can take no work for now, so the computer picks another where it may. */
 private val StartAccount.out: Boolean get() = signedOut || limited
 
-/** What leaving the account to the computer is called: "Automatic (Personal)" while that says which it picks. */
+/**
+ * What leaving the account to the computer is called, as on the computer: "Default (Personal)" where the person has a
+ * default account, by name while that takes the work, and "Automatic" where the one with the most room does.
+ */
 val ResolvedStart.automaticAccountLabel: String
-    get() = preferredAccount?.takeIf { !it.out }?.let { "Automatic (${it.label})" } ?: "Automatic"
+    get() = when {
+        provider?.preferredAccount == null -> "Automatic"
+        else -> preferredAccount?.takeIf { !it.out }?.let { "Default (${it.label})" } ?: "Default"
+    }
 
 /** What leaving the account to the computer means now. */
 val ResolvedStart.automaticAccountDetail: String
@@ -923,9 +971,3 @@ val Checkout.choice: CheckoutChoice
         is Checkout.Worktree -> CheckoutChoice.Worktree(name)
         is Checkout.NewWorktree -> CheckoutChoice.New
     }
-
-/** The kinds [this] provider starts as that the sheet offers. */
-val StartProvider.kinds: List<Surface> get() = StartKinds.filter { it in surfaces }
-
-/** Whether the sheet offers a choice of checkout: in a Git project, or one with worktrees. */
-fun WorkOptions.offersCheckouts(): Boolean = canCreateWorktrees || worktrees.isNotEmpty()
