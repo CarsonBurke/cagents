@@ -800,18 +800,8 @@ impl Cagents {
                 }
             }
             Action::DraftModelConfigured(target, launch, model) => {
-                match model {
-                    Ok(model) => {
-                        if let Some(runtime) = self.chat_card_runtime_mut(target) {
-                            runtime.configured_model.answer(&launch, model);
-                        }
-                    }
-                    // Such as from a device too old to be asked. What its
-                    // settings name stays unknown, so nothing is chosen over
-                    // it for the person.
-                    Err(error) => {
-                        tracing::debug!(%error, "the model a draft's settings name could not be read");
-                    }
+                if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.configured_model.answer(&launch, model);
                 }
                 // What stands in for a model that isn't listed may be this.
                 self.note_draft_stand_ins(Some(target.card));

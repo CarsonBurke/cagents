@@ -27312,7 +27312,7 @@ fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
         runtime.configured_model.ask(&launch);
         runtime
             .configured_model
-            .answer(&launch, Some(configured.into()));
+            .answer(&launch, Ok(Some(configured.into())));
         let remembered = app
             .settings
             .chat_model_preference(Provider::Claude)
@@ -27409,12 +27409,20 @@ fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
         runtime.configured_model.ask(&launch);
         runtime
             .configured_model
-            .answer(&launch, Some(configured.into()));
+            .answer(&launch, Ok(Some(configured.into())));
         assert_eq!(
             runtime.model_preference(),
             Some(kept.map(|model| (model.to_owned(), None)))
         );
     }
+
+    // Settings read since that can't be read name no model, not the last one.
+    let mut elsewhere = launch;
+    elsewhere.recipe.working_directory.push("elsewhere");
+    let configured = &mut chat_runtime_mut(&mut app, card).configured_model;
+    assert!(configured.ask(&elsewhere));
+    configured.answer(&elsewhere, Err("disconnected".into()));
+    assert_eq!(configured.of(Provider::Claude), None);
 }
 
 /// Picking an effort keeps the model picker open where the reader was, so

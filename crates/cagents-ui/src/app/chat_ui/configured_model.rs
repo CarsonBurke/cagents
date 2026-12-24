@@ -34,16 +34,24 @@ impl ConfiguredModel {
         true
     }
 
-    /// Takes the answer for `launch`, unless another was asked about since.
-    pub(super) fn answer(&mut self, launch: &chat::Launch, model: Option<String>) {
-        if self
+    /// Takes the answer for `launch`, unless another was asked about since. A
+    /// failed read leaves the model unknown, whatever the settings before
+    /// these named.
+    pub(super) fn answer(&mut self, launch: &chat::Launch, model: Result<Option<String>, String>) {
+        if !self
             .asked
             .as_ref()
             .is_some_and(|asked| same_settings(asked, launch))
         {
-            self.answered = true;
-            self.model = model.map(|model| (launch.provider, model));
+            return;
         }
+        self.answered = model.is_ok();
+        self.model = model
+            .unwrap_or_else(|error| {
+                tracing::debug!(%error, "the model a draft's settings name could not be read");
+                None
+            })
+            .map(|model| (launch.provider, model));
     }
 
     /// Forgets a question whose answer goes to a target that is gone.
