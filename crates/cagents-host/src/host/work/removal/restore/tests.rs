@@ -149,10 +149,11 @@ fn a_checkout_hook_and_whitespace_settings_change_nothing() {
 }
 
 /// The snapshot's commits stay whole, but its new file can't be read, so only
-/// the changes come back. What the message says to do then works.
+/// the changes could come back.
 #[test]
-fn a_half_finished_restore_says_how_to_start_over() {
+fn a_restore_that_fails_halfway_leaves_nothing_and_can_be_tried_again() {
     let fixture = Fixture::new();
+    let before = fixture.status();
     let snapshot = fixture.remove();
     let blob = read(
         &fixture.repository,
@@ -167,71 +168,55 @@ fn a_half_finished_restore_says_how_to_start_over() {
         .join(&blob[2..]);
     let aside = fixture.repository.join("aside");
     std::fs::rename(&object, &aside).unwrap();
-    let way_out = start_over(&fixture.repository, &fixture.worktree);
-    let error = fixture.restore(&snapshot).unwrap_err();
-    assert!(error.contains(&way_out), "{error}");
+    for _ in 0..2 {
+        let error = fixture.restore(&snapshot).unwrap_err();
+        assert!(error.contains("nothing was restored"), "{error}");
+        assert!(error.contains(&snapshot), "{error}");
+        assert!(!fixture.worktree.exists());
+    }
     std::fs::rename(&aside, &object).unwrap();
-    let error = fixture.restore(&snapshot).unwrap_err();
-    assert!(error.contains(&way_out), "{error}");
-
-    let command = way_out.split('`').nth(1).unwrap();
-    let ran = std::process::Command::new("sh")
-        .args(["-c", command])
-        .status()
-        .unwrap();
-    assert!(ran.success(), "{command}");
     fixture.restore(&snapshot).unwrap();
-    assert!(fixture.worktree.join("new/file").exists());
+    assert_eq!(fixture.status(), before);
 }
 
-/// Only a worktree that holds nothing but its commit is taken away again.
+/// Nobody finds the worktree without its work, and what someone puts in its
+/// place meanwhile stays.
 #[test]
-fn undoing_a_restore_never_removes_what_someone_wrote() {
+fn a_worktree_is_only_there_once_it_is_whole() {
     let fixture = Fixture::new();
+    let path = &fixture.worktree;
+    fixture.remove();
+    let add = || {
+        git(
+            &fixture.repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--no-checkout",
+                "../feature tree",
+                "feature",
+            ],
+        );
+    };
+    add();
+    crate::worktree_cleanup::fill_aside(&fixture.repository, path, |folder| {
+        assert!(folder.join(".git").exists() && !path.exists());
+        std::fs::write(folder.join("whole"), "").map_err(|error| error.to_string())
+    })
+    .unwrap();
+    assert!(path.join("whole").exists());
     git(
         &fixture.repository,
-        &["config", "status.showUntrackedFiles", "no"],
+        &["worktree", "remove", "--force", "../feature tree"],
     );
-    std::fs::create_dir_all(fixture.repository.join(".git/info")).unwrap();
-    std::fs::write(fixture.repository.join(".git/info/exclude"), "*.log\n").unwrap();
-    git(&fixture.worktree, &["reset", "-q", "--hard"]);
-    std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap();
-    let head = || {
-        read(
-            &fixture.worktree,
-            &["rev-parse", "HEAD"],
-            &CancellationToken::new(),
-        )
-        .unwrap()
-    };
-    let origin = Origin {
-        path: fixture.worktree.clone(),
-        branch: None,
-        head: head(),
-    };
-    for name in ["notes", "x.log", "kept"] {
-        let path = fixture.worktree.join(name);
-        let before = std::fs::read(&path).ok();
-        std::fs::write(&path, "mine\n").unwrap();
-        assert!(undo(&fixture.repository, &origin).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), b"mine\n");
-        match before {
-            Some(before) => std::fs::write(&path, before).unwrap(),
-            None => std::fs::remove_file(&path).unwrap(),
-        }
-    }
-    git(&fixture.worktree, &["checkout", "-q", "--detach"]);
-    git(
-        &fixture.worktree,
-        &["commit", "-q", "--allow-empty", "-m", "Mine"],
-    );
-    assert!(undo(&fixture.repository, &origin).is_err());
-    let committed = Origin {
-        head: head(),
-        ..origin
-    };
-    undo(&fixture.repository, &committed).unwrap();
-    assert!(!fixture.worktree.exists());
+    add();
+    crate::worktree_cleanup::fill_aside(&fixture.repository, path, |_| {
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("mine"), "").map_err(|error| error.to_string())
+    })
+    .unwrap_err();
+    assert!(path.join("mine").exists() && !path.join(".git").exists());
 }
 
 #[test]

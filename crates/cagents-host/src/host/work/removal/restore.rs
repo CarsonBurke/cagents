@@ -21,7 +21,6 @@ use super::branch::{git_command, git_read_command};
 /// hears how it went.
 const CHECKOUT_TIME: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 const APPLY_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 60);
-const UNDO_TIME: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 
 /// A hook would run before the unsaved work is back, and what it writes there
 /// would stand in its way. The changes also came from this very repository, so
@@ -132,7 +131,7 @@ fn shell_word(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// The way out for a worktree that came back without all of its work.
+/// The way out for a worktree that is there without its work.
 fn start_over(repository: &Path, path: &Path) -> String {
     format!(
         "If an earlier try left it unfinished and you have changed nothing there since, run `git -C {} worktree remove --force -- {}` and try again",
@@ -243,71 +242,37 @@ fn checkout(
     })
 }
 
-/// Fills the worktree just made, and puts the unsaved work into it. That is at
-/// the very commit the snapshot was taken on, so nothing can conflict.
+/// Fills the worktree just made, whose files are in `folder` for now, and puts
+/// the unsaved work into it. That is at the very commit the snapshot was taken
+/// on, so nothing can conflict.
 ///
 /// The files are written apart from `git worktree add`, as only that would run
 /// a `post-checkout` hook set in Git's configuration.
 fn populate(
+    folder: &Path,
     origin: &Origin,
     snapshot: &str,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
-    let head = read(
-        &origin.path,
-        &["rev-parse", "--verify", "HEAD"],
-        cancellation,
-    )?;
+    let head = read(folder, &["rev-parse", "--verify", "HEAD"], cancellation)?;
     if head != origin.head {
         return Err("its branch moved on meanwhile".into());
     }
-    let checkout = git_command(&origin.path)
+    let checkout = git_command(folder)
         .timeout(CHECKOUT_TIME)
         .args(UNCHANGED)
         .args(["reset", "--hard", "--quiet"]);
     run(checkout, cancellation)?;
     // `--index` also brings back which changes were staged.
-    let apply = git_command(&origin.path)
+    let apply = git_command(folder)
         .timeout(APPLY_TIME)
         .args(UNCHANGED)
         .args(["stash", "apply", "--index", "--quiet", snapshot]);
     run(apply, cancellation).map(drop)
 }
 
-/// Takes the worktree away again, unless anything in it differs from the
-/// commit it was made at. Someone may have written or committed there already,
-/// and Git by itself removes ignored files, and new ones too where the
-/// person's settings hide them.
-fn undo(repository: &Path, origin: &Origin) -> Result<(), String> {
-    let path = &origin.path;
-    // What stopped the restore doesn't stop this.
-    let cancellation = CancellationToken::new();
-    const SHOW_NEW: [&str; 2] = ["-c", "status.showUntrackedFiles=all"];
-    let status = run(
-        git_read_command(path)
-            .args(SHOW_NEW)
-            .args(["status", "--porcelain", "--ignored"]),
-        &cancellation,
-    )?;
-    if !status.is_empty() {
-        return Err("it holds changes".into());
-    }
-    // On no branch, nothing else would hold a commit made meanwhile.
-    if read(path, &["rev-parse", "--verify", "HEAD"], &cancellation)? != origin.head {
-        return Err("it is on another commit".into());
-    }
-    run(
-        git_command(repository)
-            .timeout(UNDO_TIME)
-            .args(SHOW_NEW)
-            .args(["worktree", "remove", "--"])
-            .args([path.as_os_str()]),
-        &cancellation,
-    )
-    .map(drop)
-}
-
-/// Makes the worktree again where it was and puts its unsaved work back.
+/// Makes the worktree again where it was and puts its unsaved work back. It
+/// comes to be there with all of that or not at all.
 pub(in crate::host) fn restore(
     request: &Restore,
     cancellation: &CancellationToken,
@@ -316,6 +281,8 @@ pub(in crate::host) fn restore(
     if !repository.is_absolute() {
         return Err("The project's path must be absolute".into());
     }
+    // An earlier try may have been cut short.
+    crate::worktree_cleanup::recover(repository);
     let origin = origin(repository, &request.snapshot, cancellation)?;
     ensure_free(repository, &origin.path, &request.snapshot, cancellation)?;
     let checkout = checkout(repository, &origin, cancellation)?;
@@ -349,20 +316,14 @@ pub(in crate::host) fn restore(
     };
     run(add, cancellation)
         .map_err(|error| format!("The worktree could not be made again: {error}"))?;
-    populate(&origin, &request.snapshot, cancellation).map_err(|error| {
-        let path = &origin.path;
-        if undo(repository, &origin).is_ok() {
-            format!(
-                "The unsaved work could not be put back, so nothing was restored. It is still in {}: {error}",
-                request.snapshot
-            )
-        } else {
-            format!(
-                "The worktree at {} came back without all of its unsaved work, which is still in the snapshot: {error}. {}",
-                path.display(),
-                start_over(repository, path)
-            )
-        }
+    crate::worktree_cleanup::fill_aside(repository, &origin.path, |folder| {
+        populate(folder, &origin, &request.snapshot, cancellation)
+    })
+    .map_err(|error| {
+        format!(
+            "The unsaved work could not be put back, so nothing was restored. It is still in {}: {error}",
+            request.snapshot
+        )
     })?;
     let (branch, note) = match checkout {
         Checkout::Branch(branch) | Checkout::NewBranch(branch) => (Some(branch), None),

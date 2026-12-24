@@ -1405,7 +1405,9 @@ path, with its staged, changed and new files; `cagents work snapshots` lists the
 names. It is on its branch again, which is made anew if it went too. If the branch
 has moved on or is checked out elsewhere, the worktree is on the commit it was on
 and on no branch. Nothing happens if something is at the path now. Ignored files,
-such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+such as `.env`, aren't in a snapshot, and the snapshot stays. The worktree
+appears once all of it is back: if that fails or is interrupted, nothing is left
+behind and you can try again. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
 Only you can restore a worktree, not an agent.
 

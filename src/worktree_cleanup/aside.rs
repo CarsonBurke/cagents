@@ -296,6 +296,10 @@ impl Removal {
     /// them would outlast a power loss.
     pub(super) fn decide(&mut self) -> io::Result<()> {
         sync_file_system(&self.common)?;
+        self.mark_decided()
+    }
+
+    fn mark_decided(&mut self) -> io::Result<()> {
         // Where the folder is has to be known for as long as its files go.
         fs_safety::sync_directory(&self.parent)?;
         self.file.seek(io::SeekFrom::Start(self.undecided))?;
@@ -497,6 +501,67 @@ fn may_change(directory: &Path) -> bool {
     })
 }
 
+/// Lets `fill` write the files of the worktree just made at `path`, which has
+/// none yet, in a hidden folder that takes the worktree's place once they are
+/// all there. If that fails or is cut short, no trace of the worktree is left.
+///
+/// # Errors
+///
+/// Returns why the worktree isn't there.
+pub fn fill_aside(
+    repository: &Path,
+    path: &Path,
+    fill: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let text = |error: io::Error| error.to_string();
+    let directories = crate::project_location::git_directories(path)
+        .ok_or("Git's directory for the worktree can't be found")?;
+    let checkout = Root::open(path).map_err(text)?;
+    let admin = Root::open(&directories.private).map_err(text)?;
+    let mut removal = Removal::begin(&directories.common, &checkout, &admin, &[]).map_err(text)?;
+    removal.set_aside()?;
+    // Until it is whole, it is a worktree on its way out.
+    let filled = removal
+        .mark_decided()
+        .map_err(text)
+        .and_then(|()| fill(&removal.aside()))
+        .and_then(|()| sync_file_system(removal.parent.path()).map_err(text))
+        .and_then(|()| removal.undecide().map_err(text))
+        .and_then(|()| {
+            removal.return_folder().map_err(|error| {
+                // From here on it goes, as it would have before.
+                match removal.mark_decided() {
+                    Ok(()) => error.to_string(),
+                    Err(undecided) => format!("{error}; {undecided}"),
+                }
+            })
+        });
+    removal.let_go();
+    if let Err(error) = filled {
+        // Git would delete a folder someone has made there since.
+        if is_free(path)
+            && let Err(left) = super::retire(
+                &crate::repository::RepositoryService::system("git"),
+                repository,
+                path,
+            )
+        {
+            tracing::warn!(path = %path.display(), error = %left, "Git still lists a worktree that couldn't be made");
+        }
+        removal.delete_in_background();
+        return Err(error);
+    }
+    removal.keep = false;
+    if let Err(error) = fs_safety::sync_directory(&removal.parent) {
+        tracing::warn!(path = %path.display(), %error, "a worktree just made may not outlast a power loss");
+    }
+    Ok(())
+}
+
+fn is_free(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
 /// Ends the removals in the repository of `checkout` that a stopped daemon
 /// left: a worktree whose files were still whole is put back, and the rest of
 /// one that was being deleted goes. Costs next to nothing where there are none.
@@ -604,8 +669,7 @@ impl Removal {
         self.release_locks();
         self.let_go();
         // Git would delete a folder someone has made there since.
-        if matches!(fs::symlink_metadata(path), Err(error) if error.kind() == io::ErrorKind::NotFound)
-        {
+        if is_free(path) {
             let service = crate::repository::RepositoryService::system("git");
             super::retire(&service, repository, path).map_err(io::Error::other)?;
         }
