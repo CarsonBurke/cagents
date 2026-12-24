@@ -347,7 +347,14 @@ impl Limited {
         self.look_now();
     }
 
+    /// Has the wait looked at as things are now. An attempt and a pass begun
+    /// before they changed end first, or they would put the next look off
+    /// again.
     fn look_now(&self) {
+        eventually("the attempt under way ending", || {
+            !self.continuations().continuations().moving()
+        });
+        self.scan();
         self.continuations().continuations().look_now();
     }
 
@@ -1577,8 +1584,11 @@ fn a_close_follows_a_conversation_the_person_moved_on() {
     chat.run_out();
     let arrived = chat.assert_moved();
     let handle = chat.handle(arrived);
+    // A switch is refused until its new process has confirmed the conversation.
     eventually("the conversation resting where it went", || {
-        chat.prompts().len() == 2 && handle.takes_courier()
+        chat.prompts().len() == 2
+            && handle.takes_courier()
+            && handle.confirmed_session_id().is_some()
     });
     chat.show(arrived);
     let moved_on = chat.switch_to(arrived, &chat.accounts.default).unwrap();
