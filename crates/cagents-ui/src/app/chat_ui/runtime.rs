@@ -1901,6 +1901,7 @@ impl Runtime {
             // the old target, and would not find this runtime.
             self.restored_wait = None;
             self.commands.retarget();
+            self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
@@ -4706,6 +4707,55 @@ impl Runtime {
             }
             preparation::Settled::Pending(task) => task,
         }))
+    }
+
+    /// Draws an opened step in the colours a worker read, wherever the step is
+    /// now: the reader may have gone to a subagent's conversation or left it.
+    pub(super) fn detail_coloured(&mut self, key: &str, coloured: &[tool_text::Coloured]) {
+        let mut waited = false;
+        for cache in std::iter::once(&mut self.child_cache)
+            .chain(self.kept_children.iter_mut().map(|child| &mut child.cache))
+        {
+            waited |= cache
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured));
+        }
+        if self.cache.contains_key(key) {
+            self.ensure_cache_synced();
+            if self
+                .cache
+                .edit()
+                .get_mut(key)
+                .is_some_and(|cached| cached.take_colours(coloured))
+            {
+                waited = true;
+                let mut dirty = self.dirty_transcript_items.borrow_mut();
+                for (index, item) in self.snapshot.items.iter().enumerate() {
+                    if row_cache_key(&self.parent_cache_keys, item) == key {
+                        dirty.mark_item(index);
+                    }
+                }
+            }
+            self.mark_cache_synced();
+        }
+        if waited {
+            self.presentation_revision = self.presentation_revision.wrapping_add(1);
+        }
+    }
+
+    /// Steps still waiting for their colours read them as they are next
+    /// drawn, because the worker's answer will not find this runtime.
+    fn end_colour_waits(&mut self) {
+        let waiting: HashSet<String> = std::iter::once(&*self.cache)
+            .chain(std::iter::once(&self.child_cache))
+            .chain(self.kept_children.iter().map(|child| &child.cache))
+            .flatten()
+            .filter(|(_, cached)| cached.awaits_colours())
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in waiting {
+            self.detail_coloured(&key, &[]);
+        }
     }
 
     pub(in crate::app) fn markdown_prepared(

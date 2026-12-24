@@ -2760,16 +2760,14 @@ impl Answerer {
         Ok(Self { origin, person })
     }
 
-    /// An agent's owner may, and the person for what an automation started.
-    /// Nobody else is there to answer that one, and a window offers the person
-    /// the same.
+    /// An agent's owner may, and the person for any agent, whoever started it.
+    /// A window offers them the same.
     fn may_answer(&self, agent: &Agent) -> bool {
-        agent.origin == self.origin
-            || (self.person && matches!(agent.origin, Origin::Automation { .. }))
+        self.person || agent.origin == self.origin
     }
 }
 
-/// [`status`], also for the person reading an automation's agent.
+/// [`status`], also for the person reading an agent they didn't start.
 fn answerable_status(
     host: &SharedHost,
     authority: &Authority,
@@ -4217,6 +4215,15 @@ pub(super) fn answers_grant(
         .any(|request| request.id == request_id && answer_grants(provider, request.kind))
 }
 
+/// Whether answering `request` with `action` is kept past the conversation
+/// that asks, so it holds for the person's other ones too.
+fn answer_outlasts_chat(request: &chat::Request, action: &str) -> bool {
+    request
+        .actions
+        .iter()
+        .any(|choice| choice.id == action && crate::automations::prompts::outlasts_chat(choice))
+}
+
 /// A retained provider reports its run Waiting through the durable outbox,
 /// which can overtake the proxy's cached metadata, so a caller reading a
 /// Waiting run's requests refreshes that metadata first. A failed refresh
@@ -4327,6 +4334,12 @@ fn noting_withdrawn(error: String, withdrawn: usize) -> String {
 /// still wait on a decision. The owner may still turn that down, since a
 /// refusal authorizes no work, but approving it needs an active run.
 ///
+/// The person answers any agent's request, whoever started it and whether or
+/// not they took it over, as they do in its pane: a console refuses what is
+/// kept for later chats and sends them here. The daemon proves who they are,
+/// since a process it hosts can't connect without its session's authority
+/// unless the person typed it in a shell of theirs.
+///
 /// The requests still waiting come back, with what an interrupt did to the
 /// agent's queue.
 fn control(
@@ -4337,21 +4350,30 @@ fn control(
 ) -> Result<(Vec<chat::Request>, Interrupted), String> {
     use crate::agent_execution::Control;
     let mut interrupted = Interrupted::default();
+    let by_person =
+        matches!(command, Control::Answer { .. }) && Answerer::of(host, authority)?.person;
     // Ownership first, so a caller cannot make the daemon keep a gate for an
-    // agent it does not own. An automation's run is stopped through its
-    // automation, which then says so; the person answers it as its owner would.
+    // agent it does not own. The person answers any as its owner would.
     let (agent, _) = answerable_status(host, authority, id)?;
     if matches!(command, Control::Interrupt { .. }) && agent.origin != origin(host, authority)? {
-        return Err(
-            "An automation started this agent. `cagents automation cancel` stops its run".into(),
-        );
+        // An automation's run is stopped through it, which then says so.
+        return Err(match agent.origin {
+            Origin::Automation { .. } => {
+                "An automation started this agent. `cagents automation cancel` stops its run".into()
+            }
+            _ => {
+                "This caller does not own the agent, so it can't interrupt it. Stop it in its pane in cagents"
+                    .into()
+            }
+        });
     }
     let gate = agent_gate(host, id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    if registry(host)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_is_interactive(id)?
+    if !by_person
+        && registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_is_interactive(id)?
     {
         return Err("A person took this agent over; its controls are theirs".into());
     }
@@ -4559,6 +4581,14 @@ fn control(
                     actions.join(", ")
                 ));
             }
+            let caller = caller_ceiling(host, authority)?;
+            // What is kept past the child's conversation also holds for the
+            // person's own, so no agent decides it, whatever it may do itself.
+            if caller.is_some() && answer_outlasts_chat(request, &action) {
+                return Err(format!(
+                    "Only a person can give the answer {action}, which is kept for later chats too. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
+                ));
+            }
             // Only an agent that runs with nothing asking may grant what its
             // child asked for. Any agent may refuse it, as the provider's
             // adapter reads the action. A plan approved into a mode the agent
@@ -4568,7 +4598,7 @@ fn control(
                 .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
                 .flatten();
             let ceiling = if answer_grants(provider, request.kind) {
-                caller_ceiling(host, authority)?.filter(|ceiling| {
+                caller.filter(|ceiling| {
                     !ceiling.may_approve()
                         && !plan_mode
                             .as_deref()
@@ -4609,7 +4639,7 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if run.state.is_terminal() || ceiling.is_some() {
+            if (run.state.is_terminal() && !by_person) || ceiling.is_some() {
                 handle
                     .decline_answer(command)
                     .map_err(|error| match &ceiling {
@@ -4924,6 +4954,29 @@ fn console(
             }
             let gate = agent_gate(host, id);
             let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+            // An agent with full access may type into its child's console, and
+            // nothing here tells that from a person typing.
+            if let Command::Answer {
+                request_id, action, ..
+            } = &command
+            {
+                refresh_retained_requests(&handle);
+                let requests = handle.requests();
+                // One not known here can't be told to end with the chat.
+                let request = requests
+                    .iter()
+                    .find(|request| request.id == *request_id)
+                    .ok_or_else(|| format!("No pending request {request_id}"))?;
+                if answer_outlasts_chat(request, action) {
+                    use crate::pull_request_signals::shell_quote;
+                    return Err(format!(
+                        "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
+                        shell_quote(request_id),
+                        shell_quote(action),
+                    )
+                    .into());
+                }
+            }
             let mode = match &command {
                 Command::SetPermissionMode { mode } => Some(mode.clone()),
                 _ => None,
