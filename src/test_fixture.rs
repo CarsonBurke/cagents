@@ -44,6 +44,31 @@ impl Drop for KeptOnFailure {
     }
 }
 
+/// Writes a script that a test executes, readable and executable by its owner,
+/// without this process ever holding a descriptor open for writing to it. A
+/// fork on a parallel test's thread copies every open descriptor until its
+/// child execs, and executing a file that still has a writer fails with
+/// ETXTBSY; a short-lived shell owns the only writer.
+pub fn write_script(path: &Path, script: &str) -> io::Result<()> {
+    let written = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"umask 077; printf '%s' "$2" > "$1" && chmod 700 "$1""#,
+            "write-script",
+        ])
+        .arg(path)
+        .arg(script)
+        .output()?;
+    if !written.status.success() {
+        return Err(io::Error::other(format!(
+            "could not write {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&written.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn tempdir_with_prefix(prefix: &str) -> io::Result<tempfile::TempDir> {
     try_tempdir_in(&std::env::temp_dir(), prefix)
 }
