@@ -217,6 +217,95 @@ impl FoldReveals {
     fn get(&self, fold: usize) -> [usize; 2] {
         self.0.get(fold).copied().unwrap_or_default()
     }
+
+    /// These reveals of `from` for the same lines of `to`, a later comparison
+    /// of the same file. An edit splits, joins and shortens the unchanged
+    /// runs, so lines are followed by their number in the side both compare:
+    /// the base of a working diff, or the file itself once it is committed.
+    /// Without such a side, only runs of the same lengths are the same runs;
+    /// otherwise the reveals would open the wrong lines, and this is `None`.
+    fn follow(&self, from: &DiffModel, to: &DiffModel) -> Option<Self> {
+        let runs = |model: &DiffModel| model.unchanged_runs(DiffMode::Inline).to_vec();
+        let (from_runs, to_runs) = (runs(from), runs(to));
+        let old_side = from.before == to.before;
+        if !old_side && from.after != to.after {
+            let same = from_runs
+                .iter()
+                .map(ExactSizeIterator::len)
+                .eq(to_runs.iter().map(ExactSizeIterator::len));
+            return same.then(|| self.clone());
+        }
+        // The source lines of a run's rows, which are consecutive.
+        let lines = |model: &DiffModel, run: &Range<usize>| {
+            let row = model.inline_rows.get(run.start)?;
+            let first = if old_side { row.old_line } else { row.new_line }? as usize;
+            Some(first..first + run.len())
+        };
+        let shown = self.shown(from.row_count(DiffMode::Inline), &from_runs);
+        let shown: Vec<Range<usize>> = shown
+            .into_iter()
+            .filter_map(|(fold, rows)| {
+                let first = lines(from, &from_runs[fold])?.start;
+                let start = first + rows.start - from_runs[fold].start;
+                Some(start..start + rows.len())
+            })
+            .collect();
+        let mut reveals = Self::default();
+        let rows = to.row_count(DiffMode::Inline);
+        for (fold, run) in to_runs.iter().enumerate() {
+            // Shown beside a change without being revealed.
+            let above = if run.start == 0 { 0 } else { FOLD_CONTEXT };
+            let below = if run.end >= rows { 0 } else { FOLD_CONTEXT };
+            let Some(run) = lines(to, run) else {
+                continue;
+            };
+            for shown in &shown {
+                let (start, end) = (shown.start.max(run.start), shown.end.min(run.end));
+                if start >= end {
+                    continue;
+                }
+                if start == run.start && end == run.end {
+                    reveals.expand(fold, FoldExpansion::All);
+                } else if start - run.start <= run.end - end {
+                    // Lines now inside a run are reached from its nearer end.
+                    reveals.widen(fold, true, (end - run.start).saturating_sub(above));
+                } else {
+                    reveals.widen(fold, false, (run.end - start).saturating_sub(below));
+                }
+            }
+        }
+        Some(reveals)
+    }
+
+    /// The rows these reveals show of each run they open, by fold.
+    fn shown(&self, rows: usize, runs: &[Range<usize>]) -> Vec<(usize, Range<usize>)> {
+        let folded = FoldedRows::new(rows, runs, self);
+        let mut shown = Vec::new();
+        for (fold, run) in runs.iter().enumerate() {
+            let [top, bottom] = self.get(fold);
+            if top == 0 && bottom == 0 {
+                continue;
+            }
+            let Some(hidden) = folded.hidden.iter().find(|hidden| hidden.fold == fold) else {
+                shown.push((fold, run.clone()));
+                continue;
+            };
+            if top > 0 {
+                shown.push((fold, run.start..hidden.rows.start));
+            }
+            if bottom > 0 {
+                shown.push((fold, hidden.rows.end..run.end));
+            }
+        }
+        shown
+    }
+
+    /// Reveals at least `rows` rows of fold `fold` from its top, or from its
+    /// bottom.
+    fn widen(&mut self, fold: usize, from_top: bool, rows: usize) {
+        let revealed = self.get(fold)[usize::from(!from_top)];
+        self.reveal(fold, from_top, rows.saturating_sub(revealed));
+    }
 }
 
 /// One display row: a model row, or the fold standing in for hidden rows of
@@ -408,25 +497,19 @@ impl DiffLayout {
     }
 
     /// Carries `previous`'s reveals into this freshly built layout when the
-    /// model was rebuilt in place with the same unchanged runs - a working
-    /// diff rebuilt after an edit, including one that only changed lines
-    /// inside existing changes - so what the reader unfolded stays unfolded.
-    /// A reload through `request_diff` passes through `DiffState::Loading`
-    /// and starts folded again. Runs of other lengths are different runs,
-    /// and their reveals would open the wrong lines.
+    /// model was rebuilt in place, as a working diff is after an edit, so the
+    /// lines the reader unfolded stay unfolded. A reload through
+    /// `request_diff` passes through `DiffState::Loading` and starts folded
+    /// again.
     pub fn carry_reveals(&mut self, model: &DiffModel, previous: (&DiffModel, &DiffLayout)) {
         let (previous_model, previous) = previous;
-        let lengths = |model: &DiffModel| {
-            model
-                .unchanged_runs(DiffMode::Inline)
-                .iter()
-                .map(ExactSizeIterator::len)
-                .collect::<Vec<_>>()
-        };
-        if previous.reveals == FoldReveals::default() || lengths(model) != lengths(previous_model) {
+        if previous.reveals == FoldReveals::default() {
             return;
         }
-        self.reveals = previous.reveals.clone();
+        let Some(reveals) = previous.reveals.follow(previous_model, model) else {
+            return;
+        };
+        self.reveals = reveals;
         for mode in [DiffMode::Inline, DiffMode::Split] {
             let folded = Self::fold(Some(model), mode, &self.reveals);
             self.offsets[layout_index(mode)] = RowOffsets::uniform(folded.len(), self.row_height);
@@ -569,6 +652,64 @@ mod tests {
         layout.set_folding(&model, false);
         layout.set_folding(&model, true);
         assert_eq!(layout.folded(DiffMode::Inline).len(), expanded_rows);
+    }
+
+    /// What the reader unfolded, by the lines of the base, after `edit` of a
+    /// comparison with changes at lines 50 and 150 of 200 in which `opened`
+    /// was unfolded, and after the same edit once more.
+    fn shown_after(
+        opened: impl Fn(&DiffModel, &mut DiffLayout),
+        edit: impl Fn(&str) -> String,
+    ) -> Vec<u32> {
+        let before: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+        let after = before
+            .replace("line 50\n", "changed\n")
+            .replace("line 150\n", "changed\n");
+        let model = crate::diff_view::build_diff(&before, &after);
+        let mut layout = DiffLayout::new(Some(&model), 20.0);
+        opened(&model, &mut layout);
+        let edited = crate::diff_view::build_diff(&before, &edit(&after));
+        let shown = |layout: &DiffLayout| -> Vec<u32> {
+            let folded = layout.folded(DiffMode::Inline);
+            (0..folded.len())
+                .filter_map(|display| match folded.row(display) {
+                    DisplayRow::Code(row) => edited.inline_rows[row].old_line,
+                    DisplayRow::Fold { .. } => None,
+                })
+                .collect()
+        };
+        let mut next = DiffLayout::new(Some(&edited), 20.0);
+        next.carry_reveals(&edited, (&model, &layout));
+        let mut again = DiffLayout::new(Some(&edited), 20.0);
+        again.carry_reveals(&edited, (&edited, &next));
+        assert_eq!(shown(&again), shown(&next));
+        shown(&next)
+    }
+
+    #[test]
+    fn unfolded_lines_stay_unfolded_when_the_file_is_edited() {
+        let line_100 = |model: &DiffModel, layout: &mut DiffLayout| {
+            // Row 100 is line 100: line 50 takes two rows.
+            assert!(layout.reveal_row(model, DiffMode::Inline, 100));
+        };
+        // Above, in another run.
+        let shown = shown_after(line_100, |after| format!("first\n{after}"));
+        assert!(shown.contains(&100) && !shown.contains(&130), "{shown:?}");
+        // Beside it, in the same run, which splits.
+        let shown = shown_after(line_100, |after| after.replace("line 97\n", "new\n"));
+        assert!(shown.contains(&100) && !shown.contains(&130), "{shown:?}");
+        // The change above it is undone, which joins its run to the first.
+        let shown = shown_after(line_100, |after| {
+            after.replacen("changed\n", "line 50\n", 1)
+        });
+        assert!(shown.contains(&100), "{shown:?}");
+        // A run unfolded whole stays so, and the others stay folded.
+        let shown = shown_after(
+            |model, layout| assert!(layout.expand(model, 1, FoldExpansion::All)),
+            |after| format!("first\n{after}"),
+        );
+        assert!((51..150).all(|line| shown.contains(&line)));
+        assert!(!shown.contains(&20) && !shown.contains(&180));
     }
 
     /// Changes at rows 40..42 and 70 of a 100-row model.
