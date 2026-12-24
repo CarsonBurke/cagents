@@ -33663,7 +33663,11 @@ fn a_codex_running_on_its_own_stays_in_its_terminal_until_it_ends_for_chat() {
         let _ = app.update(Message::ChatUi(Action::Switch(id)));
         assert!(errors(&app).is_empty(), "a second press says to wait");
 
+        // The answer counts though a dialog is open when it comes.
+        app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+        assert!(app.modal_is_open());
         answer(&mut app, chat::Recovery::Retry);
+        app.dialogs.transient_work_close = None;
         assert_eq!(app.card_state(id).unwrap(), &before);
         assert!(app.terminal_switch_progress(id).is_none());
         assert!(app.chat_switch_ready(id), "it can be switched again");

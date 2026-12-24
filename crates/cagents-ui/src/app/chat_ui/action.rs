@@ -1388,6 +1388,8 @@ impl Action {
                 | Self::LocalPromptPrepared(..)
                 | Self::ThumbnailLoaded(..)
                 | Self::HandoffFinished(..)
+                // Codex has ended by then, or says why it hasn't.
+                | Self::CodexEnded(..)
                 | Self::ReturnedLocally(..)
                 | Self::CloseFinished(..)
                 | Self::HeldCloseFinished(..)
