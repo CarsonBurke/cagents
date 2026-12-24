@@ -7,6 +7,7 @@ import kotlinx.serialization.descriptors.buildClassSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -181,6 +182,9 @@ object ItemSerializer : KSerializer<Item> {
             at = obj.long("at"),
             // A step the app can't read leaves the item without one rather than failing the update.
             step = (obj["step"] as? JsonObject)?.let { runCatching { json.decodeFromJsonElement<StepTitle>(it) }.getOrNull() },
+            pictures = (obj["pictures"] as? JsonArray).orEmpty().mapNotNull {
+                runCatching { json.decodeFromJsonElement<Picture>(it) }.getOrNull()
+            },
         )
     }
 
@@ -442,11 +446,14 @@ sealed class Call(val op: String) {
         val kind: DetailKind,
         val path: String? = null,
         val cursor: String? = null,
+        /** The [Picture.id] of one of the item's [Item.pictures]; without it, the image the item is. */
+        val picture: String? = null,
     ) : OnSession("conversation.${kind.wire}") {
         override fun params() = buildJsonObject {
             put("session", session)
             put("item", item)
             path?.let { put("path", it) }
+            picture?.let { put("picture", it) }
             cursor?.let { put("cursor", it) }
         }
     }
@@ -758,6 +765,41 @@ sealed class Call(val op: String) {
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+
+    /**
+     * Starts a chat as [StartSession] does, whose first message carries
+     * [images] and then the [files] staged on this connection, under
+     * [Feature.StartAttachments]. [prompt] is never blank. A repeat with the
+     * same key needs its files staged only when none was started.
+     */
+    data class StartAttached(
+        val channel: String,
+        val provider: String,
+        val permissionMode: String?,
+        val prompt: String,
+        val idempotencyKey: String,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+        val model: String? = null,
+        val reasoning: String? = null,
+        val account: String? = null,
+    ) : Call("session.start_attached") {
+        override fun params() = buildJsonObject {
+            put("channel", channel)
+            put("provider", provider)
+            permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+            if (images.isNotEmpty()) put("images", imageUploads(images))
+            if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+        }
+
+        // As a start without them, it stays out of logs, and so does what goes with it.
+        override fun toString() = "StartAttached($channel, $provider, $idempotencyKey)"
     }
 }
 

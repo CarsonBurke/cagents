@@ -1,4 +1,5 @@
 use super::*;
+use crate::editor_history::Excerpt;
 
 impl EditorDocument {
     /// Whether the buffer is written as prose, Markdown or plain text, which
@@ -68,6 +69,7 @@ impl EditorDocument {
             active_save: None,
             conflict: false,
             disk_version: None,
+            disk_problem: None,
             reload_undo: None,
             error: None,
             error_from_document_watch: false,
@@ -86,6 +88,7 @@ impl EditorDocument {
         self.conflict = true;
         // Whatever was read before no longer describes the file.
         self.disk_version = None;
+        self.disk_problem = None;
         // An observation must not replace a newer Save failure.
         if self.error.is_none() || self.error_from_document_watch {
             self.error = Some(error);
@@ -93,7 +96,23 @@ impl EditorDocument {
         }
     }
 
+    /// Records that the file cannot be read as this buffer's text any more,
+    /// which keeps the buffer until it can or the reader saves it.
+    pub(super) fn note_disk_problem(&mut self, problem: DiskProblem) {
+        self.note_document_watch_error(problem.detail(self));
+        self.disk_problem = Some(problem);
+    }
+
+    /// Whether the buffer's file may be gone, so that saving creates it.
+    pub(super) fn deleted_on_disk(&self) -> bool {
+        matches!(
+            self.disk_problem,
+            Some(DiskProblem::Deleted | DiskProblem::Relinked { opens: false })
+        )
+    }
+
     pub(super) fn clear_document_watch_error(&mut self) {
+        self.disk_problem = None;
         if self.error_from_document_watch {
             self.conflict = false;
             self.error = None;
@@ -641,14 +660,18 @@ impl EditorDocument {
     /// one step the user can undo.
     ///
     /// Reported like [`EditorDocument::step_history`]. A buffer whose lines
-    /// cannot be addressed the way the history needs is rebuilt instead,
-    /// which cannot be undone and forgets the history.
+    /// cannot be addressed the way the history needs is rebuilt instead.
     pub(super) fn discard_edits(&mut self) -> Vec<Option<LspTextEdit>> {
         let edits = self.replace_with_saved_text();
         self.history.adopt_revision(self.saved_history_revision);
         self.dirty = false;
         debug_assert!(self.active_save.is_none());
+        let problem = self.disk_problem.take();
         self.resolve_disk_state();
+        // Going back to the saved text brings no file back.
+        if let Some(problem) = problem {
+            self.note_disk_problem(problem);
+        }
         edits
     }
 
@@ -775,6 +798,7 @@ impl EditorDocument {
         self.error = None;
         self.error_from_document_watch = false;
         self.disk_version = None;
+        self.disk_problem = None;
         self.reload_undo = None;
     }
 
@@ -786,7 +810,7 @@ impl EditorDocument {
     /// place inside the replaced text keeps its line and column, which is
     /// where an edit in place leaves the same text. A buffer whose lines
     /// cannot be addressed the way the history needs is rebuilt instead,
-    /// which cannot be undone and forgets the history.
+    /// which is one undo step as well.
     pub(super) fn replace_with_saved_text(&mut self) -> Vec<Option<LspTextEdit>> {
         let text = std::mem::take(&mut self.saved_text);
         let edits = self
@@ -801,7 +825,7 @@ impl EditorDocument {
                 })
             })
             .unwrap_or_else(|| {
-                self.rebuild(&text);
+                self.rebuild(&text, self.whole_text());
                 vec![None]
             });
         self.saved_text = text;
@@ -844,7 +868,7 @@ impl EditorDocument {
                 .chain(text.match_indices('\n').map(|(at, _)| at + 1))
                 .collect::<Vec<_>>()
         };
-        let (old_starts, new_starts) = (line_starts(&current), line_starts(text));
+        let (mut old_starts, new_starts) = (line_starts(&current), line_starts(text));
         if self.content.line_count() != old_starts.len() {
             return None;
         }
@@ -968,9 +992,13 @@ impl EditorDocument {
             changes.push(change);
         }
         if !content_matches(&self.content, text) {
-            // The lines did not split the way they were measured; nothing
-            // recorded can undo that, so start the buffer afresh.
-            self.rebuild(text);
+            // The lines did not split the way they were measured, so start
+            // the buffer afresh, with the text it held as the step before.
+            old_starts.remove(0);
+            self.rebuild(
+                text,
+                (Excerpt::from_native_text(current, &old_starts), before),
+            );
             return Some(vec![None]);
         }
         self.content.set_cursor(after);
@@ -997,8 +1025,7 @@ impl EditorDocument {
     ///
     /// Answers `None`, with the buffer untouched, when it cannot address
     /// that span. A buffer whose lines turn out to disagree with the split
-    /// the change was measured on is rebuilt instead, which cannot be undone
-    /// and forgets the history.
+    /// the change was measured on is rebuilt instead, as one undo step too.
     pub(super) fn replace_text_in_place(
         &mut self,
         text: &str,
@@ -1011,7 +1038,10 @@ impl EditorDocument {
     ) -> Option<Vec<Option<LspTextEdit>>> {
         let scroll = self.content.scroll_position();
         let cursor = self.content.cursor();
-        let Some(change) = self.content.replacement_to_text(text) else {
+        let (before, _) = self.whole_text();
+        let Some(change) =
+            crate::editor_history::replacement(&before, &Excerpt::document(text), usize::MAX)
+        else {
             // The buffer already holds the text: nothing changed, so nothing
             // derived from it needs renewing.
             return Some(Vec::new());
@@ -1034,7 +1064,7 @@ impl EditorDocument {
         // that split is rebuilt rather than trusted.
         let rebuilt = !content_matches(&self.content, text);
         if rebuilt {
-            self.rebuild(text);
+            self.rebuild(text, (before, cursor));
             edits = vec![None];
         }
         let (after, scroll) = place(&self.content, &change, cursor, scroll);
@@ -1049,16 +1079,33 @@ impl EditorDocument {
         Some(edits)
     }
 
-    /// Rebuilds the buffer from `text`, keeping the view, which cannot be
-    /// undone and forgets the history whose positions addressed the old one.
-    pub(super) fn rebuild(&mut self, text: &str) {
-        tracing::warn!(
-            "replaced the editor buffer by rebuilding it; the replacement cannot be undone"
-        );
+    /// The buffer's native lines and caret, which [`Self::rebuild`] records
+    /// as what Undo returns to.
+    pub(super) fn whole_text(&self) -> (Excerpt, text_editor::Cursor) {
+        let last = self.content.line_count().saturating_sub(1);
+        (self.content.excerpt(0, last), self.content.cursor())
+    }
+
+    /// Rebuilds the buffer from `text`, keeping the view, as one undo step
+    /// from `before`, the lines and caret it held.
+    ///
+    /// The step is measured between the native lines of both buffers rather
+    /// than on `text` split again, which is what the caller's own measure
+    /// disagreed with.
+    pub(super) fn rebuild(&mut self, text: &str, (before, cursor): (Excerpt, text_editor::Cursor)) {
+        tracing::warn!("replaced the editor buffer by rebuilding it");
         let scroll = self.content.scroll_position();
         self.content = text_editor::Content::with_text(text);
         self.content.restore_scroll_position(scroll);
-        self.history.clear();
+        let (after, _) = self.whole_text();
+        self.history.record_group(
+            crate::editor_history::replacement(&before, &after, usize::MAX)
+                .into_iter()
+                .collect(),
+            cursor,
+            self.content.cursor(),
+            Instant::now(),
+        );
         self.revision = self.revision.wrapping_add(1).max(1);
         self.content_invalidated();
     }

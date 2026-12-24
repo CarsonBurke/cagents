@@ -290,7 +290,7 @@ pub(super) fn body(
 /// Another person's text, such as a check's name, as a name can be quoted: on
 /// one line, of a bounded length, with nothing that hides, reorders or ends
 /// the quote.
-pub(super) fn quotable(name: &str) -> String {
+pub(in crate::host::work) fn quotable(name: &str) -> String {
     let hidden = |c: char| {
         c.is_control() || hides(c) || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fff9}'..='\u{fffb}')
     };

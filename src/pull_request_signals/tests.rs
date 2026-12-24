@@ -1317,6 +1317,7 @@ fn work_that_failed_silently_or_was_skipped_does_not_count() {
 #[test]
 fn a_command_says_where_it_went() {
     let to = "To github.com:o/r.git\n * [new branch]      x -> x\n";
+    let tracks = "branch 'x' set up to track 'origin/x'.\n";
     for (script, output, expected) in [
         ("git push origin x", "", vec![None]),
         ("cd /a && git push origin x", "", vec![Some("/a")]),
@@ -1339,6 +1340,17 @@ fn a_command_says_where_it_went() {
             "",
             vec![Some("/a")],
         ),
+        // Nor does it in a subshell, also in each pass of a loop.
+        (
+            "cd /a; (cd b && git push -u origin x); git push -u origin x",
+            tracks,
+            vec![Some("/a"), Some("/a/b")],
+        ),
+        (
+            "cd /a && for d in b c; do (cd $d && git push -u origin x); done",
+            tracks,
+            vec![Some("/a/b"), Some("/a/c")],
+        ),
         ("cd /a && gh pr merge 7", "", vec![Some("/a")]),
         // Git names the repository itself.
         ("cd /a && git push origin x", to, vec![None]),
@@ -1355,4 +1367,71 @@ fn a_command_says_where_it_went() {
             .collect::<Vec<_>>();
         assert_eq!(directories, expected, "{script}");
     }
+}
+
+/// A loop over words the line spells out pushed in each of its passes, as
+/// Git reports of each.
+#[test]
+fn pushes_in_a_loop_count() {
+    let output = "== fix/a\nTo github.com:o/r.git\n   1a2b3c4..5d6e7f8  fix/a -> fix/a\n\
+        == fix/b\nTo github.com:o/r.git\n * [new branch]      fix/b -> fix/b\n";
+    for script in [
+        "for b in fix/a fix/b; do echo \"== $b\"; git push origin \"$b\"; done",
+        "for b in fix/a fix/b; do echo \"== $b\"; git push origin $b || true; done 2>&1 | tail -5",
+        "bash -lc 'for b in fix/a fix/b; do echo \"== $b\"; git push origin $b; done; echo done'",
+        "for b in fix/a fix/b; do echo $b | grep -q main && continue; git push origin $b; done",
+    ] {
+        assert_eq!(
+            of(&work(script, output, Some(true))),
+            [
+                (branch(Some(("o", "r")), "fix/a"), Relation::Pushed),
+                (branch(Some(("o", "r")), "fix/b"), Relation::Pushed),
+            ],
+            "{script}"
+        );
+    }
+    // Where Git says nothing, only the last pass had to work for the line to.
+    for script in [
+        "for b in fix/a fix/b; do git push -q origin $b; done",
+        "for b in fix/a fix/b; do git push -q origin $b; done && echo done",
+    ] {
+        assert_eq!(
+            of(&work(script, "", Some(true))),
+            [(branch(None, "fix/b"), Relation::Pushed)],
+            "{script}"
+        );
+    }
+}
+
+/// What a loop's words and its success don't show that it did isn't claimed,
+/// and conditionals stay unread.
+#[test]
+fn what_a_loop_may_not_have_pushed_does_not_count() {
+    for script in [
+        "for b in x y; do git push -q origin $b || true; done",
+        "for b in x y; do git push -q origin $b; done; echo done",
+        "for b in x y; do git push -q origin $b; done &",
+        "for b in x y; do git push -q origin $b && break; done",
+        "for b in x y; do test $b = y && continue; git push -q origin $b; done",
+        "for b in x y; do b=fix/$b; git push -q origin $b; done",
+        "for b in $(cat list); do git push -q origin $b; done",
+        "for to in 'origin x'; do git push -q $to; done",
+        "for b in x y; do if test -f $b; then git push -q origin $b; fi; done",
+        "while read b; do git push -q origin $b; done < list",
+        "if test -f x; then git push -q origin x; fi",
+    ] {
+        assert_eq!(work(script, "", Some(true)), [], "{script}");
+    }
+    // Which of its passes created what it printed isn't known.
+    assert_eq!(
+        of(&work(
+            "for b in x y; do gh pr create --fill --head $b; done",
+            "https://github.com/o/r/pull/1\nhttps://github.com/o/r/pull/2\n",
+            Some(true),
+        )),
+        [
+            (key("o", "r", 1), Relation::Mentioned),
+            (key("o", "r", 2), Relation::Mentioned),
+        ]
+    );
 }

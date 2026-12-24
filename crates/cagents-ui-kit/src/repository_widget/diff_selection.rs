@@ -83,8 +83,9 @@ pub(super) fn line(model: &DiffModel, side: Side, row: usize) -> Option<&str> {
 
 /// Where the lines of `selection`, made in `from`, are in `to`, a later
 /// comparison of the same file. A line keeps its place when it is among those
-/// that begin or end both texts alike; when either end's own line is not, the
-/// selection has nothing to stand on and is dropped.
+/// that begin or end both texts alike. Between edits above and below it, the
+/// selected lines are followed by what they say; when they aren't there any
+/// more, or can't be told from others, the selection is dropped.
 fn carried(
     from: &DiffModel,
     to: &DiffModel,
@@ -92,13 +93,14 @@ fn carried(
     selection: Selection,
 ) -> Option<Selection> {
     let (before, after) = (from.row_count(mode), to.row_count(mode));
-    let same = |old: usize, new: usize| match mode {
+    let same_line = |a: &DiffModel, row_a: usize, b: &DiffModel, row_b: usize| match mode {
         DiffMode::Inline => {
-            let (old, new) = (&from.inline_rows[old], &to.inline_rows[new]);
-            old.kind == new.kind && source(from, &old.text) == source(to, &new.text)
+            let (row_a, row_b) = (&a.inline_rows[row_a], &b.inline_rows[row_b]);
+            row_a.kind == row_b.kind && source(a, &row_a.text) == source(b, &row_b.text)
         }
-        DiffMode::Split => line(from, selection.side, old) == line(to, selection.side, new),
+        DiffMode::Split => line(a, selection.side, row_a) == line(b, selection.side, row_b),
     };
+    let same = |old: usize, new: usize| same_line(from, old, to, new);
     let shared = before.min(after);
     let head = (0..shared).take_while(|row| same(*row, *row)).count();
     let tail = (0..shared - head)
@@ -116,9 +118,44 @@ fn carried(
             None
         }
     };
+    if let (Some(anchor), Some(head)) = (moved(selection.anchor), moved(selection.head)) {
+        return Some(Selection {
+            anchor,
+            head,
+            ..selection
+        });
+    }
+    let (start, end) = selection.ends();
+    let (old, new) = (head..before - tail, head..after - tail);
+    if !old.contains(&start.row) {
+        return None;
+    }
+    // Of lines that say the same, it is the one with as many before it, as
+    // long as none came or went.
+    let earlier = (old.start..start.row)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let later = (start.row + 1..old.end)
+        .filter(|row| same_line(from, *row, from, start.row))
+        .count();
+    let alike: Vec<usize> = new
+        .filter(|row| same_line(from, start.row, to, *row))
+        .collect();
+    if alike.len() != earlier + 1 + later {
+        return None;
+    }
+    let first = alike[earlier];
+    let rows = end.row - start.row;
+    if first + rows >= after || !(1..=rows).all(|row| same(start.row + row, first + row)) {
+        return None;
+    }
+    let followed = |at: At| At {
+        row: first + at.row - start.row,
+        ..at
+    };
     Some(Selection {
-        anchor: moved(selection.anchor)?,
-        head: moved(selection.head)?,
+        anchor: followed(selection.anchor),
+        head: followed(selection.head),
         ..selection
     })
 }

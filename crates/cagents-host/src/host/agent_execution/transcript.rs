@@ -712,16 +712,20 @@ pub(super) fn source(
                 match handle.observe_conversation() {
                     Ok(observation) => {
                         agent_seen = Some(observation.agent.is_some());
+                        // What was recorded before this look can be another
+                        // agent's.
+                        let last = host
+                            .presentation()
+                            .transcript_source(id)
+                            .and_then(|(_, last)| last)
+                            .filter(|hint| hinted_conversation(hint).is_some());
                         // Once the agent has left, only the conversation it
                         // was last seen in is still here to read.
-                        let left = observation.agent.is_none();
-                        let names_conversation =
-                            |hint: &String| hinted_conversation(hint).is_some();
-                        left.then(|| handle.last_agent_hint())
-                            .flatten()
-                            .filter(names_conversation)
-                            .or(observation.hint)
-                            .or_else(|| recorded.filter(names_conversation))
+                        if observation.agent.is_none() {
+                            last.or(observation.hint)
+                        } else {
+                            observation.hint.or(last)
+                        }
                     }
                     Err(_) => recorded,
                 }
@@ -775,11 +779,12 @@ fn terminal_launch(
         .and_then(observed_launch_from_hint)
         .and_then(|recipe| Some((Provider::recognize_launch(&recipe)?, recipe)))
     else {
-        return Err(
-            "No agent is running in this terminal now, so it has no conversation to read. \
-            Retry while its agent is in the foreground."
+        return Err(match terminal.cached_agent_process() {
+            Some(process) => unidentified(process.provider),
+            None => "No agent is running in this terminal now, so it has no conversation to read. \
+                Retry while its agent is in the foreground."
                 .into(),
-        );
+        });
     };
     if observe
         && provider == Provider::Antigravity
@@ -798,11 +803,15 @@ fn terminal_launch(
             ),
         };
     }
-    Err(format!(
+    Err(unidentified(provider))
+}
+
+fn unidentified(provider: Provider) -> String {
+    format!(
         "cagents can't tell which {} conversation this terminal is in. If it hasn't had \
         a message yet, send it one, then retry.",
         provider.label()
-    ))
+    )
 }
 
 impl Source {

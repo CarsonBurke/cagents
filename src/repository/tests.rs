@@ -3096,6 +3096,26 @@ fn a_push_refused_for_its_submodules_is_told_from_a_lost_connection() {
 }
 
 #[test]
+fn unpushed_submodules_are_named() {
+    let said = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|name| (*name).to_owned()).collect();
+        submodules_unpushed(&names)
+    };
+    assert_eq!(
+        said(&["theme"]),
+        "The theme submodule is at a commit no remote has. Push that one first"
+    );
+    assert_eq!(
+        said(&["lib", "theme"]),
+        "The lib and theme submodules are at commits no remote has. Push those first"
+    );
+    assert_eq!(
+        said(&["docs", "lib", "theme"]),
+        "The docs, lib and theme submodules are at commits no remote has. Push those first"
+    );
+}
+
+#[test]
 fn a_push_checks_submodules_where_the_last_setting_asks() {
     for (config, check) in [
         (b"".as_slice(), SubmoduleCheck::Off),

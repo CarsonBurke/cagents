@@ -72,8 +72,11 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
         // A new message replaces the one showing rather than queueing behind it.
         app.messages.collectLatest { message ->
             val link = message.link?.takeIf(::isWebAddress)
-            val chosen = snackbar.showSnackbar(message.text, actionLabel = link?.let { "Open" }, duration = if (link == null) SnackbarDuration.Short else SnackbarDuration.Long)
-            if (link != null && chosen == SnackbarResult.ActionPerformed && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
+            val action = if (message.undo != null) "Undo" else link?.let { "Open" }
+            val chosen = snackbar.showSnackbar(message.text, actionLabel = action, duration = if (action == null) SnackbarDuration.Short else SnackbarDuration.Long)
+            if (chosen != SnackbarResult.ActionPerformed) return@collectLatest
+            val undo = message.undo
+            if (undo != null) undo() else if (link != null && !uris.opened(link)) snackbar.showSnackbar(NO_BROWSER)
         }
     }
 

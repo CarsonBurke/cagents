@@ -731,6 +731,15 @@ impl Cagents {
         })
     }
 
+    /// Says that a command was turned away because the focused file is being
+    /// written, which takes long enough to notice only on a slow disk.
+    pub(super) fn report_command_awaits_save(&mut self) {
+        self.status = Some(TransientNotice::warning(
+            Raised::Asked,
+            "Wait for the file to finish saving, then try again.",
+        ));
+    }
+
     /// Whether a completion that moves the window, such as a repository open,
     /// must wait: a dialog owns the window, or the focused repository pane is
     /// saving. Unsaved edits alone don't hold it; the pane's own close and
@@ -1192,6 +1201,7 @@ impl Cagents {
                 DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
                 DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+                DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
             };
         };
         // Keep a stable workspace fallback even when another modal is
@@ -1348,6 +1358,7 @@ impl Cagents {
             DirtyCloseIntent::Card(card) => self.dispatch(Message::CloseCard(card)),
             DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
         }
     }
 
@@ -1370,6 +1381,7 @@ impl Cagents {
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
         }
         let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {

@@ -49,6 +49,10 @@ pub(crate) struct Simple {
     /// Whether it is in a subshell, `(…)`, whose operators the line keeps no
     /// record of.
     pub(crate) grouped: bool,
+    /// How many subshells start with it, and how many end with it: what a
+    /// `cd` in one changes ends with it.
+    pub(crate) opens: usize,
+    pub(crate) closes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -151,7 +155,27 @@ pub(crate) fn unrolled_commands(line: &str) -> Option<Vec<Simple>> {
 
 fn unrolled_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let (simples, _) = list(line, depth)?;
-    unwrap_scripts(unroll(simples, line)?, depth, true)
+    unwrap_scripts(unroll(simples, line, false)?, depth, true)
+}
+
+/// What [`simple_commands`] leaves unread because of its loops, each unrolled
+/// as [`unrolled_commands`] does, also where what reads its output is piped
+/// after it. A word with a space in it is not read: unquoted, a shell splits
+/// it, and the words don't show whether it was.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn loop_passes(line: &str, depth: usize) -> Option<Vec<Simple>> {
+    let (simples, _) = list(line, depth)?;
+    let splits = simples.iter().any(|simple| {
+        simple.argv[0] == "for"
+            && simple
+                .argv
+                .iter()
+                .any(|word| word.contains(char::is_whitespace))
+    });
+    if splits {
+        return None;
+    }
+    unroll(simples, line, true)
 }
 
 fn commands_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
@@ -224,6 +248,8 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
     let mut has_command = false;
     let mut redirects_stdout = false;
     let mut groups = Vec::new();
+    // The subshells opened since the last command.
+    let mut opening = 0;
     // A redirection with no command, as `> out.txt`, still truncates or
     // creates its file, and `X=$(make)` alone still runs `make`. Neither is
     // a command of its own, so what it did is told on the command after it,
@@ -328,6 +354,9 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
                 current.background = separator == "&";
                 current.required = separator == "&&";
                 current.grouped = !groups.is_empty();
+                if !current.argv.is_empty() {
+                    current.opens = std::mem::take(&mut opening);
+                }
                 finish(&mut current, &mut simples);
                 assignments = true;
                 has_command = false;
@@ -337,9 +366,19 @@ fn list(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
                     "||" => current.guarded = true,
                     "(" => {
                         groups.push(guarded);
+                        opening += 1;
                         result = None;
                     }
-                    ")" if groups.pop().is_none() => result = None,
+                    ")" => {
+                        if groups.pop().is_none() {
+                            result = None;
+                        }
+                        if opening > 0 {
+                            opening -= 1;
+                        } else if let Some(last) = simples.last_mut() {
+                            last.closes += 1;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -365,8 +404,9 @@ const MAX_UNROLLED: usize = 48;
 /// other compound command remains, or where `line`, which `simples` were
 /// read from, quotes `NAME` so that a shell would not read it: in single
 /// quotes, or in a heredoc or here-string, whose quoting the words no
-/// longer keep.
-fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
+/// longer keep. Nor is a loop read that gives `NAME` another value, or,
+/// unless `piped`, one whose output is piped.
+fn unroll(simples: Vec<Simple>, line: &str, piped: bool) -> Option<Vec<Simple>> {
     let Some(start) = simples.iter().position(|simple| simple.argv[0] == "for") else {
         return (!simples.iter().any(is_reserved)).then_some(simples);
     };
@@ -403,6 +443,12 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
     let mut first = opened.clone();
     first.argv.remove(0);
     if !first.argv.is_empty() {
+        // After `do`, assignments were read as its words.
+        first.runs_hidden |= first
+            .argv
+            .iter()
+            .take_while(|word| is_assignment(word))
+            .any(|word| substitutes(word));
         body.push(first);
     }
     body.extend(simples[start + 2..end].iter().cloned());
@@ -414,9 +460,10 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
         || closed.argv.len() != 1
         || closed.writes
         || closed.stdin != Stdin::Unknown
-        || simples
-            .get(end + 1)
-            .is_some_and(|after| after.stdin == Stdin::Pipe)
+        || (!piped
+            && simples
+                .get(end + 1)
+                .is_some_and(|after| after.stdin == Stdin::Pipe))
     {
         return None;
     }
@@ -425,6 +472,7 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
         .iter()
         .any(|simple| matches!(&simple.stdin, Stdin::Text(text) if names(text)))
         || single_quoted(line).any(names)
+        || assigns(line, name)
     {
         return None;
     }
@@ -434,6 +482,7 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
     }
     let mut unrolled = Vec::with_capacity(length);
     unrolled.extend(simples[..start].iter().cloned());
+    let first = unrolled.len();
     for word in words {
         unrolled.extend(body.iter().map(|simple| {
             let mut pass = simple.clone();
@@ -446,9 +495,27 @@ fn unroll(simples: Vec<Simple>, line: &str) -> Option<Vec<Simple>> {
             pass
         }));
     }
+    unrolled[first].opens += head.opens;
+    if let Some(last) = unrolled.last_mut() {
+        // What ends the loop follows its last pass.
+        last.runs_hidden |= closed.runs_hidden;
+        last.background |= closed.background;
+        last.required = closed.required;
+        last.closes += closed.closes;
+    }
     unrolled.extend(simples[end + 1..].iter().cloned());
     // A later loop is unrolled the same way.
-    unroll(unrolled, line)
+    unroll(unrolled, line, piped)
+}
+
+/// Whether `line` gives the variable `name` a value of its own.
+fn assigns(line: &str, name: &str) -> bool {
+    line.match_indices(&format!("{name}=")).any(|(at, _)| {
+        line[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|before| before.is_whitespace() || ";&|(".contains(before))
+    })
 }
 
 /// The text of each single-quoted span of `line`, outside double quotes

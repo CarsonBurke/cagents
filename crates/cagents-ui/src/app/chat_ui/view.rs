@@ -1638,12 +1638,18 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Held here until the conversation's provider, which stopped, runs
+    /// again.
+    OnceRunning,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
     /// Goes by itself once the turn being stopped has.
     AfterStop,
     /// Held for the reader once the turn being stopped has.
     HeldByStop,
+    /// Held until the reader sends or removes it, as the conversation may
+    /// already have it.
+    Check,
     /// On its way to the agent.
     Leaving,
     /// On its way back to the composer.
@@ -1707,6 +1713,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::OnceRunning => (
+                Some(Icon::Pending),
+                "Sent once this chat's agent is running again",
+            ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
@@ -1716,6 +1726,10 @@ impl QueueTiming {
                 Some(Icon::AgentWaiting),
                 "Goes with your next message, even one you write now, or with Send now once \
                  this turn has stopped",
+            ),
+            Self::Check => (
+                Some(Icon::AgentWaiting),
+                "It may already be in this chat. Check, then send it or remove it",
             ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),
@@ -1735,7 +1749,8 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
-            Self::Held => "Waiting for you",
+            Self::OnceRunning => "Once the agent runs again",
+            Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
             Self::Leaving => "Sending…",
@@ -1758,9 +1773,11 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::OnceRunning
             | Self::Held
             | Self::AfterStop
-            | Self::HeldByStop => Some(1),
+            | Self::HeldByStop
+            | Self::Check => Some(1),
             Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }
@@ -3545,6 +3562,12 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime.limit_ways.replace(self.limit_ways(runtime));
+                let reset_controls = self.chat_reset_controls(
+                    runtime.session.launch.provider,
+                    &runtime.session.launch.recipe,
+                );
+                let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
                 if runtime.may_show_patches() {
                     runtime.show_patches_of(
                         self.worktree_scope_for(runtime.working_directory()),
@@ -3570,10 +3593,7 @@ impl Cagents {
                     accounts,
                     offers,
                     self.default_footer(runtime),
-                    self.chat_reset_controls(
-                        runtime.session.launch.provider,
-                        &runtime.session.launch.recipe,
-                    ),
+                    reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
                     self.antigravity_account_recovery_required(card),
@@ -3582,7 +3602,7 @@ impl Cagents {
                     self.chat_provider_available(current),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
-                    runtime.limit_wait_view(),
+                    limit_wait,
                     effective_surface_scale(
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,
