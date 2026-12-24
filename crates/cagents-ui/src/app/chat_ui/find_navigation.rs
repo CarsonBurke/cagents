@@ -661,14 +661,17 @@ impl Cagents {
         }
         self.find_step(target, forward)
     }
-    /// Takes the match the reader is at and closes the list, and goes on to
-    /// the next older match where it is closed.
+    /// Takes the match the reader is at, or the first one when it is found, and
+    /// closes the list. Goes on to the next older match where it is closed.
     pub(super) fn find_enter(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
         // With no match listed, the last line is the only one there is.
-        if !runtime.find_list_open() || runtime.find_navigation.whole.len() == 0 {
+        let whole = &runtime.find_navigation.whole;
+        let listed = runtime.find_list_open() && whole.len() > 0;
+        let awaited = runtime.find_navigation.list == List::Open && whole.awaits_first();
+        if !listed && !awaited {
             return self.find_step(target, false);
         }
         runtime.refresh_find();
@@ -1630,10 +1633,13 @@ impl Runtime {
     /// `None` while there is no list.
     pub(super) fn find_list(&self) -> Option<(usize, Option<usize>)> {
         let whole = &self.find_navigation.whole;
-        if self.find_navigation.list != List::Open
-            || self.find.as_ref().is_none_or(String::is_empty)
-            || !whole.has_room()
-        {
+        let open = match self.find_navigation.list {
+            List::Away => false,
+            List::Open => true,
+            // Nothing came of what was to be taken.
+            List::Taken => whole.len() == 0 && whole.settled(),
+        };
+        if !open || self.find.as_ref().is_none_or(String::is_empty) || !whole.has_room() {
             return None;
         }
         let (rows, more) = (whole.rows(), whole.last_line());
@@ -3221,6 +3227,18 @@ pub(super) fn find_for_test(app: &mut Cagents, target: Target, query: String) ->
         return task;
     }
     finish_raw_find_for_test(app, target, task)
+}
+
+/// Presses Enter once `query` is typed, before the window is searched for it.
+#[cfg(test)]
+pub(super) fn enter_early_for_test(app: &mut Cagents, target: Target, query: &str) {
+    let typed = app.handle_chat_ui(Action::Find(target, query.to_owned()));
+    let entered = app.handle_chat_ui(Action::FindEnter(target));
+    drop(finish_raw_find_for_test(
+        app,
+        target,
+        Task::batch([typed, entered]),
+    ));
 }
 
 /// Opens Find with what was last searched for, and searches for it.

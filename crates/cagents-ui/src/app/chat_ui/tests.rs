@@ -5146,6 +5146,41 @@ fn enter_takes_a_match_and_goes_on_through_them_without_the_list() {
     assert_eq!(count(&app), "2 of 3");
 }
 
+/// Enter before anything is found takes the first match when it is, and
+/// where only commands and output hold the text the list offers those.
+#[test]
+fn enter_before_the_first_match_is_found_takes_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    publish(&mut app, target, &handle, |snapshot| {
+        for at in [20, 60] {
+            snapshot.items[at] = item(format!("step-{at}"), chat::Role::User, text("a needle"));
+        }
+    });
+    drop(app.open_find(target));
+    find_navigation::enter_early_for_test(&mut app, target, "needle");
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_count(), "1 of 2");
+    assert_eq!(runtime.find_list(), None, "it is taken");
+
+    find_navigation::enter_early_for_test(&mut app, target, "elsewhere");
+    drop(found_by_the_daemon(
+        &mut app,
+        target,
+        vec![chat::find::Match {
+            item: "old-90".into(),
+            index: 90,
+            author: Some(chat::find::Author::Output),
+            ..Default::default()
+        }],
+    ));
+    assert_eq!(chat_runtime(&app, card).find_list(), Some((0, Some(1))));
+    drop(app.handle_chat_ui(Action::FindEnter(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_count(), "1 of 1");
+    assert_eq!(runtime.find_list(), None);
+}
+
 /// A pane too short for the list has no line that offers what only commands
 /// and their output hold, and each key that goes on goes there.
 #[test]

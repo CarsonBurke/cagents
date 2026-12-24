@@ -369,9 +369,10 @@ impl Whole {
         self.return_to_match();
     }
     /// Takes the match the reader is at, which they may have scrolled away
-    /// from, or the first one where they are at none.
+    /// from, or the first one where they are at none, once it is known.
     pub(super) fn take(&mut self) {
-        if self.want.is_some() {
+        let again = self.again.as_ref();
+        if self.want.is_some() || again.is_some_and(|again| again.current.is_some()) {
             return;
         }
         if self.current.is_some() {
@@ -380,6 +381,10 @@ impl Whole {
         } else {
             self.step(false);
         }
+    }
+    /// Whether the reader is at no match yet, and may still come to one.
+    pub(super) fn awaits_first(&self) -> bool {
+        self.current.is_none() && (self.want.is_some() || !self.settled())
     }
     /// Has the current match brought in view where the list has come to
     /// cover it, unless the reader left it themselves.
