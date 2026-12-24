@@ -11,6 +11,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,7 +27,6 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -172,17 +173,20 @@ private const val CAMERA_DIR = "camera"
 internal fun PhotoStrip(images: List<ImageAttachment>, preparing: Int, removable: Boolean, onRemove: (ImageAttachment) -> Unit) {
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(horizontal = 4.dp),
-        modifier = Modifier.padding(bottom = 8.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp),
+        modifier = Modifier.padding(top = 8.dp),
     ) {
         items(images) { image ->
             Box(Modifier.size(THUMBNAIL + 8.dp)) {
                 Thumbnail(image, Modifier.align(Alignment.BottomStart))
                 if (removable) {
                     // A small mark on the corner, with the touch target the full size.
-                    IconButton(onClick = { onRemove(image) }, modifier = Modifier.align(Alignment.TopEnd).padding(0.dp).size(32.dp)) {
+                    Box(
+                        Modifier.align(Alignment.TopEnd).size(48.dp).clickable(role = Role.Button) { onRemove(image) },
+                        contentAlignment = Alignment.TopEnd,
+                    ) {
                         Surface(shape = CircleShape, color = MaterialTheme.colorScheme.inverseSurface, contentColor = MaterialTheme.colorScheme.inverseOnSurface) {
-                            Icon(Icons.Outlined.Close, "Remove ${image.name}", Modifier.padding(2.dp).size(14.dp))
+                            Icon(Icons.Outlined.Close, "Remove ${image.name}", Modifier.padding(3.dp).size(16.dp))
                         }
                     }
                 }

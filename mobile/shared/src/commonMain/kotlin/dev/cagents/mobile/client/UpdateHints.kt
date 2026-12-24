@@ -27,6 +27,12 @@ fun fileHint(computer: String): String = "Update cagents on ${named(computer)} t
 /** Where a new chat would take photos and files, but [computer]'s cagents takes them only in one that has started. */
 fun startAttachmentsHint(computer: String): String = "Update cagents on ${named(computer)} to start a chat with photos or files."
 
+/** Where a new chat would list each agent's models, but [computer]'s cagents starts it only on its default. */
+fun startChoicesHint(computer: String): String = "Update cagents on ${named(computer)} to choose the model and account from here."
+
+/** Where a chat's model and permissions would change. */
+fun chatSettingsHint(computer: String): String = "Update cagents on ${named(computer)} to change the model and permissions from here."
+
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
 

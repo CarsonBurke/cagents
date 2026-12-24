@@ -69,8 +69,10 @@ impl Cagents {
                 .take_pull_requests(&self.pull_request_observations);
         }
         let shown = self.work_ui.layout();
+        let had_row = self.candidates_ui.keyboard_focus().is_some();
         let effect = self.work_ui.update(action);
         self.show_candidates_board();
+        let keyboard = self.hand_keyboard_to_candidates(had_row);
         self.fold_worktrees_filter(false);
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
@@ -83,10 +85,10 @@ impl Cagents {
             Task::none()
         };
         let Some(effect) = effect else {
-            return follow_up;
+            return Task::batch([follow_up, keyboard]);
         };
         let effect = self.work_effect(effect);
-        Task::batch([follow_up, effect])
+        Task::batch([follow_up, keyboard, effect])
     }
 
     fn work_effect(&mut self, effect: Effect) -> Task<Message> {

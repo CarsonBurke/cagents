@@ -25,28 +25,31 @@ mod file_history;
 mod file_host;
 mod runtime;
 mod save_and_reload;
+mod trail;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
+pub use trail::Travel;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, completion_row, diff_fold_row, diff_model_view, diff_surface,
+    DiffViewportReport, completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
     editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
+pub use view::{
+    DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
+    focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
+    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
+    view_with_review,
+};
 use view::{
     DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
     review_begin_anchor,
-};
-pub use view::{
-    diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id, no_text_summary,
-    preview_focus_id, replace_focus_id, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
-    view_with_review,
 };
 #[cfg(test)]
 mod live_tests;
@@ -1158,6 +1161,11 @@ pub enum RepositoryAction {
     ToggleTabFocus {
         card: CardId,
     },
+    /// Goes back to the place before the last jump, or forward again.
+    Travel {
+        card: CardId,
+        travel: Travel,
+    },
 }
 
 /// What the comparison's menu does with the lines selected in it.
@@ -1274,6 +1282,7 @@ impl RepositoryAction {
             | Self::ZoomFont { card, .. }
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
+            | Self::Travel { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -3005,6 +3014,9 @@ pub struct RepositoryRuntime {
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.
     pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
+    /// The file whose comparison stays as chosen once staging has emptied it;
+    /// see [`RepositoryRuntime::keep_comparison`].
+    kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// Whose disk and Git answer this pane's reads, listings and
     /// comparisons.
     host: FileHost,
@@ -3239,6 +3251,8 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// The places jumps have left, for going back and forward.
+    trail: trail::Trail,
     pending_editor_focus: Option<AsyncIdentity>,
     next_save_ticket: u64,
     next_diff_request: u64,

@@ -136,6 +136,23 @@ impl Cagents {
                 | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
         );
+        // A refused save is answered too: the file holds what someone else
+        // wrote.
+        let landed = match &action {
+            RepositoryAction::SaveFinished {
+                result: Ok(outcome),
+                ..
+            }
+            | RepositoryAction::DeviceSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome, crate::editor::SaveOutcome::Saved { .. }),
+            RepositoryAction::RetainedSaveFinished {
+                result: Ok(outcome),
+                ..
+            } => matches!(outcome.outcome(), crate::editor::SaveOutcome::Saved { .. }),
+            _ => false,
+        };
         // A parked source-control navigation is answered by the very
         // file list it is waiting on, and only after the card has taken
         // that list.
@@ -222,6 +239,10 @@ impl Cagents {
             }
             _ => None,
         };
+        let file_name = selected_view
+            .as_ref()
+            .and_then(|view| view.selected_file.as_deref()?.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
         if let Some(view) = selected_view
             && let Some(state) = self.card_state_mut(card)
             && state.kind != CardKind::Repository(view.clone())
@@ -230,6 +251,12 @@ impl Cagents {
             let file_changed = !crate::workspace_model::views::same_editor_file(&state.kind, &next);
             state.kind = next;
             if file_changed {
+                // The pane is called by its file, as one a link opens is.
+                let name = file_name.and_then(|name| normalize_card_name(&name));
+                if let Some(name) = name {
+                    state.title = name.clone();
+                    let _ = self.workspace.rename_card(card, name);
+                }
                 self.shared_views.pending_reveals.remove(&card);
             }
             // Saved now, though it is browsing: unlike where the editor is,
@@ -274,6 +301,9 @@ impl Cagents {
             })
         {
             tasks.push(self.reload_source_control(&key));
+        }
+        if save_finished {
+            tasks.push(self.stage_after_save_finished(card, landed));
         }
         if save_finished && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());
