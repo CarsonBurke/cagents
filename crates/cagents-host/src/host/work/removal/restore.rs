@@ -11,6 +11,7 @@ use std::{
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     work::{Restore, Restored},
+    worktree_cleanup::Progress,
     worktree_content::SNAPSHOT_REFS,
 };
 
@@ -134,12 +135,17 @@ fn shell_word(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
 
-/// The way out for a worktree that is there without its work.
-fn start_over(repository: &Path, path: &Path) -> String {
+/// The way out for a worktree that is there without its work. Git removes none
+/// that is `locked`.
+fn start_over(repository: &Path, path: &Path, locked: bool) -> String {
+    let (repository, path) = (shell_word(repository), shell_word(path));
+    let unlock = if locked {
+        format!("`git -C {repository} worktree unlock -- {path}`, then ")
+    } else {
+        String::new()
+    };
     format!(
-        "If an earlier try left it unfinished and you have changed nothing there since, run `git -C {} worktree remove --force -- {}` and try again",
-        shell_word(repository),
-        shell_word(path)
+        "If an earlier try left it unfinished and you have changed nothing there since, run {unlock}`git -C {repository} worktree remove --force -- {path}` and try again"
     )
 }
 
@@ -177,40 +183,59 @@ fn ensure_free(
             .map_err(|error| error.to_string())
     };
     let registered = registration()?;
-    if let Some(record) = &registered
-        && !there
-        && let Some(reason) = &record.lock.reason
-        && let Some(underway) = crate::worktree_cleanup::underway(repository, reason)
-    {
-        // One that ended just now has taken its lock back.
-        if underway || registration()?.and_then(|now| now.lock.reason).as_ref() != Some(reason) {
-            return Err(format!(
-                "The worktree at {shown} is being restored or deleted right now. Try again in a moment"
-            ));
-        }
-        return Err(format!(
-            "The worktree at {shown} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
-            shell_word(repository),
-            shell_word(path)
-        ));
-    }
     // Git run in a folder without one would take the project around it.
     let there_itself = crate::project_location::git_directories(path).is_some();
+    let reason = registered
+        .as_ref()
+        .and_then(|record| record.lock.reason.as_deref());
+    let mut progress =
+        reason.and_then(|reason| crate::worktree_cleanup::underway(repository, path, reason));
+    // One that ended just now has taken its lock back.
+    if matches!(
+        progress,
+        Some(Progress::Unfinished(_) | Progress::Abandoned)
+    ) && registration()?
+        .and_then(|record| record.lock.reason)
+        .as_deref()
+        != reason
+    {
+        progress = Some(Progress::Running);
+    }
+    if progress == Some(Progress::Running) && (there_itself || !there) {
+        return Err(format!(
+            "The worktree at {shown} is being restored or deleted right now. Try again in a moment"
+        ));
+    }
     match (there, registered.is_some() && (there_itself || !there)) {
         (false, false) => Ok(()),
         (true, true) => Err(format!(
             "{shown} is a worktree already. To put the unsaved work into it, run `git -C {} stash apply --index {snapshot}`. {}",
             shell_word(path),
-            start_over(repository, path)
+            match progress {
+                Some(Progress::Unfinished(_)) =>
+                    "cagents still has to finish an earlier restore or deletion of it".to_owned(),
+                progress => start_over(repository, path, progress.is_some()),
+            }
         )),
         (true, false) => Err(format!(
             "{shown} exists already. Move it away and try again"
         )),
-        (false, true) => Err(format!(
-            "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree remove -- {}` and try again",
-            shell_word(repository),
-            shell_word(path)
-        )),
+        (false, true) => Err(match progress {
+            Some(Progress::Unfinished(folder)) => format!(
+                "cagents still has to finish an earlier restore or deletion of the worktree at {shown}. Its folder should be {}. If that is on a disk that isn't connected, connect it and try again",
+                folder.display()
+            ),
+            Some(_) => format!(
+                "The worktree at {shown} is still locked by a restore or deletion that was cut short. Run `git -C {} worktree unlock -- {}` and try again",
+                shell_word(repository),
+                shell_word(path)
+            ),
+            None => format!(
+                "Git still has a record of a worktree at {shown}, whose folder is gone. Run `git -C {} worktree remove -- {}` and try again",
+                shell_word(repository),
+                shell_word(path)
+            ),
+        }),
     }
 }
 
@@ -306,7 +331,7 @@ pub(in crate::host) fn restore(
         return Err("The project's path must be absolute".into());
     }
     // An earlier try may have been cut short.
-    crate::worktree_cleanup::recover(repository);
+    crate::worktree_cleanup::recover_now(repository);
     let origin = origin(repository, &request.snapshot, cancellation)?;
     ensure_free(repository, &origin.path, &request.snapshot, cancellation)?;
     let checkout = checkout(repository, &origin, cancellation)?;

@@ -263,7 +263,7 @@ fn a_running_removal_is_no_leftover() {
     recover(&fixture.repository);
     assert!(running.aside().exists() && !fixture.worktree.exists());
     running.decide().unwrap();
-    running.let_go();
+    running.let_go().unwrap();
     assert_eq!(running.put_back("stopped"), "stopped");
     fixture.assert_whole();
 }
@@ -305,7 +305,7 @@ fn finishing_a_removal_leaves_a_later_worktree_of_that_name_alone() {
     fixture.interrupted(|removal| {
         removal.set_aside().unwrap();
         removal.decide().unwrap();
-        removal.let_go();
+        removal.let_go().unwrap();
     });
     fs::remove_file(fixture.common.join("refs/heads/feature.lock")).unwrap();
     fixture.git(&["worktree", "prune", "--expire", "now"]);
@@ -422,16 +422,23 @@ fn a_worktree_git_could_not_finish_making_leaves_nothing() {
         fixture.recover();
         assert!(!made.exists() && !admin.exists(), "{missing:?}");
     }
-    // Before its folder leads anywhere, that can be anyone's.
-    let removal = fixture.attempt(&made);
-    cut_short(
-        removal.reason().trim_end(),
-        &["HEAD", "commondir", "gitdir"],
-    );
-    fs::remove_file(made.join(".git")).unwrap();
-    drop(removal);
-    fixture.recover();
-    assert!(made.exists() && !admin.exists());
+    // Before its folder leads anywhere, only an empty one goes.
+    for (written, missing) in [
+        (false, &["HEAD", "commondir", "gitdir"][..]),
+        (false, &["HEAD", "commondir"][..]),
+        (true, &["HEAD", "commondir"][..]),
+    ] {
+        let removal = fixture.attempt(&made);
+        cut_short(removal.reason().trim_end(), missing);
+        fs::remove_file(made.join(".git")).unwrap();
+        if written {
+            fs::write(made.join("mine"), "mine").unwrap();
+        }
+        drop(removal);
+        fixture.recover();
+        assert_eq!((made.exists(), admin.exists()), (written, false));
+    }
+    assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
 }
 
 #[test]
@@ -516,4 +523,98 @@ fn files_stay_unless_the_record_says_that_they_go() {
     resume(&fixture.common, id).unwrap();
     assert_eq!(fs::read_to_string(made.join("notes.txt")).unwrap(), "all");
     assert!(fixture.settled());
+}
+
+#[test]
+fn a_worktree_made_on_a_disk_that_is_away_is_not_forgotten() {
+    isolated!("a_worktree_made_on_a_disk_that_is_away_is_not_forgotten");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let elsewhere = fixture.common.join("elsewhere");
+    for checked in [false, true] {
+        let mut removal = fixture.attempt(&made);
+        fixture.make(removal.reason().trim_end());
+        if checked {
+            removal.adopt().unwrap();
+            removal.take_unused(&made).unwrap();
+        }
+        let id = removal.id;
+        let folder = if checked {
+            removal.aside()
+        } else {
+            made.clone()
+        };
+        drop(removal);
+        fs::rename(&folder, &elsewhere).unwrap();
+        resume(&fixture.common, id).unwrap_err();
+        assert!(fixture.common.join("worktrees/made/locked").exists());
+        fs::rename(&elsewhere, &folder).unwrap();
+        fixture.recover();
+        assert!(!made.exists() && !fixture.common.join("worktrees/made").exists());
+    }
+}
+
+#[test]
+fn whoever_asked_hears_where_a_folder_is_that_could_not_be_put_back() {
+    isolated!("whoever_asked_hears_where_a_folder_is_that_could_not_be_put_back");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    fs::write(made.join("mine"), "mine").unwrap();
+    removal.adopt().unwrap();
+    let error = removal.take_unused(&made).unwrap_err().to_string();
+    // Someone makes another folder in its place.
+    fs::create_dir(&made).unwrap();
+    fs::write(made.join("later"), "later").unwrap();
+    let aside = removal.aside();
+    let told = removal.give_up(&made, error.clone());
+    assert!(told.starts_with(&error), "{told}");
+    assert_eq!(told.matches("Something wrote").count(), 1, "{told}");
+    assert!(told.contains(aside.to_str().unwrap()), "{told}");
+    assert_eq!(fs::read_to_string(aside.join("mine")).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(made.join("later")).unwrap(), "later");
+}
+
+#[test]
+fn a_lock_is_only_abandoned_once_its_record_is_gone() {
+    isolated!("a_lock_is_only_abandoned_once_its_record_is_gone");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let removal = fixture.attempt(&made);
+    let (id, reason) = (removal.id, removal.reason());
+    let unfinished = Some(Progress::Unfinished(removal.aside()));
+    let progress = || underway(&fixture.repository, &made, &reason);
+    assert_eq!(progress(), Some(Progress::Running));
+    drop(removal);
+    assert_eq!(progress(), unfinished);
+    let record = records(&fixture.common).join(id.to_string());
+    fs::remove_file(&record).unwrap();
+    // One that can't be opened may still say where the files are.
+    std::os::unix::fs::symlink("nowhere", &record).unwrap();
+    assert_eq!(progress(), unfinished);
+    fs::remove_file(&record).unwrap();
+    assert_eq!(progress(), Some(Progress::Abandoned));
+    assert_eq!(underway(&fixture.repository, &made, "mine"), None);
+}
+
+#[test]
+fn a_record_stays_while_its_lock_cannot_be_removed() {
+    isolated!("a_record_stays_while_its_lock_cannot_be_removed");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    removal.adopt().unwrap();
+    removal.take_unused(&made).unwrap();
+    removal.undecide().unwrap();
+    let id = removal.id;
+    drop(removal);
+    let admin = fixture.common.join("worktrees/made");
+    fs::set_permissions(&admin, fs::Permissions::from_mode(0o500)).unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert!(made.exists() && records(&fixture.common).join(id.to_string()).exists());
+    fs::set_permissions(&admin, fs::Permissions::from_mode(0o700)).unwrap();
+    resume(&fixture.common, id).unwrap();
+    assert!(!admin.join("locked").exists() && fixture.settled());
 }

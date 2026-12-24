@@ -10,7 +10,7 @@ use crate::worktree_protection::acquire;
 pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
-pub use aside::{Survey, make_whole, recover, survey, underway};
+pub use aside::{Progress, Survey, make_whole, recover, recover_now, survey, underway};
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
 pub use cagents_repository::worktree_cleanup::{Protection, protect};
@@ -613,7 +613,9 @@ fn remove_fenced_checkout(
             })
         })
         .and_then(|()| {
-            removal.let_go();
+            removal.let_go().map_err(|error| {
+                format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
+            })?;
             retire(service, &target.repository, path)
         });
     if let Err(reason) = settled {

@@ -248,6 +248,13 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
             format!("cagents is {doing} this worktree (6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47)");
         git(&["worktree", "add", "-q", "../feature tree", "feature"]);
         git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+        // Git wouldn't remove it before it is unlocked.
+        let error = fixture.restore(&snapshot).unwrap_err();
+        let (unlock, remove) = (
+            error.find("worktree unlock -- "),
+            error.find("remove --force"),
+        );
+        assert!(unlock.is_some() && unlock < remove, "{error}");
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let error = fixture.restore(&snapshot).unwrap_err();
         assert!(error.contains("worktree unlock -- "), "{error}");
@@ -258,6 +265,60 @@ fn a_lock_nobody_holds_is_left_to_the_person() {
         git(&["worktree", "remove", "../feature tree"]);
     }
     fixture.restore(&snapshot).unwrap();
+}
+
+/// The person must not be told to unlock or remove what only the record can
+/// put back, with files in it that no snapshot keeps.
+#[test]
+fn a_deletion_cagents_has_yet_to_undo_is_finished_first() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    std::fs::write(fixture.worktree.join(".env"), "mine").unwrap();
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a48";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    // As a daemon leaves it that was killed once the folder was set aside.
+    let common = fixture.repository.join(".git");
+    let admin = common.join("worktrees").join("feature-tree");
+    let metadata = std::fs::metadata(&admin).unwrap();
+    let made = metadata
+        .created()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| (time.as_secs(), time.subsec_nanos()));
+    let record = serde_json::json!({
+        "version": 1,
+        "path": fixture.worktree.as_os_str().as_bytes(),
+        "admin": admin.as_os_str().as_bytes(),
+        "made": { "inode": metadata.ino(), "at": made },
+        "locks": [],
+    });
+    let records = common.join("cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(id), format!("{record}\n")).unwrap();
+    let hidden = format!(".cagents-deleted-{}", id.replace('-', ""));
+    let aside = fixture.worktree.with_file_name(&hidden);
+    // The disk it is on isn't there.
+    let elsewhere = common.join("elsewhere");
+    std::fs::rename(&fixture.worktree, &elsewhere).unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("still has to finish"), "{error}");
+    assert!(error.contains(&hidden), "{error}");
+    assert!(!error.contains("git -C"), "{error}");
+    // Now it is, and asking again doesn't wait for the next regular try.
+    std::fs::rename(&elsewhere, &aside).unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    assert!(!error.contains("worktree unlock"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.worktree.join(".env")).unwrap(),
+        "mine"
+    );
+    assert!(!admin.join("locked").exists() && !records.join(id).exists());
 }
 
 #[test]
