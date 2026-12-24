@@ -4614,18 +4614,21 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Offered only into an empty composer, for a turn still
-                // without an outcome: a draft written since is the reader's,
-                // and a turn begun since has made the question moot.
-                if !runtime.composer_is_untouched()
-                    || (runtime.finished_outcome() != view::TurnOutcome::Unknown
-                        && runtime.unanswered() != Some(unanswered::Unanswered::Unfinished))
+                // Offered only into an empty composer, for a chat that was cut
+                // off or whose turn is still without an outcome: a draft
+                // written since is the reader's, and a turn begun since has
+                // made the question moot.
+                let request = if let Some(request) = runtime.cut_off_request() {
+                    request
+                } else if runtime.composer_is_untouched()
+                    && (runtime.finished_outcome() == view::TurnOutcome::Unknown
+                        || runtime.unanswered() == Some(unanswered::Unanswered::Unfinished))
                 {
+                    chat::CHECK_AND_CONTINUE.into()
+                } else {
                     return Task::none();
-                }
-                runtime.replace_edited_draft(text_editor::Content::with_text(
-                    chat::CHECK_AND_CONTINUE,
-                ));
+                };
+                runtime.replace_edited_draft(text_editor::Content::with_text(&request));
                 // Sent as the reader's own message would be, so it is routed,
                 // queued or refused the same way, and a refusal leaves it in
                 // the composer to send.
