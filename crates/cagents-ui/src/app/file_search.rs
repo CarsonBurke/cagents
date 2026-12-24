@@ -647,12 +647,13 @@ mod tests {
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
 
         // The match typed over is gone, and saying so moves nothing.
-        app.status = None;
+        app.notices.clear();
         let task = show(&mut app, from, 1, false);
         settle(&mut app, task).await;
         assert_eq!(app.workspace.order().count(), 3);
         assert_eq!(text(&app, preview).as_deref(), Some("first\nT two\n"));
-        assert!(app.status.is_some());
+        let notice = &app.notices.recent().next().unwrap().notice;
+        assert!(notice.text.contains("two.txt changed"), "{}", notice.text);
         assert_eq!(
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
             "first\ntide two\n"
