@@ -369,6 +369,49 @@ fn a_helper_that_hangs_up_and_runs_on_is_not_lost() {
 }
 
 #[test]
+fn a_helper_that_exits_long_after_it_hung_up_is_lost_then() {
+    struct Helper(std::process::Child);
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut helper = Helper(
+        ChildCommand::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let (notify, notified) = std::sync::mpsc::channel();
+    let mut actor = RemoteActor::fixture();
+    let remote = Arc::get_mut(&mut actor.0).unwrap();
+    remote.identity.record.holder = Process::read(helper.0.id() as i32).unwrap();
+    remote.notify = Arc::new(move |update| {
+        let _ = notify.send(update);
+    });
+    actor.publish_lost("Retained actor readiness connection closed", false);
+    while notified.try_recv().is_ok() {}
+
+    thread::scope(|scope| {
+        let remote = Arc::downgrade(&actor.0);
+        let watch = scope.spawn(move || RemoteActor::watch_unattached_helper(&remote));
+        assert!(!actor.state().helper_lost, "it still runs");
+        helper.0.kill().unwrap();
+        watch.join().unwrap();
+    });
+    assert!(actor.state().helper_lost);
+    assert!(actor.state().attachment_lost);
+    assert!(
+        notified
+            .try_iter()
+            .any(|update| matches!(update, Update::Observed { .. })),
+        "nothing told the daemon"
+    );
+}
+
+#[test]
 fn readiness_registration_coalesces_and_replacing_it_hangs_up_the_old_reader() {
     let watcher = push::Watcher::default();
     let first = watcher.subscribe().unwrap();

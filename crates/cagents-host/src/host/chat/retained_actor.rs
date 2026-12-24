@@ -2248,10 +2248,10 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
 /// Settles each chat whose helper process died while this daemon kept
 /// running, as a daemon that starts after a crash finds one: its agent goes on
 /// by itself where it can, and a window that shows it opens it again. Returns
-/// whether one is left to look at later, as while something its provider
-/// started still runs.
-pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
-    let mut left = false;
+/// those left to look at later, as while something their provider started still
+/// runs.
+pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> Vec<TerminalId> {
+    let mut left = Vec::new();
     for id in host.chat_presentation().lost_helpers() {
         let found = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -2280,7 +2280,9 @@ pub(in crate::host) fn settle_lost_helpers(host: &SharedHost) -> bool {
                 tracing::warn!(chat = %id, %error, "cannot settle a chat whose helper died");
                 false
             });
-        left |= !settled;
+        if !settled {
+            left.push(id);
+        }
     }
     left
 }

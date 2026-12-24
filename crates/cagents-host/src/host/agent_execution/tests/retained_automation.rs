@@ -21,10 +21,21 @@ pub(super) fn isolated_retained_with_console() -> bool {
     isolated_retained_case(true)
 }
 
+/// [`isolated_retained`] for a test that ends whatever its helpers leave, so
+/// that it also runs on macOS, where no supervisor adopts and reaps that. One
+/// cut off by its timeout there leaves its helper running.
+pub(super) fn isolated_retained_ending_its_own() -> bool {
+    #[cfg(target_os = "linux")]
+    return isolated_retained();
+    #[cfg(target_os = "macos")]
+    isolated_retained_worker(false)
+}
+
 fn isolated_retained_case(console_cli: bool) -> bool {
-    if crate::retained_fixture::run_isolated() {
-        return true;
-    }
+    crate::retained_fixture::run_isolated() || isolated_retained_worker(console_cli)
+}
+
+fn isolated_retained_worker(console_cli: bool) -> bool {
     if std::env::var(MODE).as_deref() != Ok("fixture") {
         let directory = fixture_test::root(".tmp", std::path::Path::new("/var/tmp"));
         let root = directory.path();

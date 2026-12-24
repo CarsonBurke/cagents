@@ -2853,3 +2853,30 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     assert_eq!(relayed.reach, Reach::Inbox);
     assert!(relayed.message.wait_until_ms.is_some());
 }
+
+#[test]
+fn a_chat_that_stays_lost_does_not_slow_the_look_at_the_next() {
+    let [stuck, next] = [TerminalId::new(), TerminalId::new()];
+    let retry = LOST_HELPER_RETRY.as_millis() as u64;
+    let mut waits = BTreeMap::new();
+    let mut now = 1_000;
+    for _ in 0..10 {
+        waits = next_lost_helper_looks(&waits, &[stuck], now);
+        now = waits[&stuck].due;
+    }
+    assert_eq!(waits[&stuck].wait, RETRY);
+
+    // Another chat is lost while the first still has a while to wait.
+    let before = waits[&stuck];
+    now -= 5_000;
+    waits = next_lost_helper_looks(&waits, &[stuck, next], now);
+    assert_eq!(waits[&next].due, now + retry);
+    assert_eq!(waits[&stuck], before, "an early pass is not its look");
+    waits = next_lost_helper_looks(&waits, &[stuck, next], now + retry);
+    assert_eq!(waits[&next].wait, LOST_HELPER_RETRY * 2);
+
+    // One settled is forgotten, and starts over if it is lost again.
+    waits = next_lost_helper_looks(&waits, &[next], now + retry);
+    assert!(!waits.contains_key(&stuck));
+    assert!(next_lost_helper_looks(&waits, &[], now + retry).is_empty());
+}

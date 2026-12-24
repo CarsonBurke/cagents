@@ -5225,7 +5225,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
             state.chats[&id].stream().subscribers.insert(17, false);
             window
         };
-        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(retained_actor::settle_lost_helpers(&host).is_empty());
         assert!(
             host.lock().unwrap().chats.contains_key(&id),
             "a conversation whose helper runs is left alone"
@@ -5238,7 +5238,7 @@ fn a_same_boot_claude_actor_killed_without_retirement_closes_once_nothing_surviv
         wait_until(|| handle.lost_helper(), "the loss was never noticed");
         drop(handle);
         assert!(!window.is_closed());
-        assert!(!retained_actor::settle_lost_helpers(&host));
+        assert!(retained_actor::settle_lost_helpers(&host).is_empty());
         assert!(host.lock().unwrap().chats.is_empty());
         assert!(window.is_closed());
         // The conversation starts again where it was, from what the provider

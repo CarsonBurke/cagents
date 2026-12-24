@@ -71,6 +71,7 @@ pub use handle::{Handle, InteractiveTurn, ProviderState};
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
 pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
+pub use retained_actor::execution_exit::owner_abandoned;
 #[cfg(target_os = "linux")]
 pub(super) use retained_actor::execution_exit::{native_holder_exit, wait_for_exact_exit};
 #[cfg(any(test, feature = "test-support"))]

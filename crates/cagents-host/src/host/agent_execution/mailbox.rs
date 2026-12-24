@@ -75,7 +75,8 @@ use std::sync::Condvar;
 const RETRY: Duration = Duration::from_secs(15);
 /// When the courier first looks again at a chat whose helper died and left
 /// something running. That is mostly a provider on its way out, so it looks
-/// soon, and then less and less often, up to [`RETRY`].
+/// soon, and then less and less often, up to [`RETRY`]. Each such chat has a
+/// wait of its own, so one that stays doesn't slow the others.
 const LOST_HELPER_RETRY: Duration = Duration::from_millis(500);
 const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 const CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(300);
@@ -1591,13 +1592,40 @@ struct WakeState {
     claim_retries: Option<ClaimRetries>,
     last_claim_warning: Option<Instant>,
     late_answers: Vec<PendingAnswer>,
-    /// How long until the next look at a chat whose helper died and left
-    /// something running, while there is one.
-    lost_helper_wait: Option<Duration>,
+    /// The next look at each chat whose helper died and left something
+    /// running.
+    lost_helpers: BTreeMap<TerminalId, LostHelperWait>,
     #[cfg(test)]
     fail_answer_spawn: bool,
     compactions: BTreeMap<TerminalId, compact::Pending>,
     compaction_receipts: BTreeMap<uuid::Uuid, compact::Receipt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LostHelperWait {
+    wait: Duration,
+    due: u64,
+}
+
+/// When to look next at each chat in `left`, after a pass at `now` that could
+/// not settle them. A pass that came before a chat's look was due, for
+/// something else, leaves that look as it was.
+fn next_lost_helper_looks(
+    waits: &BTreeMap<TerminalId, LostHelperWait>,
+    left: &[TerminalId],
+    now: u64,
+) -> BTreeMap<TerminalId, LostHelperWait> {
+    left.iter()
+        .map(|id| {
+            let wait = match waits.get(id) {
+                Some(last) if last.due > now => return (*id, *last),
+                Some(last) => (last.wait * 2).min(RETRY),
+                None => LOST_HELPER_RETRY,
+            };
+            let due = now.saturating_add(wait.as_millis() as u64);
+            (*id, LostHelperWait { wait, due })
+        })
+        .collect()
 }
 
 struct ClaimRetries {
@@ -2193,22 +2221,20 @@ impl Handle {
     }
 
     /// Settles the chats whose helper died, and returns when to look again at
-    /// one that is left. Without one, the pass waits for no admission.
+    /// the first that is left. Without one, the pass waits for no admission.
     fn settle_lost_helpers(&self, host: &SharedHost) -> Option<u64> {
-        let left = !host.chat_presentation().lost_helpers().is_empty()
-            && with_control(host, || {
+        let left = if host.chat_presentation().lost_helpers().is_empty() {
+            Vec::new()
+        } else {
+            with_control(host, || {
                 crate::host::chat::retained_actor::settle_lost_helpers(host)
             })
             // An update holds it, and wakes the courier once it ends.
-            .unwrap_or(false);
+            .unwrap_or_default()
+        };
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        let wait = left.then(|| {
-            state
-                .lost_helper_wait
-                .map_or(LOST_HELPER_RETRY, |last| (last * 2).min(RETRY))
-        });
-        state.lost_helper_wait = wait;
-        wait.map(|wait| super::now().saturating_add(wait.as_millis() as u64))
+        state.lost_helpers = next_lost_helper_looks(&state.lost_helpers, &left, super::now());
+        state.lost_helpers.values().map(|look| look.due).min()
     }
 
     fn deferred_deadline(&self, now: u64) -> Option<u64> {

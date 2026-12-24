@@ -658,10 +658,11 @@ pub fn closed_source_for_owner(
 /// Retires `record` when it names an owner that has ended: its holder and
 /// provider are gone with everything in their process group and session. That
 /// is the evidence an abandoned retained actor gives, and discovery deletes
-/// such a record. Returns whether it did.
+/// such a record. macOS can't give it for a Codex holder, so that is refused
+/// there. Returns whether it did.
 pub fn retire_abandoned(record: &Record) -> Result<bool, String> {
     if record.application != crate::instance::APPLICATION_ID
-        || !crate::chat::runtime::retained_actor_abandoned(&record.holder, &record.root)?
+        || !crate::chat::runtime::owner_abandoned(record)?
     {
         return Ok(false);
     }

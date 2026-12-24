@@ -96,8 +96,10 @@ const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a helper that hung up has to turn out dead. One killed closes its
-/// sockets moments before it exits; one still running gave this attachment up.
+/// sockets moments before it exits; one still running gave this attachment up,
+/// or takes longer to exit.
 const HELPER_EXIT: Duration = Duration::from_secs(2);
+const HELPER_EXITED: &str = "The retained Claude actor exited; exact provider cleanup and unfinished input outcomes are unconfirmed";
 /// Explicit close waits for the provider to acknowledge interruption and exit,
 /// then allows time for the helper to reap orphans and publish the final state.
 const CLOSE_TIMEOUT: Duration = chat::INTERRUPT_TIMEOUT
@@ -2163,6 +2165,7 @@ impl RemoteActor {
                         break;
                     }
                 }
+                Self::watch_unattached_helper(&weak);
             })
             .map_err(|error| error.to_string())?;
         *remote.0.worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(worker);
@@ -2497,11 +2500,55 @@ impl RemoteActor {
             self.publish_lost(error, dead);
         }
     }
+    /// After the attachment is lost while its helper runs, waits for as long
+    /// as anyone keeps the attachment to learn that the helper exited too. One
+    /// that takes long to exit is then still found lost.
+    fn watch_unattached_helper(remote: &std::sync::Weak<Remote>) {
+        loop {
+            let Some(actor) = remote.upgrade().map(Self) else {
+                return;
+            };
+            let state = actor.state();
+            if !state.attachment_lost
+                || state.helper_lost
+                || state.completed
+                || actor.0.preserved.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let helper = actor.0.identity.record.holder.clone();
+            drop((state, actor));
+            let asked = Instant::now();
+            if !helper.exits_within(HELPER_EXIT) {
+                // A process that can't be held answers at once.
+                thread::sleep(HELPER_EXIT.saturating_sub(asked.elapsed()));
+            } else if let Some(actor) = remote.upgrade().map(Self) {
+                actor.publish_helper_exit();
+                return;
+            }
+        }
+    }
+    fn publish_helper_exit(&self) {
+        let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+        let generation;
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.completed || self.0.preserved.load(Ordering::Acquire) {
+                return;
+            }
+            let state = Arc::make_mut(&mut state);
+            state.failure = Some(HELPER_EXITED.to_owned());
+            state.helper_lost = true;
+            generation = state.generation;
+        }
+        (self.0.notify)(Update::Observed { generation });
+        (self.0.notify)(Update::Presentation);
+    }
     /// The attachment is lost, and its helper's process with it when `dead`.
     pub(in crate::chat::runtime) fn publish_lost(&self, error: &str, dead: bool) {
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
         let reason = if dead {
-            "The retained Claude actor exited; exact provider cleanup and unfinished input outcomes are unconfirmed".to_owned()
+            HELPER_EXITED.to_owned()
         } else {
             format!("This retained actor attachment is no longer authoritative: {error}")
         };

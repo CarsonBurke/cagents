@@ -237,9 +237,7 @@ pub(super) fn holder_lost_refusal(
     source: &Session,
     owner: &crate::daemon::holder_registry::Record,
 ) -> Result<Option<String>, String> {
-    if owner.holder.is_current()
-        || crate::chat::runtime::retained_actor_abandoned(&owner.holder, &owner.root)?
-    {
+    if owner.holder.is_current() || crate::chat::runtime::owner_abandoned(owner)? {
         return Ok(None);
     }
     Ok(Some(lost_execution_refusal(source, Holds::Running)))

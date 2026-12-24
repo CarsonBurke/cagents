@@ -546,13 +546,12 @@ fn owner(
     }
 }
 
-// Those fixtures record an ended PID and a database row. The Darwin
-// read-only source inspection cannot authenticate detached cleanup from
-// either. The lease-holding destination inspects the retirement receipt.
+// A Codex holder that ended without a receipt. Darwin cannot tell whether work
+// it detached ended too.
 #[cfg(target_os = "linux")]
-const ABSENT_WITHOUT_RECEIPT: SavedExecution = SavedExecution::Ended;
+const CODEX_HOLDER_GONE: SavedExecution = SavedExecution::Ended;
 #[cfg(target_os = "macos")]
-const ABSENT_WITHOUT_RECEIPT: SavedExecution = SavedExecution::Unchecked;
+const CODEX_HOLDER_GONE: SavedExecution = SavedExecution::Unchecked;
 
 fn evidence(
     holders: &Path,
@@ -777,14 +776,10 @@ fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
     // Verified retirement removed the discovery record.
     let holders = inspection_tempdir();
     let mut evidence = evidence(holders.path(), census);
-    assert_eq!(evidence.classify(&card), ABSENT_WITHOUT_RECEIPT);
+    assert_eq!(evidence.classify(&card), SavedExecution::Ended);
     assert_eq!(
         evidence.classify_for_resume(&issued),
-        if cfg!(target_os = "macos") {
-            SavedExecution::Unchecked
-        } else {
-            SavedExecution::Unrecorded
-        },
+        SavedExecution::Unrecorded,
         "a pre-ID card reopens only what a recorded retirement confirmed"
     );
     evidence.retired = read_retired_owners(&path);
@@ -795,11 +790,7 @@ fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
             ..installed_retirement(retired.clone())
         }])
     );
-    assert_eq!(
-        evidence.classify_for_resume(&issued),
-        ABSENT_WITHOUT_RECEIPT,
-        "a registry row alone cannot confirm Darwin detached cleanup"
-    );
+    assert_eq!(evidence.classify_for_resume(&issued), SavedExecution::Ended);
     let db = rusqlite::Connection::open(&path).unwrap();
     let receipt: String = db
         .query_row(
@@ -868,7 +859,7 @@ fn abandoned_actor_is_ended_only_when_no_owner_process_survives() {
     let census = vec![(card.id, abandoned.clone()), (card.id, older_boot)];
     assert_eq!(
         evidence(holders.path(), census).classify(&card),
-        ABSENT_WITHOUT_RECEIPT
+        SavedExecution::Ended
     );
     for (holder, root) in [
         (running_process(), ended_process()),
@@ -971,7 +962,7 @@ fn codex_pane_whose_server_is_gone_has_nothing_to_preserve() {
             .unwrap();
         assert_eq!(
             live_processes.evidence(holders.path()).classify(&card),
-            ABSENT_WITHOUT_RECEIPT
+            CODEX_HOLDER_GONE
         );
         // A prior-boot record cannot name a surviving holder, even when
         // its PID and start time happen to match a process of this boot.
@@ -2258,10 +2249,7 @@ fn codex_pane_missing_capabilities_uses_execution_evidence() {
 #[test]
 fn ended_panes_stay_unchanged_and_live_unlisted_panes_report_recovery() {
     let holders = inspection_tempdir();
-    #[cfg(target_os = "linux")]
     let retired = retained_card(current_boot());
-    #[cfg(target_os = "macos")]
-    let retired = retained_card(BootId::new("prior-retirement-boot"));
     let previous = retained_card(BootId::new("previous-boot"));
     let live = retained_card(current_boot());
     let held = retained_card(current_boot());
@@ -2346,65 +2334,46 @@ fn an_unnamed_pane_whose_actor_ended_unrecorded_reopens_stopped() {
         evidence.classify_for_resume(&running),
         SavedExecution::Running
     );
-    #[cfg(target_os = "macos")]
-    {
-        assert_eq!(
-            evidence.classify_for_resume(&unrecorded),
-            SavedExecution::Unchecked
-        );
-        let problem = saved_chat_problem(&unrecorded, &[], &evidence, || Err("unqualified".into()));
-        assert_eq!(problem, Some((UNCHECKED.into(), CHAT_RECOVERY)));
-        evidence.retired = Ok(vec![installed_retirement(ended)]);
-        assert_eq!(
-            evidence.classify_for_resume(&unrecorded),
-            SavedExecution::Unchecked
-        );
-    }
-    #[cfg(target_os = "linux")]
-    {
-        assert_eq!(
-            evidence.classify_for_resume(&unrecorded),
-            SavedExecution::Unrecorded
-        );
-        let (reason, recovery) = saved_chat_problem(&unrecorded, &[], &evidence, || {
-            panic!("an ended unrecorded pane needs no qualification")
-        })
-        .unwrap();
-        let mut inspection = SourceInspection::default();
-        inspection.stop(unrecorded.id, StoppedKind::Chat, &reason, recovery);
-        assert_eq!(
-            inspection.stopped[0].reason,
-            "ended before it recorded its conversation"
-        );
-        assert_eq!(
-            inspection.stopped[0].recovery,
-            "Choose Resume conversation in the new tab (+) menu to find a saved conversation, or start a new conversation"
-        );
-        assert!(
-            saved_chat_problem(&running, &[], &evidence, || Err("unqualified".into())).is_some()
-        );
-        assert_eq!(
-            saved_chat_problem(
-                &unrecorded,
-                std::slice::from_ref(&unrecorded),
-                &evidence,
-                || Err("unqualified".into())
-            )
-            .unwrap()
-            .0,
-            "its conversation could not be confirmed"
-        );
-        evidence.retired = Ok(vec![installed_retirement(ended)]);
-        assert_eq!(
-            evidence.classify_for_resume(&unrecorded),
-            SavedExecution::Ended
-        );
-        evidence.retired = Err("unreadable".into());
-        assert_eq!(
-            evidence.classify_for_resume(&unrecorded),
-            SavedExecution::Unchecked
-        );
-    }
+    assert_eq!(
+        evidence.classify_for_resume(&unrecorded),
+        SavedExecution::Unrecorded
+    );
+    let (reason, recovery) = saved_chat_problem(&unrecorded, &[], &evidence, || {
+        panic!("an ended unrecorded pane needs no qualification")
+    })
+    .unwrap();
+    let mut inspection = SourceInspection::default();
+    inspection.stop(unrecorded.id, StoppedKind::Chat, &reason, recovery);
+    assert_eq!(
+        inspection.stopped[0].reason,
+        "ended before it recorded its conversation"
+    );
+    assert_eq!(
+        inspection.stopped[0].recovery,
+        "Choose Resume conversation in the new tab (+) menu to find a saved conversation, or start a new conversation"
+    );
+    assert!(saved_chat_problem(&running, &[], &evidence, || Err("unqualified".into())).is_some());
+    assert_eq!(
+        saved_chat_problem(
+            &unrecorded,
+            std::slice::from_ref(&unrecorded),
+            &evidence,
+            || Err("unqualified".into())
+        )
+        .unwrap()
+        .0,
+        "its conversation could not be confirmed"
+    );
+    evidence.retired = Ok(vec![installed_retirement(ended)]);
+    assert_eq!(
+        evidence.classify_for_resume(&unrecorded),
+        SavedExecution::Ended
+    );
+    evidence.retired = Err("unreadable".into());
+    assert_eq!(
+        evidence.classify_for_resume(&unrecorded),
+        SavedExecution::Unchecked
+    );
 }
 
 #[test]
@@ -2853,7 +2822,7 @@ fn a_proofless_pane_ends_only_when_every_owner_it_had_is_retired() {
         installed_retirement(ended.clone()),
         installed_retirement(earlier.clone()),
     ]);
-    assert_eq!(retired.classify(&card), ABSENT_WITHOUT_RECEIPT);
+    assert_eq!(retired.classify(&card), SavedExecution::Ended);
 
     // A recorded retirement is required for every owner, in any boot.
     let mut unrecorded = evidence(

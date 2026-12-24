@@ -130,27 +130,88 @@ fn still_proves(record: &Record, original: &Process, before: Leader) -> Result<b
         && leader(original)? == Leader::Original)
 }
 
+/// Whether a running process still has one of `leaders`, the PIDs a helper led
+/// its session by and its provider its group, as its group or session.
+///
+/// Unlike [`census`], it counts one even if another process has since taken
+/// the PID, as Linux does for a retained actor. XNU gives no new process a PID
+/// that is still a process, group or session ID, so once none is left the
+/// original group and session have ended. A zombie cannot run and is not
+/// counted.
+pub fn still_occupied(leaders: [i32; 2]) -> Result<bool, String> {
+    // A member can fork and only then leave the group, after the list was
+    // taken: the pass reads it outside and never sees the child. The next
+    // list has the child.
+    for _ in 0..2 {
+        let members = scan(|record| {
+            let member = leaders.contains(&(record.bsd.pbsi_pgid as i32))
+                || record
+                    .session
+                    .is_some_and(|session| leaders.contains(&session));
+            Ok(member.then(|| survivor(record, false)))
+        })?;
+        if members.iter().any(|member| !member.zombie) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn scan(
     member: impl FnMut(&Record) -> Result<Option<Survivor>, String>,
 ) -> Result<Vec<Survivor>, String> {
-    let pids = table::list_all()
-        .map_err(|error| format!("Cannot enumerate processes for exact absence: {error}"))?;
-    scan_records(pids.into_iter().map(|pid| pid as i32), read, member)
+    scan_lists(list, read, member)
 }
 
-fn scan_records(
-    pids: impl IntoIterator<Item = i32>,
-    read: impl FnMut(i32) -> io::Result<Option<Record>>,
+/// Every PID in the process table. The kernel sizes its list before it locks
+/// the table, and drops the oldest processes when more have started since.
+/// launchd is the oldest, so a list that names it dropped none.
+fn list() -> Result<Vec<i32>, String> {
+    let pids = table::list_all()
+        .map_err(|error| format!("Cannot enumerate processes for exact absence: {error}"))?;
+    if !pids.contains(&1) {
+        return Err("The process table was incomplete, so nothing is proved absent".into());
+    }
+    Ok(pids.into_iter().map(|pid| pid as i32).collect())
+}
+
+/// How many lists a scan tries before it gives up on reading one through
+/// without a listed process exiting.
+const SCANS: usize = 5;
+
+/// Reads every listed process. One that exited between the list and its
+/// reading could have been a member that forked first, and its child is in no
+/// list yet, so the scan starts over with a new one.
+///
+/// If processes keep exiting, whatever running member it found is still an
+/// answer: something is left. Finding none is not, and is refused.
+fn scan_lists(
+    mut list: impl FnMut() -> Result<Vec<i32>, String>,
+    mut read: impl FnMut(i32) -> io::Result<Option<Record>>,
     mut member: impl FnMut(&Record) -> Result<Option<Survivor>, String>,
 ) -> Result<Vec<Survivor>, String> {
-    let records =
-        table::settled_rows(pids, None, read).map_err(|(pid, error)| read_error(pid, error))?;
     let mut found = Vec::new();
-    for record in records {
-        found.extend(member(&record)?);
+    for _ in 0..SCANS {
+        let mut exited = false;
+        let records = table::settled_rows(list()?, None, |pid| {
+            let record = read(pid)?;
+            exited |= record.is_none();
+            Ok(record)
+        })
+        .map_err(|(pid, error)| read_error(pid, error))?;
+        found.clear();
+        for record in records {
+            found.extend(member(&record)?);
+        }
+        found.sort_by_key(|survivor| survivor.pid);
+        if !exited {
+            return Ok(found);
+        }
     }
-    found.sort_by_key(|survivor| survivor.pid);
-    Ok(found)
+    if found.iter().any(|survivor| !survivor.zombie) {
+        return Ok(found);
+    }
+    Err("Processes kept exiting while they were read, so nothing is proved absent".into())
 }
 
 fn survivor(record: &Record, proved: bool) -> Survivor {
@@ -213,31 +274,98 @@ mod tests {
         }
     }
 
+    fn row(pid: i32, group: i32) -> Record {
+        // SAFETY: the kernel record contains only integers and byte arrays.
+        let mut bsd: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        bsd.pbsi_pid = pid as u32;
+        bsd.pbsi_pgid = group as u32;
+        Record {
+            bsd,
+            session: Some(group),
+            // No start, so describing it never opens the PID on this machine.
+            start: None,
+        }
+    }
+
+    fn in_group_7(record: &Record) -> Result<Option<Survivor>, String> {
+        Ok((record.bsd.pbsi_pgid == 7).then(|| survivor(record, false)))
+    }
+
     #[test]
     fn changing_process_rows_settle_without_restarting_the_table() {
+        let mut lists = 0;
         let mut reads = Vec::new();
-        let found = scan_records(
-            [11, 12],
+        let found = scan_lists(
+            || {
+                lists += 1;
+                Ok(vec![11, 12])
+            },
             |pid| {
                 reads.push(pid);
                 if pid == 11 && reads.len() == 1 {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
-                Ok(None)
+                Ok(Some(row(pid, 8)))
             },
-            |_| panic!("absent rows cannot describe a survivor"),
+            in_group_7,
         )
         .unwrap();
         assert!(found.is_empty());
         assert_eq!(reads, [11, 12, 11]);
+        assert_eq!(lists, 1);
 
-        let error = scan_records(
-            [13],
+        let error = scan_lists(
+            || Ok(vec![13]),
             |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            |_| panic!("unsettled rows cannot describe a survivor"),
+            in_group_7,
         )
         .unwrap_err();
         assert!(error.contains("process 13"), "{error}");
+    }
+
+    #[test]
+    fn a_process_that_exits_before_its_reading_starts_the_scan_over() {
+        // 11 forks 12 and exits after the list was taken.
+        let mut lists = [vec![10, 11], vec![10, 12]].into_iter();
+        let found = scan_lists(
+            || Ok(lists.next().expect("the second list settles")),
+            |pid| {
+                Ok(match pid {
+                    11 => None,
+                    12 => Some(row(12, 7)),
+                    _ => Some(row(pid, 8)),
+                })
+            },
+            in_group_7,
+        )
+        .unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|survivor| survivor.pid)
+                .collect::<Vec<_>>(),
+            [12]
+        );
+        assert!(lists.next().is_none());
+    }
+
+    #[test]
+    fn processes_that_keep_exiting_never_prove_an_absence() {
+        let mut lists = 0;
+        let mut endless = |other: Option<i32>| {
+            scan_lists(
+                || {
+                    lists += 1;
+                    Ok([Some(11), other].into_iter().flatten().collect())
+                },
+                |pid| Ok((pid != 11).then(|| row(pid, 7))),
+                in_group_7,
+            )
+        };
+        assert!(endless(None).unwrap_err().contains("nothing is proved"));
+        // A member that stayed is still found.
+        assert_eq!(endless(Some(12)).unwrap()[0].pid, 12);
+        assert_eq!(lists, 2 * SCANS);
     }
 
     #[test]

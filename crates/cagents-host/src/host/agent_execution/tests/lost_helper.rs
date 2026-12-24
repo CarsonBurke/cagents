@@ -127,12 +127,8 @@ fn owner_of(host: &SharedHost, agent: AgentId) -> crate::daemon::holder_registry
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let work = AtWork::new();
@@ -147,12 +143,8 @@ fn a_turn_cut_off_by_stopping_the_daemon_says_so() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn an_agent_whose_helper_dies_goes_on_with_its_run_and_then_its_queue() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let mut work = AtWork::new();
@@ -173,12 +165,8 @@ fn an_agent_whose_helper_dies_goes_on_with_its_run_and_then_its_queue() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn a_run_asked_to_stop_does_not_go_on_when_its_helper_dies() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let mut work = AtWork::new();
@@ -213,12 +201,8 @@ fn a_run_asked_to_stop_does_not_go_on_when_its_helper_dies() {
 }
 
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
@@ -247,8 +231,13 @@ fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
     std::fs::write(work.root.join("survivor-ended"), "").unwrap();
     eventually(
         || {
-            crate::chat::runtime::retained_actor_abandoned(&work.owner.holder, &work.owner.root)
-                .unwrap()
+            let (holder, root) = (&work.owner.holder, &work.owner.root);
+            match crate::chat::runtime::retained_actor_abandoned(holder, root) {
+                Ok(gone) => gone,
+                // Other processes exiting can leave one reading unproved.
+                Err(_) if cfg!(target_os = "macos") => false,
+                Err(error) => panic!("{error}"),
+            }
         },
         "the survivor never exited",
     );
@@ -263,12 +252,8 @@ fn an_agent_waits_while_something_of_its_dead_helper_still_runs() {
 /// Its provider can't start at first, as while it is being updated. The same
 /// run goes on once it can.
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn an_agent_goes_on_once_its_conversation_can_be_opened() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let mut work = AtWork::new();
@@ -416,12 +401,8 @@ fn a_killed_start_of_a_closed_agent_does_not_hold_its_worktree() {
 
 /// As above, once it was installed but before its provider was ready.
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
-    if isolated_retained() {
+    if retained_automation::isolated_retained_ending_its_own() {
         return;
     }
     let mut work = AtWork::new();

@@ -27,8 +27,9 @@
 //! The Linux census follows the membership rules above. Darwin census
 //! requires the recorded leader still to have its exact start time before
 //! authorizing signals. A reaped leader leaves a numeric ID whose generation
-//! cannot be checked, and a vanished session does not prove detached work
-//! never left that session.
+//! cannot be checked, so what is left in it is shown but never signalled. An
+//! empty census proves nothing for Codex there: work it detached can have
+//! left the session.
 //!
 //! Ending signals only the processes the person was shown and chose to end,
 //! each as it was when shown: its PID and its start time. It pins each with
@@ -70,9 +71,9 @@ mod platform;
 #[path = "lost_processes/linux.rs"]
 mod platform;
 
-#[cfg(target_os = "macos")]
-pub use platform::listener_providers;
 pub use platform::{census, listener_census};
+#[cfg(target_os = "macos")]
+pub use platform::{listener_providers, still_occupied};
 
 /// Trim the command line to what can be shown in the close dialog.
 fn command_for_display(argv: &[u8]) -> String {

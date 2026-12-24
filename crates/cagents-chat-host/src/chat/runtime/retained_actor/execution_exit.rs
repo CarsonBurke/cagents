@@ -35,14 +35,56 @@ pub(super) fn identity_absent(expected: &Process) -> Result<bool, String> {
 /// its own session leader. Linux never hands out a PID while a process still
 /// uses it as a process-group or session ID, so a process naming either PID
 /// that way is a survivor of the old actor (or, conservatively, a later one
-/// that happens to reuse it); both refuse. Descendants that left the group on
-/// purpose are tool work, not writers of the provider's conversation, which
-/// only the provider process itself records.
+/// that happens to reuse it); both refuse. XNU allocates PIDs by the same rule.
+/// Descendants that left the group on purpose are tool work, not writers of
+/// the provider's conversation, which only the provider process itself records.
+///
+/// `Ok(false)` says something may still run, an error that it can't be told;
+/// neither may be taken for an end.
 pub fn abandoned(holder: &Process, root: &Process) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
     return abandoned_in(std::path::Path::new("/proc"), holder, root);
     #[cfg(target_os = "macos")]
-    return observable_survivors(holder, root);
+    {
+        for process in [holder, root] {
+            if may_still_run(process)? {
+                return Ok(false);
+            }
+        }
+        Ok(!crate::daemon::lost_processes::still_occupied([
+            holder.pid, root.pid,
+        ])?)
+    }
+}
+
+/// [`abandoned`] for whichever native owner `record` names. On macOS only a
+/// retained actor's end is proved this way; any other owner keeps the refusal
+/// of [`codex_abandoned`].
+pub fn owner_abandoned(record: &crate::daemon::holder_registry::Record) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    if !super::transport::RemoteActor::is_record(record) {
+        return codex_abandoned(&record.holder, &record.root);
+    }
+    abandoned(&record.holder, &record.root)
+}
+
+/// Whether `expected` runs, or something whose start can't be read has its
+/// PID. macOS withholds the start of another user's process. A setuid program
+/// that `expected` became keeps its PID, so such a process can't be told apart
+/// from it and counts as running.
+#[cfg(target_os = "macos")]
+fn may_still_run(expected: &Process) -> Result<bool, String> {
+    if expected.pid <= 0 || expected.start == 0 {
+        return Err("Invalid retained process absence identity".into());
+    }
+    match Process::read(expected.pid) {
+        Ok(actual) => Ok(actual == *expected),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound => Ok(false),
+            io::ErrorKind::PermissionDenied => Ok(true),
+            _ => Err(format!("Cannot establish exact process absence: {error}")),
+        },
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -52,7 +94,8 @@ fn abandoned_in(proc: &std::path::Path, holder: &Process, root: &Process) -> Res
 
 /// Codex execution needs a positive survivor tied to the pane. A reused PID
 /// proves its original group/session also ended: Linux cannot reuse the PID
-/// while that numeric group/session still has members.
+/// while that numeric group/session still has members. macOS proves no Codex
+/// execution's end: work it detached can have left both.
 pub fn codex_abandoned(holder: &Process, root: &Process) -> Result<bool, String> {
     codex_owner_abandoned(holder, root, None)
 }
@@ -394,5 +437,140 @@ mod abandonment_tests {
         std::fs::create_dir_all(root.path().join("13")).unwrap();
         std::fs::write(root.path().join("13/stat"), "13 no-close").unwrap();
         assert!(abandoned_in(root.path(), &gone(i32::MAX - 1), &gone(i32::MAX - 2)).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_abandonment_tests {
+    use super::*;
+    use std::{
+        io::BufRead,
+        os::unix::process::CommandExt,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    const GONE: Process = Process {
+        pid: i32::MAX - 1,
+        start: 1,
+    };
+
+    /// The identity of a child already waited for. Its start is not read: XNU
+    /// stops answering for a process partway through its exit.
+    fn reaped(child: &Child) -> Process {
+        Process {
+            pid: child.id() as i32,
+            start: 1,
+        }
+    }
+
+    /// A session leader, reaped, that left `script` running in its session
+    /// but in a process group of its own. Returns the leader and what the
+    /// script printed first.
+    fn outlived_leader(script: &str) -> (Process, String) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        // SAFETY: every call is async-signal-safe, and the leader leaves with
+        // _exit, so it runs none of this process's exit handlers.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                match libc::fork() {
+                    -1 => Err(io::Error::last_os_error()),
+                    0 if libc::setpgid(0, 0) == -1 => Err(io::Error::last_os_error()),
+                    0 => Ok(()),
+                    _ => libc::_exit(0),
+                }
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        (reaped(&child), line.trim().to_owned())
+    }
+
+    #[test]
+    fn a_session_member_that_outlives_its_leader_holds_the_conversation_until_it_ends() {
+        let (leader, member) = outlived_leader("echo $$; exec /bin/sleep 30");
+        let member: i32 = member.parse().unwrap();
+        assert_ne!(member, leader.pid);
+        assert!(identity_absent(&leader).unwrap());
+        assert!(!abandoned(&leader, &GONE).unwrap());
+        // The provider's own process group is counted the same way.
+        assert!(
+            !abandoned(
+                &GONE,
+                &Process {
+                    pid: member,
+                    start: 1
+                }
+            )
+            .unwrap()
+        );
+
+        // SAFETY: the member is this test's own process, still running.
+        assert_eq!(unsafe { libc::kill(member, libc::SIGKILL) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Processes exiting elsewhere can leave one reading unproved.
+        while !matches!(abandoned(&leader, &GONE), Ok(true)) {
+            assert!(Instant::now() < deadline, "its end was never proved");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_fork_and_exit_chain_is_never_abandoned_while_its_group_exists() {
+        // Each link forks the next and exits; the last one stays a second.
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "link() { if [ \"$1\" -gt 0 ]; then ( link $(($1 - 1)) ) & else exec /bin/sleep 1; fi; }; link 60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let leader = reaped(&child);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut held = false;
+        loop {
+            match abandoned(&GONE, &leader) {
+                Ok(true) => break,
+                Ok(false) => held = true,
+                Err(_) => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the chain's end was never proved"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: signal 0 only asks whether the group has a running member.
+        let running = unsafe { libc::kill(-leader.pid, 0) } == 0;
+        assert!(!running, "the chain was called gone while it ran");
+        assert!(held, "the chain was never seen running");
+    }
+
+    #[test]
+    fn a_pid_another_user_holds_counts_as_still_running() {
+        // launchd is root's. Its start can't be read, so the helper that once
+        // had a PID like it can't be told from it.
+        let foreign = Process { pid: 1, start: 1 };
+        // SAFETY: geteuid has no preconditions and no failure state.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(may_still_run(&foreign).unwrap());
+        }
+        assert!(!abandoned(&foreign, &GONE).unwrap());
+        assert!(!abandoned(&GONE, &foreign).unwrap());
     }
 }
