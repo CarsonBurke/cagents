@@ -4,7 +4,7 @@
 //! only the form its own prompt has tells an approval apart: the two answers,
 //! in its order, under a line naming the tool. Anything else stays a question.
 
-use super::{Choice, Request};
+use super::{Choice, Request, Write};
 use crate::chat::{self, RequestKind, Subject};
 use serde_json::{Value, json};
 
@@ -160,16 +160,23 @@ fn known(tool: &str, asks: &str, subject: &mut Subject) -> Option<String> {
             // The agent writes the path, and it isn't escaped. With line
             // breaks it could end where the content seems to begin, and name
             // another file than the one written.
-            if path.contains(['\n', '\r']) || content.split('\n').any(|line| line == "Content:") {
+            if path.trim().is_empty()
+                || path.contains(['\n', '\r'])
+                || content.split('\n').any(|line| line == "Content:")
+            {
                 return None;
             }
             subject.detail("File", path);
             subject.literal = content.into();
-            // It writes to its own URLs with the same tool.
-            if path.contains("://") {
-                format!("use {tool}")
-            } else {
+            if Write::plain(path) {
                 "write a file".into()
+            } else {
+                // With nothing to write, an entry of a database is deleted,
+                // and one of Oh My Pi's own addresses can stand for many files.
+                subject.unshown = "This may change or delete something other than a plain file, \
+                                   and Oh My Pi doesn\u{2019}t say what."
+                    .into();
+                format!("use {tool}")
             }
         }
         "edit" => {
@@ -339,6 +346,34 @@ mod tests {
             assert!(
                 matches!(&line.target, chat::ApprovalTarget::Argument(value) if !value.contains("notes.md"))
             );
+        }
+    }
+
+    #[test]
+    fn a_write_to_something_other_than_a_plain_file_never_suggests_allowing_it() {
+        let mut adapter = ready();
+        for (path, content) in [
+            // Deletes the row.
+            ("app.db:users:42", ""),
+            ("[app.db:users:42]", " "),
+            // Settles every conflict, in files it doesn't name.
+            ("conflict://*", "@ours"),
+            ("conflict://3", "@theirs"),
+            ("backup.zip:notes.md", "one"),
+            (" ", "one"),
+        ] {
+            let request = asked(
+                &mut adapter,
+                "id",
+                &format!("Allow tool: write\nPath: {path}\nContent:\n{content}"),
+            );
+            assert!(request.main_answer().is_none(), "{path}");
+            let subject = request.subject.as_deref().unwrap();
+            assert_eq!(subject.heading, "Oh My Pi wants to use write");
+            assert!(!subject.is_whole());
+            // The phone and the CLI show the description alone.
+            assert!(request.description.contains(path));
+            assert!(request.description.contains(&subject.unshown));
         }
     }
 

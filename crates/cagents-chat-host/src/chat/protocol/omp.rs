@@ -722,14 +722,17 @@ struct Write {
     content: String,
 }
 impl Write {
-    /// The write `args` ask for, unless they may not name a plain file. OMP
-    /// writes through the same tool to its own URLs and to an entry of an
-    /// archive or a database, all named with a colon, and takes the heading
-    /// of a file it read for its path.
+    /// Whether `path` can only name a plain file. OMP writes through the same
+    /// tool to its own URLs and to an entry of an archive or a database, all
+    /// named with a colon, and takes the heading of a file it read for its
+    /// path.
+    fn plain(path: &str) -> bool {
+        !path.trim().is_empty() && !path.contains(':') && !path.starts_with('[')
+    }
+
+    /// The write `args` ask for, unless they may not name a plain file.
     fn read(args: &Value) -> Option<Self> {
-        let path = args["path"]
-            .as_str()
-            .filter(|path| !path.is_empty() && !path.contains(':') && !path.starts_with('['))?;
+        let path = args["path"].as_str().filter(|path| Self::plain(path))?;
         Some(Self {
             path: path.into(),
             content: args["content"].as_str()?.into(),
