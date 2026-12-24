@@ -184,8 +184,7 @@ impl Snapshot {
         match job.phase {
             UpdatePhase::AwaitingConfirmation => "The update waits for your answer in a cagents window that is already open.".into(),
             UpdatePhase::ClosingWindows => "Your windows are saving and closing. Drafts are kept.".into(),
-            UpdatePhase::Installing => "Keep this window open. It follows the update and opens your window when it is done.".into(),
-            _ => "This window follows the update by itself.".into(),
+            _ => "Keep this window open. It opens cagents when the update is done.".into(),
         }
     }
     pub fn technical_summary(&self) -> String {

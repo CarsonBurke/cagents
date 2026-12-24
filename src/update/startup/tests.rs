@@ -110,7 +110,7 @@ fn real_worker_lock_and_unchanged_status_distinguish_active_from_orphan_without_
     let unrelated_fork = lock.try_clone().unwrap();
     drop(lock);
     let orphan = observe_installation(&executable, LockState::Free);
-    assert_eq!(orphan.heading(), "Update completion is unconfirmed");
+    assert_eq!(orphan.heading(), "The update may not have finished");
     assert!(orphan.can_open() && !orphan.finished());
     drop(unrelated_fork);
     assert_eq!(fs::read(state.join("status.json")).unwrap(), original);
@@ -181,7 +181,7 @@ fn failed_or_terminal_status_does_not_override_real_held_or_unknown_ownership() 
     ] {
         let locked = projected(phase.clone(), LockState::Free, LockState::Held);
         assert!(!locked.can_open() && !locked.finished());
-        assert_eq!(locked.heading(), "Waiting for the update owner");
+        assert_eq!(locked.heading(), "Waiting for another update");
         let unknown = projected(phase, LockState::Unknown, LockState::Unknown);
         assert!(!unknown.can_open() && !unknown.finished());
     }
