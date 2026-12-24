@@ -646,9 +646,10 @@ data class StartChoices(
      * Chooses the reasoning effort [level] of the model [shown], or with null
      * that model's own. A model Claude's settings name is left unnamed: its
      * list calls `opus[1m]` just `opus`, which would lose its context size.
+     * That holds too where its row is the default's, both being one model.
      */
     fun withReasoning(level: String?, shown: ResolvedStart): StartChoices =
-        copy(model = ModelPick(shown.model ?: shown.modelRow.id.takeIf { it == DEFAULT_ALIAS }, level))
+        copy(model = ModelPick(shown.model ?: DEFAULT_ALIAS.takeIf { it == shown.modelRow.id && it == shown.offer.defaultModel }, level))
 
     /** What starts, by these choices and [options]'s defaults. */
     fun resolve(options: WorkOptions): ResolvedStart {

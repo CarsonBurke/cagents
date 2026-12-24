@@ -800,6 +800,8 @@ class StartWorkTest {
         assertEquals(null to "high", chosen("haiku"))
         assertEquals(null to "high", chosen(null))
         assertEquals("default" to "high", chosen("default"))
+        // One the default already names, which the list then leaves out.
+        assertEquals(null to "high", chosen("opus"))
     }
 
     @Test
