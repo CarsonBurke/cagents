@@ -1246,6 +1246,10 @@ impl State {
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
     }
 
+    /// The account work on `current` goes to: the one the background service
+    /// would start a chat on, by the same ranking and what each account has
+    /// left. It also counts the work already running on each, which this
+    /// window doesn't know.
     fn available_alternate(
         &self,
         current: &Account,
@@ -1253,8 +1257,48 @@ impl State {
         model: Option<&str>,
         now: Millis,
     ) -> Option<Account> {
-        self.alternates_offering(current, only, model, now)
+        let candidates: Vec<_> = self
+            .alternates_offering(current, only, model, now)
             .filter(|candidate| self.usage_available_for_routing(candidate, now))
+            .collect();
+        let accounts: Vec<_> = candidates
+            .iter()
+            .map(|candidate| account::routing::CommandAccount {
+                id: &candidate.id,
+                provider: current.provider,
+                label: None,
+                enabled: true,
+                // Its usage was just read, which takes a sign-in.
+                signed_in: true,
+                usage: candidate.usage().snapshot.as_ref(),
+                antigravity_models: None,
+                sessions: &[],
+                expected_subagents: 0,
+                evidence: None,
+            })
+            .collect();
+        let variant = account::routing::CommandVariant {
+            provider: current.provider,
+            model,
+            effort: None,
+        };
+        let evaluation = account::routing::route_command(
+            &[variant],
+            &accounts,
+            None,
+            account::routing::Proposal { autonomous: false },
+            now,
+        );
+        if let Some(chosen) = evaluation.chosen() {
+            return candidates
+                .iter()
+                .find(|candidate| candidate.id == chosen.account)
+                .map(|candidate| candidate.account.clone());
+        }
+        // Antigravity's quotas belong to models, so it is ranked by the
+        // fullest account.
+        candidates
+            .into_iter()
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
                     candidate
