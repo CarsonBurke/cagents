@@ -2838,6 +2838,13 @@ it, and provider session storage remains the source for resumed history.
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
 
+### After the computer restarts
+
+A shell or command pane that starts again, by itself or with **Retry**, first
+shows the end of what it last printed, above a line that says where it started
+again. The programs that ran in it are not started again. Output is recorded
+for this in a private log per terminal, which keeps the newest 1 MiB at most.
+
 ### Search a finished terminal
 
 Press Ctrl+F in a finished terminal to search its output, including scrollback.
