@@ -358,12 +358,6 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        // What is opened next is opened from the pane's own list.
-        if matches!(action, pull_request_review::Action::Close)
-            && pane.from_candidates.take().is_some()
-        {
-            self.candidates_ui.done_reading();
-        }
         let reviewing = pane.review.is_open();
         let described = pane.review.shows_description();
         let asked = matches!(&action, pull_request_review::Action::ShowDescription(_));
@@ -391,6 +385,7 @@ impl Cagents {
             _ => None,
         };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        pane.keep_origin();
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
         let refused = wanted.is_some_and(|wanted| {
@@ -1065,7 +1060,8 @@ mod tests {
             project: "/repo".into(),
             key: ItemKey::Branch("topic-1".into()),
         };
-        drop(app.update_candidates_ui(crate::candidates_ui::Action::Click(first)));
+        let open_first = crate::candidates_ui::Action::Click(first);
+        drop(app.update_candidates_ui(open_first.clone()));
         let card = app.pull_requests_card(Path::new("/repo")).unwrap();
         let shown = |app: &Cagents| {
             let review = &pane(app, card).review;
@@ -1095,6 +1091,11 @@ mod tests {
         };
         review::list(&mut open.review, &[9, 8, 7, 5]);
         assert_eq!(step(&mut app, true), (Some(5), None));
+
+        // So it is once the candidates are closed.
+        drop(app.update_candidates_ui(open_first));
+        app.candidates_ui.reset();
+        assert_eq!(step(&mut app, false), (Some(7), None));
     }
 
     /// What is chosen on one description holds for them all, the ones opened

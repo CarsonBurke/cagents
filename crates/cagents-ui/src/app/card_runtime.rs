@@ -400,11 +400,20 @@ pub(super) struct PullRequestPane {
     /// What a refresh brings under a pane left open waits for that.
     pub(super) attended: bool,
     /// The pull request that was opened from the candidates, whose list a
-    /// step from it then goes through.
+    /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
 }
 
 impl PullRequestPane {
+    /// Forgets that a pull request came from the candidates once the pane
+    /// shows neither it nor why it didn't open.
+    pub(super) fn keep_origin(&mut self) {
+        let review = &self.review;
+        self.from_candidates = self
+            .from_candidates
+            .filter(|number| review.is_on(*number) || review.unfound() == Some(*number));
+    }
+
     pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
         model
             .projects

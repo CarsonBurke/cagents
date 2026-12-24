@@ -1785,7 +1785,7 @@ impl State {
     /// Whether there is everything a first look at the list needs: the
     /// board, and what was filed or that it can't be read. Drawn sooner, its
     /// rows would move as the rest arrived.
-    fn ready(&self) -> bool {
+    pub fn ready(&self) -> bool {
         self.board.is_some() && (self.list.loaded() || self.list.error().is_some())
     }
 
@@ -2112,7 +2112,7 @@ impl State {
         self.cursor = Some(Cursor::Card(card));
     }
 
-    /// The pull request opened from here was closed.
+    /// No pull request opened from here is read any more.
     pub fn done_reading(&mut self) {
         self.reading = None;
     }

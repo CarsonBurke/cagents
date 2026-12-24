@@ -257,6 +257,10 @@ impl Cagents {
 
     /// Hands the view the Work board as it is now, while the pane shows it.
     pub(super) fn show_candidates_board(&mut self) {
+        let read = |runtime: &CardRuntime| matches!(runtime, CardRuntime::PullRequests(pane) if pane.from_candidates.is_some());
+        if !self.cards.values().any(read) {
+            self.candidates_ui.done_reading();
+        }
         if self.candidates_enabled() && self.work_ui.shows_candidates() {
             self.candidates_ui.show_board(self.work_ui.board());
         }
@@ -551,8 +555,9 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
+        // A Work pane closed since has forgotten its list.
         let shown = (pane.from_candidates)
-            .filter(|number| pane.review.is_on(*number) && self.candidates_enabled())?;
+            .filter(|_| self.candidates_enabled() && self.candidates_ui.ready())?;
         let next = self
             .candidates_ui
             .pull_requests_beside(&pane.repository, shown, forward)
