@@ -159,8 +159,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let auth = self
                     .auth_status(&key, cancellation)
                     .map_err(GitHubAvailability::from_error)?;
-                if auth.state != GhAuthState::Authenticated {
-                    return Err(GitHubAvailability::Unauthenticated);
+                match auth.state {
+                    GhAuthState::Authenticated => {}
+                    GhAuthState::Unchecked(detail) => {
+                        return Err(GitHubAvailability::Failed { detail });
+                    }
+                    GhAuthState::Unauthenticated
+                    | GhAuthState::Invalid
+                    | GhAuthState::Unknown(_) => {
+                        return Err(GitHubAvailability::Unauthenticated);
+                    }
                 }
             }
             *authenticated = true;
@@ -727,6 +735,8 @@ mod tests {
         /// The hourly limit the probe answers within: 60 when gh sent no
         /// token.
         rate_limit: Mutex<u32>,
+        /// Why gh can't say the token holds, if it can't.
+        sign_in_error: Mutex<Option<&'static str>>,
         calls: Mutex<Vec<&'static str>>,
     }
 
@@ -743,6 +753,7 @@ mod tests {
                 fails: Mutex::default(),
                 resolution_error: Mutex::default(),
                 rate_limit: Mutex::new(5000),
+                sign_in_error: Mutex::default(),
                 calls: Mutex::default(),
             })
         }
@@ -789,6 +800,13 @@ mod tests {
             }
             if arguments.iter().any(|argument| argument == "auth") {
                 self.calls.lock().unwrap().push("auth");
+                if let Some(error) = *self.sign_in_error.lock().unwrap() {
+                    let body = serde_json::json!({"hosts": {"github.com": [{
+                        "state": "error", "error": error, "active": true,
+                        "host": "github.com", "login": "reader",
+                    }]}});
+                    return output(true, body.to_string());
+                }
                 return output(
                     true,
                     r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"reader","tokenSource":"keyring","gitProtocol":"https"}]}}"#
@@ -1009,6 +1027,42 @@ mod tests {
         assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
         *forge.fails.lock().unwrap() = Some("502 Bad Gateway");
         assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
+    }
+
+    #[test]
+    fn someone_offline_is_not_told_to_sign_in() {
+        let forge = Forge::owned_by("sidebar-offline");
+        let service = GitHubService::new("gh", forge.clone());
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/sidebar-offline/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        *forge.fails.lock().unwrap() = Some("502 Bad Gateway");
+        let read = |error| {
+            *forge.sign_in_error.lock().unwrap() = Some(error);
+            service
+                .read_repository(
+                    Path::new("/sidebar-offline/checkout"),
+                    &remotes,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .availability
+        };
+        let offline =
+            "Get \"https://api.github.com/\": dial tcp 127.0.0.1:9: connect: connection refused";
+        assert_eq!(
+            read(offline),
+            GitHubAvailability::Failed {
+                detail: offline.into()
+            }
+        );
+        assert_eq!(
+            read("HTTP 401: Bad credentials (https://api.github.com/)"),
+            GitHubAvailability::Unauthenticated
+        );
     }
 
     #[test]

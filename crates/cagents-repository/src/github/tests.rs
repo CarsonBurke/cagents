@@ -500,13 +500,24 @@ fn remote_association_requires_public_github_or_a_known_enterprise_host() {
 }
 
 #[test]
-fn only_a_failure_to_connect_blames_the_connection() {
-    for (detail, connection) in [
-        ("gh: error connecting to api.github.com", true),
+fn a_failed_read_blames_the_connection_or_access_only_when_it_is_that() {
+    for (detail, connection, access) in [
+        ("gh: error connecting to api.github.com", true, false),
         (
             "gh: GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)",
             false,
+            true,
         ),
+        ("gh: Bad credentials (HTTP 401)", false, true),
+        (
+            "gh: Resource not accessible by integration (HTTP 403)",
+            false,
+            true,
+        ),
+        ("gh: HTTP 502: 502 Bad Gateway", false, false),
+        ("gh: process timed out after 30s", false, false),
+        ("read: connection reset by peer", false, false),
+        ("the connection to the device was lost", false, false),
     ] {
         let failed = GitHubAvailability::Failed {
             detail: detail.into(),
@@ -515,7 +526,12 @@ fn only_a_failure_to_connect_blames_the_connection() {
         assert!(guidance.contains(detail), "{guidance}");
         for said in [failed.label(), &guidance] {
             assert_eq!(said.contains("Check your connection"), connection, "{said}");
-            assert_eq!(said.contains("gh auth status"), !connection, "{said}");
+            assert_eq!(said.contains("gh auth status"), access, "{said}");
+            assert_eq!(
+                said.contains("cagents will try again"),
+                !connection && !access,
+                "{said}"
+            );
         }
     }
 }
@@ -552,6 +568,40 @@ fn auth_parser_uses_active_state_without_exposing_token_source() {
     assert_eq!(status.login.as_deref(), Some("octo"));
     assert_eq!(status.state, GhAuthState::Authenticated);
     assert_eq!(status.scopes.as_deref(), Some("repo"));
+}
+
+/// gh exits 0 and says "error" whether GitHub rejected the token or couldn't
+/// be reached, and only the latter isn't for the person to sign in for.
+#[test]
+fn a_sign_in_that_could_not_be_checked_is_not_signed_out() {
+    let state = |state: &str, error: &str| {
+        let output = serde_json::json!({"hosts": {"github.com": [{
+            "state": state,
+            "error": error,
+            "active": true,
+            "host": "github.com",
+            "login": "octo",
+        }]}});
+        parse_auth_status(output.to_string().as_bytes(), "github.com")
+            .unwrap()
+            .state
+    };
+    for (said, error) in [
+        (
+            "error",
+            "Get \"https://api.github.com/\": proxyconnect tcp: dial tcp 127.0.0.1:9: connect: connection refused",
+        ),
+        (
+            "timeout",
+            "Get \"https://api.github.com/\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
+        ),
+        ("error", "HTTP 502: Bad Gateway (https://api.github.com/)"),
+    ] {
+        assert_eq!(state(said, error), GhAuthState::Unchecked(error.into()));
+    }
+    for error in ["HTTP 401: Bad credentials (https://api.github.com/)", ""] {
+        assert_eq!(state("error", error), GhAuthState::Invalid);
+    }
 }
 
 fn unsupported_auth_json() -> Result<ProcessOutput, ProcessFailure> {
