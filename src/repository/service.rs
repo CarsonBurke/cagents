@@ -3444,7 +3444,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
         if refs.local.is_empty() && refs.remote.is_empty() {
-            return Err(ValidationError::NoCommits.into());
+            return Err(match remotes {
+                [] => ValidationError::NoCommits,
+                [remote, ..] => ValidationError::NothingFetched(remote.name.clone()),
+            }
+            .into());
         }
         Err(ValidationError::InvalidBase(
             "No default branch was found; choose the branch to start from".into(),

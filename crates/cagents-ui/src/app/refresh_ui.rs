@@ -999,7 +999,7 @@ impl Cagents {
         } else if regained_focus && self.start_page_lists_agents() {
             // An agent installed or signed in to from a terminal beside the
             // window, which stayed in view all along.
-            tasks.push(self.accounts_watching_regained());
+            tasks.push(self.agents_changed_elsewhere());
         }
         Task::batch(tasks)
     }

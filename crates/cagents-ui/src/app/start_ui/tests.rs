@@ -307,8 +307,7 @@ fn a_look_for_an_installed_agent_waits_for_the_one_before() {
     assert_eq!(app.watch_for_installed().units(), 0);
 }
 
-/// Someone who installs an agent or signs in from a terminal beside the window
-/// comes back to a page that has looked again, though it was never covered.
+/// Someone who installs an agent from a terminal beside the window comes back to a page that has looked again, though it was never covered.
 #[test]
 fn coming_back_to_a_window_in_view_looks_for_agents_again() {
     let come_back = |app: &mut Cagents| {

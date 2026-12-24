@@ -285,6 +285,18 @@ impl ProbeOwner {
         self.schedule.abandon();
     }
 
+    /// The person came back to a page that says this account is signed out,
+    /// perhaps from signing in elsewhere: the last answer no longer holds off
+    /// the next one.
+    pub fn recheck_signed_out(&mut self, now: Millis) {
+        if self
+            .snapshot()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+        {
+            self.schedule.extend_login_watch(now);
+        }
+    }
+
     pub fn begin_sign_in(&mut self, now: Millis) {
         self.abandon();
         self.full_observed_at = None;

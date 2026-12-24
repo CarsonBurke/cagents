@@ -940,25 +940,31 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         git(&root, &["init", "-b", "main"]);
-        let refused = RepositoryService::system("git")
-            .resolve_worktree_request(
-                &WorktreeInput {
-                    repository: root.clone(),
-                    input: "first".into(),
-                    base: String::new(),
-                    managed_directory: String::new(),
-                    destination: String::new(),
-                    operation_id: OperationId::new(),
-                },
-                &CancellationToken::new(),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(
-                refused,
-                RepositoryError::Validation(ValidationError::NoCommits)
-            ),
-            "{refused}"
+        let refused = || {
+            let refused = RepositoryService::system("git")
+                .resolve_worktree_request(
+                    &WorktreeInput {
+                        repository: root.clone(),
+                        input: "first".into(),
+                        base: String::new(),
+                        managed_directory: String::new(),
+                        destination: String::new(),
+                        operation_id: OperationId::new(),
+                    },
+                    &CancellationToken::new(),
+                )
+                .unwrap_err();
+            match refused {
+                RepositoryError::Validation(refused) => refused,
+                other => panic!("{other}"),
+            }
+        };
+        assert_eq!(refused(), ValidationError::NoCommits);
+        git(&root, &["remote", "add", "origin", "/nowhere"]);
+        assert_eq!(
+            refused(),
+            ValidationError::NothingFetched("origin".into()),
+            "a first commit here would share nothing with the remote's history"
         );
     }
 
