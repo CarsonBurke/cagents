@@ -38,6 +38,12 @@ fn proof(name: &str) -> HostSessionProof {
     }
 }
 
+/// The automation being opened arrives.
+pub(super) fn show_automation(app: &mut Cagents, id: uuid::Uuid) {
+    let shown = crate::automation_ui::test_support::shown(&app.automation_ui, id);
+    drop(app.update_automation_ui(shown));
+}
+
 fn no_ack(app: &Cagents, id: uuid::Uuid) {
     assert!(!app.notification_ui.acknowledged.contains(&id));
     assert!(
@@ -256,7 +262,7 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
 }
 
 /// Opening a paused automation in the Automations list is the user seeing
-/// its pause: every notice of it stops counting at once, and stays
+/// its pause: every notice of it stops counting once it is shown, and stays
 /// acknowledged while the daemon's snapshot catches up. Others still count.
 #[test]
 fn opening_a_paused_automation_acknowledges_its_pauses() {
@@ -279,6 +285,9 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     assert_eq!(app.sidebar_state.automation_attention(), 2);
 
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    // It may yet fail to open.
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+    show_automation(&mut app, automation(0));
     for id in [notice(0).id, again.id] {
         assert!(app.notification_ui.acknowledged_for_test(id));
     }
@@ -294,6 +303,7 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
 
     // Opening one with nothing unseen acknowledges nothing else.
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
+    show_automation(&mut app, automation(2));
     no_ack(&app, notice(1).id);
 }
 
