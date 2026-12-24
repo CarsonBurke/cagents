@@ -238,4 +238,4 @@ jobs:
           path: ${{ runner.temp }}/warm/
           compression-level: 0
           overwrite: true
-          retention-days: 2
+          retention-days: 1

@@ -304,7 +304,7 @@ def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
     fresh machine could never reuse. Nothing here reads debug information, which
-    takes memory to compile and link. The crates are downloaded by now, so a
+    takes memory to compile and link, and room in what a later run starts from. The crates are downloaded by now, so a
     network fault cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
@@ -312,8 +312,7 @@ def lane_environment(lane):
         raise Refused(f"{driver} is missing, so nothing would be linted")
     return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
-            **({"CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0"} if lane in REQUESTED_LANES else {}),
-            "TMPDIR": str(TEMPORARY)}
+            "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0", "TMPDIR": str(TEMPORARY)}
 
 
 def open_files():

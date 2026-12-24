@@ -2741,7 +2741,7 @@ releases, Pages and the script contracts.
 
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for
-two days, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
+a day, `rust-warm-LANE`; a branch's run keeps none, so no branch can put
 anything into another's build. Cargo goes by the files' times, which a new checkout
 doesn't have: `scripts/warm_target.py` gives each file the time its content first
 appeared in that chain of runs. Cargo can't see a change to the machine's own
