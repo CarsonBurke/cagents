@@ -14,6 +14,9 @@ in which two subagents failed with oversized provider diagnostics:
 Each diagnostic ends with a line naming its byte count, which the preview
 leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
+`delegated-work` plans, starts two agents and a background command, messages one
+agent, waits, and gets their results, an agent's message and a compaction, each
+worded for the model as Oh My Pi words it.
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
@@ -75,6 +78,7 @@ HISTORY_CHILD = "history-worker"
 HISTORY_TASK = "Read the offline records."
 ROSTER_CHILD = "roster-worker"
 ROSTER_TASK = "Check the saved records."
+DELEGATED = {"Parser": "Check the parser", "Index": "Check the index"}
 EXTENSION_COMMAND = "wait-for-extension"
 EXTENSION_RELEASE = ".config/fixture-omp-release-extension"
 ASYNC_COMMANDS = {"offline-custom": "custom", "offline-mcp": "mcp_prompt"}
@@ -143,6 +147,7 @@ class Peer:
         self.switched = False
         self.input_tokens = 0
         self.output_tokens = 0
+        self.todo = []
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -204,6 +209,7 @@ class Peer:
             "model": {"provider": "fixture", "id": "offline", "name": "Fixture Oh My Pi"},
             "thinkingLevel": "off",
             "contextUsage": {"tokens": 0, "contextWindow": 200000},
+            "todoPhases": self.todo,
         }
         if self.switched:
             state["sessionName"] = "OMP switched conversation"
@@ -302,6 +308,9 @@ class Peer:
         if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
             self.yield_before_result(request, user, prompt)
             return
+        if prompt == "delegated-work":
+            self.delegated_work(user)
+            return
         if prompt == "late-child-end":
             self.send({"type": "subagent_lifecycle", "payload": {
                 "id": HISTORY_CHILD, "agent": "task", "description": "History worker",
@@ -321,6 +330,80 @@ class Peer:
         else:
             reply = message("assistant", self.clock, "The offline fixture has nothing more to run.")
         self.finish(user, reply, announce_retry=announce_retry)
+
+    def deliver(self, item):
+        self.clock += 1
+        item["timestamp"] = self.clock
+        self.history.append(item)
+        self.send({"type": "message_start", "message": item})
+        self.send({"type": "message_end", "message": item})
+
+    def call(self, name, arguments, output, details=None):
+        self.clock += 1
+        call_id = f"call-{self.clock}"
+        request = message("assistant", self.clock, "")
+        request["content"] = [{"type": "toolCall", "id": call_id, "name": name, "arguments": arguments}]
+        request["stopReason"] = "toolUse"
+        self.deliver(request)
+        self.send({"type": "tool_execution_start", "toolCallId": call_id, "toolName": name,
+                   "args": arguments})
+        result = {"content": [{"type": "text", "text": output}], "details": details or {}}
+        self.send({"type": "tool_execution_end", "toolCallId": call_id, "toolName": name,
+                   "result": result, "isError": False})
+        self.deliver({"role": "toolResult", "toolCallId": call_id, "toolName": name,
+                      "isError": False, **result})
+
+    def delegated(self, name, status):
+        self.send({"type": "subagent_lifecycle", "payload": {
+            "id": name, "agent": "task", "description": DELEGATED[name],
+            "task": DELEGATED[name], "status": status, "detached": True,
+        }})
+
+    def delegated_work(self, user):
+        def result(agent, status, body):
+            return (f'<task-result id="{agent}" agent="task" status="{status}" duration="9s">\n'
+                    f"<output>\n{body}\n</output>\n</task-result>")
+
+        self.todo = [{"name": "Records", "tasks": [
+            {"content": "Check the parser", "status": "completed"},
+            {"content": "Check the index", "status": "in_progress"},
+            {"content": "Write the summary", "status": "pending"},
+        ]}]
+        self.call("todo", {"op": "start", "task": "Check the index"}, "Updated.",
+                  {"op": "start", "phases": self.todo})
+        self.call("task", {"agent": "task", "tasks": [
+            {"name": name, "agent": "task", "task": task} for name, task in DELEGATED.items()
+        ]}, "Started 2 background jobs.", {"async": {"state": "running", "jobId": "Parser", "type": "task"}})
+        for name in DELEGATED:
+            self.delegated(name, "started")
+        self.call("hub", {"op": "send", "to": "Parser", "message": "Look at **empty** records too."},
+                  "Delivered to 1 peer(s):\n- Parser: injected")
+        self.call("hub", {"op": "wait", "ids": ["Parser"]},
+                  "## Completed (1)\n\n### Parser [task] — completed\nLabel: Parser\n```\n"
+                  + result("Parser", "completed", "Empty records parse.") + "\n```")
+        self.deliver({"role": "custom", "customType": "irc:incoming", "display": True,
+                      "content": "<irc>\nIncoming IRC message from agent `Index`:\n\n"
+                                 "Two entries are out of order.\n\nReply via `hub`\n</irc>",
+                      "details": {"id": "a1", "from": "Index",
+                                  "message": "Two entries are out of order."}})
+        for name in DELEGATED:
+            self.delegated(name, "completed")
+        jobs = [{"jobId": "Index", "type": "task", "label": "Index"},
+                {"jobId": "bg_1", "type": "bash", "label": "make check"}]
+        self.deliver({"role": "custom", "customType": "async-result", "display": True,
+                      "attribution": "agent", "details": {"jobs": jobs},
+                      "content": "<system-notice>\n2 background jobs have completed. Resume your work "
+                                 "using the results below.\n\n── Job Index (Index) ──\n"
+                                 + result("Index", "completed", "The index is **sorted** again.")
+                                 + "\n── Job bg_1 (make check) ──\n2 checks failed\n\n"
+                                   "Command exited with code 2\n</system-notice>"})
+        self.send({"type": "auto_compaction_start", "reason": "threshold"})
+        summary = "The parser and the index were checked."
+        self.send({"type": "auto_compaction_end", "aborted": False, "willRetry": False,
+                   "result": {"summary": summary, "tokensBefore": 90000}})
+        self.clock += 1
+        self.finish(user, message("assistant", self.clock,
+                                  "The index is sorted again. Two checks still fail."))
 
     def extension_command(self, request):
         """Hold an extension command's result past an independent turn."""
@@ -544,6 +627,12 @@ class Peer:
         elif kind == "get_subagent_messages":
             if request.get("subagentId") == HISTORY_CHILD:
                 self.racing_child_history(request)
+                return
+            if request.get("subagentId") in DELEGATED:
+                self.answer(request, {"messages": [
+                    message("user", 10, DELEGATED[request["subagentId"]]),
+                    message("assistant", 11, "Checked."),
+                ]})
                 return
             if self.stale_roster and request.get("subagentId") == ROSTER_CHILD:
                 self.answer(request, {"messages": [

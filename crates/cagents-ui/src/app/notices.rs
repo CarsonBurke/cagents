@@ -117,6 +117,9 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Saving this window's changes, for which the daemon's disk has no room.
+    /// The first one saved withdraws it.
+    DiskFull,
     /// Reading the settings file, which holds something cagents can't use. A
     /// later read of it mended withdraws this.
     SettingsFile,
@@ -177,6 +180,8 @@ pub(super) enum NoticeKey {
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
+    /// Queuing the work of the worktree at this path for stewarding.
+    StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
     /// it or back.
     PaneMoved,

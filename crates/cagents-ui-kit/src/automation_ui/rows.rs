@@ -114,17 +114,26 @@ pub(super) struct RunsKey {
     minute: Minute,
 }
 
+/// What a row says at its end, where it isn't cut off. One that runs and needs
+/// nobody is the rule and says nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The system paused it and nobody has looked at that yet.
+    UnseenPause,
+    /// Its run asks something and waits for the answer, which one started by
+    /// hand does under a paused automation as well.
+    WaitsForInput,
+    /// Its last run failed.
+    Failed,
+    Paused,
+}
+
 /// What a listed automation's row says.
 #[derive(PartialEq, Eq)]
 pub(super) struct AutomationRow {
     id: Uuid,
     name: String,
-    /// The system paused it and nobody has looked at that yet.
-    unseen_pause: bool,
-    paused: bool,
-    /// Its last run failed, which stands at the row's end instead of among
-    /// the facts.
-    failed: bool,
+    end: Option<End>,
     /// What tells it apart at a glance, on one line: where, how its last run
     /// went, and when it runs next or what starts it.
     facts: String,
@@ -191,13 +200,19 @@ impl State {
     }
 
     fn automation_row(&self, row: &Summary, calendar: &Calendar) -> AutomationRow {
-        // A pause the system made and nobody has looked at is what
-        // Automations counts: it says so, with the unread mark, until the
-        // row is opened.
-        let unseen_pause = !row.enabled && self.unseen_pauses.contains(&row.id);
-        let failed = row.enabled
-            && row.waiting.is_none()
-            && row.last_state == Some(crate::automations::FiringState::Failed);
+        use crate::automations::FiringState;
+        // One held back before it started says what for among the facts.
+        let last = row.last_state.filter(|_| row.waiting.is_none());
+        let end = match last {
+            // A pause the system made and nobody has looked at is what
+            // Automations counts: it says so, with the unread mark, until the
+            // row is opened.
+            _ if !row.enabled && self.unseen_pauses.contains(&row.id) => Some(End::UnseenPause),
+            Some(FiringState::Waiting) => Some(End::WaitsForInput),
+            _ if !row.enabled => Some(End::Paused),
+            Some(FiringState::Failed) => Some(End::Failed),
+            _ => None,
+        };
         // Where comes first: it tells apart two of one name. The folder's own
         // name does that, and the row's tip has the whole path.
         let scope = scope_label(row);
@@ -205,8 +220,15 @@ impl State {
         let facts = |place: &str| {
             [
                 Some(place.to_owned()),
-                unseen_pause.then(|| UNSEEN_PAUSE.to_owned()),
-                last_label(row).filter(|_| !failed).map(str::to_owned),
+                // The row's end says these.
+                last_label(row)
+                    .filter(|_| !matches!(end, Some(End::WaitsForInput | End::Failed)))
+                    .map(str::to_owned),
+                match end {
+                    Some(End::UnseenPause) => Some(UNSEEN_PAUSE.to_owned()),
+                    Some(End::WaitsForInput) if !row.enabled => Some("Paused".to_owned()),
+                    _ => None,
+                },
                 // An event says what starts it; a schedule, when. Pausing
                 // ends the run that waits then, so one waiting under a paused
                 // automation was started by hand since, and goes on.
@@ -229,9 +251,7 @@ impl State {
         AutomationRow {
             id: row.id,
             name: row.name.clone(),
-            unseen_pause,
-            paused: !row.enabled,
-            failed,
+            end,
             facts: facts(place),
             told: facts(&scope),
             blocked: row.blocked.clone(),
@@ -371,9 +391,10 @@ fn build_automations(props: &AutomationsProps) -> Element<'static, Action> {
 }
 
 fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element<'static, Action> {
+    use crate::automations::FiringState;
     let mut line = crate::ui_controls::list_row(None, row.name.clone())
         .caption(row.facts.clone())
-        .name(if row.unseen_pause {
+        .name(if row.end == Some(End::UnseenPause) {
             format!(
                 "Select automation {}, {}",
                 row.name,
@@ -382,27 +403,29 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
         } else {
             format!("Select automation {}", row.name)
         })
-        .description(if row.failed {
-            format!("Failed · {}", row.told)
-        } else {
-            row.told.clone()
+        .description(match row.end {
+            Some(End::WaitsForInput) => format!("{} · {}", FiringState::Waiting.label(), row.told),
+            Some(End::Failed) => format!("{} · {}", FiringState::Failed.label(), row.told),
+            _ => row.told.clone(),
         })
         .selected(selected)
         .on_press_maybe((!busy).then_some(Action::Select(row.id)));
-    // One that runs is the rule; only the others say so.
-    if row.unseen_pause {
-        line = line.trailing(crate::sidebar::attention_mark(
+    line = match row.end {
+        Some(End::UnseenPause) => line.trailing(crate::sidebar::attention_mark(
             crate::sidebar::AttentionState::Unread,
             crate::design::ROW_ICON_SIZE,
-        ));
-    } else if row.failed {
-        line = line.trailing(
-            crate::design::caption("Failed")
+        )),
+        Some(End::WaitsForInput) => line.trailing(
+            crate::design::caption(FiringState::Waiting.label())
+                .class(cosmic::theme::Text::Custom(crate::design::warning_text)),
+        ),
+        Some(End::Failed) => line.trailing(
+            crate::design::caption(FiringState::Failed.label())
                 .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
-        );
-    } else if row.paused {
-        line = line.trailing(crate::design::caption("Paused"));
-    }
+        ),
+        Some(End::Paused) => line.trailing(crate::design::caption("Paused")),
+        None => line,
+    };
     let content = widget::column::with_capacity(2)
         // The name and the facts are cut to a line each.
         .push(crate::interaction::tooltip(

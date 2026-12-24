@@ -167,8 +167,6 @@ const RETRY_BLOCKED_FRESH: &str = "That terminal keeps its work. Once it has sto
 const RETRY_REFUSED_AFTER_CHECK: &str = "Retry didn't start anything. If its process is still running, stop it and press Retry again, or open a new terminal.";
 const RETRY_PENDING: &str = "Retry to reconnect or start it again.";
 pub(super) const NATIVE_OWNER: &str = "Open the existing chat in the chat view.";
-const OUTPUT_GOES_WITH_RETRY: &str = "Retry replaces this terminal. Its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
-const OUTPUT_MAY_GO_WITH_RETRY: &str = "If Retry replaces this terminal, its saved output is deleted the next time Cagents starts, so copy it from the transcript folder first if you need it.";
 const RETRY_FRESH: &str = "Retry runs the saved command again from the beginning in this pane.";
 const RETRY_RESUME: &str = "Retry resumes the saved chat in this pane.";
 /// Retry opens the provider's picker, as recovery does for an agent whose
@@ -359,26 +357,6 @@ fn refused_text(code: &str, consequence: &str) -> String {
         _ => RETRY_REFUSED.to_owned(),
     }
 }
-/// The warning a pane in this state carries, before any press.
-#[cfg(test)]
-pub(super) fn missing_terminal_warning(
-    message: &str,
-    session: &TerminalSession,
-) -> Option<&'static str> {
-    let code = missing_terminal_code(message)?;
-    Details {
-        incident: None,
-        code,
-        message: known_failure(code).1,
-        terminal: session.id,
-        cwd: String::new(),
-        worktree: None,
-        exit: None,
-        consequence: missing_terminal_consequence(code, session),
-        retry_refusal: None,
-    }
-    .output_warning()
-}
 fn terminal_notice(pane: Option<&str>, text: &str) -> String {
     match pane {
         Some(pane) => format!("{pane}: {text}"),
@@ -487,24 +465,6 @@ impl Details {
             "Trying again."
         } else {
             &self.consequence
-        }
-    }
-    /// A press that replaces the terminal leaves only its next launch's prune
-    /// between that and the output it saved. See #2142. A refusal or a blocked
-    /// state doesn't remove the risk, because a later press can still replace it.
-    fn output_warning(&self) -> Option<&'static str> {
-        // Nothing here can replace a terminal Retry can't restart.
-        if matches!(self.consequence.as_ref(), NATIVE_OWNER | RETRY_UNAVAILABLE) {
-            return None;
-        }
-        match self.code {
-            "terminal_not_hosted" if !self.expects_no_launch() => Some(OUTPUT_GOES_WITH_RETRY),
-            "terminal_not_hosted"
-            | "terminal_daemon_restarted"
-            | "terminal_retired"
-            | "terminal_superseded"
-            | "terminals_restoring" => Some(OUTPUT_MAY_GO_WITH_RETRY),
-            _ => None,
         }
     }
     fn capture(session: &TerminalSession, residency: Option<&Residency>) -> Self {
@@ -1215,26 +1175,18 @@ impl Cagents {
         let Some(details) = self.terminal_details(card) else {
             return iced::widget::Space::new().into();
         };
-        let warning = details.output_warning().filter(|_| {
-            self.terminal_failure
-                .probes
-                .get(&card)
-                .is_some_and(|probe| probe.available && !probe.pending)
-        });
         let next = details
             .retry_refusal
             .clone()
             .unwrap_or_else(|| details.consequence.to_string());
-        let mut rows: Vec<Element<'_, Message>> = vec![design::body(next).into()];
-        if let Some(warning) = warning {
-            rows.push(design::body(warning).into());
-        }
         // The failure's code and the terminal's and worktree's IDs are for a
         // report, so Copy details carries them; the pane shows where it ran.
-        rows.push(design::caption(format!("Directory: {}", details.cwd)).into());
-        widget::column::with_children(rows)
-            .spacing(space::XS)
-            .into()
+        widget::column![
+            design::body(next),
+            design::caption(format!("Directory: {}", details.cwd)),
+        ]
+        .spacing(space::XS)
+        .into()
     }
     pub(super) fn terminal_diagnostics_props(&self, card: CardId) -> TerminalDiagnosticsProps {
         let no_transcript = self.terminal_creation_without_transcript(card);
