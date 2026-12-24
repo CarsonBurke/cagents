@@ -402,8 +402,9 @@ mod tests {
         toggle(&mut app, source);
         assert_eq!(app.chrome_ui.notice_details.open(newest(&app)), Some(false));
 
-        toggle(&mut app, newest(&app));
-        toggle(&mut app, newest(&app));
+        let source = newest(&app);
+        toggle(&mut app, source);
+        toggle(&mut app, source);
         assert_eq!(app.chrome_ui.notice_details.open(newest(&app)), Some(false));
     }
 
