@@ -267,6 +267,22 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     }
 }
 
+/// As [`answer_repository`] for a repository on this computer, but with the
+/// usual time limit on Git's hooks, for a caller that can't cancel them.
+#[cfg(feature = "ui")]
+pub fn answer_within_limit(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    run(
+        request,
+        &RepositoryService::system("git"),
+        None,
+        cancellation,
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// Answers a source-control request where the window's worktrees are: on
 /// this computer with its own Git, or in a device window by the device's.
 /// `cancellation` stops a local answer; a device's runs to its end.

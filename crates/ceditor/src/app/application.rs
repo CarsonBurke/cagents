@@ -1515,7 +1515,7 @@ impl Application for Editor {
                                             message,
                                             selection,
                                             &CancellationToken::default(),
-                                            cagents_source_control::answer_repository,
+                                            cagents_source_control::answer_within_limit,
                                         ) {
                                             CommitAll::Refused(reason) => Err(reason),
                                             CommitAll::NotStaged(staged) => {

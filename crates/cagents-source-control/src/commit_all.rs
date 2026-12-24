@@ -96,9 +96,10 @@ pub fn commit_all(
     )
     .and_then(RepositoryReply::into_commit);
     // An answer that was lost may belong to a commit still running, whose
-    // index must be left alone.
+    // index must be left alone. Cancelling ends the commit only on this
+    // computer: another one's may go on.
     if matches!(committed, Ok(CommitOutcome::NotCreated { .. }))
-        || (committed.is_err() && cancellation.is_cancelled())
+        || (committed.is_err() && cancellation.is_cancelled() && !cagents::device::is_remote())
     {
         unstage();
     }

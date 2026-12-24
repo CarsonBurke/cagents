@@ -600,12 +600,14 @@ mod tests {
         assert_eq!(app.sidebar_state.project_expanded(there), !expanded);
         assert!(!refused(&app));
         // A folder's heading opens it, which reads it here.
-        app.sidebar_model
+        let folder = app
+            .sidebar_model
             .projects
             .iter_mut()
             .find(|project| project.id == there)
-            .unwrap()
-            .kind = crate::model::ProjectKind::Folder;
+            .unwrap();
+        folder.kind = crate::model::ProjectKind::Folder;
+        folder.channels.clear();
         let open = heading(&app);
         assert!(open.opens_workspace());
         assert!(app.refuse_sidebar_elsewhere(&SidebarAction::ActivateRow(open)));
