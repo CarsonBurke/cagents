@@ -260,7 +260,7 @@ internal fun AddActions(
     if (photoLimit > 0) {
         // Where one photo fits, a new one takes its place.
         val full = photoLimit > 1 && attached.images.size + attached.preparing >= photoLimit
-        Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled && !full) {
+        Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else null, enabled = enabled && !full) {
             onChosen()
             photos.takePhoto()
         }
@@ -292,10 +292,10 @@ internal fun AddActions(
 }
 
 @Composable
-private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, enabled: Boolean = true, onClick: () -> Unit) {
+private fun Action(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String?, enabled: Boolean = true, onClick: () -> Unit) {
     ListItem(
         headlineContent = { Text(title) },
-        supportingContent = { Text(detail) },
+        supportingContent = detail?.let { { Text(it) } },
         leadingContent = { Icon(icon, null) },
         colors = sheetRowColors(enabled),
         modifier = Modifier.clickable(enabled = enabled, role = Role.Button, onClick = onClick),
