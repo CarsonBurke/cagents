@@ -321,7 +321,7 @@ fn human(
                 lines.push(format!(
                     "  {}: {}% left; {}{}",
                     remaining.window.label,
-                    super::fields::percent(remaining.remaining_fraction),
+                    cagents::account::percent_left(remaining.window.used),
                     match remaining.window.resets_at.filter(|at| *at >= 0) {
                         Some(at) => {
                             let moment = cagents::account::format_local_moment(at, now_secs);

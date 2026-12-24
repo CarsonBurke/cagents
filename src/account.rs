@@ -1418,64 +1418,51 @@ impl UsageSnapshot {
     /// was read has been refilled, so its old figure does not lead; with
     /// every window refilled, none does.
     pub fn lead_window(&self, now: u64) -> Option<&UsageWindow> {
-        tightest(
-            self.leading_windows()
-                .filter(|window| !self.window_has_reset(window, now)),
-        )
+        lead(self.windows_with_resets(now))
     }
 
-    /// The windows that can lead a summary: the account-wide ones, or, for an
-    /// account with nothing else, its models' own allowances.
-    fn leading_windows(&self) -> impl Iterator<Item = &UsageWindow> {
-        let account_wide = self
-            .windows
-            .iter()
-            .any(|window| window.kind != WindowKind::Scoped);
+    /// When the figures a summary leads with as of `now` were supplied. A
+    /// running Codex chat's reports date the windows they name and leave the
+    /// reading's own date, which routing goes by, alone.
+    pub fn summary_observed_at(&self, now: u64) -> u64 {
+        self.lead_window(now)
+            .map_or(self.observed_at, |window| self.window_observed_at(window))
+    }
+
+    /// Each window with whether it has reset since it was read, as of `now`.
+    fn windows_with_resets(&self, now: u64) -> impl Iterator<Item = (&UsageWindow, bool)> + Clone {
         self.windows
             .iter()
-            .filter(move |window| !account_wide || window.kind != WindowKind::Scoped)
+            .map(move |window| (window, self.window_has_reset(window, now)))
     }
 
     /// Whether every window that could lead a summary has reset since it was
     /// read, as of `now`: refilled, though only the next check can give the
     /// figures. One model's allowance still running does not hold the account.
     pub fn refilled(&self, now: u64) -> bool {
-        let mut leading = self.leading_windows().peekable();
-        leading.peek().is_some() && leading.all(|window| self.window_has_reset(window, now))
+        let mut leading = leading(self.windows_with_resets(now)).peekable();
+        leading.peek().is_some() && leading.all(|(_, reset)| reset)
     }
 
-    /// Once an account window refills, the remaining figures determine urgency.
-    /// Keep an explicit denial unless an exhausted account-wide window refilled.
+    /// How the account stands as of `now`, given the windows that have reset
+    /// since its status was read: see `standing`.
     pub fn summary_status(&self, now: u64) -> UsageStatus {
-        if matches!(
+        standing(
             self.status,
-            UsageStatus::NeedsLogin | UsageStatus::Unavailable
-        ) {
-            return self.status;
-        }
-        if self.ordinary_usage_allowed == Some(false) {
-            return if self.account_limit_has_reset(now) {
-                UsageStatus::Ok
-            } else {
-                UsageStatus::Limited
-            };
-        }
-        if self
-            .leading_windows()
-            .any(|window| self.window_has_reset(window, now))
-        {
-            UsageStatus::Ok
-        } else {
-            self.status
-        }
+            self.ordinary_usage_allowed,
+            self.windows_with_resets(now),
+        )
     }
 
     /// Whether, as of `now`, the account is limited in a way that `shown`,
     /// the window a summary shows, doesn't say: the provider allows no
-    /// ordinary use whatever the figures are, or there is no figure.
+    /// ordinary use whatever the figures are, there is no figure, or it
+    /// refused work while the window it leads with had some left.
     pub fn limited_beyond(&self, shown: Option<&UsageWindow>, now: u64) -> bool {
         self.summary_status(now) == UsageStatus::Limited
-            && (self.ordinary_usage_allowed == Some(false) || shown.is_none())
+            && (self.ordinary_usage_allowed == Some(false)
+                || shown.is_none()
+                || self.lead_window(now).is_none_or(|window| window.used < 1.0))
     }
 
     /// The window that decides when this account next runs out.
@@ -1594,6 +1581,101 @@ impl LiveReport {
             Self::CodexLogin(_) => false,
         }
     }
+}
+
+/// The ones of `windows` that can lead a summary: the account-wide ones, or,
+/// for an account with nothing else, its models' own allowances. Each comes
+/// with whether it has reset since it was read.
+fn leading<'a>(
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+) -> impl Iterator<Item = (&'a UsageWindow, bool)> + Clone {
+    let account_wide = windows
+        .clone()
+        .any(|(window, _)| window.kind != WindowKind::Scoped);
+    windows.filter(move |(window, _)| !account_wide || window.kind != WindowKind::Scoped)
+}
+
+/// The window a summary leads with: see [`UsageSnapshot::lead_window`].
+fn lead<'a>(
+    windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+) -> Option<&'a UsageWindow> {
+    tightest(
+        leading(windows)
+            .filter(|(_, reset)| !reset)
+            .map(|(window, _)| window),
+    )
+}
+
+/// How an account last read at `status` stands now that some of `windows`
+/// may have reset since, which each comes with. `allowed` is the provider's
+/// own word on ordinary use, where it gave one.
+///
+/// An account that was out stays out while a window it had used up is yet to
+/// reset. Otherwise a refill leaves the remaining figures to say how urgent
+/// it is, though only a used-up window's lifts an explicit denial.
+fn standing<'a>(
+    status: UsageStatus,
+    allowed: Option<bool>,
+    mut windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone,
+) -> UsageStatus {
+    if matches!(status, UsageStatus::NeedsLogin | UsageStatus::Unavailable) {
+        return status;
+    }
+    let denied = allowed == Some(false);
+    if (denied || status == UsageStatus::Limited) && still_spent(windows.clone()) {
+        return UsageStatus::Limited;
+    }
+    if denied {
+        let lifted = windows.any(|(window, reset)| {
+            reset && window.kind != WindowKind::Scoped && window.used >= 1.0
+        });
+        return if lifted {
+            UsageStatus::Ok
+        } else {
+            UsageStatus::Limited
+        };
+    }
+    if leading(windows).any(|(_, reset)| reset) {
+        UsageStatus::Ok
+    } else {
+        status
+    }
+}
+
+/// Whether a used-up window that has not reset still holds the account: any
+/// account-wide one, or, for an account of only its models' allowances, one
+/// for each of its models.
+fn still_spent<'a>(windows: impl Iterator<Item = (&'a UsageWindow, bool)> + Clone) -> bool {
+    let spent = |(window, reset): (&UsageWindow, bool)| window.used >= 1.0 && !reset;
+    let mut leading = leading(windows).peekable();
+    if leading
+        .peek()
+        .is_some_and(|(window, _)| window.kind != WindowKind::Scoped)
+    {
+        return leading.any(spent);
+    }
+    let others = leading.clone();
+    leading.peek().is_some()
+        && leading.all(|window| match model_pool(window.0) {
+            Some(pool) => others
+                .clone()
+                .any(|other| model_pool(other.0) == Some(pool) && spent(other)),
+            None => spent(window),
+        })
+}
+
+/// How much of a window is gone, as the whole percentage every surface
+/// shows. Rounded up, toward caution: 42.4% used is 43% used, or 57% left.
+/// Float noise doesn't turn an exact 43% into 44%. Providers can report more
+/// than the whole.
+pub fn percent_used(used: f32) -> u32 {
+    (used * 100.0 - 0.001).ceil().max(0.0) as u32
+}
+
+/// What is left of a window where the fraction `used` is gone: see
+/// [`percent_used`]. None left means all of it is gone.
+pub fn percent_left(used: f32) -> u32 {
+    100_u32.saturating_sub(percent_used(used))
 }
 
 /// The fullest of `windows`, and of equally full windows the one that resets
@@ -1910,6 +1992,83 @@ mod tests {
             span_secs: None,
             binding: false,
         }
+    }
+
+    #[test]
+    fn an_account_stays_out_while_another_spent_window_is_yet_to_reset() {
+        let mut usage = snapshot(vec![
+            window("session", WindowKind::Session, 1.0, Some(100)),
+            window("weekly", WindowKind::Weekly, 1.0, Some(500)),
+        ]);
+        usage.status = UsageStatus::Limited;
+        for allowed in [None, Some(false)] {
+            usage.ordinary_usage_allowed = allowed;
+            assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
+            assert_eq!(usage.lead_window(200_000).unwrap().key, "weekly");
+            assert_eq!(usage.summary_status(500_000), UsageStatus::Ok);
+        }
+        // A window with some left never held it.
+        usage.windows[1].used = 0.2;
+        for allowed in [None, Some(false)] {
+            usage.ordinary_usage_allowed = allowed;
+            assert_eq!(usage.summary_status(200_000), UsageStatus::Ok);
+        }
+        // Codex can allow work with a window used up.
+        usage.windows[1].used = 1.0;
+        usage.ordinary_usage_allowed = Some(true);
+        usage.status = UsageStatus::Warning;
+        assert_eq!(usage.summary_status(0), UsageStatus::Warning);
+    }
+
+    #[test]
+    fn model_pools_hold_the_account_only_while_each_has_a_spent_window() {
+        let pool = |name: &str, period: &str, used, resets_at| {
+            let mut window = window(
+                &format!("agy:{name}:{period}"),
+                WindowKind::Scoped,
+                used,
+                Some(resets_at),
+            );
+            window.label = format!("{name} · {period}");
+            window
+        };
+        let mut usage = snapshot(vec![
+            pool("Gemini", "5h", 1.0, 100),
+            pool("Gemini", "weekly", 1.0, 500),
+            pool("Others", "5h", 0.3, 100),
+            pool("Others", "weekly", 1.0, 400),
+        ]);
+        usage.status = UsageStatus::Limited;
+        assert_eq!(usage.summary_status(200_000), UsageStatus::Limited);
+        assert_eq!(usage.summary_status(400_000), UsageStatus::Ok);
+    }
+
+    #[test]
+    fn a_refusal_while_the_leading_window_has_some_left_is_beyond_it() {
+        let mut usage = snapshot(vec![
+            window("session", WindowKind::Session, 0.2, None),
+            window("weekly", WindowKind::Weekly, 0.9, None),
+        ]);
+        usage.status = UsageStatus::Limited;
+        assert!(usage.limited_beyond(usage.lead_window(0), 0));
+        // A window used up says so itself, whichever one is shown.
+        usage.windows[1].used = 1.0;
+        assert!(!usage.limited_beyond(usage.lead_window(0), 0));
+        assert!(!usage.limited_beyond(Some(&usage.windows[0]), 0));
+    }
+
+    #[test]
+    fn whole_percentages_survive_float_noise_and_round_toward_caution() {
+        for whole in 0..=100_u16 {
+            let used = f32::from(whole) / 100.0;
+            assert_eq!(percent_used(used), u32::from(whole));
+            assert_eq!(percent_left(used), 100 - u32::from(whole));
+            // As a fraction left is turned back into one used.
+            assert_eq!(percent_left(1.0 - (1.0 - used)), 100 - u32::from(whole));
+        }
+        assert_eq!((percent_used(0.424), percent_left(0.424)), (43, 57));
+        assert_eq!((percent_used(1.2), percent_left(1.2)), (120, 0));
+        assert_eq!((percent_used(-0.1), percent_left(-0.1)), (0, 100));
     }
 
     fn snapshot(windows: Vec<UsageWindow>) -> UsageSnapshot {

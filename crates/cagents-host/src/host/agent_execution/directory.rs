@@ -1064,7 +1064,7 @@ mod tests {
             id: "claude/system".parse().unwrap(),
             label: None,
             status: Some(status),
-            stale: RemainingWindow::stale(now.checked_sub(observed_at), &remaining),
+            stale: RemainingWindow::stale(&usage, &remaining, now),
             remaining,
             observed_at: Some(observed_at),
             ordinary_usage_allowed: None,

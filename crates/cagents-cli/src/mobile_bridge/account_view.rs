@@ -165,12 +165,9 @@ impl AccountView<'_> {
     }
 }
 
-/// What is left where the fraction `used` is gone, rounded down, so that
-/// 42.4% used reads as 57% left. Float noise doesn't make an exact figure
-/// one less.
+/// The percentage left that every surface shows, as the phone is sent it.
 pub(super) fn left_percent(used: f32) -> u8 {
-    let used = (used * 100.0 - 0.001).ceil().clamp(0.0, 100.0);
-    100 - used as u8
+    u8::try_from(cagents::account::percent_left(used)).unwrap_or(100)
 }
 
 /// The folder the desktop names a linked account by, whose `home` folder

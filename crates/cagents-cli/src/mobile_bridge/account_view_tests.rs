@@ -147,6 +147,18 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
     });
     assert!(read.limited);
     assert_eq!(read.allowance.unwrap().left_percent, 0);
+    // As does a refusal that came without figures of its own.
+    let read = standing(&|usage| {
+        usage.status = UsageStatus::Limited;
+        usage.windows = vec![window(WindowKind::Weekly, "Weekly", 0.9, 7_200)];
+    });
+    assert_eq!(
+        read,
+        Standing {
+            limited: true,
+            ..Standing::default()
+        }
+    );
     let read = standing(&|usage| usage.status = UsageStatus::NeedsLogin);
     assert_eq!(
         read,

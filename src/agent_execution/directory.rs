@@ -360,7 +360,11 @@ impl SessionAccount {
     /// The window that limits the account most; see
     /// [`RemainingWindow::tightest`](crate::account::info::RemainingWindow::tightest).
     pub fn tightest(&self) -> Option<&crate::account::info::RemainingWindow> {
-        crate::account::info::RemainingWindow::tightest(&self.remaining)
+        crate::account::info::RemainingWindow::tightest(
+            &self.remaining,
+            self.status,
+            self.ordinary_usage_allowed,
+        )
     }
 }
 

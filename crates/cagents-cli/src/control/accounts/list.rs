@@ -45,7 +45,8 @@ struct Entry<'a> {
     rate_limit_tier: Option<&'a str>,
     /// How the account stands in the daemon's last reading of it.
     status: Option<Value>,
-    /// What is left of the window that limits the account most.
+    /// What is left of the window that limits the account most; null where
+    /// none says, as for an account refused with some left.
     left: Option<Left<'a>>,
     /// Unix milliseconds at which that reading was taken.
     observed_at: Option<u64>,
@@ -79,7 +80,7 @@ fn entry<'a>(account: &'a AccountInfo, report: &'a Report, limited: Option<Provi
         status: usage.map(|usage| super::super::fields::word(usage.status)),
         left: account.tightest().map(|window| Left {
             window: &window.window.label,
-            left_percent: super::super::fields::percent(window.remaining_fraction),
+            left_percent: cagents::account::percent_left(window.window.used),
             resets_at: window.window.resets_at,
         }),
         observed_at: usage.map(|usage| usage.observed_at),
@@ -108,6 +109,7 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
         .zip(&accounts)
         .map(|(info, account)| {
             let (mut left, resets) = super::super::sessions::allowance(
+                info.tightest(),
                 &info.remaining,
                 info.usage.as_ref().map(|usage| usage.status),
                 report.sampled_at,
@@ -491,6 +493,49 @@ mod tests {
         account.set_usage(snapshot, now);
     }
 
+    /// One model's spent allowance is not the account's, and a refusal says
+    /// more than the figures read before it.
+    #[test]
+    fn account_list_says_what_the_app_does_of_a_spent_model_and_of_a_refusal() {
+        use cagents::account::{LiveReport, claude};
+        // While every limit in the recorded answer still runs.
+        let now = 1_790_109_000_000;
+        let answer: Value = serde_json::from_str(include_str!(
+            "../../../../../fixtures/accounts/claude-get-usage.json"
+        ))
+        .unwrap();
+        let mut usage = claude::parse_usage(&answer, now);
+        let mut spent_model = super::super::account_info("claude/system");
+        spent_model.set_usage(usage.clone(), now);
+        let refusal = claude::parse_rate_limit_event(&json!({"status": "rejected"})).unwrap();
+        assert!(LiveReport::Claude(refusal).apply(&mut usage, now, now));
+        let mut refused = super::super::account_info("claude/a84362d7-c93d-4130-af49-34e6fd23b531");
+        refused.set_usage(usage, now);
+        let report = Report {
+            sampled_at: now,
+            caller: None,
+            accounts: vec![spent_model, refused],
+            diagnostics: vec![],
+        };
+        let listed = output(&report, None, false);
+        let accounts = &listed.data["accounts"];
+        assert_eq!(accounts[0]["left"]["window"], "Weekly");
+        assert_eq!(accounts[0]["left"]["left_percent"], 10);
+        assert!(listed.human.contains("10% of Weekly"), "{}", listed.human);
+        assert_eq!(accounts[1]["status"], "limited");
+        assert_eq!(accounts[1]["left"], Value::Null);
+        assert!(listed.human.contains("  limited"), "{}", listed.human);
+        // Every window is still listed, the model's too.
+        let info = super::super::human(&report, false, None, None, None);
+        assert_eq!(info.matches("Fable: 0% left").count(), 2, "{info}");
+        assert_eq!(info.matches(" (limits this account)").count(), 1, "{info}");
+        let limiting = info
+            .lines()
+            .find(|line| line.ends_with(" (limits this account)"))
+            .unwrap();
+        assert!(limiting.starts_with("  Weekly: 10% left"), "{info}");
+    }
+
     /// The question an agent asks of `account list`: which plan is each
     /// account on, and how much is left. Plans are named as the app's badge
     /// names them, an account nothing names reads unknown rather than a
@@ -570,15 +615,14 @@ mod tests {
         assert_eq!(accounts[0]["plan"], "Max 20x");
         assert_eq!(accounts[0]["rate_limit_tier"], "default_claude_max_20x");
         assert_eq!(accounts[0]["status"], "ok");
-        // The tightest window, since the provider named none binding.
+        // The tightest window.
         assert_eq!(
             accounts[0]["left"],
             json!({"window": "Weekly", "left_percent": 50, "resets_at": hours(50)})
         );
         assert_eq!(accounts[0]["observed_at"], now - 60_000);
         assert_eq!(accounts[0]["stale"], false);
-        // A legacy Max tier never renames a reported Ultra plan, and the
-        // window the provider named binding is the one shown.
+        // A legacy Max tier never renames a reported Ultra plan.
         assert_eq!(accounts[1]["plan"], "Ultra");
         assert_eq!(accounts[1]["status"], "limited");
         assert_eq!(accounts[1]["left"]["window"], "Weekly");

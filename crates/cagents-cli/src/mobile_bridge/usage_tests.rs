@@ -144,6 +144,53 @@ fn an_account_never_read_or_not_readable_says_so_and_an_old_reading_is_stale() {
 }
 
 #[test]
+fn a_refused_account_is_out_and_stays_so_until_every_spent_limit_resets() {
+    // Refused with some left, as the phone's account picker says too.
+    let refused = reading(
+        UsageStatus::Limited,
+        vec![window(WindowKind::Weekly, "Weekly", 0.9, NOW + HOUR)],
+    );
+    let refused = usage(Provider::Claude, Some(&refused), NOW);
+    assert_eq!(
+        (refused.state, refused.back_at),
+        (api::AccountState::Limited, None)
+    );
+    // The session's reset has passed since; the week's is to come.
+    let spent = reading(
+        UsageStatus::Limited,
+        vec![
+            window(WindowKind::Session, "5-hour", 1.0, NOW - 30_000),
+            window(WindowKind::Weekly, "Weekly", 1.0, NOW + HOUR),
+        ],
+    );
+    let spent = usage(Provider::Claude, Some(&spent), NOW);
+    assert_eq!(
+        (spent.state, spent.back_at),
+        (api::AccountState::Limited, Some(NOW + HOUR))
+    );
+}
+
+#[test]
+fn figures_a_running_codex_chat_just_reported_are_not_stale() {
+    use cagents::account::{LiveReport, codex};
+    let mut entry = reading(UsageStatus::Ok, Vec::new());
+    entry.snapshot = codex::parse_rate_limits(
+        &json!({"ordinaryUsageAllowed": true, "rateLimits": {
+            "primary": {"usedPercent": 60, "windowDurationMins": 300},
+        }}),
+        NOW,
+    );
+    let later = NOW + schedule::DISPLAY_STALE_AFTER + 1;
+    assert!(usage(Provider::Codex, Some(&entry), later).stale);
+    let update = codex::parse_update(&json!({"rateLimits": {
+        "primary": {"usedPercent": 65, "windowDurationMins": 300},
+    }}))
+    .unwrap();
+    assert!(LiveReport::CodexLimits(update).apply(&mut entry.snapshot, later, later));
+    assert!(!usage(Provider::Codex, Some(&entry), later).stale);
+}
+
+#[test]
 fn a_phone_that_cant_start_work_isnt_told_whose_account_a_conversation_waits_for() {
     let wait = LimitWaitView {
         chat: TerminalId::new(),

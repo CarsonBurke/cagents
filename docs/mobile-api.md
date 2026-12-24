@@ -1626,7 +1626,7 @@ sign-ins aren't listed. Each account has:
 | `detail` | Why it is `unavailable`, or `limited` without a limit of its own, to show the person. |
 | `back_at` | When a `limited` account can take work again, when known. |
 | `observed_at` | When it was last read. |
-| `stale` | That is too long ago to take the figures as how things are now. |
+| `stale` | The figures of the limit nearest to stopping it are too old to take as how things are now. A running chat can have reported them since `observed_at`. |
 | `windows` | Its limits, each a `label`, a `left_percent` from 0 to 100, `resets_at` when known, and `refilled` when it has reset since it was read, so that `left_percent` no longer holds. |
 | `extra` | Paid use beyond the plan, in words. |
 

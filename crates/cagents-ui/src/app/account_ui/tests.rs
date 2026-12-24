@@ -988,7 +988,6 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
         (0.0, 100, 0, UsageStatus::Ok, ChipTone::Current),
         (1.3, 0, 130, UsageStatus::Ok, ChipTone::Exhausted),
         (0.5, 50, 50, UsageStatus::Warning, ChipTone::Low),
-        (0.5, 50, 50, UsageStatus::Limited, ChipTone::Exhausted),
     ] {
         let mut weekly = window(used, None);
         weekly.kind = WindowKind::Weekly;
@@ -1017,6 +1016,39 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
             assert_eq!(choice.tone, tone);
         }
     }
+}
+
+/// Claude can refuse an account without saying which limit it is at, while
+/// the figures read before still show some left.
+#[test]
+fn a_refused_account_is_out_of_usage_wherever_it_is_named() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 4);
+    let mut reading = snapshot(vec![window(0.9, None)], NOW);
+    reading.status = UsageStatus::Limited;
+    app.account_ui
+        .account_mut(&id)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(reading);
+    let account = app.account_ui.account(&id).unwrap();
+    let mode = AccountUsageDisplay::Left;
+    let bar = chip(account, "Claude", NOW, mode);
+    assert_eq!(
+        (bar.text.as_str(), bar.usage_fraction, bar.tone),
+        ("Out of usage", None, ChipTone::Exhausted)
+    );
+    assert_eq!(choice_chip(account, NOW, mode).text, "Out of usage");
+    let gauge = account_gauge(account, NOW, mode).unwrap();
+    assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
+    let choice = app.account_ui.choices(mode).0[&Provider::Claude]
+        .accounts
+        .iter()
+        .find(|choice| choice.id == id)
+        .unwrap();
+    assert!(choice.detail.ends_with("Out of usage"), "{}", choice.detail);
+    assert_eq!(choice.usage_fraction, None);
 }
 
 #[test]

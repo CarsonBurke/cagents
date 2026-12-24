@@ -298,16 +298,18 @@ much is left. It reads active accounts and any retained caller account from the
 selected daemon. Its table names each account by provider and by its email or
 label, which any `--account` accepts; a provider's system login is marked as
 such. It also shows defaults, current caller selection, the plan, and the window
-that limits the account most: what is left of it and when it resets. An
-ARCHIVED column appears when a listed account is archived. A stable ID is shown
+that limits the account most: what is left of it and when it resets. That is an
+account-wide window, or one model's allowance where the account has no other.
+`LEFT` reads `limited` for an account refused while its figures showed some
+left. An ARCHIVED column appears when a listed account is archived. A stable ID is shown
 only with `--ids`, or where nothing else names the account or tells two of one
 provider's accounts apart.
 The plan is named as the app's account badge names it; an account with no
 reading, or whose provider names no plan, reads `unknown` rather than a guessed
 plan. JSON keeps each account's stable `id` and `name`, adds `reference` (the
 shortest name that selects it alone, such as `plan1`), `plan` (null when unknown), the raw `rate_limit_tier`, `status`,
-`left` (`window`, `left_percent`, `resets_at` in Unix seconds), `observed_at`
-and `stale`; it omits the other windows, resets, credits and launch recipes,
+`left` (`window`, `left_percent`, `resets_at` in Unix seconds; null when no
+window says how the account stands), `observed_at` and `stale`; it omits the other windows, resets, credits and launch recipes,
 which `account info` shows. This request does not probe a provider CLI, so
 figures are as of the daemon's last reading. A default marker describes saved
 preferences, not a guarantee that the account is currently available for new
