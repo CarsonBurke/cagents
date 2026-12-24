@@ -131,6 +131,20 @@ pub enum TerminalEvent {
         matches: Vec<super::SearchMatch>,
         truncated: bool,
     },
+    /// The program put text on the clipboard, as OSC 52 asks. It is never told
+    /// what the clipboard holds.
+    ClipboardWrite {
+        clipboard: ProgramClipboard,
+        text: String,
+    },
+}
+
+/// The clipboard a program writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramClipboard {
+    Standard,
+    /// What a middle click pastes.
+    Primary,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +184,55 @@ pub enum TerminalKey {
     ArrowLeft,
     ArrowRight,
     Function(u8),
+    /// A key of the numeric keypad, which a program can tell from its twin on
+    /// the main keyboard.
+    Keypad(KeypadKey),
+    /// A modifier or lock key on its own, which types nothing.
+    Modifier(ModifierKey),
+}
+
+/// What a keypad key does at the moment: Num Lock makes the same key a digit or
+/// a movement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeypadKey {
+    Digit(u8),
+    Decimal,
+    /// The decimal key of a layout whose decimal sign isn't a full stop, and
+    /// the keypad's own comma.
+    Separator,
+    Divide,
+    Multiply,
+    Subtract,
+    Add,
+    Equal,
+    Enter,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    /// The middle key without Num Lock.
+    Begin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModifierKey {
+    ShiftLeft,
+    ShiftRight,
+    ControlLeft,
+    ControlRight,
+    AltLeft,
+    AltRight,
+    SuperLeft,
+    SuperRight,
+    CapsLock,
+    NumLock,
+    ScrollLock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

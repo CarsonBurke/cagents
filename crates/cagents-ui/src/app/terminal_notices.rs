@@ -152,6 +152,14 @@ pub(super) fn operation_notice(
             )
             .with_key(key(card, TerminalTopic::Output))
         }
+        // The pane keeps showing the output.
+        "wait for processes left running" => TransientNotice::warning(
+            Raised::Background,
+            format!(
+                "The program in {pane} ended, but something it started may still be running. Closing the pane asks before stopping it."
+            ),
+        )
+        .with_key(key(card, TerminalTopic::Output)),
         "review completed terminal" => TransientNotice::error(
             Raised::Background,
             format!("Couldn't show the final output of {pane}."),
@@ -225,6 +233,11 @@ fn details(operation: &str, message: &str) -> String {
 }
 
 impl Cagents {
+    /// Takes back [`sign_in_notice`], once there is nothing to try again.
+    pub(super) fn withdraw_sign_in_notice(&mut self, card: CardId) {
+        self.resolve_notice(key(card, TerminalTopic::Runtime));
+    }
+
     /// How a terminal notice names `card`: its tab's title, quoted.
     pub(super) fn terminal_notice_pane(&self, card: CardId) -> String {
         self.notice_pane_name(card)

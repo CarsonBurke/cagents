@@ -4,7 +4,7 @@ use crate::agent_execution::transcript::{DEFAULT_LIMIT, MAX_LIMIT};
 #[derive(Debug, clap::Args)]
 pub struct TranscriptArgs {
     /// A session, lineage or agent ID, or at least four characters of one; or
-    /// `parent`, the session that started this one.
+    /// `parent`, the one that started you.
     #[arg(value_name = "SESSION")]
     pub session: String,
     /// How many messages to show, newest last; tool calls and notices

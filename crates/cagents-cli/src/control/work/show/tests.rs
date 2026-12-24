@@ -151,7 +151,7 @@ fn what_is_not_known_is_said() {
     let text_of = text(&unheld);
     assert!(
         text_of.ends_with(
-            "\n\nNo session is known to have opened it, pushed to its branch or edited files there."
+            "\n\nNo chat or terminal is known to have opened it, pushed to its branch or edited files there."
         ),
         "{text_of}"
     );
@@ -168,9 +168,9 @@ fn what_is_not_known_is_said() {
 open, checks pass, review required; fix/login in /work/app/.worktrees/login
 https://github.com/acme/app/pull/7
 
-No session on this computer is known to have worked on it.
+No chat or terminal on this computer is known to have worked on it.
 
-The background service is still reading what earlier sessions did, so someone may be missing.
+The background service is still reading what earlier chats did, so someone may be missing.
 GitHub could not be read, so this may be out of date: could not resolve host"
     );
     let json = show_json(&unknown, NOW);
@@ -245,7 +245,7 @@ fn an_agent_in_the_worktree_is_listed_as_only_there() {
 SESSION   PROVIDER  STATE    CONTEXT
 1a2b3c4d  claude    working  in its worktree; \"Fix login\"
 
-No session on this computer is known to have worked on it.
+No chat or terminal on this computer is known to have worked on it.
 What an agent does shows here within a minute."
         ),
         "{listed}"
@@ -355,5 +355,5 @@ fn a_long_history_is_counted_past_the_first_rows() {
     let reviewer = shown.others[0].clone();
     shown.others = vec![reviewer; budget::DEFAULT_ROWS + 1];
     let text = text(&shown);
-    assert!(text.contains("\n+2 more sessions\n"), "{text}");
+    assert!(text.contains("\n+2 more chats and terminals\n"), "{text}");
 }

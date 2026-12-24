@@ -319,7 +319,7 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     assert_eq!(told.notice.raised, Raised::Asked);
     assert_eq!(
         told.notice.message,
-        "Update not installed: 1 session needed attention."
+        "Update not installed: 1 chat or terminal needed attention."
     );
     assert_eq!(told.notice.details.as_deref(), Some(reason));
     // The next check finds the same record and has nothing to add.
@@ -372,7 +372,7 @@ fn a_refused_update_shows_its_reasons_not_a_cancellation() {
     let earlier = startup_gate::update_failure(&job.message);
     assert_eq!(
         earlier.summary,
-        "Update not installed: 1 session needs attention"
+        "Update not installed: 1 chat or terminal needs attention"
     );
     assert_eq!(
         earlier.notice.details.as_deref(),
@@ -1689,7 +1689,9 @@ fn the_preview_counts_what_blocks_it_and_copies_as_one_text() {
         details
             .contains("Shell · project — Continues\nThe chat and its running work stay alive.\n")
     );
-    assert!(details.ends_with("Wait for starting sessions to finish opening.\n"));
+    assert!(details.ends_with(
+        "Chats and terminals are still starting. Wait for them to finish opening before updating.\n"
+    ));
 }
 
 #[test]
@@ -1715,7 +1717,7 @@ fn copied_review_keeps_diagnostics_out_and_preserves_recovery_actions() {
     );
     assert!(details.contains("try the update again"), "{details}");
     assert!(
-        details.contains("Wait for starting sessions to finish opening."),
+        details.contains("Chats and terminals are still starting. Wait for them to finish opening before updating."),
         "{details}"
     );
 
@@ -1898,7 +1900,7 @@ fn park_idle_confirmation_offers_one_click_action_and_distinguishes_live_blocker
     confirmation.terminal_command = Some("cagents daemon upgrade --version 9.8.7".into());
     let (label, digest) =
         park_idle_offer(&confirmation).expect("park-idle action should be offered");
-    assert_eq!(label, "Update anyway (park 2 idle sessions)");
+    assert_eq!(label, "Update anyway (park 2 idle chats)");
     assert!(
         terminal_handoff(&confirmation).is_none(),
         "parkable idle sessions must not send the user to an external terminal"

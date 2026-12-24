@@ -3499,7 +3499,7 @@ fn completed_terminal_history_routes_queries_after_the_event_forwarder_finishes(
 }
 
 #[test]
-fn terminal_search_results_are_delivered_only_to_the_requesting_window_and_never_replayed() {
+fn search_results_reach_only_the_requesting_window_and_neither_they_nor_copies_are_replayed() {
     let shared = Arc::new(crate::host::state::HostLock::new(test_host()));
     let recipe = crate::model::LaunchRecipe {
         unset_environment: Default::default(),
@@ -3541,6 +3541,14 @@ fn terminal_search_results_are_delivered_only_to_the_requesting_window_and_never
             query: "hit".into(),
             matches: Vec::new(),
             truncated: false,
+        },
+    );
+    record_event(
+        &Arc::downgrade(&shared),
+        id,
+        TerminalEvent::ClipboardWrite {
+            clipboard: crate::terminal::ProgramClipboard::Standard,
+            text: "copied once".into(),
         },
     );
     assert!(
@@ -4391,7 +4399,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         );
         assert!(
             reason.contains(
-                "after the update it carries on from where it stopped, where its conversation can, then takes the prompts queued behind it, in order"
+                "after the update it carries on from where it stopped, where its chat can, then takes the prompts queued behind it, in order"
             ),
             "{reason}"
         );

@@ -72,7 +72,7 @@ impl SourceImage {
                 != (u64::from(device as u32), inode)
         {
             return Err(invalid(
-                "The serving daemon is not the exact selected build",
+                "The serving background service is not the exact selected build",
             ));
         }
         let binaries = installed::digest(&layout.version_root, installed::CORE_PROGRAMS)?;
@@ -370,11 +370,11 @@ pub(crate) fn admit_held_source_return(
         )? != (u64::from(dev as u32), ino)
     {
         return Err(invalid(
-            "The held return did not start the exact source daemon",
+            "The held return did not start the exact original background service",
         ));
     }
     let process = reservation.original_process()?.ok_or_else(|| {
-        invalid("The original daemon did not record an exact held-return identity")
+        invalid("The original background service did not record an exact held-return identity")
     })?;
     reservation
         .plan
@@ -460,7 +460,7 @@ pub(super) fn try_held_source_return(
         started?;
         if !verified? {
             return Err(invalid(
-                "The original daemon did not record a usable held return",
+                "The original background service did not record a usable held return",
             ));
         }
     }
@@ -1125,7 +1125,7 @@ pub(super) fn record(
     let process = original
         .live_process
         .clone()
-        .ok_or_else(|| invalid("Missing original daemon process identity"))?;
+        .ok_or_else(|| invalid("Missing original background service process identity"))?;
     // Old installed launchers strictly decode the shared reservation. Publish
     // new evidence separately and make it durable before that reservation.
     cutover::persist(

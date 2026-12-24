@@ -1404,6 +1404,16 @@ impl Cagents {
         }
     }
 
+    /// A failed pane's way on when Retry isn't one.
+    pub(super) fn failed_pane_new_terminal(&self, card: CardId) -> Element<'_, Message> {
+        crate::ui_controls::button::primary("Open new terminal")
+            .id(card_control_id(card, "failure.new_terminal"))
+            .on_press_maybe((!self.terminal_close_in_progress(card)).then_some(
+                Message::TerminalFailure(super::terminal_failure::Action::NewTerminal(card)),
+            ))
+            .into()
+    }
+
     /// What a notice about `card`'s failure tells the reader to do in its
     /// pane, or nothing when the pane explains why it can't be retried yet.
     fn failed_pane_advice(&self, card: CardId) -> Option<&'static str> {

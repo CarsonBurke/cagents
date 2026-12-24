@@ -402,7 +402,7 @@ fn decode_numbered(
 }
 
 /// Whether GraphQL can ask about `number`: its `Int` is 32 bits.
-fn askable(number: u64) -> bool {
+pub(super) fn askable(number: u64) -> bool {
     number > 0 && number <= i32::MAX as u64
 }
 

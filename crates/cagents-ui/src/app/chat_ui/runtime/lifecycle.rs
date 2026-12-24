@@ -543,7 +543,6 @@ impl Runtime {
     pub(in crate::app) fn close_footer_menus(&mut self) {
         self.composer_actions = false;
         self.branch_picker = false;
-        self.replaced_default = None;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns

@@ -137,6 +137,7 @@ fn header_controls(
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -169,6 +170,7 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &shortcuts,
     };
@@ -226,6 +228,7 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &shortcuts,
         };
@@ -652,6 +655,7 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
@@ -797,6 +801,7 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
         editors: &[],
         device: None,
         current: None,
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -906,6 +911,7 @@ fn a_folder_projects_root_is_a_row_that_opens_it() {
         editors: &[],
         device: None,
         current: Some((key.project_id, key.worktree_id)),
+        focused: true,
         modal_open: false,
         shortcuts: &crate::settings::KeyboardShortcuts::default(),
     };
@@ -974,6 +980,7 @@ fn a_folder_projects_row_opens_its_own_actions() {
             editors: &[],
             device: None,
             current: None,
+            focused: true,
             modal_open: false,
             shortcuts: &crate::settings::KeyboardShortcuts::default(),
         };
@@ -1015,4 +1022,69 @@ fn a_folder_projects_row_opens_its_own_actions() {
     missing[0].unreachable = Some("Missing folder".into());
     state.refresh(4, &missing);
     assert_eq!(state.menu, None, "the row's menu closes with the row");
+}
+
+/// A row that says why its worktree is still there reports it after a moment
+/// in the focused pane, so that the status bar stops saying it too. In a pane
+/// that isn't focused, or under a dialog, it reports nothing until it is.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let mut kept = worktree("/src/repo/old", "old", 1);
+    kept.deletion = Some(RowDeletion::Failed {
+        reason: "It changed.".into(),
+        can_keep: true,
+        review: true,
+    });
+    let id = kept.id;
+    let projects = vec![project(
+        "repo",
+        vec![worktree("/src/repo", "main", 0), kept],
+    )];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    // The same widget tree, as the pane gains focus and a dialog opens over
+    // it and goes.
+    let start = std::time::Instant::now();
+    for (step, (focused, modal_open)) in [
+        (false, false),
+        (true, false),
+        (true, true),
+        (false, false),
+        (true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, modal_open, focused, &shortcuts),
+            Size::new(800.0, 600.0),
+            cache,
+            &mut renderer,
+        );
+        let mut frame = |seconds: u64| {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(10 * step as u64 + seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            messages.iter().any(
+                |message| matches!(message, Action::DeletionReasonShown(shown) if *shown == id),
+            )
+        };
+        assert!(!frame(0), "step {step}: not before a moment");
+        assert_eq!(frame(1), focused && !modal_open, "step {step}");
+        cache = ui.into_cache();
+    }
 }

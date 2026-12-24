@@ -206,7 +206,8 @@ impl Cagents {
     }
 
     fn open_sidebar_row_target(&mut self, target: OpenRow) -> (bool, Task<Message>) {
-        let (row, accepted, task) = match target {
+        let without_a_tab = self.put_away.cards().count();
+        let (row, accepted, mut task) = match target {
             OpenRow::Checkout {
                 row,
                 project,
@@ -264,6 +265,13 @@ impl Cagents {
         };
         if accepted {
             self.select_sidebar_rows(row, SelectionIntent::Navigate);
+            // One chat at a time comes back, which opening may have done.
+            if !matches!(row, SelectionRow::Card(_))
+                && self.put_away.cards().count() == without_a_tab
+                && let Some(card) = self.put_away_behind_row()
+            {
+                task = Task::batch([task, self.focus_attention_card(card)]);
+            }
         }
         (accepted, task)
     }
@@ -742,10 +750,7 @@ impl Cagents {
                 };
                 Task::batch([Self::reset_files_scroll_for(scope, &key), followup])
             }
-            SidebarAction::OpenSettings => Task::batch([
-                self.open_utility_card(CardKind::Settings),
-                self.read_startable_modes(),
-            ]),
+            SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => self.open_work(false),
             SidebarAction::NextDecision => self.open_next_decision(),

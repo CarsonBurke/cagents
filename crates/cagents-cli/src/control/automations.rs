@@ -160,7 +160,7 @@ pub(super) fn execute_with_context(
 /// Which automation answers each live session's prompts.
 fn answering_human(status: &cagents::automations::prompts::Status) -> String {
     if status.sessions.is_empty() {
-        return "No automation answers permission prompts in a live session".into();
+        return "No automation answers permission prompts in a live chat or terminal".into();
     }
     let mut lines = vec!["SESSION\tANSWERED BY\tSTATE".to_owned()];
     lines.extend(status.sessions.iter().map(|coverage| {
@@ -168,11 +168,7 @@ fn answering_human(status: &cagents::automations::prompts::Status) -> String {
             "{}\t{}\t{}",
             coverage.session,
             coverage.name,
-            if coverage.on {
-                "on"
-            } else {
-                "off for this session"
-            }
+            if coverage.on { "on" } else { "off" }
         )
     }));
     lines.join("\n")
@@ -340,7 +336,7 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     if !detail.is_empty() {
                         detail.push_str("; ");
                     }
-                    detail.push_str("session release pending");
+                    detail.push_str("its chat is still being released");
                 }
                 if let Some(skipped) = skipped_occurrences_human(run, now_ms) {
                     if !detail.is_empty() {
@@ -806,7 +802,7 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
         assert!(human.contains("1 min ago"));
-        assert!(human.contains("At capacity: Try later; session release pending"));
+        assert!(human.contains("At capacity: Try later; its chat is still being released"));
         assert!(
             human.ends_with(
                 "\nhint: `cagents automation history --before-ms 60000 \
@@ -883,7 +879,9 @@ mod tests {
             };
             let grouped_human = history_human(&grouped_page, "cagents automation history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
-            assert!(grouped_human.contains("At capacity: Try later; session release pending"));
+            assert!(
+                grouped_human.contains("At capacity: Try later; its chat is still being released")
+            );
             assert!(grouped_human.contains(&page.firings[0].id.to_string()));
             assert!(grouped_human.contains("Morning check"));
             assert!(grouped_human.ends_with("lists earlier runs"));

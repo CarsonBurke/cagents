@@ -917,24 +917,107 @@ impl Cagents {
 
     /// Closes `card` once it has served its purpose, as a sign-in that worked
     /// has, for a reader who pressed no Close. What its terminal started may
-    /// be theirs by now, as the browser a sign-in opened is, so while any of
-    /// it runs the pane stays as it is.
+    /// be theirs by now, as the browser a sign-in opened is, so the daemon is
+    /// asked first, whether or not the strip on screen has the pane, and only
+    /// its word that nothing runs closes it. Anything else leaves the pane as
+    /// it is, with nothing said.
     pub(super) fn tidy_ended_terminal(&mut self, card: CardId) -> Task<Message> {
-        if self.ended_terminal(card).is_none()
-            || self.chat_close_dialog_visible()
-            || self.pane_close_owned(card)
-            || self.another_close_under_way(card)
+        if self.tidying_waits(card) || self.pane_close_owned(card) {
+            return Task::none();
+        }
+        // What the pane holds, or where else it shows, isn't known.
+        if self.shared_views.quarantined.contains(&card)
+            || self.shared_views.held_ended.contains(&card)
+            || self.shared_views_unanswered()
+            || self.pane_transfer_pending(card)
         {
             return Task::none();
         }
-        if !self.workspace.order().any(|id| id == card) {
-            return self.retire_offstrip_card(card);
-        }
+        let Some(session) = self.ended_terminal(card).cloned() else {
+            return Task::none();
+        };
         self.reset_shared_removal_for_new_close(card);
-        let close = self.close_card_as(card, false, true);
-        self.terminal_close_state.tidying =
-            (self.terminal_close_state.completed_release == Some(card)).then_some(card);
-        close
+        // Close would say why it kept the pane; nobody pressed it here.
+        let earlier = self.status.take();
+        let captured = self.prepare_shared_removal(card);
+        self.status = earlier;
+        if !captured {
+            self.reset_shared_removal_for_new_close(card);
+            return Task::none();
+        }
+        self.terminal_close_state.tidying = Some(card);
+        self.release_ended_pane(card, session, false)
+    }
+
+    /// Whether [`Self::tidy_ended_terminal`] would leave `card` for now, as
+    /// another pane is closing.
+    pub(super) fn tidying_waits(&self, card: CardId) -> bool {
+        self.chat_close_dialog_visible() || self.another_close_under_way(card)
+    }
+
+    /// Settles [`Self::tidy_ended_terminal`] with the daemon's answer.
+    fn tidied_terminal(
+        &mut self,
+        card: CardId,
+        result: Result<CompletedCloseOutcome, String>,
+    ) -> Task<Message> {
+        let (basis, absent) = match result {
+            Ok(CompletedCloseOutcome::Closed) => (None, false),
+            Ok(CompletedCloseOutcome::ClosedWithBasis(basis)) => (Some(basis), false),
+            Ok(CompletedCloseOutcome::NotHostedWithBasis(basis)) => (Some(basis), true),
+            kept => {
+                tracing::debug!(%card, ?kept, "kept a finished terminal's pane");
+                self.reset_shared_removal_for_new_close(card);
+                return self.next_queued_card_close();
+            }
+        };
+        // Another window changed the pane meanwhile, so it is theirs.
+        if let Some(basis) = basis
+            && !self.accept_shared_removal_receipt(card, basis)
+        {
+            self.reset_shared_removal_for_new_close(card);
+            return self.next_queued_card_close();
+        }
+        // The strip can have changed while the daemon answered.
+        if !self.workspace.order().any(|id| id == card) {
+            return Task::batch([
+                self.retire_offstrip_card(card),
+                self.next_queued_card_close(),
+            ]);
+        }
+        if absent {
+            self.terminal_close_state.proven_gone_cards.insert(card);
+        }
+        self.terminal_close_state.closed_cards.insert(card);
+        self.request_card_removal(card)
+    }
+
+    /// Asks the daemon to release the terminal that ended as `session` in
+    /// `card`, ending what still runs for it only if `allow_active`.
+    fn release_ended_pane(
+        &mut self,
+        card: CardId,
+        session: TerminalSession,
+        allow_active: bool,
+    ) -> Task<Message> {
+        let authority = self.terminal_cleanup_authority(card);
+        let endpoint = self.card_endpoint(card);
+        self.terminal_close_state.completed_release = Some(card);
+        cosmic::task::future(async move {
+            let source = session.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                release_ended_terminal(endpoint, source, &authority, allow_active, &[])
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::CompletedTerminalClosed {
+                card,
+                session: Box::new(session),
+                allow_active,
+                result: result.map(Box::new),
+            }
+        })
     }
 
     /// Closes `card` from outside the strip on screen, which has no widget
@@ -1065,29 +1148,12 @@ impl Cagents {
             return self.request_card_removal(card);
         }
         if let Some(session) = self.ended_terminal(card).cloned() {
-            let authority = self.terminal_cleanup_authority(card);
-            let endpoint = self.card_endpoint(card);
-            self.terminal_close_state.completed_release = Some(card);
+            let release = self.release_ended_pane(card, session, allow_active);
             let out_of_sight = if allow_active {
                 self.hide_closing_pane(card)
             } else {
                 Task::none()
             };
-            let release = cosmic::task::future(async move {
-                let source = session.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    release_ended_terminal(endpoint, source, &authority, allow_active, &[])
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result);
-                Message::CompletedTerminalClosed {
-                    card,
-                    session: Box::new(session),
-                    allow_active,
-                    result: result.map(Box::new),
-                }
-            });
             return Task::batch([out_of_sight, release]);
         }
         if self.pending_terminal_spawn(card) {
@@ -1195,17 +1261,8 @@ impl Cagents {
             }
             return self.next_queued_card_close();
         }
-        if tidying
-            && !matches!(
-                &result,
-                Ok(CompletedCloseOutcome::Closed
-                    | CompletedCloseOutcome::ClosedWithBasis(_)
-                    | CompletedCloseOutcome::NotHostedWithBasis(_))
-            )
-        {
-            tracing::debug!(%card, ?result, "kept a finished terminal's pane");
-            self.reset_shared_removal_for_new_close(card);
-            return self.next_queued_card_close();
+        if tidying {
+            return self.tidied_terminal(card, result);
         }
         let absent = matches!(&result, Ok(CompletedCloseOutcome::NotHostedWithBasis(_)));
         match result {

@@ -10,7 +10,7 @@
 //! terminal's worker drops the release of a key it doesn't hold, so the one the
 //! keyboard sends after the focus returns doesn't reach the program twice.
 
-use cagents::terminal::{KeyInput, TerminalSendError};
+use cagents::terminal::{KeyInput, KeyModifiers, TerminalSendError};
 use cagents_terminal_client::TerminalSurface;
 use cosmic::iced::keyboard::key::Physical;
 
@@ -27,7 +27,15 @@ struct HeldKey {
 
 impl HeldKeys {
     pub fn contains(&self, physical: Physical) -> bool {
-        self.0.iter().any(|held| held.physical == physical)
+        self.held(physical).is_some()
+    }
+
+    /// The release owed for a key still down, naming the key as its press did.
+    pub fn held(&self, physical: Physical) -> Option<&KeyInput> {
+        self.0
+            .iter()
+            .find(|held| held.physical == physical)
+            .map(|held| &held.release)
     }
 
     /// Notes a press, or a repeat of one, that `terminal` accepted.
@@ -41,9 +49,26 @@ impl HeldKeys {
         }
     }
 
-    /// The keyboard released this key itself.
-    pub fn forget(&mut self, physical: Physical) {
-        self.0.retain(|held| held.physical != physical);
+    /// Sends the release of a key that came up, or returns `None` when the
+    /// program was sent no press of it. The key keeps the name its press had: a
+    /// Shift or Num Lock that changed since would make a keypad key another
+    /// one, and leave the first held. One a busy terminal refused is still
+    /// owed, and goes when the terminal is left.
+    pub fn release_key(
+        &mut self,
+        physical: Physical,
+        modifiers: KeyModifiers,
+    ) -> Option<Result<(), TerminalSendError>> {
+        let index = self.0.iter().position(|held| held.physical == physical)?;
+        let held = &self.0[index];
+        let sent = held.terminal.key(KeyInput {
+            modifiers,
+            ..held.release.clone()
+        });
+        if !matches!(sent, Err(TerminalSendError::Full)) {
+            self.0.swap_remove(index);
+        }
+        Some(sent)
     }
 
     /// Sends the release of every key still down. Returns false when a busy
