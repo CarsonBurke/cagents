@@ -914,23 +914,34 @@ fn send_source(
         device,
         |received| sent(received, total),
         active,
-        |part| match legacy {
-            Some(provider) => client
-                .device_operation_until(
-                    crate::device_service::Operation::StageFilePart(part.legacy(provider)),
-                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
-                )
-                .map_err(|error| part_failure(error, device, rule))
-                .and_then(|reply| legacy_reply(reply, device, rule)),
-            None => client
-                .request_named_until(
-                    part,
-                    std::time::Instant::now() + super::image_upload::TRANSFER_STALL,
-                )
-                .map_err(|error| part_failure(error, device, rule))?
-                .ok_or_else(|| unexpected_reply(device, rule)),
+        |part| {
+            let until = std::time::Instant::now() + patience(&part);
+            match legacy {
+                Some(provider) => client
+                    .device_operation_until(
+                        crate::device_service::Operation::StageFilePart(part.legacy(provider)),
+                        until,
+                    )
+                    .map_err(|error| part_failure(error, device, rule))
+                    .and_then(|reply| legacy_reply(reply, device, rule)),
+                None => client
+                    .request_named_until(part, until)
+                    .map_err(|error| part_failure(error, device, rule))?
+                    .ok_or_else(|| unexpected_reply(device, rule)),
+            }
         },
     )
+}
+
+/// How long the device may take over `part`. The last one is answered once
+/// the whole file is on its disk, which takes longer than a stalled link.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn patience(part: &TerminalFilePart) -> std::time::Duration {
+    if part.offset + part.bytes.len() as u64 >= part.total {
+        crate::control::DEVICE_OPERATION_DEADLINE
+    } else {
+        super::image_upload::TRANSFER_STALL
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -1210,6 +1221,22 @@ mod tests {
 
     fn partials(store: &std::path::Path) -> usize {
         std::fs::read_dir(store.join(".partial")).unwrap().count()
+    }
+
+    #[test]
+    fn only_the_last_part_waits_for_the_devices_disk() {
+        let part = |offset| {
+            super::patience(&TerminalFilePart {
+                upload: uuid::Uuid::nil(),
+                name: "handbook.pdf".into(),
+                total: 8,
+                sha256: String::new(),
+                offset,
+                bytes: vec![0; 4],
+            })
+        };
+        assert_eq!(part(0), super::super::image_upload::TRANSFER_STALL);
+        assert_eq!(part(4), crate::control::DEVICE_OPERATION_DEADLINE);
     }
 
     #[test]
