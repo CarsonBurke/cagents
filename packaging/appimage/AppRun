@@ -11,7 +11,7 @@ notify() {
         timeout 5 gdbus call --session --dest org.freedesktop.Notifications \
             --object-path /org/freedesktop/Notifications \
             --method org.freedesktop.Notifications.Notify \
-            cagents 0 '' "$1" "$2" '[]' '{}' -1
+            cagents 0 '' "$1" "$2" '[]' '{}' 10000
     fi >/dev/null 2>&1 || :
 }
 # Shows a failure until the person closes it, where the desktop has a dialog.
@@ -30,6 +30,8 @@ show_failure() {
 }
 fail() {
     printf 'cagents AppImage: %s\n' "$*" >&2
+    # The next double-click needn't wait for this one's dialog to close.
+    exec 9<&-
     show_failure "$*"
     exit 1
 }
@@ -37,7 +39,7 @@ appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 IFS= read -r version < "$appdir/VERSION"
 stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 [[ $version =~ ^$stable$ ]] || fail 'invalid bundled version'
-: "${HOME:?HOME is not set}"
+[[ -n ${HOME:-} ]] || fail 'HOME is not set'
 data_home=${XDG_DATA_HOME:-"$HOME/.local/share"}
 [[ $HOME == /* && $data_home == /* ]] || fail 'HOME and XDG_DATA_HOME must be absolute'
 prefix=$data_home/cagents-install
@@ -58,12 +60,21 @@ owned() {
 unset APPIMAGE APPDIR OWD ARGV0
 expected=-
 open_after_stage=1
-if [[ ! -e $current && ! -L $current ]]; then
+# Holds descriptor 9 while this image installs. A system without flock goes on
+# without it.
+lock_install() {
+    mkdir -p -- "$data_home" 2>/dev/null && [[ -r $data_home ]] ||
+        fail "cannot use the folder $data_home"
+    exec 9<"$data_home"
+    ! command -v flock >/dev/null || flock "$@" 9
+}
+if [[ (! -e $current && ! -L $current) || -e $current/.cagents-retained-candidate-v1.json ]]; then
     # A second double-click waits here for the first one's install, then opens
     # what it installed.
-    mkdir -p -- "$data_home"
-    exec 9<"$data_home"
-    ! command -v flock >/dev/null || flock 9 || :
+    if ! lock_install -n; then
+        ! on_desktop || notify cagents 'cagents is still installing. It opens when that is done.'
+        flock 9
+    fi
 fi
 if [[ -e $current || -L $current ]]; then
     [[ -L $current ]] || fail 'invalid installed selection'
@@ -103,6 +114,10 @@ if [[ -e $current || -L $current ]]; then
         # Keep the existing UI open so it can offer the staged update.
         "$existing/bin/cagents" ui "$@"
         open_after_stage=0
+        # Another double-click is adding this update, or just did. The app is
+        # open either way.
+        lock_install -n || exit 0
+        [[ $(readlink -- "$current") == "$expected" ]] || exit 0
     fi
 fi
 
@@ -113,14 +128,16 @@ if [[ $open_after_stage == 1 ]]; then
 fi
 # The installer describes an update for review. This says what applies here,
 # and passes on what went wrong.
-errors=$(mktemp)
+errors=$(mktemp 2>/dev/null) || fail "cannot write to ${TMPDIR:-/tmp}. Is the disk full?"
 trap 'rm -f -- "$errors"' EXIT
 if ! CAGENTS_ARCHIVE=$appdir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz \
     CAGENTS_CHECKSUMS=$appdir/SHA256SUMS \
     sh "$appdir/install.sh" --version "$version" --prefix "$prefix" \
         --stage-only --appimage-current "$expected" >/dev/null 2>"$errors" 9<&-; then
-    reason=$(tail -n 1 -- "$errors")
-    [[ $(wc -l < "$errors") -le 1 ]] || head -n -1 -- "$errors" >&2
+    cat -- "$errors" >&2
+    # The installer names the cause first; what ran it adds only that it failed.
+    reason=$(sed -n '/^cagents-install: /{s///p;q}' "$errors")
+    [[ -n $reason ]] || reason=$(tail -n 1 -- "$errors")
     fail "${reason:-the installer stopped without saying why}"
 fi
 cat -- "$errors" >&2

@@ -82,6 +82,19 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
             [self.appdir / "AppRun"], env=self.environment, capture_output=True, text=True, timeout=10,
         )
 
+    def launch_twice(self, version):
+        self.prepare(version)
+        launches = [
+            subprocess.Popen([self.appdir / "AppRun"], env=self.environment,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        results = []
+        for launch in launches:
+            _, stderr = launch.communicate(timeout=20)
+            results.append((launch.returncode, stderr))
+        return results
+
     def test_first_and_equal_launch_install_once_and_open_installed_cli(self):
         for _ in range(2):
             result = self.launch("9.10.0")
@@ -116,13 +129,29 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
         self.desktop("zenity", "notify-send")
         self.executable(
             self.appdir / "install.sh",
-            "#!/bin/sh\necho 'a note' >&2\necho 'install.sh: not enough disk space' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'cagents-install: archive extraction failed' >&2\n"
+            "echo 'cagents: installer failed (exit status: 1)' >&2\nexit 1\n",
         )
         result = self.launch("9.10.0")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("a note\ncagents AppImage: install.sh: not enough disk space\n", result.stderr)
-        self.assertIn("zenity --error", self.log.read_text())
-        self.assertIn("not enough disk space", self.log.read_text())
+        self.assertIn("cagents: installer failed (exit status: 1)\n", result.stderr)
+        self.assertRegex(self.log.read_text(), "zenity --error .*--text=archive extraction failed\n")
+
+    def test_a_folder_it_cannot_write_to_is_shown_too(self):
+        self.desktop("zenity")
+        self.root.joinpath("data with spaces").write_text("a file, not a folder")
+        self.assertEqual(self.launch("9.10.0").returncode, 1)
+        self.assertRegex(self.log.read_text(), "zenity --error .*cannot use the folder .*data with spaces")
+
+    def test_opening_an_update_twice_adds_it_once_and_reports_no_failure(self):
+        self.desktop("zenity")
+        self.installed("9.9.10")
+        installer = self.appdir / "install.sh"
+        self.executable(installer, installer.read_text().replace("mkdir -p", "sleep 1\nmkdir -p", 1))
+        self.assertEqual([code for code, _ in self.launch_twice("9.10.0")], [0, 0])
+        self.assertEqual(sorted(self.log.read_text().splitlines()), [
+            "open existing ui", "open existing ui", "stage 9.10.0 from versions/9.9.10",
+        ])
 
     def test_a_failure_without_a_dialog_becomes_a_notification(self):
         self.desktop("notify-send")
@@ -134,15 +163,8 @@ printf 'open existing %s\\n' "$1" >>"$CALLS"
     def test_a_second_double_click_waits_and_opens_the_same_install(self):
         installer = self.appdir / "install.sh"
         self.executable(installer, installer.read_text().replace("mkdir -p", "sleep 1\nmkdir -p", 1))
-        self.prepare("9.10.0")
-        launches = [
-            subprocess.Popen([self.appdir / "AppRun"], env=self.environment,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            for _ in range(2)
-        ]
-        for launch in launches:
-            _, stderr = launch.communicate(timeout=20)
-            self.assertEqual(launch.returncode, 0, stderr)
+        for code, stderr in self.launch_twice("9.10.0"):
+            self.assertEqual(code, 0, stderr)
         self.assertEqual(self.log.read_text().splitlines(), [
             "stage 9.10.0 from -", "open installed ui", "open installed ui",
         ])
