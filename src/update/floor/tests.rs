@@ -100,6 +100,8 @@ struct FakeSource {
     retire_listed_chat_in_inventory: Option<(TerminalId, Arc<AtomicBool>)>,
     change_after_interrupt: bool,
     title_after_interrupt: Option<(TerminalId, String)>,
+    /// A conversation given a title as the windows save.
+    title_before_window_close: Option<(TerminalId, String)>,
     cancel_on_interrupt: Option<PathBuf>,
 }
 
@@ -379,6 +381,13 @@ impl FloorSource for FakeSource {
         &mut self,
         daemon: &impact::DaemonImpact,
     ) -> Result<Option<impact::Preview>, UpdateError> {
+        if let Some((id, title)) = self.title_before_window_close.take() {
+            for item in &mut self.preview.daemon.as_mut().unwrap().sessions {
+                if item.id == id {
+                    item.title.clone_from(&title);
+                }
+            }
+        }
         if self.late_turns > 0 && self.late_turn.is_none() {
             self.late_turns -= 1;
             self.late_turn = self
@@ -881,6 +890,7 @@ fn fixture() -> FakeSource {
         retire_listed_chat_in_inventory: None,
         change_after_interrupt: false,
         title_after_interrupt: None,
+        title_before_window_close: None,
         cancel_on_interrupt: None,
     }
 }
@@ -1450,13 +1460,17 @@ fn changed_owner_after_interrupt_never_prepares_or_stops_service() {
     source.assert_running_panes_are_unmarked();
 }
 
+/// A title names a reviewed chat, whichever chat gets one and whether or not
+/// the sidebar names it already. Another owner is still refused.
 #[test]
-fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
+fn stopping_a_turn_can_publish_the_title_of_a_reviewed_conversation() {
     for (interrupted_title, saved_label, owner_changed) in [
         (true, true, false),
         (true, false, false),
         (false, true, false),
+        (false, false, false),
         (true, true, true),
+        (true, false, true),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
@@ -1479,7 +1493,9 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
             &mut source,
             Duration::from_secs(1),
         );
-        if interrupted_title && saved_label && !owner_changed {
+        if owner_changed {
+            assert!(settled.unwrap_err().to_string().contains("Chats changed"));
+        } else {
             let settled = settled.unwrap();
             assert_eq!(settled.labels.names, preview.labels.names);
             let renamed = settled
@@ -1491,9 +1507,39 @@ fn stopping_a_turn_can_publish_the_title_of_its_saved_conversation() {
                 .unwrap();
             assert_eq!(renamed.title, title);
             assert_eq!(renamed.disposition, impact::Disposition::Resumes);
-        } else {
-            assert!(settled.unwrap_err().to_string().contains("Chats changed"));
         }
+    }
+}
+
+/// A chat can also get its title only as the windows save, whether the update
+/// interrupted turns or waited for them.
+#[test]
+fn a_title_published_while_windows_save_does_not_end_a_confirmed_update() {
+    for policy in [impact::Policy::Interrupt, impact::Policy::WhenIdle] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let (mut source, chat) = interrupt_fixture();
+        source.preview.labels.names.remove(&chat);
+        if policy == impact::Policy::WhenIdle {
+            let daemon = source.preview.daemon.as_mut().unwrap();
+            daemon.policy = policy;
+            for item in &mut daemon.sessions {
+                if item.id == chat {
+                    item.disposition = impact::Disposition::Resumes;
+                }
+            }
+        }
+        source.windows_drained = true;
+        source.title_before_window_close = Some((chat, "Title published by the provider".into()));
+        let preview = source.preview.clone();
+        quiesce_source(path, &mut job(path), &preview, true, &mut source).unwrap();
+        let events = source.events.lock().unwrap().clone();
+        assert!(
+            events
+                .iter()
+                .any(|event| event == "PrepareConfirmedUpgrade accepted"),
+            "{events:?}"
+        );
     }
 }
 

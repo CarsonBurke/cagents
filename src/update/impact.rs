@@ -2636,7 +2636,7 @@ impl Preview {
         observed
     }
 
-    /// See [`DaemonImpact::covers`].
+    /// See [`DaemonImpact::covers`]. A reviewed owner's new title is covered.
     pub fn covers(&self, observed: &Self) -> bool {
         self.consents(observed, Stage::Confirmed)
     }
@@ -2713,8 +2713,14 @@ impl Preview {
                 };
                 // The daemon comparison above proved these are the same owners
                 // and only permitted activity settlement or shrinking task sets.
-                // Keep titles, other source reasons, saved outcomes and notices
-                // so settling work cannot conceal any other change to the review.
+                // Keep other source reasons, saved outcomes and notices so
+                // settling work cannot conceal any other change to the review.
+                // A title is part of a review until it is answered. From then
+                // on it only names the same owner, and a chat can get one
+                // whenever its turn ends.
+                if stage == Stage::Confirmed {
+                    session.title.clone_from(&now.title);
+                }
                 session.disposition = now.disposition;
                 session.paired_input_pending = now.paired_input_pending;
                 // A wait doesn't approve interruption. For work that will

@@ -269,6 +269,30 @@ fn a_confirmed_idle_wait_goes_on_when_a_reviewed_idle_chat_works_again() {
     }
 }
 
+/// A chat gets its title from its provider, often as its turn ends. That names
+/// the chat the person confirmed, so the wait for it goes on. An unanswered
+/// review shows the new name as a new review, and another owner still asks.
+#[test]
+fn a_confirmed_wait_goes_on_when_a_reviewed_chat_gets_a_title() {
+    let reviewed = working_preview();
+    let mut titled = reviewed.clone();
+    titled.daemon.as_mut().unwrap().sessions[0].title = "Fix the login page".into();
+    for approval in [Approval::Granted, Approval::Required] {
+        let mut review = Review::new(impact::Policy::WhenIdle, reviewed.clone(), approval);
+        let nonce = review.nonce.clone();
+        review.observe(titled.clone());
+        assert_eq!(review.approval, approval);
+        assert_eq!(review.nonce == nonce, approval == Approval::Granted);
+        assert_eq!(review.preview, titled);
+    }
+    titled.daemon.as_mut().unwrap().sessions[0]
+        .identity
+        .push_str(" replacement owner");
+    let mut review = Review::new(impact::Policy::WhenIdle, reviewed, Approval::Granted);
+    review.observe(titled);
+    assert_eq!(review.approval, Approval::Required);
+}
+
 /// Closing a chat or terminal while a confirmed update waits leaves the answer
 /// standing, under either way of updating. An unanswered review of the same
 /// change is asked again, and so is anything that took the closed one's place.
