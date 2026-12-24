@@ -302,6 +302,19 @@ impl Pending {
         all
     }
 
+    /// Keeps everything a device is still being sent for a draft that stays
+    /// while the chat it is addressed to reopens, which ends the transfers.
+    /// A message waiting for them waits to be sent with them again.
+    pub(super) fn keep_reopened(&mut self) {
+        if self.sources.is_empty() {
+            return;
+        }
+        let send = self.admission.pending_send_mode();
+        self.admission.cancel_send();
+        let sources = self.sources.drain().map(|(_, source)| source).collect();
+        self.keep_unsent(sources, unsent::REOPENED.into(), send);
+    }
+
     /// What a device hasn't received of a draft whose pane is being replaced,
     /// for the next one to offer. What is still on its way ends with the pane.
     pub(super) fn left_unsent(&self) -> Option<Unsent> {
@@ -3213,6 +3226,37 @@ pub(super) mod tests {
         app.stash_unsent_chat(card);
         assert_eq!(
             app.chat_ui.unsent_attachments[&card].caption(),
+            format!("{} The file wasn't attached.", unsent::REOPENED)
+        );
+    }
+
+    /// A chat that reconnects gets a new target with its draft in place. What a
+    /// device was being sent for it can't arrive any more, and is offered again.
+    #[test]
+    fn a_reconnected_chat_keeps_what_was_being_sent() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("reconnected"));
+        let old = chat_runtime(&app, card).target;
+        let target = Target {
+            generation: old.generation.wrapping_add(1),
+            ..old
+        };
+        let runtime = app.chat_runtime_mut(old).unwrap();
+        let id = runtime.begin_attachment_insert().id();
+        let files = vec![PathBuf::from("/fixture/first.txt")];
+        let pending = &mut runtime.attachment_inserts;
+        pending.sources.insert(id, Source::Files(files));
+        assert!(
+            runtime.has_unsent_words_or_attachments(),
+            "what is on its way is part of the draft"
+        );
+        runtime.retarget(target);
+        let pending = &runtime.attachment_inserts;
+        assert_eq!(pending.count(), 0);
+        assert!(pending.sources.is_empty());
+        assert_eq!(
+            pending.unsent.as_ref().unwrap().caption(),
             format!("{} The file wasn't attached.", unsent::REOPENED)
         );
     }

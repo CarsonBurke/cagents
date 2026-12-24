@@ -378,7 +378,7 @@ impl Runtime {
     /// than whitespace, or an attachment.
     pub(super) fn has_unsent_words_or_attachments(&self) -> bool {
         !self.unsent_attachments().is_empty()
-            || self.attachment_inserts.unsent.is_some()
+            || self.attachment_inserts.owes_device()
             || !self.unsent_text().trim().is_empty()
     }
 

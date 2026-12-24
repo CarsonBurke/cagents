@@ -1906,6 +1906,7 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
+            self.attachment_inserts.keep_reopened();
             self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
