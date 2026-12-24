@@ -1156,6 +1156,9 @@ struct ItemPlan {
     /// row that does.
     own: bool,
     report: Option<String>,
+    /// What a list of the matches says of each of the two.
+    row: Arc<whole::Row>,
+    report_row: Arc<whole::Row>,
     source: Weak<chat::Item>,
     expand: bool,
     parts: Vec<String>,
@@ -1520,18 +1523,22 @@ impl Runtime {
             return;
         };
         let (window, places) = find_places(self);
-        let mut found: Vec<(u64, String)> = accepted
+        let mut found: Vec<_> = accepted
             .groups
             .iter()
             .flat_map(|(_, plans)| plans.iter())
             .flat_map(|plan| {
-                let own = plan.own.then(|| canonical(&plan.id));
-                own.into_iter().chain(plan.report.as_deref())
+                let own = plan.own.then(|| (canonical(&plan.id), &plan.row));
+                let report = plan.report.as_deref();
+                own.into_iter()
+                    .chain(report.map(|report| (report, &plan.report_row)))
             })
-            .filter_map(|item| Some((*places.get(item)?, item.to_owned())))
+            .filter_map(|(item, row)| Some((*places.get(item)?, item.to_owned(), row.clone())))
             .collect();
-        found.sort_unstable();
-        found.dedup();
+        found.sort_unstable_by(|(at, item, _), (other_at, other, _)| {
+            (at, item).cmp(&(other_at, other))
+        });
+        found.dedup_by(|(at, item, _), (other_at, other, _)| at == other_at && item == other);
         self.find_navigation.whole.window(window, places, found);
     }
 
@@ -1693,6 +1700,8 @@ impl Runtime {
                     id: item.id.clone(),
                     own: true,
                     report: None,
+                    row: Arc::default(),
+                    report_row: Arc::default(),
                     source: Arc::downgrade(item),
                     expand: true,
                     parts: Vec::new(),
@@ -1913,6 +1922,32 @@ fn raw_scan_inner(
             let mut whole = seen;
             let mut folds = Vec::new();
             let mut report = None;
+            let mut report_row = Arc::default();
+            // What the list of the matches says of an item, `folded` being
+            // the texts its row draws besides its own.
+            let row = |item: &chat::Item, folded: &[&str]| {
+                let mut excerpt = find::Excerpt::new(&query);
+                let home = input.home.as_deref();
+                excerpt.read_item(item, &input.directory, home, current)?;
+                let author = find::Author::of(item);
+                if let ItemContent::Text { text, .. } | ItemContent::Delivery { body: text, .. } =
+                    &item.content
+                    && let Some(read) = pull_request_links::rendition(text, &input.labels)
+                {
+                    let written = find::Reading::Written;
+                    excerpt.read(&read, written, author, (false, false), current)?;
+                }
+                for text in folded {
+                    let prose = find::Reading::Prose;
+                    excerpt.read(text, prose, author, (false, false), current)?;
+                }
+                let (found, passage) = excerpt.found().unzip();
+                Some(Arc::new(whole::Row {
+                    author: Some(found.unwrap_or(author)),
+                    at: item.started_at.or(item.at),
+                    passage,
+                }))
+            };
             // What a coordinating step said and collected is drawn, folded,
             // in its open detail; a match there opens the detail and unfolds
             // the part it is in.
@@ -1981,11 +2016,12 @@ fn raw_scan_inner(
                             && look(reported)? == everything
                         {
                             report = Some(canonical(&reported.id).to_owned());
-                            folds.push((place, part, everything));
+                            report_row = row(reported, &[])?;
+                            folds.push((place, part, text, everything));
                         }
                     } else {
                         whole |= found;
-                        folds.push((place, part, found));
+                        folds.push((place, part, text, found));
                     }
                 }
             }
@@ -1995,7 +2031,7 @@ fn raw_scan_inner(
             let entire = matched || folds.iter().any(|(.., found)| *found == everything);
             let worth = |found: find::Seen| found == everything || (own && !entire && found != 0);
             let mut opened = HashSet::new();
-            for (place, part, _) in folds.iter().filter(|(.., found)| worth(*found)) {
+            for (place, part, ..) in folds.iter().filter(|(.., found)| worth(*found)) {
                 let part = super::coordination::step_part(*place, part);
                 charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
                 parts.push(format!("{}#{part}", item.id));
@@ -2071,10 +2107,26 @@ fn raw_scan_inner(
                 _ => false,
             };
             if own || report.is_some() {
+                let row = if own {
+                    let folded: Vec<_> = folds
+                        .iter()
+                        .filter(|(_, part, ..)| part != super::coordination::REPORT_PART)
+                        .map(|(_, _, text, _)| *text)
+                        .collect();
+                    row(item, &folded)?
+                } else {
+                    Arc::default()
+                };
+                for row in [&row, &report_row] {
+                    let passage = row.passage.as_ref();
+                    charge(passage.map_or(0, |words| words.text.len() + words.marks.len() * 16))?;
+                }
                 plans.push(ItemPlan {
                     id: item.id.clone(),
                     own,
                     report,
+                    row,
+                    report_row,
                     source: Arc::downgrade(item),
                     expand: (raw_disclosure && matched) || delivery || row_parts,
                     parts,

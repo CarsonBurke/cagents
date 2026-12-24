@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::VecDeque, ops::Range, path::Path};
 use unicode_casefold::UnicodeCaseFold;
 
+mod passage;
+pub use passage::{Author, Excerpt, Passage};
+
 /// The longest query that is searched for, in bytes.
 pub const QUERY_LIMIT: usize = 4096;
 /// The most matches one answer lists.
@@ -81,7 +84,7 @@ pub struct Place {
 }
 
 /// An item that holds the text.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Match {
     pub item: String,
     /// How many items come before it in the daemon's copy.
@@ -90,6 +93,15 @@ pub struct Match {
     /// the part of a long output that is not shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<String>,
+    /// What a list of the matches says of it. A daemon that predates this
+    /// says none of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Author>,
+    /// When it was written, in Unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passage: Option<Passage>,
 }
 
 /// Leaves out the words, which a log must not hold.
@@ -100,7 +112,8 @@ impl std::fmt::Debug for Match {
             .field("item", &self.item)
             .field("index", &self.index)
             .field("hidden", &self.hidden.is_some())
-            .finish()
+            .field("author", &self.author)
+            .finish_non_exhaustive()
     }
 }
 
@@ -760,6 +773,28 @@ pub fn captions<'a>(
     }
 }
 
+/// The bodies of a loaded item, each with which of its two it is of and how it
+/// reads.
+fn texts(item: &Item) -> Vec<(usize, &str, Reading)> {
+    let texts: Vec<(usize, &str)> = match &item.content {
+        ItemContent::Text { text, .. } => vec![(0, text)],
+        ItemContent::Delivery { body, .. } => vec![(0, body)],
+        ItemContent::Command { output, .. } => vec![(0, output)],
+        ItemContent::Changes { changes, .. } => changes
+            .iter()
+            .map(|change| (0, change.diff.as_str()))
+            .collect(),
+        ItemContent::Tool { input, output, .. } => vec![(0, input), (1, output)],
+        ItemContent::Image { description, .. } => vec![(0, description)],
+        ItemContent::WebSearch { .. } => Vec::new(),
+    };
+    let bodies = bodies(item);
+    texts
+        .into_iter()
+        .map(|(body, text)| (body, text, bodies[body].unwrap_or(Reading::Written)))
+        .collect()
+}
+
 /// Which of the query's terms a loaded item holds. `None` when it is no longer
 /// wanted.
 pub fn look_in_item(
@@ -777,21 +812,8 @@ pub fn look_in_item(
             return Some(seen);
         }
     }
-    let [first, second] = bodies(item);
-    let texts: Vec<(&str, Option<Reading>)> = match &item.content {
-        ItemContent::Text { text, .. } => vec![(text, first)],
-        ItemContent::Delivery { body, .. } => vec![(body, first)],
-        ItemContent::Command { output, .. } => vec![(output, first)],
-        ItemContent::Changes { changes, .. } => changes
-            .iter()
-            .map(|change| (change.diff.as_str(), first))
-            .collect(),
-        ItemContent::Tool { input, output, .. } => vec![(input, first), (output, second)],
-        ItemContent::Image { description, .. } => vec![(description, first)],
-        ItemContent::WebSearch { .. } => Vec::new(),
-    };
-    for (text, reading) in texts {
-        seen |= query.look(text, reading.unwrap_or(Reading::Written), seen, current)?;
+    for (_, text, reading) in texts(item) {
+        seen |= query.look(text, reading, seen, current)?;
         if seen == everything {
             break;
         }

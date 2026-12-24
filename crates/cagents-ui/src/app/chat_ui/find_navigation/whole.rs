@@ -2,10 +2,11 @@
 //! window, which the window finds itself, and those beyond it, which the
 //! daemon finds a part at a time. It says how many there are once that is
 //! known, and where the next one is as soon as nothing nearer can turn up.
-use crate::chat::find::{Earlier, Found, Place, Start};
+use crate::chat::find::{Author, Earlier, Found, Passage, Place, Start};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     ops::Range,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -23,9 +24,21 @@ pub(in crate::app::chat_ui) struct Hit {
     pub item: String,
     /// The words around the text where a long output leaves it out.
     pub hidden: Option<String>,
+    /// What a list of the matches says of it.
+    pub row: Arc<Row>,
     /// Whether the daemon found it. One only the window found goes when the
     /// window no longer finds it.
     daemon: bool,
+}
+
+/// Who wrote what a match holds, when, and the words around the text. A daemon
+/// that predates the list says none of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct Row {
+    pub author: Option<Author>,
+    /// In Unix milliseconds.
+    pub at: Option<u64>,
+    pub passage: Option<Passage>,
 }
 
 /// The loaded part of the conversation, as counts of the items before it and
@@ -306,7 +319,7 @@ impl Whole {
         &mut self,
         mut window: Window,
         mut places: HashMap<String, u64>,
-        mut found: Vec<(u64, String)>,
+        mut found: Vec<(u64, String, Arc<Row>)>,
     ) {
         // Earlier messages may have moved what is known without a word here.
         // The next answer says by how much; until then this window would
@@ -331,20 +344,28 @@ impl Whole {
         if behind > 0 {
             window.items = window.items.start + behind..window.items.end + behind;
             places.values_mut().for_each(|at| *at += behind);
-            found.iter_mut().for_each(|(at, _)| *at += behind);
+            found.iter_mut().for_each(|(at, ..)| *at += behind);
         }
-        let loaded: HashMap<u64, &str> = found.iter().map(|(at, id)| (*at, id.as_str())).collect();
+        let loaded: HashMap<u64, &str> =
+            found.iter().map(|(at, id, _)| (*at, id.as_str())).collect();
         self.hits.retain(|at, hit| {
             !window.items.contains(at)
                 || (places.get(hit.item.as_str()) == Some(at)
                     && (hit.daemon || loaded.get(at) == Some(&hit.item.as_str())))
         });
-        for (at, item) in found {
-            self.hits.entry(at).or_insert(Hit {
-                item,
-                hidden: None,
-                daemon: false,
-            });
+        for (at, item, row) in found {
+            // What is loaded is as it is drawn, and as new.
+            match self.hits.entry(at) {
+                Entry::Occupied(mut hit) => hit.get_mut().row = row,
+                Entry::Vacant(hit) => {
+                    hit.insert(Hit {
+                        item,
+                        hidden: None,
+                        row,
+                        daemon: false,
+                    });
+                }
+            }
         }
         self.window = window;
         self.places = places;
@@ -536,9 +557,22 @@ impl Whole {
             if self.searched_window_holds(found.index) && !self.places.contains_key(&found.item) {
                 continue;
             }
+            let row = self
+                .hits
+                .get(&found.index)
+                .filter(|hit| hit.item == found.item && self.searched_window_holds(found.index))
+                .map(|hit| hit.row.clone())
+                .unwrap_or_else(|| {
+                    Arc::new(Row {
+                        author: found.author,
+                        at: found.at,
+                        passage: found.passage.map(Passage::checked),
+                    })
+                });
             let hit = Hit {
                 item: found.item,
                 hidden: found.hidden,
+                row,
                 daemon: true,
             };
             self.hits.insert(found.index, hit);

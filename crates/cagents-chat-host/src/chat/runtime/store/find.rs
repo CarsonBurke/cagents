@@ -7,8 +7,8 @@ use super::{
 use crate::chat::{
     Item, ItemContent,
     find::{
-        Earlier, Found, MATCH_LIMIT, Match, Place, QUERY_LIMIT, Query, Reading, Request, Seen,
-        Start, Stream, captions,
+        Author, Earlier, Excerpt, Found, MATCH_LIMIT, Match, Place, QUERY_LIMIT, Query, Reading,
+        Request, Seen, Start, Stream, captions,
     },
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -28,6 +28,10 @@ const LEASE: Duration = Duration::from_secs(5);
 /// How much is quoted around text in the part of an output left out.
 const QUOTE_BEFORE: usize = 24;
 const QUOTE_AFTER: usize = 40;
+/// How much is read around text in a long output for the line a list of the
+/// matches shows.
+const AROUND_BEFORE: usize = 400;
+const AROUND_AFTER: usize = 1200;
 
 impl CacheReader {
     pub(in crate::chat::runtime) fn find(&self, request: &Request) -> Result<Found, String> {
@@ -210,8 +214,14 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                 .as_str()
                 .map_err(|error| error.to_string())?;
             let mut captioned = 0;
+            let mut excerpt = Excerpt::new(&query);
             for text in captions(&item.content, directory, home) {
-                captioned |= look(&query, &text, Reading::Written, captioned);
+                let held = look(&query, &text, Reading::Written, captioned);
+                if held != 0 {
+                    captioned |= held;
+                    let author = Author::of(&item);
+                    excerpt.read(&text, Reading::Written, author, (false, false), &|| true);
+                }
             }
             let outcome = if captioned == query.everything() {
                 Outcome::Holds(None, None)
@@ -224,6 +234,7 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                     resumed,
                     captioned,
                     &query,
+                    &mut excerpt,
                     &mut budget,
                 )?
             };
@@ -231,10 +242,14 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                 Outcome::Absent(at) => grows = at,
                 Outcome::Holds(at, hidden) => {
                     grows = at;
+                    let (author, passage) = excerpt.found().unzip();
                     found.matches.push(Match {
                         item: id.to_owned(),
                         index,
                         hidden,
+                        author: author.or_else(|| Some(Author::of(&item))),
+                        at: item.started_at.or(item.at),
+                        passage,
                     });
                 }
                 Outcome::Unfinished((field, byte, seen)) => {
@@ -292,6 +307,7 @@ fn in_bodies(
     resumed: Option<Inside>,
     captioned: Seen,
     query: &Query,
+    excerpt: &mut Excerpt<'_>,
     budget: &mut Budget,
 ) -> Result<Outcome, StoreError> {
     let everything = query.everything();
@@ -325,7 +341,12 @@ fn in_bodies(
             let text =
                 String::from_utf8_lossy(&read_field(db, id, field as i64, 0, length)?).into_owned();
             budget.take(length);
-            seen |= look(query, &text, reading, seen);
+            let held = look(query, &text, reading, seen);
+            if held != 0 {
+                seen |= held;
+                let author = Author::of_body(item, field);
+                excerpt.read(&text, reading, author, (false, false), &|| true);
+            }
         } else {
             let known = seen;
             let paused = written(
@@ -351,6 +372,21 @@ fn in_bodies(
     }
     if seen != everything {
         return Ok(Outcome::Absent(grows));
+    }
+    for Spot { field, at, .. } in &spots {
+        let length = lengths[*field];
+        let start = at.start.saturating_sub(AROUND_BEFORE);
+        let end = at.start.saturating_add(AROUND_AFTER).min(length);
+        let bytes = read_field(db, id, *field as i64, start, end)?;
+        budget.take(bytes.len());
+        excerpt.read(
+            &String::from_utf8_lossy(&bytes),
+            // A message too long to read as Markdown matches as written.
+            Reading::Written,
+            Author::of_body(item, *field),
+            (start > 0, end < length),
+            &|| true,
+        );
     }
     // A step's long output is one row that shows its first and last lines.
     let excerpted = matches!(
@@ -740,6 +776,52 @@ mod tests {
         assert_eq!(ids(&again), [("log", 1)]);
         assert!(again.matches[0].hidden.is_some(), "more lines came after");
         assert_eq!(again.newest, found.newest);
+    }
+
+    #[test]
+    fn a_match_says_who_wrote_it_and_the_words_around_the_text() {
+        let mut asked = text("asked", "Why does the **linker**\nrun out?");
+        asked.role = Role::User;
+        asked.at = Some(7);
+        let output = format!(
+            "{}needle in here{}",
+            "x \n".repeat(80_000),
+            " y".repeat(9_000)
+        );
+        let store = store(
+            vec![
+                asked,
+                text("answered", "It links with too many jobs."),
+                tool("step", &output),
+            ],
+            false,
+        );
+        let one = |query: &str| {
+            let found = store.find(&request(query, Start::Newest)).unwrap();
+            assert!(!format!("{found:?}").contains(query), "a log never has it");
+            let [found] = &found.matches[..] else {
+                panic!("one match: {found:?}")
+            };
+            let passage = found.passage.clone().unwrap();
+            let marked: Vec<_> = passage
+                .marks
+                .iter()
+                .map(|mark| passage.text[mark.clone()].to_owned())
+                .collect();
+            assert_eq!(marked, [query]);
+            (found.author.unwrap(), found.at, passage.text)
+        };
+        let words = "Why does the linker run out?".to_owned();
+        assert_eq!(one("linker"), (Author::Person, Some(7), words));
+        let words = "It links with too many jobs.".to_owned();
+        assert_eq!(one("jobs"), (Author::Agent, None, words));
+        // Both from its middle, however long it is.
+        let (author, _, words) = one("needle");
+        assert_eq!(author, Author::Output);
+        assert!(words.starts_with("… x") && words.ends_with(" …"), "{words}");
+        assert!(words.len() < 200);
+        let words = "Build".to_owned();
+        assert_eq!(one("Build"), (Author::Step, None, words));
     }
 
     #[test]

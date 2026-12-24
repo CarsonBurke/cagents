@@ -27,7 +27,7 @@ fn found(at: u64) -> Match {
     Match {
         item: name(at),
         index: at,
-        hidden: None,
+        ..Match::default()
     }
 }
 fn name(at: u64) -> String {
@@ -52,7 +52,9 @@ fn show_named(
             items,
         },
         places,
-        at.iter().map(|at| (*at, name(*at))).collect(),
+        at.iter()
+            .map(|at| (*at, name(*at), Arc::default()))
+            .collect(),
     );
 }
 /// Asks as the window does, and takes `found` for the answer.
@@ -518,7 +520,7 @@ fn what_the_window_holds_but_does_not_draw_is_not_counted() {
     part.matches.push(Match {
         item: "undrawn".into(),
         index: 90,
-        hidden: None,
+        ..Match::default()
     });
     reply(&mut whole, part);
     assert_eq!(whole.len(), 1);

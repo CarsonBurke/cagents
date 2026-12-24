@@ -1856,6 +1856,7 @@ mod tests {
                 item: "item".into(),
                 index: 3,
                 hidden: Some("… the linker exited …".into()),
+                ..Match::default()
             }],
             start: 5,
             end: 3,

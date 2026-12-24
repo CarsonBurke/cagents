@@ -4664,7 +4664,7 @@ pub(super) fn found_before_the_window(app: &mut Cagents, target: Target) -> Task
         matches: vec![Match {
             item: "old-100".into(),
             index: 100,
-            hidden: None,
+            ..Match::default()
         }],
         start: 328,
         end: 0,
@@ -4770,6 +4770,53 @@ fn several_words_find_the_messages_that_hold_them_all() {
         runtime.find_navigation.whole.missing(Instant::now()),
         Some(Missing::Older)
     );
+}
+
+#[test]
+fn a_match_keeps_who_wrote_it_when_and_the_words_around_it() {
+    use chat::find::Author;
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        let mut asked = item("asked", chat::Role::User, text("Why did the linker stop?"));
+        Arc::make_mut(&mut asked).at = Some(5);
+        let ran = ItemContent::Command {
+            label: "Build it".into(),
+            command: "make".into(),
+            working_directory: String::new(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Failed,
+            exit_code: Some(1),
+            duration_ms: None,
+            output: "cc\nlinker: out of memory\n".into(),
+        };
+        snapshot.items = vec![
+            asked,
+            item("ran", chat::Role::Assistant, ran),
+            presentation_text("said", "The **linker**\nran out."),
+        ];
+    });
+    drop(find_navigation::find_for_test(
+        &mut app,
+        target,
+        "linker".into(),
+    ));
+    let whole = &chat_runtime(&app, card).find_navigation.whole;
+    let row = |at| {
+        let row = &whole.hit(at).unwrap().row;
+        let passage = row.passage.clone().unwrap();
+        let [mark] = &passage.marks[..] else {
+            panic!("one word is marked: {passage:?}")
+        };
+        assert_eq!(&passage.text[mark.clone()], "linker");
+        (row.author.unwrap(), row.at, passage.text)
+    };
+    let words = "Why did the linker stop?".to_owned();
+    assert_eq!(row(0), (Author::Person, Some(5), words));
+    let words = "cc linker: out of memory".to_owned();
+    assert_eq!(row(1), (Author::Output, None, words));
+    let words = "The linker ran out.".to_owned();
+    assert_eq!(row(2), (Author::Agent, None, words));
+    assert!(!format!("{whole:?}").contains("linker"), "for a log");
 }
 
 #[test]
