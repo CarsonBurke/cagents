@@ -29,9 +29,15 @@ const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
     + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
     + 40.0;
 
-/// The id of the strip of tabs in the title bar.
+/// The id of the scrolling row of tabs in the title bar.
 pub(super) fn tabs_id() -> widget::Id {
     widget::Id::new("workspace.tabs")
+}
+
+/// The id of the whole tab strip: the tabs and the new tab control pinned
+/// after them.
+pub(super) fn tab_strip_id() -> widget::Id {
+    widget::Id::new("workspace.tab-strip")
 }
 
 /// Shape once when cached chrome changes, with the same font and size as the tab.
@@ -143,10 +149,9 @@ pub(super) struct State {
     /// the tab to the viewport edge - including a reveal triggered by merely
     /// hovering an already-visible tab under focus-follows-mouse.
     tabs_offset: f32,
-    /// How wide the header last laid the strip out. The tabs fill it once
-    /// they shrink, so the room they share comes from the layout rather than
-    /// from a reckoning of the header's other controls, which put the new
-    /// tab control out of view whenever it ran long.
+    /// How wide the header last laid the strip out, for revealing a tab and
+    /// for holding the tabs' width under the pointer. The tabs themselves are
+    /// sized as the strip is laid out, which this trails by a frame.
     tabs_strip_width: Option<f32>,
     /// The width the tabs shared when the pointer came over the strip, and
     /// which tabs shared it. A close or a retitle under the pointer keeps it,
@@ -989,7 +994,7 @@ impl Cagents {
         &mut self,
         action: Action,
     ) -> (Task<Message>, Option<Projection>) {
-        // The strip's width is read only while drawing the tabs.
+        // The strip's width is read only to reveal a tab or hold its width.
         let projection = matches!(
             action,
             Action::HoverTab(_) | Action::UnhoverTab(_) | Action::TabsMeasured(_)
@@ -2395,26 +2400,41 @@ impl Cagents {
         hold.holds(available, &shown)
     }
 
-    /// The strip's room and the width its tabs share: what they would take
-    /// now, unless the pointer holds the width they had (see `tabs_hold`).
+    /// How wide the strip was last laid out. Until the header has laid it
+    /// out, that is reckoned from the window and the header's other controls.
+    fn last_tab_strip_width(&self) -> f32 {
+        self.chrome_ui.tabs_strip_width.unwrap_or_else(|| {
+            self.workspace.viewport_width()
+                - self.workspace_header_width()
+                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+        })
+    }
+
+    /// [`Self::tab_strip_geometry_in`] the strip as it was last laid out.
     fn tab_strip_geometry(&self) -> (f32, f32) {
-        let (available, live) = self.live_tab_strip_geometry();
+        self.tab_strip_geometry_in(self.last_tab_strip_width())
+    }
+
+    /// The room of a strip `strip` wide and the width its tabs share: what
+    /// they would take now, unless the pointer holds the width they had (see
+    /// `tabs_hold`).
+    fn tab_strip_geometry_in(&self, strip: f32) -> (f32, f32) {
+        let (available, live) = self.live_tab_strip_geometry_in(strip);
         let shown: Vec<_> = self.workspace.shown().collect();
         let width =
             crate::tab_strip::tab_width(self.chrome_ui.tabs_hold.get(), live, &shown, available);
         (available, width)
     }
 
-    /// The strip's room and the width its tabs would share now.
+    /// [`Self::live_tab_strip_geometry_in`] the strip as it was last laid out.
     fn live_tab_strip_geometry(&self) -> (f32, f32) {
-        // Until the header has laid the strip out, the room is reckoned from
-        // the window and the header's other controls.
-        let strip = self.chrome_ui.tabs_strip_width.unwrap_or_else(|| {
-            self.workspace.viewport_width()
-                - self.workspace_header_width()
-                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
-        });
+        self.live_tab_strip_geometry_in(self.last_tab_strip_width())
+    }
+
+    /// The room of a strip `strip` wide and the width its tabs would share
+    /// now.
+    fn live_tab_strip_geometry_in(&self, strip: f32) -> (f32, f32) {
         // The new tab control follows the tabs, after the gap that follows
         // every tab.
         let available = (strip - design::PRIMARY_CONTROL_SIZE).max(0.0);
@@ -2448,18 +2468,16 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let (available, width) = self.tab_strip_geometry();
+        let strip = self.last_tab_strip_width();
+        let (available, width) = self.tab_strip_geometry_in(strip);
         if available <= 0.0 {
             return Task::none();
         }
-        // The strip's viewport is `available` plus the trailing "new tab"
-        // control that shares the scrollable row.
         let Some(offset) = crate::tab_strip::reveal_offset(
             index,
             self.workspace.shown().count(),
             width,
-            design::PRIMARY_CONTROL_SIZE,
-            available + design::PRIMARY_CONTROL_SIZE,
+            strip,
             self.chrome_ui.tabs_offset,
         ) else {
             return Task::none();
@@ -2467,20 +2485,16 @@ impl Cagents {
         workspace_widget::scroll_to(tabs_id(), offset).map(cosmic::Action::App)
     }
 
-    /// One compact navigation strip, independent of pane widths and camera offset.
-    pub(super) fn workspace_chrome<'a>(
-        &'a self,
-        content: Element<'a, Message>,
-    ) -> Element<'a, Message> {
-        let (_, tab_width) = self.tab_strip_geometry();
+    /// The tabs, and the new tab control after them, of a strip `strip` wide.
+    fn tab_strip(&self, strip: f32) -> Element<'_, Message> {
+        let (_, tab_width) = self.tab_strip_geometry_in(strip);
         let tabs = self
             .workspace
             .shown()
             .map(|id| self.column_header(id, self.workspace.focused() == Some(id), tab_width))
-            .chain(std::iter::once(self.new_tab_control()))
             .collect();
         let generation = self.workspace_view_generation;
-        let tabs = crate::tab_strip::reorderable(
+        crate::tab_strip::reorderable(
             tabs_id(),
             tabs,
             design::PRIMARY_CONTROL_SIZE,
@@ -2498,12 +2512,25 @@ impl Cagents {
                     event: WorkspaceViewportEvent::Reordered { card, before },
                 }),
             },
-            Some(crate::tab_strip::Hover {
-                // Answered while the pointer stays, whether or not the hold
-                // still fits the strip: `refresh_tabs_hold` renews it.
-                held: self.chrome_ui.tabs_hold.is_held(),
-                on_hover: Box::new(|over| Message::ChromeUi(Action::TabsHover(over))),
-            }),
+            self.new_tab_control(),
+        )
+    }
+
+    /// One compact navigation strip, independent of pane widths and camera offset.
+    pub(super) fn workspace_chrome<'a>(
+        &'a self,
+        content: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        // Built as it is laid out, so that the frame that resizes the strip
+        // draws its tabs at their new width.
+        let tabs = crate::ui_controls::responsive(|size| self.tab_strip(size.width))
+            .height(Length::Shrink);
+        let tabs = crate::interaction::hover_region(
+            widget::container(tabs).id(tab_strip_id()),
+            // Answered while the pointer stays, whether or not the hold
+            // still fits the strip: `refresh_tabs_hold` renews it.
+            self.chrome_ui.tabs_hold.is_held(),
+            |over| Message::ChromeUi(Action::TabsHover(over)),
         );
         let actions = widget::row::with_children(self.workflow_header())
             .spacing(space::XXS)
@@ -3043,9 +3070,13 @@ impl Cagents {
             .and_then(|suffix| title.strip_suffix(suffix))
             .unwrap_or(title);
         let status = self.tab_status(id, labels.starting);
+        let attention = self.tab_attention(id);
         // A status takes the place of the tab's mark, as a browser's loading
         // or crashed tab does, rather than a slot after the title: on a
-        // shrunk tab every trailing icon is title the reader cannot see.
+        // shrunk tab every trailing icon is title the reader cannot see. So
+        // does what the agent is up to there, which a wider tab shows after
+        // its title; the tab's tip says all of it.
+        let mut trailing_attention = sidebar::attention_indicator(attention);
         let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3056,11 +3087,14 @@ impl Cagents {
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            Some(TabMark::Own) | None => {
-                self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
-            }
+            Some(TabMark::Own) | None => match attention.state().filter(|_| compact) {
+                Some(state) => {
+                    trailing_attention = None;
+                    sidebar::attention_mark(state, design::ROW_ICON_SIZE)
+                }
+                None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
+            },
         };
-        let attention = self.sidebar_state.card_attention(id);
         let mut title_children = vec![
             widget::container(mark)
                 .center_x(f32::from(design::ROW_ICON_SIZE))
@@ -3161,9 +3195,7 @@ impl Cagents {
                     .into(),
             );
         }
-        if let Some(indicator) = sidebar::attention_indicator(self.tab_attention(id)) {
-            children.push(indicator);
-        }
+        children.extend(trailing_attention);
         // A shrunk tab keeps its room for the title: the switch stays in
         // the tab's menu, where the close control has no equivalent.
         if focused && !compact && self.chat_switch_available(id) {

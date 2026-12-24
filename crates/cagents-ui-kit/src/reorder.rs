@@ -640,6 +640,23 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                 return;
             }
             let clipped = layout.bounds().intersection(viewport);
+            // A tab dragged past the last one onto the control pinned after
+            // the tabs, which lies outside their scrollable, is still over
+            // the strip.
+            let pinned = if *alt {
+                0.0
+            } else {
+                crate::tab_strip::PINNED_WIDTH
+            };
+            let dragged = cursor.land().position().filter(|point| {
+                clipped.is_some_and(|bounds| {
+                    Rectangle {
+                        width: bounds.width + pinned,
+                        ..bounds
+                    }
+                    .contains(*point)
+                })
+            });
             if !cancel
                 && !shell.is_event_captured()
                 && matches!(
@@ -682,7 +699,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                 }
             }
             if let Some(drag) = state.drag.as_mut() {
-                if let Some(point) = cursor.position() {
+                if let Some(point) = dragged {
                     drag.position = point;
                     drag.moved |= point.distance(drag.origin) >= THRESHOLD;
                 }
@@ -702,10 +719,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Reorder<'_, Message> {
                     Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
                 ) {
                     let drag = state.drag.take().unwrap();
-                    if cursor
-                        .position()
-                        .is_some_and(|point| clipped.is_some_and(|bounds| bounds.contains(point)))
-                    {
+                    if dragged.is_some() {
                         if drag.moved {
                             let successor =
                                 before(items, drag.source, drag.position.x - layout.bounds().x);
