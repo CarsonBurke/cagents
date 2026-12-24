@@ -181,7 +181,7 @@ pub(super) enum NoticeKey {
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// The device's home disk is almost full, said once until it has room.
-    DiskFull,
+    DiskNearlyFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
     /// Queuing the work of the worktree at this path for stewarding.
