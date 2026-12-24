@@ -37,6 +37,10 @@ import time
 SETTING = "CAGENTS_UNIT_STORE"
 SIZE_SETTING = "CAGENTS_UNIT_STORE_GIB"
 DEFAULT_GIB = 40
+# Beside that, for crates from outside the repository. Every edit makes new
+# units of the repository's own, which in one budget soon push these out,
+# though they hardly ever change and all of them are small together.
+OUTSIDE_GIB = 10
 GIB = 1024 ** 3
 # Below this much free space the store keeps a quarter of its size.
 PRESSED_FREE_BYTES = 80 * GIB
@@ -45,6 +49,8 @@ ENTRIES_TRIED = 64
 # Changing what a key covers or an entry holds starts a new store.
 FORMAT = "v1"
 JOURNAL = "unit-store.jsonl"
+# An empty file in the entry of a crate from outside the repository.
+OUTSIDE = "outside"
 JOURNAL_BYTES = 1024 * 1024
 # What outputs name instead of the slot's directory.
 VIRTUAL = "/cagents-slot"
@@ -348,6 +354,8 @@ class Unit:
             status = os.stat(real)
             compiler.append([real, status.st_size, status.st_mtime_ns])
         manifest = Path(os.environ["CARGO_MANIFEST_DIR"])
+        self.outside = (not manifest.is_relative_to(self.workspace)
+                        or manifest.is_relative_to(self.workspace / "vendor"))
         package = []
         if manifest.is_relative_to(self.workspace):
             package = [[self.portable(str(path)), file_digest(path)]
@@ -525,6 +533,8 @@ class Unit:
                 "crate": self.crate, "inputs": inputs, "environment": tracked, "outputs": outputs,
                 "dep_info": dep_info,
                 "diagnostics": [self.portable(line.decode()) for line in diagnostics]}))
+            if self.outside:
+                (staged / OUTSIDE).touch()
             with contextlib.suppress(FileExistsError):
                 staged.rename(folder / entry)
         except OSError as error:
@@ -552,7 +562,8 @@ class Unit:
                 file.write(line)
 
     def trim(self):
-        """Drop the units used longest ago once the store outgrows its size."""
+        """Drop the units used longest ago once the store outgrows its size,
+        apart for the repository's own crates and those from outside it."""
         stamp = self.store / "trimmed"
         with contextlib.suppress(OSError):
             if time.time() - stamp.stat().st_mtime < TRIM_SECONDS:
@@ -564,17 +575,18 @@ class Unit:
                 return
             stamp.touch()
             setting = os.environ.get(SIZE_SETTING, "")
-            budget = (int(setting) if setting.isdecimal() else DEFAULT_GIB) * GIB
+            budgets = {False: (int(setting) if setting.isdecimal() else DEFAULT_GIB) * GIB,
+                       True: OUTSIDE_GIB * GIB}
             if shutil.disk_usage(self.store).free < PRESSED_FREE_BYTES:
-                budget //= 4
+                budgets = {outside: budget // 4 for outside, budget in budgets.items()}
             entries = []
             for path in self.store.glob("??/*/*/entry.json"):
                 with contextlib.suppress(OSError):
-                    size = sum(file.stat().st_size for file in os.scandir(path.parent))
-                    entries.append((path.stat().st_mtime_ns, size, path.parent))
-            for _, size, path in sorted(entries, reverse=True):
-                budget -= size
-                if budget < 0:
+                    sizes = {file.name: file.stat().st_size for file in os.scandir(path.parent)}
+                    entries.append((path.stat().st_mtime_ns, sum(sizes.values()), path.parent, OUTSIDE in sizes))
+            for _, size, path, outside in sorted(entries, reverse=True):
+                budgets[outside] -= size
+                if budgets[outside] < 0:
                     self.drop(path)
                     with contextlib.suppress(OSError):
                         path.parent.rmdir()  # Unless it holds other entries.
