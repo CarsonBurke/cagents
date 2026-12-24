@@ -159,7 +159,7 @@ fn a_file_changed_lately_shows_on_disk() {
 fn a_worktree_that_holds_work_is_read_ever_less_often() {
     let facts = |oid: &str| (Some(oid.to_owned()), Some(1));
     let now = Instant::now();
-    let holds = Stays::Holds("it holds ignored files".into());
+    let holds = Stays::Lasting("it holds ignored files".into());
     let after = |stays: &Stays, oid: &str, before: Option<&Rest>| {
         Rest::after(stays, facts(oid), before, now)
     };
@@ -178,6 +178,6 @@ fn a_worktree_that_holds_work_is_read_ever_less_often() {
     assert_eq!(after(&holds, "b", Some(&fourth)).length, STAYS);
 
     let busy = after(&"a pane opens in it".into(), "a", Some(&fourth));
-    assert_eq!(busy.length, BUSY);
+    assert_eq!(busy.length, USED);
     assert_eq!(after(&holds, "a", Some(&busy)).length, STAYS);
 }

@@ -21,16 +21,20 @@ impl Handle {
         request: &PlanClearing,
     ) -> Result<ClearingPlan, String> {
         let subject = self.subject(host, &request.scope, &request.item)?;
-        self.clearing_plan_of(host, &subject, &self.0.cancellation)
+        let (plan, stays) = self.clearing_plan_of(host, &subject, &self.0.cancellation)?;
+        Ok(ClearingPlan {
+            plan,
+            stays: stays.map(|stays| stays.to_string()),
+        })
     }
 
-    /// [`Self::clearing_plan`] for a card already found.
+    /// [`Self::clearing_plan`] for a card already found, with why it stays.
     pub(in crate::host::work) fn clearing_plan_of(
         &self,
         host: &SharedHost,
         subject: &Subject,
         cancellation: &CancellationToken,
-    ) -> Result<ClearingPlan, String> {
+    ) -> Result<(RemovalPlan, Option<Stays>), String> {
         let path = &subject.request.path;
         let inspection =
             analysis::inspect(&subject.request, cancellation).map_err(|error| error.to_string())?;
@@ -41,20 +45,39 @@ impl Handle {
             .default_branch_ref(path, cancellation)
             .map_err(|error| error.to_string())?;
         let stays = loses(&plan, default.as_deref())
-            .or_else(|| in_recent_use(&subject.item, now_ms))
+            .map(Stays::Lasting)
+            .or_else(|| in_recent_use(&subject.item, now_ms).map(Stays::Passing))
             .or_else(
                 || match repository.disposable_ignored_directories(path, cancellation) {
-                    Ok(disposable) => holds_ignored(&plan, &disposable),
-                    Err(error) => Some(format!(
+                    Ok(disposable) => holds_ignored(&plan, &disposable).map(Stays::Lasting),
+                    Err(error) => Some(Stays::Passing(format!(
                         "the project's list of disposable folders can't be read: {error}"
-                    )),
+                    ))),
                 },
             )
             // Last, since it reads every process.
             .or_else(|| {
-                super::super::super::worktree_removal::ensure_removable_now(host, path).err()
+                super::super::super::worktree_removal::ensure_removable_now(host, path)
+                    .err()
+                    .map(Stays::Passing)
             });
-        Ok(ClearingPlan { plan, stays })
+        Ok((plan, stays))
+    }
+}
+
+/// Why a landed worktree stays.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::host::work) enum Stays {
+    /// Something uses it, or may.
+    Passing(String),
+    /// Its removal would lose what it holds, or it couldn't be read.
+    Lasting(String),
+}
+
+impl std::fmt::Display for Stays {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Passing(reason) | Self::Lasting(reason)) = self;
+        formatter.write_str(reason)
     }
 }
 

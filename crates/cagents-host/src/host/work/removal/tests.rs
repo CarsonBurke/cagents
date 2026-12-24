@@ -1,15 +1,14 @@
 use super::*;
-#[cfg(target_os = "linux")]
-use crate::{
-    host::work::finished::Stays,
-    terminal_ipc::ServerMessage,
-    workspace_model::{delta::ViewRevision, views},
-    worktree_content::Verdict,
-};
 use crate::{
     model::ProjectKind,
     work::{Removal, Request, Response},
     workspace_model::ModelEdit,
+};
+#[cfg(target_os = "linux")]
+use crate::{
+    terminal_ipc::ServerMessage,
+    workspace_model::{delta::ViewRevision, views},
+    worktree_content::Verdict,
 };
 use std::{process::Command, sync::Arc};
 
@@ -325,7 +324,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     stays(0, "no longer allowed");
     // Turned off while the worktree was being read.
     let error = stays(1, "no longer allowed");
-    assert!(matches!(error, Stays::Busy(_)));
+    assert!(matches!(error, Stays::Passing(_)));
     assert_eq!(judged.get(), 2);
     // The daemon stops before the worktree is read, and after.
     for judgement in [1, 2] {
@@ -351,7 +350,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     std::fs::write(&note, "a person's\n").unwrap();
     age();
     let error = stays(2, "would lose");
-    assert!(matches!(error, Stays::Holds(_)));
+    assert!(matches!(error, Stays::Lasting(_)));
     std::fs::remove_file(&note).unwrap();
     age();
 

@@ -13,12 +13,15 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Weak, atomic::Ordering::Relaxed},
+    sync::{Arc, Weak},
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime},
 };
 
-use super::{Handle, removal};
+use super::{
+    Handle,
+    removal::{self, Stays},
+};
 use crate::{
     host::{
         agent_execution,
@@ -38,9 +41,10 @@ const LOOK: Duration = Duration::from_secs(10 * 60);
 const UNTOUCHED: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a worktree that stayed is left alone, unless it changes, when only
 /// what uses it was in the way.
-const BUSY: Duration = Duration::from_secs(60 * 60);
-/// The same when it holds something that would be lost, which takes reading all
-/// of it to find out. Each further time doubles it, up to [`STAYS_LONGEST`].
+const USED: Duration = Duration::from_secs(60 * 60);
+/// The same when it holds something that would be lost, or couldn't be read,
+/// which takes reading all of it to find out. Each further time doubles it, up
+/// to [`STAYS_LONGEST`].
 const STAYS: Duration = Duration::from_secs(6 * 60 * 60);
 const STAYS_LONGEST: Duration = Duration::from_secs(48 * 60 * 60);
 /// The shortest rest after each worktree read or deleted. It rests at least
@@ -56,7 +60,6 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Option<Cleaning>, Stri
     let inner = Arc::new(Inner {
         host: Arc::downgrade(host),
         wake: Wake::default(),
-        cancellation: CancellationToken::new(),
     });
     let owner = Arc::clone(&inner);
     let thread = std::thread::Builder::new()
@@ -78,8 +81,11 @@ pub(in crate::host) struct Cleaning {
 
 impl Drop for Cleaning {
     fn drop(&mut self) {
-        self.inner.cancellation.cancel();
+        // In this order: a look that begins now sees that it is stopped.
         self.inner.wake.stop();
+        if let Some(host) = self.inner.host.upgrade() {
+            host.unattended_removals().cancel();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -89,7 +95,6 @@ impl Drop for Cleaning {
 struct Inner {
     host: Weak<HostLock>,
     wake: Wake,
-    cancellation: CancellationToken,
 }
 
 /// The worktrees that stayed, by their path.
@@ -109,8 +114,8 @@ impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
     fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: Instant) -> Self {
         let length = match stays {
-            Stays::Busy(_) => BUSY,
-            Stays::Holds(_) => before
+            Stays::Passing(_) => USED,
+            Stays::Lasting(_) => before
                 .filter(|before| before.facts == facts && before.length >= STAYS)
                 .map_or(STAYS, |before| (before.length * 2).min(STAYS_LONGEST)),
         };
@@ -126,31 +131,15 @@ impl Rest {
     }
 }
 
-/// Why a finished worktree stays.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Stays {
-    /// Something uses it, or may, or it couldn't be told.
-    Busy(String),
-    /// It holds what its removal would lose.
-    Holds(String),
-}
-
 impl From<String> for Stays {
     fn from(reason: String) -> Self {
-        Self::Busy(reason)
+        Self::Passing(reason)
     }
 }
 
 impl From<&str> for Stays {
     fn from(reason: &str) -> Self {
-        Self::Busy(reason.to_owned())
-    }
-}
-
-impl std::fmt::Display for Stays {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Busy(reason) | Self::Holds(reason)) = self;
-        formatter.write_str(reason)
+        Self::Passing(reason.to_owned())
     }
 }
 
@@ -176,16 +165,23 @@ impl Inner {
             .is_some_and(|observed| self.wake.wait(observed, Some(time)))
     }
 
+    /// What stops this look, or nothing if it is not to begin.
+    fn begin(&self, host: &SharedHost) -> Option<CancellationToken> {
+        let cancellation = CancellationToken::new();
+        let last = std::mem::replace(&mut *host.unattended_removals(), cancellation.clone());
+        // An upgrade or shutdown was refused since the last look: leave the
+        // way clear until the next, for whoever asks again.
+        (!last.is_cancelled() && self.wake.generation().is_some()).then_some(cancellation)
+    }
+
     fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
         let Some(managed) = allowed_in(host)? else {
             stayed.clear();
             return Ok(());
         };
-        // One was refused since the last look: leave the way clear until the
-        // next, for whoever asks again.
-        if host.stop_awaits_removals().swap(false, Relaxed) {
+        let Some(cancellation) = self.begin(host) else {
             return Ok(());
-        }
+        };
         let Some(work) = host.services().work() else {
             return Ok(());
         };
@@ -207,9 +203,8 @@ impl Inner {
             {
                 continue;
             }
-            // Asked again for each, since a backlog takes a while. An upgrade
-            // or shutdown that a removal held up goes first.
-            if allowed_in(host)?.is_none() || host.stop_awaits_removals().load(Relaxed) {
+            // Asked again for each, since a backlog takes a while.
+            if cancellation.is_cancelled() || allowed_in(host)?.is_none() {
                 return Ok(());
             }
             let still = |board: &Board, item: &Item| match allowed_in(host)? {
@@ -219,14 +214,14 @@ impl Inner {
                     .ok_or_else(|| "it is no longer finished".to_owned()),
                 None => Err("the setting was turned off".to_owned()),
             };
-            let removed = work.remove_finished(host, item, &path, still, &self.cancellation);
+            let removed = work.remove_finished(host, item, &path, still, &cancellation);
             match removed {
                 Ok(removed) => tracing::info!(
                     path = %removed.path.display(),
                     branch = item.branch.as_deref().unwrap_or_default(),
                     "deleted a finished worktree and kept its branch"
                 ),
-                Err(_) if self.cancellation.is_cancelled() => return Ok(()),
+                Err(_) if cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
                     let rest = Rest::after(&reason, facts, stayed.get(&path), Instant::now());
@@ -358,11 +353,13 @@ impl Handle {
         let item = current()?;
         ensure_unused()?;
         let subject = self.subject_of(item)?;
-        let plan = self.clearing_plan_of(host, &subject, cancellation)?;
-        if let Some(reason) = plan.stays {
-            return Err(Stays::Holds(reason));
+        let (plan, stays) = self
+            .clearing_plan_of(host, &subject, cancellation)
+            .map_err(Stays::Lasting)?;
+        if let Some(stays) = stays {
+            return Err(stays);
         }
-        let inspection = plan.plan.inspection;
+        let inspection = plan.inspection;
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
             return Err("another branch is checked out in it".into());
         }

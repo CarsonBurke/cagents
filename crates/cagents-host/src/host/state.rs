@@ -1001,7 +1001,7 @@ pub(crate) struct HostLock {
     agent_probes: Arc<super::activity::Probes>,
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
-    stop_awaits_removals: std::sync::atomic::AtomicBool,
+    unattended_removals: std::sync::Mutex<crate::process::CancellationToken>,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1084,7 +1084,7 @@ impl HostLock {
             agent_probes,
             account_lifecycle,
             worktree_removals,
-            stop_awaits_removals: std::sync::atomic::AtomicBool::new(false),
+            unattended_removals: Default::default(),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1247,10 +1247,14 @@ impl HostLock {
         &self.account_lifecycle
     }
 
-    /// Whether an upgrade or shutdown was refused for a worktree removal, and
-    /// is likely to be asked for again.
-    pub(in crate::host) fn stop_awaits_removals(&self) -> &std::sync::atomic::AtomicBool {
-        &self.stop_awaits_removals
+    /// Stops the removals nobody asked for, until the next round of them. An
+    /// upgrade or shutdown that a removal held up cancels it.
+    pub(in crate::host) fn unattended_removals(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::process::CancellationToken> {
+        self.unattended_removals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
     }
 
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {

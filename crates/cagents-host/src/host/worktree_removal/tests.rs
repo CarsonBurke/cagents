@@ -402,3 +402,18 @@ fn content_is_read_again_after_a_passing_process() {
     );
     assert_eq!((result, reads.get()), (using(), READ_ATTEMPTS));
 }
+
+#[test]
+fn a_refused_shutdown_stops_removals_nobody_asked_for() {
+    let (_root, worktree) = tree();
+    let host = host();
+    let shutdown = || admit(&host, &crate::terminal_ipc::ClientRequest::Shutdown);
+    let round = host.unattended_removals().clone();
+    shutdown().unwrap();
+    assert!(!round.is_cancelled());
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    assert!(shutdown().is_err());
+    assert!(round.is_cancelled());
+    drop(reservation);
+    shutdown().unwrap();
+}

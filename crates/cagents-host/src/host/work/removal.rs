@@ -10,6 +10,7 @@ pub(in crate::host) mod deletion;
 use std::path::{Path, PathBuf};
 
 use analysis::ContentError;
+pub(super) use clearing::Stays;
 
 use super::{Handle, SharedHost, agent_execution};
 use crate::{
@@ -134,7 +135,7 @@ impl Handle {
                 // Git's deletion is not to be cut short, so this is the last
                 // moment to stop it.
                 if matches!(care, Care::Unattended { .. }) && cancellation.is_cancelled() {
-                    return Err("the daemon is stopping".into());
+                    return Err("the daemon is about to stop".into());
                 }
                 Ok(())
             },
