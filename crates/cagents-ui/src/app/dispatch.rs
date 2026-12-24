@@ -1413,6 +1413,7 @@ impl Cagents {
             Message::SettingsCopyKept(kept) => self.settings_copy_kept(kept),
             Message::SettingsFileReady(ready) => self.settings_file_ready(ready),
             Message::SettingsSaved { generation, result } => {
+                let saved = result.is_ok();
                 let mut effects = Task::none();
                 let mut failure = None;
                 match result {
@@ -1468,7 +1469,8 @@ impl Cagents {
                     self.status = Some(notice);
                 }
                 self.refresh_settings_feedback();
-                effects
+                let trust = self.project_trust_saved(generation, saved);
+                Task::batch([effects, trust])
             }
             #[cfg(target_os = "linux")]
             Message::UiUpdateRechecked(request, settings, saved) => {
@@ -2968,6 +2970,10 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
+            Message::TrustProject { project, trusted } => {
+                self.settings.project_trust.insert(project, trusted);
+                self.save_settings_task(false)
+            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }

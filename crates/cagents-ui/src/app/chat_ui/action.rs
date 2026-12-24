@@ -199,6 +199,10 @@ pub enum Action {
         Box<LocalDraftStartPermission>,
         LocalDraftPermissionResolution,
     ),
+    /// What the project a draft is about to start in brings was read.
+    ProjectTrustChecked(Box<project_trust::Checked>),
+    /// The person chose whether to trust the project a draft asks about.
+    AnswerProjectTrust(Target, bool),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -1002,6 +1006,8 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
+            Self::ProjectTrustChecked(..) => "ProjectTrustChecked",
+            Self::AnswerProjectTrust(..) => "AnswerProjectTrust",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1286,6 +1292,7 @@ impl Action {
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::LocalDraftStartPermissionChecked(..)
+                | Self::ProjectTrustChecked(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
