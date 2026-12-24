@@ -331,6 +331,71 @@ fn a_link_made_elsewhere_is_no_write_in_the_worktree() {
 }
 
 #[test]
+fn a_link_made_elsewhere_is_no_recent_change() {
+    isolated!("a_link_made_elsewhere_is_no_recent_change");
+    let fixture = Fixture::new();
+    let newest = || survey(&fixture.worktree).unwrap().newest();
+    // Longer than the clock that files get their times from may stand still.
+    let later = || std::thread::sleep(Duration::from_millis(50));
+    let file = fixture.worktree.join("notes.txt");
+    let link = |name: &str| fs::hard_link(&file, fixture.repository.join(name)).unwrap();
+    link("first");
+    let before = newest();
+    later();
+    link("second");
+    assert_eq!(newest(), before);
+    // Nor is moving the folder, as a removal that is called off does.
+    let moved = fixture.repository.join("moved");
+    fs::rename(&fixture.worktree, &moved).unwrap();
+    fs::rename(&moved, &fixture.worktree).unwrap();
+    assert_eq!(newest(), before);
+    // A write is one, though the file says that it is old.
+    let ignored = File::options()
+        .write(true)
+        .open(fixture.worktree.join("kept/ignored.txt"))
+        .unwrap();
+    ignored.set_modified(UNIX_EPOCH).unwrap();
+    assert!(newest() > before);
+}
+
+#[test]
+fn a_write_to_a_file_linked_only_in_the_folder_shows() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("folder");
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    let file = folder.join("file");
+    fs::write(&file, "one").unwrap();
+    fs::hard_link(&file, folder.join("deep/link")).unwrap();
+    // As `cp -p` does, which keeps the time of what it copies.
+    let write = |text: &str| {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut file = File::options().write(true).open(&file).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    };
+    write("two");
+    let before = survey(&folder).unwrap();
+    write("six");
+    let after = survey(&folder).unwrap();
+    assert!(after.newest() > before.newest());
+    assert_ne!(after, before);
+    // With a link outside, whoever has that one may have changed the time.
+    fs::hard_link(&file, root.path().join("outside")).unwrap();
+    let shared = survey(&folder).unwrap();
+    assert!(shared.newest() < after.newest());
+}
+
+#[test]
+fn a_survey_can_be_given_up() {
+    let folder = tempfile::tempdir().unwrap();
+    let cancellation = CancellationToken::new();
+    let survey = || survey_unless(folder.path(), SystemTime::now(), &cancellation);
+    survey().unwrap();
+    cancellation.cancel();
+    survey().unwrap_err();
+}
+
+#[test]
 fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
     let fixture = Fixture::new();

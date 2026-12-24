@@ -1364,8 +1364,10 @@ A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
   default branch, and you haven't pinned its card
-- for a day, nothing was committed, its pull request didn't change, and no file
-  or folder at its top level did
+- for a day, nothing was committed or staged, its pull request didn't change,
+  and no file or folder anywhere in it did, not even in an ignored folder such
+  as `node_modules`. A tool that updates Git's index there, as `git status` can,
+  puts the deletion off too
 - it lies in the project's worktree directory, and isn't locked
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
@@ -1378,7 +1380,7 @@ not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. Its log names each one it deleted, and why a finished one
-stays.
+stays. One that changed lately isn't read again until its day is up.
 Turning the setting off stops it before the next one.
 
 Everything is checked again right before the deletion, and once more after the

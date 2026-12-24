@@ -13,7 +13,7 @@
 //! files are there, it is one on its way out. Git locks it for that very record
 //! from the moment it makes it, and nothing without that lock is taken for it.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -26,7 +26,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     fs_safety::{self, Root},
     git_lock::GitFileLock,
+    process::CancellationToken,
 };
 
 /// Below a repository's common directory.
@@ -607,10 +608,34 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 /// What a folder holds, told from its entries alone. Two equal ones mean that
 /// nothing in it was written, added or taken away in between: the system
 /// changes an entry's change time by itself, and no program can set it back.
-/// A file with other hard links goes without that time, as whoever adds or
-/// removes one of those, elsewhere, changes it too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Survey(u128);
+/// A file with hard links outside the folder goes without that time, as whoever
+/// adds or removes one of those changes it too.
+#[derive(Debug, Clone, Copy)]
+pub struct Survey {
+    sum: u128,
+    /// In seconds and nanoseconds, as the system gives it.
+    newest: (i64, i64),
+}
+
+impl PartialEq for Survey {
+    fn eq(&self, other: &Self) -> bool {
+        self.sum == other.sum
+    }
+}
+
+impl Eq for Survey {}
+
+impl Survey {
+    /// When anything in the folder last changed, by the same times.
+    pub fn newest(&self) -> SystemTime {
+        let (seconds, nanoseconds) = self.newest;
+        match (u64::try_from(seconds), u32::try_from(nanoseconds)) {
+            (Ok(seconds), Ok(nanoseconds)) => UNIX_EPOCH + Duration::new(seconds, nanoseconds),
+            // Before 1970.
+            _ => UNIX_EPOCH,
+        }
+    }
+}
 
 /// Reads every entry of the folder at `path`, and refuses one whose files
 /// could not all be deleted.
@@ -619,6 +644,21 @@ pub struct Survey(u128);
 ///
 /// Returns what stands in the way, for a person.
 pub fn survey(path: &Path) -> Result<Survey, String> {
+    survey_unless(path, SystemTime::now(), &CancellationToken::new())
+}
+
+/// [`survey`], given up once `cancellation` says so: a large folder takes a
+/// while. A modification time after `now` is one that a program made up, so it
+/// doesn't count as the newest if the change time can tell.
+///
+/// # Errors
+///
+/// As [`survey`], and when it was given up.
+pub fn survey_unless(
+    path: &Path,
+    now: SystemTime,
+    cancellation: &CancellationToken,
+) -> Result<Survey, String> {
     let unreadable = |path: &Path, error: io::Error| {
         format!(
             "{} can't be read: {error}. Nothing was deleted.",
@@ -627,10 +667,28 @@ pub fn survey(path: &Path) -> Result<Survey, String> {
     };
     let user = crate::daemon::current_uid();
     let root = fs::symlink_metadata(path).map_err(|error| unreadable(path, error))?;
-    // Moving the folder itself changes it.
+    // Moving the folder itself changes its change time, so that one is left
+    // out, and the folder is no part of the sum.
+    let mut newest = (root.mtime(), root.mtime_nsec());
+    let now = now.duration_since(UNIX_EPOCH).map_or((0, 0), |now| {
+        (now.as_secs().cast_signed(), now.subsec_nanos().into())
+    });
+    let latest = |modified: (i64, i64), changed: (i64, i64)| {
+        if modified > now && changed != (0, 0) {
+            changed
+        } else {
+            modified.max(changed)
+        }
+    };
+    // Each file with several links: how many of them are in here and in all,
+    // and its times.
+    let mut linked = HashMap::new();
     let mut sum = 0u128;
     let mut directories = vec![(path.to_owned(), root.ino(), root.uid())];
     while let Some((directory, inode, owner)) = directories.pop() {
+        if cancellation.is_cancelled() {
+            return Err("Reading the worktree was stopped. Nothing was deleted.".into());
+        }
         let mut empty = true;
         for entry in fs::read_dir(&directory).map_err(|error| unreadable(&directory, error))? {
             let entry = entry.map_err(|error| unreadable(&directory, error))?;
@@ -647,11 +705,17 @@ pub fn survey(path: &Path) -> Result<Survey, String> {
                 }
                 directories.push((entry.path(), metadata.ino(), metadata.uid()));
             }
-            let changed = if metadata.is_file() && metadata.nlink() > 1 {
-                (0, 0)
+            let modified = (metadata.mtime(), metadata.mtime_nsec());
+            let mut changed = (metadata.ctime(), metadata.ctime_nsec());
+            if metadata.is_file() && metadata.nlink() > 1 {
+                linked
+                    .entry((metadata.dev(), metadata.ino()))
+                    .or_insert((0, metadata.nlink(), modified, changed))
+                    .0 += 1;
+                changed = (0, 0);
             } else {
-                (metadata.ctime(), metadata.ctime_nsec())
-            };
+                newest = newest.max(latest(modified, changed));
+            }
             let mut hash = Sha256::new();
             hash.update(inode.to_le_bytes());
             for number in [
@@ -679,7 +743,19 @@ pub fn survey(path: &Path) -> Result<Survey, String> {
             ));
         }
     }
-    Ok(Survey(sum))
+    for ((_, inode), (seen, links, modified, changed)) in linked {
+        let changed = if seen == links { changed } else { (0, 0) };
+        newest = newest.max(latest(modified, changed));
+        let mut hash = Sha256::new();
+        for number in [inode, changed.0.cast_unsigned(), changed.1.cast_unsigned()] {
+            hash.update(number.to_le_bytes());
+        }
+        let hash: [u8; 32] = hash.finalize().into();
+        sum = sum.wrapping_add(u128::from_le_bytes(
+            *hash.first_chunk().expect("a digest is longer"),
+        ));
+    }
+    Ok(Survey { sum, newest })
 }
 
 /// Whether this process may add and remove entries of `directory`.
