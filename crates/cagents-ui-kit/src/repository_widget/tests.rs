@@ -15676,6 +15676,37 @@ fn a_push_to_a_file_with_only_hidden_changes_opens_at_its_change() {
     }
 }
 
+/// Discarding edits and undoing that, or an agent that restores a file and
+/// edits it again, takes every change away for a moment. The line the reader
+/// was at is still theirs.
+#[test]
+fn a_reader_keeps_their_line_when_the_changes_go_and_come_back() {
+    let card = CardId::new();
+    let before = numbered(1..=200);
+    let after = before
+        .replace("line 20\n", "was 20\n")
+        .replace("line 150\n", "was 150\n");
+    let (mut runtime, _) = working_diff_runtime(card, &before, &after);
+    drop(runtime.set_diff_hide_unchanged(false));
+    let show = |runtime: &mut RepositoryRuntime, after: &str| {
+        let model = unspaced_diff(before.as_str(), after);
+        runtime.set_diff_state(
+            DiffBasis::IndexToWorktree,
+            DiffState::ready(staged_text_diff(model)),
+        );
+    };
+    runtime.set_diff_ignore_whitespace(true);
+    show(&mut runtime, &after);
+    super::test_support::read_line(&mut runtime, card, 140);
+    assert_eq!(top_text(&runtime), "line 140");
+
+    show(&mut runtime, &before);
+    assert_eq!(runtime.change_count(), 0);
+    show(&mut runtime, &after);
+    assert_eq!(runtime.change_count(), 2);
+    assert_eq!(top_text(&runtime), "line 140");
+}
+
 /// Whitespace can be ignored while the rows from before a push still stand in
 /// for the new ones. Git is asked again, and the reader keeps their line.
 #[test]

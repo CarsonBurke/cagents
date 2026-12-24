@@ -52,8 +52,12 @@ impl RepositoryRuntime {
                 }
                 let whitespace =
                     previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some();
-                if previous.is_empty() && !self.shows_unchanged_lines(previous) {
-                    // No row was on screen to keep.
+                if previous.is_empty()
+                    && !self.shows_unchanged_lines(previous)
+                    && (whitespace || rests)
+                {
+                    // No row was on screen to keep, nor is there one the
+                    // reader was at before the changes went.
                     anchor = DiffViewportAnchor::FIRST_CHANGE;
                     reveal = None;
                 } else if previous.before == model.before {

@@ -4033,10 +4033,8 @@ pub(super) fn diff_fold_row<'a>(
     let mode = runtime.diff_mode;
     let run = &model.unchanged_runs(mode)[fold.fold];
     let count = fold.hidden.len();
-    let lines = folded_lines(
-        count,
-        model.hidden_whitespace_in(mode, fold.fold, &fold.hidden),
-    );
+    let hidden = model.hidden_whitespace_in(mode, fold.fold, &fold.hidden);
+    let lines = folded_lines(count, hidden);
     let identity = runtime
         .selected
         .as_ref()
@@ -4098,10 +4096,17 @@ pub(super) fn diff_fold_row<'a>(
             .line_height(typography.line_box())
             .wrapping(iced::widget::text::Wrapping::None)
     };
+    // A narrow pane cuts the row's end off, which must not be what brings a
+    // reader into the fold.
+    let split = hidden > 0 && (fold.discussions > 0 || fold.matches > 0);
+    let muted = |text| line(text).class(cosmic::theme::Text::Custom(crate::design::muted_text));
     let mut label = vec![
-        line(lines.clone())
-            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-            .into(),
+        muted(if split {
+            format!("{count} lines")
+        } else {
+            lines.clone()
+        })
+        .into(),
     ];
     let accent = |theme: &cosmic::Theme| iced::widget::text::Style {
         color: Some(crate::design::accent_color(theme)),
@@ -4128,6 +4133,9 @@ pub(super) fn diff_fold_row<'a>(
             .class(cosmic::theme::Text::Custom(accent))
             .into(),
         );
+    }
+    if split {
+        label.push(muted(format!("· {hidden} with whitespace hidden")).into());
     }
     let expand_all = crate::interaction::tooltip(
         widget::button::custom(
