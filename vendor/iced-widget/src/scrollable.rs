@@ -1779,7 +1779,7 @@ where
             let scrollbars = Scrollbars::new(
                 state,
                 self.direction,
-                content_bounds,
+                window,
                 content_bounds,
             );
             for (window, content, offset, scrollbar) in scrollbars
@@ -1815,7 +1815,7 @@ where
                     .set_controls(vec![A11yId::Widget(self.id.clone()).into()]);
                 scrollbar_node.set_numeric_value(
                     100.0 * offset.absolute(window, content) as f64
-                        / scrollbar_bounds.height as f64,
+                        / (content - window) as f64,
                 );
             }
         }
