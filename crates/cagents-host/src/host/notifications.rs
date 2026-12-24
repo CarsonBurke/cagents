@@ -124,6 +124,13 @@ struct QueuedReviewUpdate {
 }
 
 const TERMINAL_WAIT_PREFIX: &str = "terminal-wait:";
+/// A request saved for the person to decide, as to schedule work. It waits
+/// whatever its conversation does meanwhile, until it is decided.
+const SAVED_REQUEST_PREFIX: &str = "saved-request:";
+
+fn saved_request_key(id: Uuid) -> String {
+    format!("{SAVED_REQUEST_PREFIX}{id}")
+}
 
 fn terminal_wait_prefix(boot: &BootId, process: AgentProcessIdentity) -> String {
     format!(
@@ -149,10 +156,11 @@ impl WaitingClear {
     fn matches(&self, event: &Event) -> bool {
         event.evidence.kind == Kind::Waiting
             && event.target == self.target
-            && self
-                .source_prefix
-                .as_ref()
-                .is_none_or(|prefix| event.evidence.key.starts_with(prefix))
+            && match &self.source_prefix {
+                Some(prefix) => event.evidence.key.starts_with(prefix),
+                // Its agent working on answers no saved request.
+                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+            }
     }
 }
 
@@ -681,6 +689,59 @@ impl Handle {
         });
     }
 
+    fn record_saved_request(
+        &self,
+        session: TerminalId,
+        provider: crate::agent::Provider,
+        directory: PathBuf,
+        id: Uuid,
+        asks: &str,
+    ) {
+        let mut event = Event::session(
+            session,
+            provider,
+            directory,
+            crate::notifications::Evidence {
+                key: saved_request_key(id),
+                kind: Kind::Waiting,
+            },
+        );
+        event.content = Some(crate::notifications::Content {
+            // The broker names the conversation.
+            conversation: String::new(),
+            preview: crate::notifications::presentation::plain_preview(asks),
+            request: Some(crate::notifications::RequestType::Approval),
+        });
+        self.record(event);
+    }
+
+    /// Settles the notice of the saved request `id`, which was decided.
+    pub(super) fn settle_saved_request(&self, id: Uuid) {
+        let key = saved_request_key(id);
+        let told = self
+            .0
+            .snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .notices
+            .iter()
+            .find(|notice| !notice.acknowledged && notice.event.evidence.key == key)
+            .map(|notice| notice.event.target.clone());
+        self.change(|pending| {
+            let queued = pending
+                .events
+                .values()
+                .find(|event| event.evidence.key == key)
+                .map(Event::target);
+            if let Some(target) = queued.or(told) {
+                pending.clear_waiting(WaitingClear {
+                    target,
+                    source_prefix: Some(key),
+                });
+            }
+        });
+    }
+
     pub(super) fn record_terminal_wait(
         &self,
         mut event: Event,
@@ -880,6 +941,18 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+}
+
+/// Tells of the request `id`, which the agent of `session` saved for the person
+/// to decide and may be waiting for. The notice opens that conversation, which
+/// offers the request.
+pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId, id: Uuid, asks: &str) {
+    if let Some(notifications) = host.services().notifications()
+        && let Some(asker) = super::agent_execution::live_session(host, session)
+        && let Some(provider) = asker.provider
+    {
+        notifications.record_saved_request(session, provider, asker.directory, id, asks);
     }
 }
 

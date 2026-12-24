@@ -96,6 +96,21 @@ pub(super) fn manage(
                 &ceiling,
                 agent_execution::now(),
             )?;
+        // One sent again may have been decided since.
+        if let Some(session) = session
+            && proposal.state == ProposalState::Pending
+        {
+            let does = match proposal.change {
+                Change::Create => "Save",
+                Change::Edit { .. } => "Change",
+            };
+            super::notifications::saved_request_waits(
+                host,
+                session,
+                proposal.id,
+                &format!("{does} the command “{}”", proposal.definition.name),
+            );
+        }
         notify(host, ServerMessage::CommandProposalsChanged);
         return Ok(Response::Proposal(Box::new(proposal)));
     }
@@ -174,6 +189,11 @@ pub(super) fn manage(
         notify(host, ServerMessage::CommandsChanged);
     }
     if proposals_changed {
+        if let Response::Proposal(proposal) = &response
+            && let Some(notifications) = host.services().notifications()
+        {
+            notifications.settle_saved_request(proposal.id);
+        }
         notify(host, ServerMessage::CommandProposalsChanged);
     }
     Ok(response)

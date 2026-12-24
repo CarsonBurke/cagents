@@ -1999,6 +1999,51 @@ fn a_sandbox_approval_keeps_the_notice_when_queued_with_an_earlier_request() {
     assert!(!notices[0].acknowledged);
 }
 
+/// An agent may go on, or stop, while what it asked to save is undecided.
+#[test]
+fn a_saved_request_waits_until_it_is_decided() {
+    let root = tempfile::tempdir().unwrap();
+    let (handle, mut bridge) =
+        JournalTestBridge::new(&root.path().join("attention.sqlite")).unwrap();
+    let session = TerminalId::new();
+    let provider = crate::agent::Provider::Claude;
+    let ask = |id| {
+        handle.record_saved_request(session, provider, "/work".into(), id, "Run “Recap” daily");
+    };
+    let waits = |notices: &[Notice], id| {
+        notices.iter().any(|notice| {
+            !notice.acknowledged && notice.event.evidence.key == saved_request_key(id)
+        })
+    };
+
+    let told = Uuid::new_v4();
+    ask(told);
+    bridge.commit_next(&Preferences::default(), false).unwrap();
+    handle.clear_session_waiting(session);
+    bridge.flush_waiting_clears().unwrap();
+    let notices = bridge.list().unwrap();
+    assert!(
+        waits(&notices, told),
+        "its agent working on decides nothing"
+    );
+
+    handle.0.snapshot.lock().unwrap().notices = notices;
+    handle.settle_saved_request(Uuid::new_v4());
+    bridge.flush_waiting_clears().unwrap();
+    assert!(waits(&bridge.list().unwrap(), told), "another was decided");
+    handle.settle_saved_request(told);
+    bridge.flush_waiting_clears().unwrap();
+    assert!(!waits(&bridge.list().unwrap(), told));
+
+    ask(Uuid::new_v4());
+    let queued = handle.0.pending.lock().unwrap().events.len();
+    assert_eq!(queued, 1);
+    let undelivered = Uuid::new_v4();
+    ask(undelivered);
+    handle.settle_saved_request(undelivered);
+    assert!(handle.0.pending.lock().unwrap().events.is_empty());
+}
+
 #[test]
 fn a_wait_settled_during_delivery_cannot_be_announced_after_the_portal_await() {
     let (shared, _receiver) = shared();
