@@ -500,6 +500,16 @@ fn a_send_that_changes_account_survives_its_pane_changing_before_the_answer() {
         let switch = chat_runtime_attempt(&app, card);
         let handle = fixture_handle(&app, card, Some(THREAD));
         let moved = handle.session();
+        let CardKind::Chat(original) = &source else {
+            unreachable!("the pane shows the chat");
+        };
+        app.workspace_model.views[0].chat_pane_successions.push(
+            crate::workspace_model::views::ChatPaneSuccession {
+                pane: card,
+                previous: original.id,
+                current: moved.id,
+            },
+        );
         drop(project(
             &mut app,
             channel,
