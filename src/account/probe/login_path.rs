@@ -54,8 +54,12 @@ pub const ADOPTED_ENV: &str = "CAGENTS_LOGIN_PATH_ADOPTED";
 #[cfg(target_os = "linux")]
 static DAEMON_LAUNCHER_PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
 
-/// See [`before_adoption`].
-static BEFORE_ADOPTION: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+/// The `PATH` a window opened by launchd gave itself, for a daemon started from
+/// it, by whichever process. See [`launched_with`].
+const WINDOW_PATH_ENV: &str = "CAGENTS_WINDOW_PATH";
+
+/// The directories launchd gives what it starts.
+const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 /// How long the shell gets when no window waits for it.
 #[cfg(target_os = "macos")]
@@ -76,6 +80,9 @@ pub unsafe fn adopt() {
     let inherited = std::env::var_os("PATH");
     #[cfg(target_os = "linux")]
     DAEMON_LAUNCHER_PATH.get_or_init(|| inherited.clone());
+    let window = std::env::var_os(WINDOW_PATH_ENV);
+    // SAFETY: the caller guarantees the process is still single-threaded.
+    unsafe { std::env::remove_var(WINDOW_PATH_ENV) };
     if !wanted(|name| std::env::var_os(name).is_some()) {
         return;
     }
@@ -86,17 +93,24 @@ pub unsafe fn adopt() {
     let (Ok(shell), Some(home)) = (crate::model::login_shell(), std::env::var_os("HOME")) else {
         return;
     };
-    let Some(login) = read(
-        Path::new(&shell),
-        Path::new(&home),
-        inherited.as_deref(),
-        SHELL_TIMEOUT,
-    ) else {
+    let launcher = launched_with(inherited.as_deref(), window.as_deref());
+    let Some(login) = read(Path::new(&shell), Path::new(&home), launcher, SHELL_TIMEOUT) else {
         return;
     };
-    if let Some(path) = merged(inherited.as_deref(), &login) {
+    if let Some(path) = merged(launcher, &login) {
         // SAFETY: the caller guarantees the process is still single-threaded.
         unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
+/// The `PATH` to ask the shell with. A window's own answer is not one: the
+/// shell may since have dropped a directory from it. The daemon still keeps
+/// that answer when its shell gives none.
+fn launched_with<'a>(inherited: Option<&'a OsStr>, window: Option<&OsStr>) -> Option<&'a OsStr> {
+    if window.is_some() && window == inherited {
+        Some(OsStr::new(LAUNCHD_PATH))
+    } else {
+        inherited
     }
 }
 
@@ -112,8 +126,9 @@ fn wanted(set: impl Fn(&str) -> bool) -> bool {
 /// terminal, whose own `PATH` is left alone.
 ///
 /// The window can't open until this returns, so it takes the answer the last
-/// such window got. Only the first asks the shell. Later ones get back what
-/// asks again in the background, for the window after them.
+/// such window got. Only the first asks the shell. Later ones, and a first
+/// whose shell stayed silent, get back what asks again in the background, for
+/// the window after them.
 ///
 /// # Safety
 ///
@@ -137,24 +152,20 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
     };
     let (login, later) = match remembered {
         Some(login) => (login, Some(ask)),
-        None => (ask(SHELL_TIMEOUT), None),
+        None => {
+            let login = ask(SHELL_TIMEOUT);
+            let silent = Some(&login) == inherited.as_ref();
+            (login, silent.then_some(ask))
+        }
     };
     if let Some(path) = merged(inherited.as_deref(), &login) {
         // SAFETY: the caller guarantees the process is still single-threaded.
-        unsafe { std::env::set_var("PATH", path) };
-    }
-    if let Some(inherited) = inherited {
-        BEFORE_ADOPTION.get_or_init(|| inherited);
+        unsafe {
+            std::env::set_var(WINDOW_PATH_ENV, &path);
+            std::env::set_var("PATH", path);
+        }
     }
     later.map(|ask| move || drop(ask(BACKGROUND_TIMEOUT)))
-}
-
-/// The `PATH` this window was started with, for the daemon it starts: that one
-/// reads the shell itself, and would keep a directory the shell has since
-/// dropped if it were handed what the window remembered. `None` where the
-/// window kept its own.
-pub fn before_adoption() -> Option<&'static OsStr> {
-    BEFORE_ADOPTION.get().map(OsString::as_os_str)
 }
 
 /// Whether `path` is the one launchd gives what it starts: no directory but
@@ -162,11 +173,8 @@ pub fn before_adoption() -> Option<&'static OsStr> {
 #[cfg(any(test, target_os = "macos"))]
 fn started_by_launchd(path: Option<&OsStr>) -> bool {
     path.is_none_or(|path| {
-        std::env::split_paths(path).all(|directory| {
-            ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-                .iter()
-                .any(|system| directory == Path::new(system))
-        })
+        std::env::split_paths(path)
+            .all(|directory| std::env::split_paths(LAUNCHD_PATH).any(|system| directory == system))
     })
 }
 
@@ -546,6 +554,20 @@ mod tests {
         assert!(with(&["SSH_CONNECTION"]));
         assert!(!with(&[ADOPTED_ENV]));
         assert!(!with(&["SSH_CONNECTION", ADOPTED_ENV]));
+    }
+
+    #[test]
+    fn a_daemon_asks_its_shell_without_what_its_window_remembered() {
+        let remembered = Some(OsStr::new("/opt/dropped/bin:/usr/bin"));
+        assert_eq!(
+            launched_with(remembered, remembered),
+            Some(OsStr::new(LAUNCHD_PATH))
+        );
+        // A script between the two put its own directory in front.
+        let script = Some(OsStr::new("/fixture/bin:/opt/dropped/bin:/usr/bin"));
+        assert_eq!(launched_with(script, remembered), script);
+        assert_eq!(launched_with(remembered, None), remembered);
+        assert_eq!(launched_with(None, None), None);
     }
 
     #[cfg(target_os = "linux")]
