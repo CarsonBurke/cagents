@@ -1723,15 +1723,11 @@ mod tests {
         drop(file);
         let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
         let over_budget = Snapshot::Indexed(Arc::new(Index {
-            batches: Rollout::open(&path)
-                .unwrap()
-                .batches(BATCH_BYTES, true)
-                .unwrap(),
             hints: Mutex::new(HintIndex {
                 count: MAX_EXACT_ID_HINTS,
                 batches: HashMap::new(),
             }),
-            replayed: Replayed::default(),
+            ..Index::new(&Rollout::open(&path).unwrap(), true).unwrap()
         }));
         for before in [
             None,
