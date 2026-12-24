@@ -402,6 +402,11 @@ Point at a header, or tab to its grip, to show the grip: drag the grip, or press
 remembers the order and which sections are expanded. A header short of room in a
 narrow inspector has no grip; widen the inspector to move its section.
 
+Opened beside a pane with **Alt+I**, the inspector leaves you typing where you
+were. Press **Tab** next to go into it. A terminal keeps **Tab** for its program,
+and so does an editor that indents with it. **Escape** goes back to the pane and
+leaves the inspector open; **Alt+I** closes it and goes back too.
+
 An inspector takes about 30% of its pane, and less of a wide one. In a pane
 too narrow to show both, it floats over the side instead. Drag its edge to
 change its width: panes of about that size keep what you chose. Drag it well
@@ -475,6 +480,9 @@ says **Not on this branch** while the branch that's checked out doesn't have the
 commit, as after a switch to another one or while a rebase waits for a conflict
 to be resolved. A file opened from **Branch** goes on to the branch's new commits.
 If the change is discarded, the pane says **No changes left**.
+
+To stage, unstage or revert one change of a file from the keyboard, move the
+caret to it and open the diff's menu with the Menu key or **Shift+F10**.
 
 The Source control, Files and Search views:
 
@@ -675,7 +683,10 @@ the review control.
 Comment where the feedback belongs:
 
 - **A line:** click a diff line number. Shift-click another line on the same
-  side to select an inclusive range.
+  side to select an inclusive range. From the keyboard, move the caret to the
+  line, or select several with **Shift** and the arrow keys, then choose
+  **Comment on this line** or **Comment on selected lines** in the diff's menu,
+  which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
 - **The pull request:** open **Review** under the title and write a comment
