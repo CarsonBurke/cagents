@@ -1161,15 +1161,14 @@ impl Cagents {
                     || {
                         design::caption(format!(
                             "Default parent: {}. Relative paths start at the repository root.",
-                            super::display_path(Path::new(
-                                dialog
-                                    .default_parent
-                                    .as_deref()
-                                    .or((!crate::device::is_remote()).then_some(
-                                        self.settings.managed_worktree_directory.as_str()
-                                    ))
-                                    .unwrap_or("the device's own setting")
-                            ))
+                            // Whole, as it may be typed into the field above,
+                            // where ~ would be a folder of that name.
+                            dialog
+                                .default_parent
+                                .as_deref()
+                                .or((!crate::device::is_remote())
+                                    .then_some(self.settings.managed_worktree_directory.as_str()))
+                                .unwrap_or("the device's own setting")
                         ))
                         .into()
                     },

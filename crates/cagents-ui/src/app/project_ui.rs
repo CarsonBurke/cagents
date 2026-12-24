@@ -484,7 +484,8 @@ struct Dialog {
     /// if there is nothing to show first; see
     /// [`Cagents::settle_deletion_press`].
     delete_when_answered: Option<u64>,
-    /// When the question came up.
+    /// When the question came up, or last answered an early press with something
+    /// to read.
     opened: Instant,
 }
 
@@ -3230,6 +3231,10 @@ impl Cagents {
         if self.deletion_has_nothing_to_show() {
             // It looks at every precondition again.
             return self.handle_project_action(Action::ConfirmDelete);
+        }
+        // Another press on its way was made before this could be read.
+        if let Some(dialog) = &mut self.project_ui.dialog {
+            dialog.opened = Instant::now();
         }
         self.yield_deletion_focus()
     }

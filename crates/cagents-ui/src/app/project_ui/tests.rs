@@ -2130,9 +2130,13 @@ fn a_delete_pressed_during_the_check_stops_at_anything_to_show() {
     ] {
         let (mut app, _directory, project, [first, _]) = two_worktrees();
         let check = press_delete_early(&mut app, project, first.id);
+        let opened = app.project_ui.dialog.as_ref().unwrap().opened;
         let task = answer_to(&mut app, first.id, check, answer.clone());
         assert!(!app.project_ui.is_deleting(first.id), "{what}");
-        assert!(app.project_ui.dialog.is_some(), "{what}");
+        assert!(
+            app.project_ui.dialog.as_ref().unwrap().opened > opened,
+            "{what}: a second press can come before it is read"
+        );
         assert_eq!(
             enter_lands_on(
                 app.project_dialog_view().unwrap(),
