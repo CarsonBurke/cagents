@@ -20,6 +20,11 @@
         checkout, which must be a throwaway one. scripts/land-pr and the main
         sentinel say a change to those cannot affect the lane, so it must not
         come to need one unseen
+  scripts/rust-ci warm LANE
+        start from the build output main's last run of LANE left, if there is any;
+        see scripts/warm_target.py. A run of main starts from nothing once a day
+  scripts/rust-ci keep LANE DIRECTORY
+        pack this run's build output into DIRECTORY for later ones
   scripts/rust-ci build LANE
   scripts/rust-ci test LANE
         what `mise run test:LANE` runs, in two steps and with this machine's
@@ -80,6 +85,7 @@ if SCRIPTS not in sys.path:
 sys.dont_write_bytecode = True
 import lane_manifest
 import script_reads
+import warm_target
 
 # Every push to main runs them all; a request names some.
 LANES = ("cli", "editor", "ui", "host")
@@ -159,7 +165,7 @@ def hide_scripts(root, lane):
     readers = script_reads.readers(root, "HEAD")
     tracked = git(root, "ls-files", "-z", "--", "scripts/").split("\0")
     # What this needs itself once the lane is planned is among the lanes' own.
-    own = {"scripts/rust-ci", "scripts/script_reads.py", *script_reads.LANE_SCRIPTS}
+    own = {"scripts/rust-ci", "scripts/script_reads.py", "scripts/warm_target.py", *script_reads.LANE_SCRIPTS}
     hidden = sorted(script for script in tracked if script and script not in own
                     and not land.affected(packages, script, readers) & reached)
     git(root, "sparse-checkout", "set", "--no-cone", "/*", *(f"!/{script}" for script in hidden))
@@ -536,13 +542,15 @@ def summary(found):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "hide-scripts", "build", "test", "verdict"):
+    for name in ("plan", "hide-scripts", "warm", "keep", "build", "test", "verdict"):
         command = commands.add_parser(name)
         command.add_argument("lane", choices=LANES)
         if name == "plan":
             command.add_argument("--event", required=True)
             command.add_argument("--lanes", default="")
             command.add_argument("--sha", default="")
+        if name == "keep":
+            command.add_argument("directory", type=Path)
     command = commands.add_parser("request")
     command.add_argument("target")
     command.add_argument("--lanes", default=",".join(REQUESTED_LANES))
@@ -567,6 +575,13 @@ def main(arguments=None):
             hidden = hide_scripts(ROOT, options.lane)
             (out / "hidden-scripts").write_text("".join(f"{script}\n" for script in hidden))
             print(f"took {len(hidden)} scripts this lane is not known to use out of the checkout")
+            return 0
+        if options.command == "warm":
+            print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane, warm_target.GitHub(REPOSITORY),
+                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+            return 0
+        if options.command == "keep":
+            print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
             return 0
         if options.command == "build":
             # Warnings show here and fail the test step, so the tests still run.

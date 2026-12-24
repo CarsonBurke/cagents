@@ -29,6 +29,8 @@ on:
 
 permissions:
   contents: read
+  # To start from what an earlier run of main built.
+  actions: read
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
@@ -40,8 +42,9 @@ env:
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONDONTWRITEBYTECODE: "1"
 
-# Every job checks out the event's own commit. Nothing here has a secret, or
-# writes a cache. Each lane is one job.
+# Every job checks out the event's own commit. Nothing here has a secret. Each
+# lane is one job, and starts from what main's last run of it built, which only
+# a push to main leaves: no branch can put anything into another's build.
 jobs:
   lane:
     name: Rust ${{ matrix.lane }}
@@ -178,6 +181,14 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         run: python3 -I -B scripts/rust-ci hide-scripts ${{ matrix.lane }}
 
+      # Cargo then compiles only what changed since. Without any output, or with
+      # some that is over a day old on main, it builds everything.
+      - name: Start from main's build output
+        if: steps.plan.outputs.needed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B scripts/rust-ci warm ${{ matrix.lane }}
+
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.
       - name: Build and lint
@@ -210,3 +221,21 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git diff --exit-code
           git diff --cached --exit-code
+
+      # The verdict is in by now, and losing this costs the next run only time.
+      - name: Pack the build output for later runs
+        id: keep
+        if: steps.plan.outputs.needed == 'true' && github.event_name == 'push' && !cancelled()
+        continue-on-error: true
+        run: python3 -I -B scripts/rust-ci keep ${{ matrix.lane }} "$RUNNER_TEMP/warm"
+
+      - name: Keep the build output
+        if: steps.keep.outcome == 'success' && !cancelled()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-warm-${{ matrix.lane }}
+          path: ${{ runner.temp }}/warm/
+          compression-level: 0
+          overwrite: true
+          retention-days: 2
