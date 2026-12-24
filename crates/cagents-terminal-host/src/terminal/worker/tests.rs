@@ -4726,7 +4726,7 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     assert_eq!(wakes.load(Ordering::Acquire), 2);
     assert_eq!(
         *worker.published.agent_process.lock().unwrap(),
-        Some(process)
+        Some(process.clone())
     );
     assert_eq!(
         events
@@ -4758,6 +4758,21 @@ fn agent_process_edges_wake_even_when_the_activity_scalar_is_unchanged() {
     worker.adopt_agent_process(None);
     assert_eq!(wakes.load(Ordering::Acquire), 3);
     assert!(worker.published.agent_process.lock().unwrap().is_none());
+    // The name outlives a moment without its agent, and goes with the next.
+    let names = |events: &Receiver<TerminalEvent>| {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::ConversationTitleChanged(title) => Some(title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    worker.adopt_agent_process(Some(process.clone()));
+    assert!(names(&events).is_empty());
+    process.start += 1;
+    worker.adopt_agent_process(Some(process));
+    assert_eq!(names(&events), [""]);
     worker.run();
 }
 

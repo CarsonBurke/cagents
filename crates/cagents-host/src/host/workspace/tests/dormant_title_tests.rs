@@ -715,4 +715,14 @@ fn a_terminals_own_title_names_its_channel() {
     calls_its_work(&workspace, terminal, "");
     reports(&workspace, terminal, titled("✳ Plan the release"));
     assert_eq!(settled_name(&workspace, id), "Plan the release");
+
+    // The next agent in the same terminal withdraws the last one's name, and
+    // finds the title it left.
+    calls_its_work(&workspace, terminal, "Lexer");
+    assert_eq!(settled_name(&workspace, id), "Lexer");
+    reports(&workspace, terminal, titled("✳ Fix the lexer"));
+    agent_runs(&workspace, terminal, false);
+    agent_runs(&workspace, terminal, true);
+    calls_its_work(&workspace, terminal, "");
+    assert_eq!(settled_name(&workspace, id), "Lexer");
 }

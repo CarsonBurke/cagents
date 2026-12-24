@@ -603,6 +603,7 @@ impl Worker {
             reported_title: String::new(),
             agent_conversation_title: None,
             published_conversation_title: None,
+            published_conversation_agent: None,
             title_activity: None,
             agent_left_title: None,
             agent_exited: false,
@@ -3376,6 +3377,13 @@ impl Worker {
             self.agent_conversation_title = None;
         }
         self.agent_process = process.clone();
+        if changed
+            && process.as_ref().is_some_and(|process| {
+                self.published_conversation_agent != Some(process.identity())
+            })
+        {
+            self.set_conversation_title(None);
+        }
         let waiting_ended = self.prove_waiting_agent_exit();
         if changed {
             *self
@@ -3589,6 +3597,8 @@ impl Worker {
         let title = title.map(|title| title.chars().take(256).collect::<String>());
         if self.published_conversation_title != title {
             self.published_conversation_title.clone_from(&title);
+            self.published_conversation_agent =
+                self.agent_process.as_ref().map(AgentProcess::identity);
             // An empty title withdraws the previous name without suggesting
             // a replacement channel title to attached windows.
             self.emit(TerminalEvent::ConversationTitleChanged(
