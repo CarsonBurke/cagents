@@ -5253,13 +5253,15 @@ impl RepositoryRuntime {
     }
 
     /// Whether the buffer can only be saved over something it was not read
-    /// from. A file that is gone, or one a link merely stopped leading to,
-    /// holds nothing newer than the buffer knows of.
+    /// from. A file that is gone, one a link merely stopped leading to, or
+    /// one unchanged since a crash holds nothing newer than the buffer knows
+    /// of.
     pub fn save_replaces_disk(&self) -> bool {
         let DocumentState::Editable(document) = &self.document else {
             return false;
         };
         document.conflict
+            && !document.recovered_over_its_own_file()
             && match document.disk_problem {
                 Some(DiskProblem::Deleted) => false,
                 Some(DiskProblem::Relinked { .. }) => {
@@ -5285,12 +5287,9 @@ impl RepositoryRuntime {
     pub fn newer_on_disk(&self) -> Option<&'static str> {
         match &self.document {
             DocumentState::Editable(document)
-                if document.conflict
+                if self.save_replaces_disk()
                     && document.disk_version.is_some()
-                    && !matches!(
-                        document.error.as_deref(),
-                        Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
-                    ) =>
+                    && !document.save_was_refused_for_newer() =>
             {
                 Some(NEWER_ON_DISK)
             }

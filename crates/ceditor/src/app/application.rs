@@ -1271,24 +1271,26 @@ impl Application for Editor {
                             })
                         {
                             tasks.push(self.request_close(id));
+                        } else if self.close_confirmed
+                            && self.closing == Some(id)
+                            && self.tab(id).is_some_and(|tab| {
+                                !tab.runtime.is_saving() && tab.runtime.blocks_navigation()
+                            })
+                        {
+                            // The save was refused or failed: ask afresh.
+                            self.close_confirmed = false;
+                            if let Some(focus) = self.close_prompt_focus(id) {
+                                tasks.push(
+                                    iced::widget::operation::focus(widget::Id::new(focus))
+                                        .map(cosmic::Action::App),
+                                );
+                            }
                         } else if self.closing.is_none() {
                             if let Some(tab) = self.tab_mut(id) {
                                 tasks.push(repository_task(tab.runtime.refresh_visible(id)));
                             }
                             tasks.push(self.refresh_snapshot(id, true));
                         }
-                    } else if self.close_confirmed
-                        && self.closing == Some(id)
-                        && self.tab(id).is_some_and(|tab| {
-                            !tab.runtime.is_saving() && self.closing_overwrites(tab)
-                        })
-                    {
-                        // The save was refused for a newer file: ask afresh.
-                        self.close_confirmed = false;
-                        tasks.push(
-                            iced::widget::operation::focus(widget::Id::new("ceditor.close.cancel"))
-                                .map(cosmic::Action::App),
-                        );
                     }
                     Task::batch(tasks)
                 }
