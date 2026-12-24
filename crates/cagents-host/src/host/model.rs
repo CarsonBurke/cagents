@@ -719,7 +719,21 @@ impl Registry {
         &self,
         id: crate::model::TerminalId,
     ) -> Result<Option<ChannelId>, String> {
-        let Some(card) = views::store::chat_pane(&self.db, id)? else {
+        self.title_channel(views::store::chat_pane(&self.db, id)?)
+    }
+
+    pub(crate) fn title_channel_for_terminal(
+        &self,
+        id: crate::model::TerminalId,
+    ) -> Result<Option<ChannelId>, String> {
+        self.title_channel(views::store::terminal_pane(&self.db, id)?)
+    }
+
+    fn title_channel(
+        &self,
+        card: Option<crate::model::CardId>,
+    ) -> Result<Option<ChannelId>, String> {
+        let Some(card) = card else {
             return Ok(None);
         };
         match views::store::owner(&self.db, card)? {
@@ -1388,7 +1402,7 @@ impl Registry {
                         .into());
                 }
                 let view = views::read(&transaction, &crate::workspace_model::views::Scope::Channel(*id))?;
-                if view.revision != *expected_revision || view.primary_chat() != Some(*card) {
+                if view.revision != *expected_revision || !view.may_name_channel(*card) {
                     return Err(
                         "The channel's primary conversation changed; title suggestion refused"
                             .to_owned()
