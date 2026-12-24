@@ -540,6 +540,50 @@ fn what_an_agent_stages_while_a_hook_runs_stays_staged() {
     assert_eq!(git(root, &["show", ":count"]), "Newer");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_file_staged_while_a_commit_was_refused_is_named() {
+    let mut desk = Desk::new();
+    let root = desk.root().to_owned();
+    before_commits(
+        &root,
+        "echo Late > late && git add late; echo Unsorted >&2; exit 1",
+    );
+    desk.computer.write("count", "3\n2\n1\n");
+    let offer = desk.next().commit.unwrap();
+
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: late."
+    );
+    let staged = git(&root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "late", "count is unstaged again");
+
+    // The phone stages nothing where all of it is staged, or for that alone.
+    before_commits(
+        &root,
+        "touch later latest && git add later latest; echo Unsorted >&2; exit 1",
+    );
+    git(&root, &["add", "count"]);
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, false).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: later and 1 more file."
+    );
+    git(&root, &["reset", "--quiet", "--", "later", "latest"]);
+    let offer = desk.next().commit.unwrap();
+    let refused = desk.commit(&offer.seen, true).unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Nothing was committed: Unsorted\nAlso staged meanwhile: later and 1 more file."
+    );
+    let staged = git(&root, &["diff", "--cached", "--name-only"]);
+    assert_eq!(staged, "count\nlate\nlater\nlatest");
+}
+
 /// The index had what neither the checkout nor the last commit does.
 #[cfg(unix)]
 #[test]
@@ -637,6 +681,24 @@ fn commits_of_a_base_the_remote_lacks_are_shown_as_going_too() {
     let offer = desk.next().push.unwrap();
     assert_eq!(subjects(&offer.commits), ["Name it"]);
     assert!(offer.more_commits);
+    assert_eq!(offer.earlier_commits, None);
+}
+
+#[test]
+fn commits_too_many_to_list_are_counted() {
+    let mut desk = Desk::new();
+    for _ in 0..110 {
+        git(
+            desk.root(),
+            &["commit", "--quiet", "--allow-empty", "-m", "One of many"],
+        );
+    }
+
+    let offer = desk.next().push.unwrap();
+
+    assert_eq!(offer.commits.len(), 100);
+    assert!(offer.more_commits);
+    assert_eq!(offer.earlier_commits, Some(12));
 }
 
 #[test]
@@ -678,7 +740,7 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
         assert_eq!(next.push, None);
         assert_eq!(
             next.blocked.as_deref(),
-            Some("No remote has the commits these submodules are at: lib. Push them there first.")
+            Some("The lib submodule is at a commit no remote has. Push that one first.")
         );
 
         git(&lib, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -692,8 +754,8 @@ fn a_push_is_refused_for_submodule_commits_nobody_else_has() {
         assert_eq!(refused.code, api::ErrorCode::Unavailable);
         assert_eq!(
             refused.message,
-            "Nothing was pushed: No remote has the commits these submodules are at: lib. \
-             Push them there first"
+            "Nothing was pushed: The lib submodule is at a commit no remote has. Push that one \
+             first"
         );
         assert_eq!(
             git(desk.remote.path(), &["branch", "--list", "feature"]),

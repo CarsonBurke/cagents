@@ -6707,6 +6707,28 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
+/// A turn cagents ended is never put on the person.
+#[test]
+fn a_stop_marker_says_when_cagents_ended_the_turn() {
+    let mut item = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    for (notice, earlier) in [
+        (
+            chat::STOPPED_BY_UPDATE_NOTICE,
+            "cagents stopped an earlier turn to update",
+        ),
+        (chat::CUT_OFF_NOTICE, "An earlier turn was cut off"),
+    ] {
+        assert!(chat::explain_stop(&mut item, notice));
+        for (compacting, caption) in [(false, notice), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+        }
+    }
+}
+
 #[test]
 fn transcript_viewport_reaches_pane_edges_with_inset_inside_content() {
     use iced::advanced::widget::{Operation, operation};

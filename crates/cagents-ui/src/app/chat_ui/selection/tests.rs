@@ -4,7 +4,7 @@ use super::*;
 /// does, so find and selection agree on a block in a composite row.
 #[test]
 fn shared_outline_matches_actual_catalog_paths_for_quote_list_table_image_and_code() {
-    let source = "# Heading\n\n> before **bold**\n>\n> - one\n> - two\n\n| First | Second |\n| --- | --- |\n| cell one | cell two |\n\n![alt text](https://example.test/image \"literal title\")\n\n```text\nfirst\nsecond\n```\n";
+    let source = "# Heading\n\n> before **bold**\n>\n> - one\n> - two\n\n| First | Second |\n| --- | --- |\n| cell one | cell two |\n\n![alt text](https://example.test/image \"literal title\")\n\n```text\nfirst\nsecond\n```\n\n![Before](/b.png)\n\n![After](/a.png \"Settings\")\n\n[Old](/c.png) | [New](/d.png)\n\nAs `/e.png` shows.\n";
     let document = prose_document::Document::snapshot(
         &markdown::Content::parse(source),
         preparation::retire_document,
@@ -25,6 +25,12 @@ fn shared_outline_matches_actual_catalog_paths_for_quote_list_table_image_and_co
             .iter()
             .map(|(_, identity, text)| (*identity, text.len()))
             .collect::<Vec<_>>()
+    );
+    let found: Vec<&str> = expected.iter().map(|(_, _, text)| &**text).collect();
+    assert_eq!(
+        found[found.len() - 5..],
+        ["Before", "Settings", "Old", "New", "As /e.png shows."],
+        "names drawn beneath pictures are text, once each"
     );
 }
 

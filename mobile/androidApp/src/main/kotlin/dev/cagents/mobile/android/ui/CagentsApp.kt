@@ -109,10 +109,18 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
     val requested by app.requestedConversation.collectAsStateWithLifecycle()
     LaunchedEffect(requested) {
         val asked = requested ?: return@LaunchedEffect
+        val session = asked.session
+        if (session == null) {
+            navigator.show(Destination.Attention)
+            // Its list, not what was last open beside it.
+            navigator.select(Destination.Attention)
+            app.conversationOpened(asked)
+            return@LaunchedEffect
+        }
         // Opened from the notification, the app waits a moment for the
         // computer's list to name the session.
         app.byId(asked.computer)?.let { vm ->
-            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(asked.session) != null } }
+            withTimeoutOrNull(PLACE_WAIT) { vm.agents.filterNotNull().first { it.tree.placeOf(session) != null } }
         }
         // It may have been removed from the phone meanwhile.
         app.byId(asked.computer)?.let { vm ->
@@ -120,7 +128,7 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                 app.current.value !== vm -> navigator.show(Destination.Attention)
                 navigator.destination == Destination.Settings -> navigator.select(Destination.Projects)
             }
-            openSession(vm, asked.session)
+            openSession(vm, session)
         }
         app.conversationOpened(asked)
     }
