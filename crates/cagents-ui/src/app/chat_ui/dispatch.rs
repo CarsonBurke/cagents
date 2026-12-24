@@ -6,6 +6,11 @@ impl Cagents {
     pub(super) fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
+        if let Some(target) = action.writes_or_answers()
+            && let Some(runtime) = self.chat_runtime(target)
+        {
+            runtime.find_navigation.reader_moved();
+        }
         if matches!(action, Action::ReopeningReady(..)) {
             return self.handle_chat_ui_inner(action);
         }

@@ -4,8 +4,8 @@
 //! The chat may still be opening, and the turn may be outside the loaded
 //! window or among earlier messages the provider has yet to hand over, so
 //! this takes a few steps, a [`PAUSE`] apart. Each first makes sure that the
-//! reader is still where they asked: one who scrolled, sent something,
-//! searched or left since stays where they are.
+//! reader is still where they asked: one who scrolled, wrote or answered
+//! something, searched or left since stays where they are.
 use super::*;
 use chat::find::{Earlier, Found, Place, Request, Start};
 
@@ -30,14 +30,23 @@ struct Wish {
     /// and opens again as another session.
     conversation: Option<String>,
     item: String,
-    /// The pane that shows the chat, once the reader is in it.
+    /// The pane that shows the chat, once the reader is there.
     card: Option<CardId>,
-    /// What [`find_navigation::State::moves`] was when the reader asked. A
-    /// chat that has yet to open starts at none.
-    moves: u64,
+    /// What [`find_navigation::State::moves`] was at the first step that found
+    /// the reader in the chat. What they did there before they asked, such as
+    /// sending its messages, is part of it.
+    moves: Option<u64>,
     until: Instant,
     /// Whether the daemon was asked where the turn is.
     asked: bool,
+}
+
+impl State {
+    /// The chat won't open here, so nobody is to be brought to its turn should
+    /// it open later.
+    pub(super) fn forget(&mut self) {
+        self.wish = None;
+    }
 }
 
 impl Wish {
@@ -94,12 +103,11 @@ impl Cagents {
             conversation: None,
             item,
             card: None,
-            moves: 0,
+            moves: None,
             until: Instant::now() + OPENING,
             asked: false,
         });
         let opened = self.handle_chat_ui(Action::OpenSession(session.to_string()));
-        self.note_filed_turn_moves();
         Task::batch([opened, self.seek_filed_turn(ticket, None)])
     }
 
@@ -110,22 +118,6 @@ impl Cagents {
             && wish.session == source.id
         {
             wish.conversation = source.launch.session_id.clone();
-            self.note_filed_turn_moves();
-        }
-    }
-
-    fn note_filed_turn_moves(&mut self) {
-        if let Some(wish) = &mut self.chat_ui.filed_turn.wish {
-            wish.moves = self
-                .cards
-                .values()
-                .find_map(|runtime| match runtime {
-                    CardRuntime::Chat(runtime) if wish.is_for(&runtime.session) => {
-                        Some(runtime.find_navigation.moves())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_default();
         }
     }
 
@@ -142,9 +134,17 @@ impl Cagents {
         };
         let now = Instant::now();
         let focused = self.workspace.focused();
-        let here = focused.filter(|card| {
-            matches!(self.cards.get(card), Some(CardRuntime::Chat(runtime))
-                if wish.is_for(&runtime.session))
+        // Where focus follows the pointer, brushing another pane isn't leaving
+        // this one while it is still shown.
+        let follows = self.settings.focus_follows_mouse;
+        let is_here = |card: CardId, visible: bool| focused == Some(card) || (follows && visible);
+        let here = self.cards.iter().find_map(|(card, runtime)| match runtime {
+            CardRuntime::Chat(runtime)
+                if wish.is_for(&runtime.session) && is_here(*card, runtime.is_visible()) =>
+            {
+                Some(*card)
+            }
+            _ => None,
         });
         if wish.card.is_none() && here.is_some() {
             wish.card = here;
@@ -161,7 +161,8 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        if focused != Some(card) || runtime.find_navigation.moves() != wish.moves {
+        let moves = runtime.find_navigation.moves();
+        if !is_here(card, runtime.is_visible()) || *wish.moves.get_or_insert(moves) != moves {
             return Task::none();
         }
         if now >= wish.until {
@@ -191,7 +192,7 @@ impl Cagents {
             Ok(Some(found)) => match (found.known, found.earlier) {
                 (Some(index), _) => {
                     runtime.make_way_for_turn();
-                    wish.moves = runtime.find_navigation.moves();
+                    wish.moves = Some(runtime.find_navigation.moves());
                     let seek = self.seek_history(target, index, Some(0.0));
                     // Once it is loaded, a fold holding it can be opened.
                     Task::batch([seek, self.await_filed_turn(wish)])
@@ -236,12 +237,15 @@ impl Cagents {
         };
         wish.asked = true;
         let ticket = wish.ticket;
+        let until = wish.until;
         self.chat_ui.filed_turn.wish = Some(wish);
         cosmic::task::future(async move {
-            let answer = tokio::task::spawn_blocking(move || handle.find(&request))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-                .map(|found| found.map(Box::new));
+            let answer = tokio::task::spawn_blocking(move || {
+                handle.find_within(&request, until.saturating_duration_since(Instant::now()))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+            .map(|found| found.map(Box::new));
             action(Action::SeekFiledTurn(ticket, Some(answer)))
         })
     }
@@ -435,11 +439,67 @@ mod tests {
         }
     }
 
+    /// A chat that didn't open here and is opened later by hand stays where it
+    /// opens.
+    #[test]
+    fn a_chat_that_cannot_open_here_is_not_waited_for() {
+        use crate::persistence::SavedConversation;
+        use session_links::Destination;
+        type Resolves = fn(chat::Session) -> Result<Destination, String>;
+        let resolves: [Resolves; 3] = [
+            |_| Err("That session is no longer open.".into()),
+            |session| Ok(Destination::Window("other".into(), session.id)),
+            // Behind an open dialog, it isn't reopened.
+            |session| {
+                Ok(Destination::Saved(Box::new(SavedConversation {
+                    card: CardId::new(),
+                    title: String::new(),
+                    session,
+                    open: false,
+                    updated_at_unix_ms: 0,
+                })))
+            },
+        ];
+        for resolve in resolves {
+            let (mut app, card, target, _handle) = long_chat();
+            let mut session = chat_runtime(&app, card).session.clone();
+            session.id = TerminalId::new();
+            drop(app.open_filed_turn(session.id, Some("item-205".into())));
+            assert!(waits(&app));
+            app.resume_ui.open = true;
+            drop(app.session_link_resolved(resolve(session.clone())));
+            assert!(!waits(&app));
+
+            app.chat_runtime_mut(target).unwrap().session = session;
+            step(&mut app, None);
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle());
+            assert_eq!(runtime.scroll_memory.landing(), None);
+        }
+    }
+
+    #[test]
+    fn brushing_another_pane_does_not_end_the_way_where_focus_follows_the_pointer() {
+        for follows in [true, false] {
+            let (mut app, card, target, _handle) = long_chat();
+            app.settings.focus_follows_mouse = follows;
+            let other = super::super::tests::live_chat(&mut app, Some("another"));
+            drop(app.workspace.focus(card));
+            app.chat_runtime_mut(target).unwrap().show(true);
+            ask(&mut app, card, "item-100");
+            drop(app.workspace.focus(other));
+            assert_eq!(app.workspace.focused(), Some(other));
+            step(&mut app, answer(Some(100), Earlier::None));
+            let landing = chat_runtime(&app, card).scroll_memory.landing();
+            assert_eq!(landing, follows.then_some(100));
+        }
+    }
+
     /// A late answer moves nobody who has done something in the chat since.
     #[test]
     fn a_reader_who_went_on_is_left_where_they_are() {
         type Goes = fn(&mut Cagents, Target);
-        let went: [(&str, Goes); 6] = [
+        let went: [(&str, Goes); 8] = [
             ("scrolled near an end", |app, target| {
                 let scroll = view::Scroll::new(100.0, 25_000.0, 600.0);
                 let page = Some(view::Page::Earlier);
@@ -452,6 +512,15 @@ mod tests {
             }),
             ("went to the end", |app, target| {
                 drop(app.handle_chat_ui(Action::Latest(target)));
+            }),
+            ("wrote something", |app, target| {
+                let edit = text_editor::Edit::Insert('a');
+                let edit = text_editor::Action::Edit(edit);
+                drop(app.handle_chat_ui(Action::Composer(target, edit)));
+            }),
+            ("answered a request", |app, target| {
+                let [request, field, value] = ["request", "field", "value"].map(String::from);
+                drop(app.handle_chat_ui(Action::Field(target, request, field, value)));
             }),
             ("sent something", |app, target| {
                 drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));

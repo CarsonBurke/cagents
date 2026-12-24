@@ -138,8 +138,8 @@ impl State {
         self.cancel_navigation();
         self.whole.stay();
     }
-    /// How many times the reader has moved, sent something, searched or left
-    /// here. What was to bring them somewhere later does so only while this
+    /// How many times the reader has moved, written, answered or sent
+    /// something, searched or left here. What was to bring them somewhere later does so only while this
     /// is what it was when they asked.
     pub(super) fn moves(&self) -> u64 {
         self.moves.load(Ordering::Acquire)

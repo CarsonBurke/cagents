@@ -928,7 +928,10 @@ impl Action {
             | Self::ChatCloseAcknowledgementsFinished { .. }
             | Self::RetryChatCloseAcknowledgements(..)
             | Self::UpdateRecoveryAnswered(..)
-            | Self::UpdateRecoveryDue => {
+            | Self::UpdateRecoveryDue
+            // Each step only looks whether the turn is there yet, or scrolls to
+            // it.
+            | Self::SeekFiledTurn(..) => {
                 Some(LocalScope::Visible)
             }
             _ => None,
@@ -1563,6 +1566,34 @@ impl Action {
             | Self::ModelQuery(target, _)
             | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
+            Self::Answer(submission) => Some(submission.target),
+            _ => None,
+        }
+    }
+
+    /// The chat whose draft the person changes with this, or whose request
+    /// they answer.
+    pub(super) fn writes_or_answers(&self) -> Option<Target> {
+        match self {
+            Self::Composer(target, action) if action.is_edit() => Some(*target),
+            Self::ComposerUndo(target, _)
+            | Self::HistoryOlder(target)
+            | Self::HistoryNewer(target)
+            | Self::AppendProviderDraft(target)
+            | Self::AcceptSuggestion(target, _)
+            | Self::Complete(target, _, _)
+            | Self::Attach(target)
+            | Self::Paste(target)
+            | Self::Dropped(target, _)
+            | Self::RemoveAttachment(target, ..)
+            | Self::Quote(target, _)
+            | Self::RemoveQuote(target, ..)
+            | Self::Field(target, _, _, _)
+            | Self::Choice(target, _, _, _)
+            | Self::DenialNote(target, _, _)
+            | Self::CloseDenialNote(target, _)
+            | Self::RefuseRequest(target, _)
+            | Self::AskForChangesWithDraft(target) => Some(*target),
             Self::Answer(submission) => Some(submission.target),
             _ => None,
         }
