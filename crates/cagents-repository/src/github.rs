@@ -2878,7 +2878,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// `payload` is the JSON pointer, under `data`, of the mutation's payload
     /// object. A payload that arrived is proof the mutation applied even if
     /// the response also carries errors for some field of it; a response
-    /// with errors and no payload is proof it did not; anything else after
+    /// with errors and no payload, or a 4xx status, which GitHub answers before
+    /// it runs the mutation, is proof it did not; anything else after
     /// the process started is unknown, because the request may have reached
     /// the forge before the failure.
     fn mutate(
@@ -2932,10 +2933,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
             let error_text = body
                 .as_ref()
-                .and_then(|body| body.get("errors"))
+                .and_then(|body| body.get("errors").or_else(|| body.get("message")))
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            if let Some(limit) = polling::classify(
+            let limit = polling::classify(
                 &format!(
                     "{}\n{}\n{}",
                     String::from_utf8_lossy(headers),
@@ -2943,7 +2944,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     String::from_utf8_lossy(&output.stderr)
                 ),
                 polling::now(),
-            ) {
+            );
+            if let Some(limit) = limit.clone() {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
             let applied = body
@@ -2961,6 +2963,24 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .map(|errors| errors.iter().collect())
                 .unwrap_or_default();
             if errors.is_empty() {
+                let refusal = http_status(headers).filter(|status| (400..500).contains(status));
+                if let Some(status) = refusal {
+                    if let Some(limit) = limit {
+                        return Err(GitHubError::RateLimited { limit });
+                    }
+                    let message = body
+                        .as_ref()
+                        .and_then(|body| body.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .map_or_else(|| format!("HTTP {status}"), str::to_owned);
+                    return Ok(ReviewMutationOutcome::NotApplied {
+                        failure: parse_warning(
+                            &self.gh,
+                            output,
+                            format!("GitHub refused: {message}"),
+                        ),
+                    });
+                }
                 return Ok(if output.success {
                     ReviewMutationOutcome::OutcomeUnknown {
                         failure: parse_warning(
@@ -3799,6 +3819,18 @@ fn graphql_body(mut bytes: &[u8]) -> &[u8] {
         bytes = &bytes[boundary..];
     }
     bytes
+}
+
+/// The status of the last response in what precedes [`graphql_body`].
+fn http_status(headers: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(headers)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("HTTP/"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// Every gh call shares the host budget, so any completed request is evidence

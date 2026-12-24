@@ -5111,10 +5111,11 @@ fn viewed_outcome(
         Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) => {
             ViewedOutcome::Unknown(failure.message)
         }
-        // Validation and process failures never reached GitHub; anything else
-        // may have.
+        // Validation and process failures never reached GitHub, and a rate limit
+        // is its refusal; anything else may have been applied.
         Err(
             error @ (crate::github::GitHubError::Validation(_)
+            | crate::github::GitHubError::RateLimited { .. }
             | crate::github::GitHubError::Process(_)),
         ) => ViewedOutcome::NotApplied(error.to_string()),
         Err(error) => ViewedOutcome::Unknown(error.to_string()),

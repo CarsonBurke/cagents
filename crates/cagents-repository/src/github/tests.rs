@@ -1454,6 +1454,60 @@ fn a_mutation_is_classified_by_what_the_forge_proved() {
     ));
 }
 
+/// GitHub answers a 4xx before it runs a mutation, so nothing was written. Any
+/// other status without a payload proves nothing, rate limit or not.
+#[test]
+fn a_mutation_answered_with_a_4xx_was_not_applied() {
+    // Hosts of their own, so a limit here pauses no other test's.
+    let send = |host: &str, output: Result<ProcessOutput, ProcessFailure>| {
+        GitHubService::new("gh", Arc::new(FakeExecutor::with_outputs(vec![output])))
+            .set_file_viewed(
+                &GitHubRepoKey::new(host, None, "owner", "repo").unwrap(),
+                "PR_1",
+                "src/lib.rs",
+                true,
+                &CancellationToken::new(),
+            )
+    };
+    assert!(matches!(
+        send(
+            "mutation-secondary-limit.invalid",
+            failed(
+                1,
+                b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit.\"}"
+            )
+        ),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    match send(
+        "mutation-forbidden.invalid",
+        failed(
+            1,
+            b"HTTP/2.0 403 Forbidden\r\n\r\n{\"message\":\"Resource not accessible\"}",
+        ),
+    ) {
+        Ok(ReviewMutationOutcome::NotApplied { failure }) => {
+            assert!(failure.message.contains("Resource not accessible"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    for (host, output) in [
+        (
+            "mutation-bad-gateway.invalid",
+            failed(1, b"HTTP/2.0 502 Bad Gateway\r\nRetry-After: 60\r\n\r\n{}"),
+        ),
+        (
+            "mutation-last-of-budget.invalid",
+            success(b"HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 0\r\n\r\n{}"),
+        ),
+    ] {
+        assert!(matches!(
+            send(host, output),
+            Ok(ReviewMutationOutcome::OutcomeUnknown { .. })
+        ));
+    }
+}
+
 #[test]
 fn an_applied_payload_this_build_cannot_read_is_unknown_not_refused() {
     let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
