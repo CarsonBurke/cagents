@@ -288,6 +288,11 @@ pub enum Menu {
 }
 
 impl Menu {
+    /// The row itself, which opens what it lists.
+    pub fn row_id(self) -> widget::Id {
+        self.control_id("open")
+    }
+
     /// One of this row's controls, by `role`, for focus to return to.
     fn control_id(self, role: &str) -> widget::Id {
         use std::hash::{Hash, Hasher};
@@ -1509,7 +1514,7 @@ impl<'a> View<'a> {
         let selected = current || self.state.menu == Some(menu);
         let button = widget::button::custom(lines)
             .name(name)
-            .id(menu.control_id("open"))
+            .id(menu.row_id())
             .class(crate::work_ui::card_style(selected))
             .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
@@ -1715,7 +1720,7 @@ impl<'a> View<'a> {
                 &indicators,
                 agents.len(),
             ))
-            .id(menu.control_id("open"))
+            .id(menu.row_id())
             .class(crate::work_ui::card_style(selected))
             .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)

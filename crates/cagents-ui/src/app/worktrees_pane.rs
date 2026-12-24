@@ -4,7 +4,7 @@
 use super::worktree_ui::{ResolveRoot, card_directory};
 use super::*;
 use crate::model::{ProjectId, WorktreeId};
-use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect, Setup};
+use crate::worktrees_ui::{Action, Agent, AgentChannel, AgentState, Agents, Effect, Menu, Setup};
 
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
@@ -24,6 +24,18 @@ impl Cagents {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
+            // The dismiss control leaves with the failure. This pane's row
+            // takes the keyboard, not the sidebar's for the same worktree.
+            Effect::Sidebar(SidebarAction::DismissWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }) => Task::batch([
+                self.dispatch(Message::ProjectUi(
+                    super::project_ui::Action::DismissFailedDelete(worktree_id),
+                )),
+                crate::ui_controls::return_focus(Menu::Worktree(project_id, worktree_id).row_id())
+                    .map(cosmic::Action::App),
+            ]),
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
             Effect::SavePullRequestFilter(filter) => {
@@ -556,6 +568,27 @@ mod tests {
         assert!(!agents.contains_key(&(work, work_main)));
         work_in(&mut app, "/work/src");
         assert_eq!(app.worktrees_ui.agents()[&(work, work_main)][0].card, shell);
+    }
+
+    /// Dismissing a failed deletion here leaves the keyboard on the row here,
+    /// not on the sidebar's row for the same worktree.
+    #[test]
+    fn dismissing_a_failed_deletion_keeps_the_keyboard_in_the_pane() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let (project_id, worktree_id) = (ProjectId::new(), WorktreeId::new());
+        let mut dismiss = || {
+            app.update_worktrees_ui(Action::Sidebar(SidebarAction::DismissWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }))
+        };
+        let row = Menu::Worktree(project_id, worktree_id).row_id();
+        assert!(crate::app::tests::task_focuses(dismiss(), &row).0);
+        let sidebar = sidebar::selection_row_focus_id(sidebar::SelectionRow::Worktree(
+            project_id,
+            worktree_id,
+        ));
+        assert!(!crate::app::tests::task_focuses(dismiss(), &sidebar).0);
     }
 
     #[test]
