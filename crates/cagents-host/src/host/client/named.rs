@@ -3,14 +3,14 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentsLost, AgentsLostReply,
-    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide,
-    AttendedSideReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
-    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
+    AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
+    AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
+    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
     ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
     CheckoutChannel, HostedChat, InterruptAgent, LimitWaits, MergePullRequest,
@@ -215,6 +215,7 @@ fn dispatch(
         Some(AgentSchedule::CAPABILITY) => agents::schedule(host, client_id, frame, proof),
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
+        Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
         Some(StartAttached::CAPABILITY) => {
@@ -267,6 +268,9 @@ fn dispatch(
         }
         Some(device_service::editor::Request::CAPABILITY) => {
             device::edit_file(host, client_id, frame, proof)
+        }
+        Some(device_service::file_replace::Request::CAPABILITY) => {
+            device::replace_file(host, client_id, frame, proof)
         }
         Some(device_service::worktree_removal::Request::CAPABILITY) => {
             worktrees::remove(host, client_id, frame, proof)

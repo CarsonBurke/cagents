@@ -696,3 +696,106 @@ async fn a_large_selection_takes_turns() {
     }
     assert_eq!(most.load(Ordering::SeqCst), 2);
 }
+
+/// The person can't delete a worktree while it is locked, and a creation that
+/// was interrupted leaves its own lock behind.
+#[test]
+fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
+    use crate::repository::{BaseRevision, ValidatedBranchName, WorktreeOperationState};
+    let root = tempfile::tempdir().unwrap();
+    let repository = root.path().canonicalize().unwrap().join("repo");
+    std::fs::create_dir(&repository).unwrap();
+    let git = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(arguments)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["commit", "--allow-empty", "-m", "base"]);
+    let store = StateStore::open(
+        root.path().join("state.sqlite"),
+        crate::model::BootId::new("abandoned-lock-test"),
+    )
+    .unwrap();
+    let subject = Subject {
+        repository: repository.clone(),
+        path: repository.join("worktrees/feature"),
+        device_main: None,
+    };
+    let creation = crate::model::OperationId::new();
+    let (progress, _progress) = async_channel::bounded(8);
+    let report = RepositoryService::system("git").create_worktree_journaled(
+        &store,
+        &CreateWorktreeRequest {
+            resolution_warnings: Vec::new(),
+            setup_intent: None,
+            repository: repository.clone(),
+            managed_root: repository.join("worktrees"),
+            managed_ignore_root: None,
+            destination: subject.path.clone(),
+            branch: ValidatedBranchName::parse("feature").unwrap(),
+            base: BaseRevision::LocalBranch(ValidatedBranchName::parse("main").unwrap()),
+            track: false,
+            replaces_missing: false,
+            operation_id: creation,
+        },
+        1,
+        &CancellationToken::new(),
+        &progress,
+    );
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+
+    let path = subject.path.to_str().unwrap();
+    let marker = repository.join(".git/worktrees/feature/locked");
+    let review = |_: &Subject| {
+        if marker.exists() {
+            Answer::Reviewed(Arc::new(inspected(|_, inspection| {
+                inspection.verdict = Verdict::Blocked(Blocker::Locked);
+            })))
+        } else {
+            Answer::clean()
+        }
+    };
+    let ask = || {
+        review_unlocked(&subject, review, |subject| {
+            clear_abandoned_lock(subject, &store)
+        })
+    };
+
+    git(&["worktree", "lock", "--reason", "on a removable disk", path]);
+    assert!(ask().refusal().is_some());
+    assert!(marker.exists());
+    git(&["worktree", "unlock", path]);
+
+    // As the creation leaves it when it stops before unlocking.
+    let reason = format!("cagents:{creation}");
+    git(&["worktree", "lock", "--reason", &reason, path]);
+    let journaled = store
+        .journaled_worktree_operation(creation)
+        .unwrap()
+        .unwrap();
+    let mut locked = journaled.payload.clone();
+    locked["outcome"]["worktree"]["lock"] = serde_json::json!({ "locked": true, "reason": reason });
+    store
+        .update_operation(creation, &journaled.payload, &locked, journaled.status)
+        .unwrap();
+    assert_eq!(ask().refusal(), None);
+    assert!(!marker.exists());
+}

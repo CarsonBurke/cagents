@@ -36,6 +36,7 @@ impl Cagents {
             commits: self.sidebar_state.unsent_commits(),
             device_commits: self.device_ui.unsent_commits(),
             pull_requests: self.dialogs.unsent_pull_requests.clone(),
+            answers: self.unsent_answers(),
             chat,
             chat_picture,
         }
@@ -49,6 +50,7 @@ impl Cagents {
         self.sidebar_state.restore_unsent_commits(unsent.commits);
         self.device_ui.restore_unsent_commits(unsent.device_commits);
         self.dialogs.unsent_pull_requests = unsent.pull_requests;
+        self.chat_ui.unsent_answers = unsent.answers;
     }
 
     /// Saves what was typed outside the chats, when it changed.
@@ -508,9 +510,7 @@ impl Cagents {
             let accepted = writer.offer_conversion(offer).is_ok();
             self.snapshot_offer_answered(accepted);
         }
-        self.terminal_recovery
-            .pending_handoffs
-            .insert(session.id, session.clone());
+        self.terminal_recovery.owe_handoff(&session);
         self.terminal_recovery
             .unsaved_chat_returns
             .insert(session.id, card);
@@ -560,8 +560,8 @@ impl Cagents {
         let terminals = self
             .terminal_recovery
             .pending_handoffs
-            .values()
-            .cloned()
+            .iter()
+            .map(|(&terminal, host)| (terminal, host.clone()))
             .collect::<Vec<_>>();
         self.terminal_recovery.handoff_commit_inflight = true;
         cosmic::task::future(async move {
@@ -570,7 +570,11 @@ impl Cagents {
                     .recv_timeout(Duration::from_secs(30))
                     .map_err(|error| format!("session flush: {error}"))??;
                 let results = crate::chat::client::acknowledge_terminal_handoffs(&terminals);
-                Ok(terminals.into_iter().zip(results).collect())
+                Ok(terminals
+                    .into_iter()
+                    .map(|(terminal, _)| terminal)
+                    .zip(results)
+                    .collect())
             })
             .await;
             let result = joined

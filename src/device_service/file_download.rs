@@ -1351,8 +1351,8 @@ mod tests {
                 crate::fs_safety::FileRevision::of(&std::fs::File::open(&external).unwrap())
                     .unwrap();
             let owner = super::super::copy_edits::prepare(&external, "fixture", path, |_, _| {
-                Ok(super::super::editor::Loaded {
-                    text: String::new(),
+                Ok(super::super::copy_edits::Observed {
+                    content: "".into(),
                     revision: Some(revision),
                 })
             })

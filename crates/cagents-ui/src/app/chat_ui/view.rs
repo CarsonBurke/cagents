@@ -1301,13 +1301,13 @@ fn user_bubble<'a>(
         .into()
 }
 
-/// Floating copy & timestamp pill revealed directly beneath a message on
+/// Floating copy & timestamp pill revealed at `place` by a message on
 /// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
 /// without reserving dead vertical space that would inflate inter-row gaps.
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
-    alignment: Alignment,
+    place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
     let floating =
@@ -1329,7 +1329,7 @@ pub(super) fn message_actions<'a>(
                     ..Default::default()
                 }
             }));
-    super::hover::over_under(message, floating, pinned, alignment, 2.0)
+    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
 }
 
 /// How tall the pinned plan is allowed to grow.

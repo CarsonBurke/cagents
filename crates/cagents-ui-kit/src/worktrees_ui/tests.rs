@@ -888,7 +888,16 @@ fn heading_names(project: &SidebarProject) -> Vec<String> {
 }
 
 /// The accessible names an element publishes, in tree order.
-fn names(mut element: Element<'_, Action>) -> Vec<String> {
+fn names(element: Element<'_, Action>) -> Vec<String> {
+    controls(element)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The accessible names an element publishes, in tree order, and whether each
+/// is greyed.
+fn controls(mut element: Element<'_, Action>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
@@ -907,8 +916,69 @@ fn names(mut element: Element<'_, Action>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
+}
+
+/// A project on GitHub keeps its way to a pull request while GitHub's tool is
+/// missing or signed out: greyed, with the reason. One already known opens.
+#[test]
+fn a_refused_pull_request_says_why_unless_it_is_known() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "feature", 0)]);
+    let item = |project: &SidebarProject, device| {
+        let state = State::default();
+        let view = View {
+            state: &state,
+            projects: std::slice::from_ref(project),
+            editors: &[],
+            device,
+            current: None,
+            focused: true,
+            modal_open: false,
+            shortcuts: &crate::settings::KeyboardShortcuts::default(),
+        };
+        view.pull_request_item(project, &project.worktrees[0])
+            .and_then(|item| controls(item).into_iter().next())
+    };
+    let create = "Create pull request…";
+    assert_eq!(item(&cagents, None), None, "not before GitHub answers");
+
+    cagents.github_refusal = Some("Sign in with gh auth login");
+    assert_eq!(
+        item(&cagents, None),
+        Some((format!("{create}. Sign in with gh auth login"), true))
+    );
+    assert_eq!(
+        item(&cagents, Some("amd")),
+        Some((
+            format!("{create}. On amd: Sign in with gh auth login"),
+            true
+        ))
+    );
+
+    let known = crate::sidebar::SidebarPullRequest::new(
+        cagents.id,
+        31,
+        "Change 31".into(),
+        "https://github.com/acme/cagents/pull/31".parse().unwrap(),
+        "feature".into(),
+        None,
+        false,
+        crate::sidebar::CheckStatus::Pending,
+    );
+    cagents.worktrees[0].set_pull_request(known);
+    assert_eq!(
+        item(&cagents, None),
+        Some(("Open pull request".to_owned(), false))
+    );
+
+    cagents.worktrees[0].clear_pull_request();
+    cagents.github_refusal = None;
+    cagents.github_ready = true;
+    assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
 }
 
 /// The pane is where a project's pull requests are listed from: a GitHub

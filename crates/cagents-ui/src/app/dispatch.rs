@@ -418,23 +418,28 @@ impl Cagents {
             Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_recovery.handoff_commit_inflight = false;
+                let since = std::mem::take(&mut self.terminal_recovery.handoffs_since_commit);
                 let notice = match result {
                     Ok(results) => {
                         let mut failures = Vec::new();
                         for (terminal, result) in results {
+                            // Recorded again meanwhile, so the flush may not hold it.
+                            if since.contains(&terminal) {
+                                continue;
+                            }
                             // The flush came first, so these are saved even
                             // when the daemon has yet to take the receipt.
-                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal.id) {
+                            if let Some(card) = self.terminal_recovery.unsaved_chat_returns.remove(&terminal) {
                                 self.resolve_notice(NoticeKey::ChatReturn(card));
                             }
-                            if self.terminal_recovery.pending_handoffs.get(&terminal.id) != Some(&terminal) {
+                            if !self.terminal_recovery.pending_handoffs.contains_key(&terminal) {
                                 continue;
                             }
                             match result {
                                 Ok(()) => {
-                                    self.terminal_recovery.pending_handoffs.remove(&terminal.id);
+                                    self.terminal_recovery.pending_handoffs.remove(&terminal);
                                 }
-                                Err(error) => failures.push((terminal.id, error)),
+                                Err(error) => failures.push((terminal, error)),
                             }
                         }
                         failures.first().map(|(_, error)| {
@@ -2693,9 +2698,12 @@ impl Cagents {
                     .iter_mut()
                     .find(|project| project.id == project_id)
                 {
-                    project
-                        .worktrees
-                        .push(SidebarWorktree::from_repository(&worktree, None));
+                    // A read of the repository can list it first.
+                    if project.worktrees.iter().all(|row| row.id != worktree.id) {
+                        project
+                            .worktrees
+                            .push(SidebarWorktree::from_repository(&worktree, None));
+                    }
                 }
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
@@ -3033,6 +3041,13 @@ impl Cagents {
                 target,
                 workers,
             } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+            Message::DiffLinesAsked {
+                card,
+                focused,
+                quote,
+                worktree,
+                workers,
+            } => self.put_diff_lines_in_agents_chat(card, focused, quote, worktree, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();

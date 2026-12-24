@@ -867,8 +867,9 @@ impl Cagents {
         let worktree = target.worktree?;
         let subject = self.deletion_subject(target)?;
         let check = self.project_ui.deletion_checks.ask(worktree);
+        let creations = self.session.as_ref().map(SessionRuntime::operation_store);
         Some(cosmic::task::future(async move {
-            let answer = worktree_deletion::reviewed(subject).await;
+            let answer = worktree_deletion::reviewed(subject, creations).await;
             Message::ProjectUi(Action::DeletionChecked {
                 check,
                 worktree,
@@ -3000,9 +3001,6 @@ impl Cagents {
         };
         if project.is_primary_worktree(&worktree.path) {
             return Some("The main checkout cannot be deleted.".into());
-        }
-        if worktree.locked {
-            return Some("This worktree is locked. Unlock it explicitly in Git first.".into());
         }
         if self.cards.values().any(|runtime| {
             matches!(runtime, CardRuntime::Repository(runtime)

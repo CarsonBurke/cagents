@@ -610,6 +610,37 @@ impl Cagents {
             .into()
     }
 
+    /// Why nothing is listed. Nothing is said to be missing while chats are
+    /// still being read.
+    pub(super) fn resume_empty_reason(&self) -> String {
+        let state = &self.resume_ui;
+        let looking = state.indexing.is_some() || !state.asking.is_empty();
+        let query = state.query.trim();
+        if state.rows.is_empty() && looking {
+            "Looking for chats…".to_owned()
+        } else if state.rows.is_empty() && state.withdrawn.is_some() {
+            "No other chats to resume.".to_owned()
+        } else if state.rows.is_empty() && state.error.is_some() {
+            // The footer says why; "none yet" would deny what it reports.
+            "No chats could be listed.".to_owned()
+        } else if state.rows.is_empty() {
+            "No chats yet. Chats with your agents appear here once they have started.".to_owned()
+        } else if !query.is_empty() && looking {
+            format!("No chats match “{query}” yet. Still looking…")
+        } else if !query.is_empty() {
+            format!("No chats match “{query}”.")
+        } else if let Some(scope) = &state.scope {
+            let here = scope.label(scope.reach);
+            if looking {
+                format!("Looking for chats in {here}…")
+            } else {
+                format!("No chats in {here} yet.")
+            }
+        } else {
+            "No chats yet.".to_owned()
+        }
+    }
+
     /// Why nothing is listed, and where else to look.
     fn resume_empty(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
@@ -629,32 +660,7 @@ impl Cagents {
                 })
             })
         });
-        let here = state.scope.as_ref().map(|scope| scope.label(scope.reach));
-        let mut lines = vec![if state.rows.is_empty()
-            && (state.indexing.is_some() || !state.asking.is_empty())
-        {
-            "Looking for chats…".to_owned()
-        } else if state.rows.is_empty() && state.withdrawn.is_some() {
-            "No other chats to resume.".to_owned()
-        } else if state.rows.is_empty() && state.error.is_some() {
-            // The footer says why; "none yet" would deny what it reports.
-            "No chats could be listed.".to_owned()
-        } else if state.rows.is_empty() {
-            "No chats yet. Chats with your agents appear here once they have started.".to_owned()
-        } else if !state.query.trim().is_empty()
-            && (state.indexing.is_some() || !state.asking.is_empty())
-        {
-            format!(
-                "No chats match “{}” yet. Still looking…",
-                state.query.trim()
-            )
-        } else if !state.query.trim().is_empty() {
-            format!("No chats match “{}”.", state.query.trim())
-        } else if let Some(here) = here {
-            format!("No chats in {here} yet.")
-        } else {
-            "No chats yet.".to_owned()
-        }];
+        let mut lines = vec![self.resume_empty_reason()];
         if let Some((place, count, presses)) = elsewhere {
             lines.push(format!(
                 "{} in {place}. Press Tab{} to look there.",

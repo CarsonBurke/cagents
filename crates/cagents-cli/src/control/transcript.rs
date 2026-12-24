@@ -27,7 +27,12 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
         return follow::print(query, &arguments.fields, |query| page(&mut client, query));
     }
     let selected = arguments.fields;
-    let page = page(&mut client, &query)?;
+    let mut page = page(&mut client, &query)?;
+    sessions::tell_standings(
+        &mut None,
+        std::slice::from_mut(&mut page.session),
+        &sessions::standings(&mut client),
+    );
     Ok(format::listing_output(
         "transcript",
         &page,
@@ -449,6 +454,7 @@ mod tests {
             context: None,
             request: None,
             background: None,
+            standing: None,
         }
     }
 

@@ -3578,6 +3578,38 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
     assert_eq!(app.resume_ui.counts, [0, 0, 0]);
 }
 
+/// Chats of other projects can be read before this one's, so an empty list says
+/// that none are here, or match, only once all were read.
+#[test]
+fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
+    let here = tempfile::tempdir().unwrap();
+    let there = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "shop".into(),
+        roots: vec![here.path().into()],
+        worktree: None,
+    });
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![saved(there.path())]);
+    assert!(app.resume_ui.visible.is_empty());
+
+    app.resume_ui.indexing = Some((1, 4));
+    assert_eq!(app.resume_empty_reason(), "Looking for chats in shop…");
+    let _ = app.update_resume(Action::Query("zzzz".into()));
+    assert_eq!(
+        app.resume_empty_reason(),
+        "No chats match “zzzz” yet. Still looking…"
+    );
+
+    app.resume_ui.indexing = None;
+    assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
+    let _ = app.update_resume(Action::Query(String::new()));
+    assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
+}
+
 /// Resuming a chat another window has open is refused, so its row says where
 /// it is rather than that resuming switches to it.
 #[test]
@@ -3625,7 +3657,7 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
         row("Unrelated", "", 0),
     ];
     let titles = |rows: &[Row], query: &str| {
-        let (visible, _) = resume_matches(rows, query, None);
+        let (visible, _) = resume_matches(rows, query, None, None);
         visible
             .into_iter()
             .map(|index| rows[index].title.clone())
@@ -3666,6 +3698,96 @@ fn search_ranks_the_title_over_what_was_said_over_a_loose_match() {
         titles(&rows, "old-migration"),
         ["Move the billing exports to the new queue", "Profile"]
     );
+}
+
+/// A title that only has the letters of the word is listed and counted when no
+/// chat has the word, not beside one that does, wherever that one is.
+#[test]
+fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
+    let (here, there) = (Path::new("/here"), Path::new("/there"));
+    let row = |directory: &Path, title: &str| {
+        let found = found(directory, title, 1);
+        Row::found(found, Provider::Claude, String::new(), String::new())
+    };
+    let scope = Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: vec![here.into()],
+        worktree: None,
+    };
+    let mut rows = vec![row(here, "Port a rewrite")];
+    assert_eq!(
+        resume_matches(&rows, "port", Some(&scope), None),
+        (vec![0], [0, 1, 1])
+    );
+    assert_eq!(
+        resume_matches(&rows, "prt", Some(&scope), None),
+        (vec![0], [0, 1, 1])
+    );
+    rows.push(row(there, "Read the prt file"));
+    assert_eq!(
+        resume_matches(&rows, "prt", Some(&scope), None),
+        (vec![], [0, 0, 1])
+    );
+    assert_eq!(
+        resume_matches(&rows, "prt", None, None),
+        (vec![1], [0, 0, 1])
+    );
+}
+
+/// The row the reader chose stays the one Enter resumes when a chat that has
+/// the word is read after it, until the reader looks elsewhere.
+#[test]
+fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
+    let (here, there) = (Path::new("/here"), Path::new("/there"));
+    let row = |directory: &Path, title: &str, updated_at_unix_ms| {
+        let found = found(directory, title, updated_at_unix_ms);
+        Row::found(found, Provider::Claude, String::new(), String::new())
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Project,
+        project: "project".into(),
+        roots: vec![here.into()],
+        worktree: None,
+    });
+    app.resume_ui.rows = vec![
+        row(here, "Port a rewrite", 3),
+        row(here, "Part of the plan", 2),
+    ];
+    let _ = app.update_resume(Action::Query("prt".into()));
+    press(&mut app, keyboard::key::Named::ArrowDown);
+    let arrives = |app: &mut Cagents, row: Row| {
+        let selected = app.resume_ui.selection_to_keep();
+        app.resume_ui.rows.push(row);
+        app.resume_rows_changed(selected);
+    };
+    let listed = |app: &Cagents| {
+        let state = &app.resume_ui;
+        state
+            .visible
+            .iter()
+            .map(|&index| state.rows[index].title.clone())
+            .collect::<Vec<_>>()
+    };
+    let chosen = |app: &Cagents| app.resume_ui.selected_row().unwrap().title.clone();
+    assert_eq!(chosen(&app), "Part of the plan");
+
+    arrives(&mut app, row(there, "Read the prt file", 1));
+    assert_eq!(listed(&app), ["Part of the plan"]);
+    assert_eq!(chosen(&app), "Part of the plan");
+    // Each reach counts what it lists: elsewhere, only the chat with the word.
+    assert_eq!(app.resume_ui.counts, [0, 1, 1]);
+
+    arrives(&mut app, row(here, "Open a prt file", 4));
+    assert_eq!(listed(&app), ["Open a prt file", "Part of the plan"]);
+    assert_eq!(chosen(&app), "Part of the plan");
+    assert_eq!(app.resume_ui.counts, [0, 2, 2]);
+
+    let _ = app.update_resume(Action::Reach(Reach::Everywhere));
+    assert_eq!(listed(&app), ["Open a prt file", "Read the prt file"]);
+    assert_eq!(app.resume_ui.counts, [0, 1, 2]);
 }
 
 #[test]
