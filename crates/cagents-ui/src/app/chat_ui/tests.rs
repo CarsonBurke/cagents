@@ -17621,8 +17621,9 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
         return;
     }
@@ -17754,7 +17755,7 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
         assert_eq!(runtime.composer.text(), draft);
         let note = runtime.composer_note().expect("what was left out is named");
         assert!(
-            note.contains("Left out empty.py and folder: folders, empty files"),
+            note.contains("Left out empty.py and folder: folders, empty or unreadable files"),
             "{note}"
         );
     }
