@@ -90,7 +90,7 @@ pub(in crate::host) fn paired_upgrade_recipe(
         confirmed_id.expect("checked identity"),
     )
     .ok_or("The confirmed Codex source no longer has a safe exact resume recipe")?;
-    if launch.terminal_recipe().as_ref() != Some(&recipe) {
+    if !launch.resumes_in_terminal(&recipe) {
         return Err("The confirmed Codex source account or launch changed before upgrade".into());
     }
     Ok(recipe)
@@ -101,9 +101,6 @@ pub(super) fn restore_selection(
     launch: &chat::Launch,
     deadline: Instant,
 ) -> Result<PendingBinding, String> {
-    let expected = launch
-        .terminal_recipe()
-        .ok_or("Restored Codex conversation has no exact recipe")?;
     let id = launch
         .session_id
         .as_deref()
@@ -127,8 +124,8 @@ pub(super) fn restore_selection(
         // need not have loaded its shared thread yet. Neither is readiness.
         if let Some(process) = handle.observe_agent_process()
             && process.provider == Provider::Codex
-            && crate::model::agent_recovery::resume_recipe(&process.recovery).as_ref()
-                == Some(&expected)
+            && crate::model::agent_recovery::resume_recipe(&process.recovery)
+                .is_some_and(|recipe| launch.resumes_in_terminal(&recipe))
             && let Ok((title, working_directory)) =
                 crate::agent::observe::codex_preview(&process.recovery, id)
             && handle.observe_agent_process().as_ref() == Some(&process)

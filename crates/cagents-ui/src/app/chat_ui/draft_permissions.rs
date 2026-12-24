@@ -154,7 +154,7 @@ pub(super) fn must_choose_draft_permission(provider: Provider, remembered: &str)
 pub(super) fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provider: Provider) {
     match provider {
         Provider::Claude => chat::clear_claude_permission_mode(recipe),
-        Provider::Codex => clear_codex_draft_permission_mode(recipe),
+        Provider::Codex => crate::agent::codex::clear_permission_mode(&mut recipe.arguments),
         Provider::Antigravity | Provider::Muse | Provider::Omp => {}
     }
 }
@@ -343,7 +343,7 @@ pub(super) fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Pro
     if provider != Provider::Codex || !matches!(mode, "yolo" | "readOnly" | "workspaceWrite") {
         return;
     }
-    clear_codex_draft_permission_mode(recipe);
+    crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
     match mode {
         "yolo" => recipe.arguments.push("--yolo".into()),
         "readOnly" | "workspaceWrite" => recipe.arguments.extend([
@@ -361,26 +361,14 @@ pub(super) fn set_draft_permission_mode(recipe: &mut LaunchRecipe, provider: Pro
     }
 }
 
-pub(super) fn clear_codex_draft_permission_mode(recipe: &mut LaunchRecipe) {
-    let mut arguments = Vec::with_capacity(recipe.arguments.len());
-    let mut original = std::mem::take(&mut recipe.arguments).into_iter();
-    while let Some(argument) = original.next() {
-        match argument.as_str() {
-            "-a" | "--ask-for-approval" | "-s" | "--sandbox" => {
-                original.next();
-            }
-            "--yolo" | "--dangerously-bypass-approvals-and-sandbox" => {}
-            value
-                if value.starts_with("--ask-for-approval=") || value.starts_with("--sandbox=") => {}
-            _ => arguments.push(argument),
-        }
-    }
-    recipe.arguments = arguments;
-}
-
 /// What a draft says when it was sent with no permission mode as strict as
 /// the one new chats start in.
 pub(super) const CHOOSE_PERMISSION_MODE: &str = "Choose this chat's permissions to start it. The ones new chats start with aren't available here, and nothing available is known to be as strict.";
+
+/// The words a chat refuses to go back to its terminal with while its
+/// provider has yet to confirm a permission mode chosen in it.
+pub(super) const PERMISSION_BLOCKER: &str =
+    "Wait for the permission change to finish, then switch again.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.

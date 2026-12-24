@@ -710,14 +710,29 @@ impl Runtime {
             None
         }
     }
+    /// Whether a permission mode chosen here is still on its way to the
+    /// provider, so that a terminal could start in the one before it.
+    fn permission_blocker(&self) -> Option<&'static str> {
+        (self.connected() && self.commands.chosen_permission_mode().is_some())
+            .then_some(PERMISSION_BLOCKER)
+    }
+    /// Why this chat cannot be replaced by a terminal right now, where the
+    /// daemon has no conversation of it to hand over.
+    pub(in crate::app) fn local_return_blocker(&self) -> Option<&'static str> {
+        self.transition_blocker()
+            .or_else(|| self.permission_blocker())
+    }
     /// Why this chat cannot give its conversation back to its terminal right
     /// now.
     ///
     /// A Codex thread keeps running across the handoff, with whatever command
     /// it was answering, so only a first message still waiting for its
     /// conversation, or a queued one on its way, holds it back; the terminal
-    /// would never send it.
+    /// would never send it. So does a permission change on its way.
     pub(in crate::app) fn handoff_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.permission_blocker() {
+            return Some(reason);
+        }
         if self.session.launch.provider == Provider::Codex {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
