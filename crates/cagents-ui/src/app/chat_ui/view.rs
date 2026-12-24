@@ -4368,15 +4368,18 @@ pub(super) type Answers = HashMap<(String, String), Vec<String>>;
 /// unless it is [`choices_only`](chat::Field::choices_only), because a
 /// provider that offers options may still accept an answer that is not
 /// one of them, and dropping the box would discard an answer it supports.
+///
+/// The field is the one at `index` in the request.
 fn field_view<'a>(
     target: Target,
     context: &AnswerContext,
     request: &'a chat::Request,
-    field: &'a chat::Field,
+    index: usize,
     answers: &'a Answers,
     available: bool,
     with_keys: bool,
 ) -> Element<'a, Message> {
+    let field = &request.fields[index];
     let values = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
@@ -4403,7 +4406,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
-    for choice in &field.choices {
+    for (offered, choice) in field.choices.iter().enumerate() {
         let selected = values.is_some_and(|values| values.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
@@ -4459,7 +4462,7 @@ fn field_view<'a>(
         // The permissions popover may draw the field at the same time, and an
         // ID names one control in the window.
         if with_keys {
-            control = control.id(question_choice_id(target, request, field, &choice.id));
+            control = control.id(question_choice_id(target, request, index, offered));
         }
         rows.push(if field.multiple {
             crate::interaction::pressed(control, selected)
@@ -4500,7 +4503,7 @@ fn field_view<'a>(
                 },
                 typed,
             )
-            .id(question_text_id(target, request, field))
+            .id(question_text_id(target, request, index))
             .name(name)
             .secure(field.secret)
             .size(design::TEXT_BODY)
@@ -4763,18 +4766,18 @@ pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget:
 fn question_choice_id(
     target: Target,
     request: &chat::Request,
-    field: &chat::Field,
-    choice: &str,
+    field: usize,
+    choice: usize,
 ) -> widget::Id {
     card_control_id(
         target.card,
-        &format!("chat-question-{}-{}-{choice}", request.id, field.id),
+        &format!("chat-question-{}-{field}-{choice}", request.id),
     )
 }
 
 /// The box for an answer of the reader's own to a question's `field`.
-fn question_text_id(target: Target, request: &chat::Request, field: &chat::Field) -> widget::Id {
-    widget::Id::new(format!("chat.{}.{}.{}", target.card, request.id, field.id))
+fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+    widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
 }
 
 /// Where the keyboard starts on a question: in its first field, on the answer
@@ -4784,19 +4787,20 @@ pub(super) fn question_start_id(
     request: &chat::Request,
     answers: &Answers,
 ) -> Option<widget::Id> {
-    let field = request
+    let (index, field) = request
         .fields
         .iter()
-        .find(|field| field.id != chat::DENIAL_NOTE)?;
+        .enumerate()
+        .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
     let chosen = answers.get(&(request.id.clone(), field.id.clone()));
     let choice = field
         .choices
         .iter()
-        .find(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
-        .or_else(|| field.choices.first());
+        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .or_else(|| (!field.choices.is_empty()).then_some(0));
     Some(match choice {
-        Some(choice) => question_choice_id(target, request, field, &choice.id),
-        None => question_text_id(target, request, field),
+        Some(choice) => question_choice_id(target, request, index, choice),
+        None => question_text_id(target, request, index),
     })
 }
 

@@ -45,12 +45,13 @@ impl Runtime {
 
     /// The first waiting request the keyboard can go to from the composer,
     /// and the control it goes to: an answer, or where a question's form
-    /// begins.
+    /// begins. What waits for a permission goes before a question, which
+    /// takes longer to answer.
     pub(super) fn waiting_for_keys(&self) -> Option<(&Card, widget::Id)> {
         self.request_cards
             .in_order()
             .filter(|card| !self.commands.answering(&card.request.id))
-            .find_map(|card| {
+            .filter_map(|card| {
                 let control = if card.request.kind == chat::RequestKind::Question {
                     view::question_start_id(self.target, &card.request, &self.answers)
                 } else {
@@ -59,6 +60,7 @@ impl Runtime {
                 }?;
                 Some((card, control))
             })
+            .min_by_key(|(card, _)| card.request.kind == chat::RequestKind::Question)
     }
 
     /// Forgets the card that had the keyboard once it is gone. If it left by
@@ -198,7 +200,7 @@ impl Cagents {
         };
         if card.request.kind == chat::RequestKind::Question {
             runtime.rest_all_keys();
-            return iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+            return iced::widget::operation::focus(self.card_keyboard_focus(target.card))
                 .map(cosmic::Action::App);
         }
         if runtime.commands.answering(&card.request.id) {
@@ -925,6 +927,50 @@ mod tests {
         assert_eq!(focused, Some(Some(composer)));
         assert_eq!(chat.written(), "Half a message");
         assert_eq!(chat.runtime().snapshot.requests.len(), 1);
+    }
+
+    /// An agent writes a question's answers, and may write one twice or leave
+    /// it empty. Each is still a control of its own.
+    #[test]
+    fn answers_that_read_alike_are_reached_one_by_one() {
+        let mut alike = question("one");
+        let choice = alike.fields[0].choices[0].clone();
+        let mut empty = choice.clone();
+        empty.id = String::new();
+        empty.label = String::new();
+        alike.fields[0].choices = vec![choice.clone(), choice, empty.clone(), empty];
+        let mut second = alike.fields[0].clone();
+        second.choices.truncate(2);
+        alike.fields.push(second);
+
+        let mut chat = Chat::asked(&[alike]);
+        let first = chat.app.focus_request(chat.target);
+        let (_, focused) = chat.plays(first, [drawn(), drawn()]);
+        let first = focused.flatten().expect("the first answer");
+        let (_, focused) = chat.plays(Task::none(), [drawn()]);
+        assert_eq!(focused, Some(Some(first)));
+    }
+
+    /// The row pressed goes, and the composer has the keyboard next.
+    #[test]
+    fn a_key_that_empties_the_queue_sends_no_draft() {
+        let presses: [fn(Target) -> Action; 2] = [Action::SendQueuedNow, |target| {
+            Action::RemoveQueued(target, QueueEntry::Provider("gone".into()))
+        }];
+        for pressed in presses {
+            let mut chat = Chat::asked(&[]);
+            assert!(!chat.runtime().composer_keys_rest());
+            chat.does(pressed(chat.target));
+            assert!(chat.runtime().composer_keys_rest());
+        }
+    }
+
+    #[test]
+    fn an_approval_takes_the_keyboard_before_a_question() {
+        let mut chat = Chat::asked(&[question("one"), approval("two")]);
+        let first = chat.app.focus_request(chat.target);
+        let (_, focused) = chat.plays(first, [drawn()]);
+        assert_eq!(focused, Some(Some(chat.answer("two", chat::DENY))));
     }
 
     /// As when it is answered from a phone while the keyboard is on it.

@@ -549,7 +549,7 @@ impl<'a> RequestCard<'a> {
         // A plan's changes are written in the composer. The box for a
         // refusal's note shows only once the reader asks for it, so an
         // approval stays as short as its question.
-        for field in &self.request.fields {
+        for (index, field) in self.request.fields.iter().enumerate() {
             if field.id == chat::DENIAL_NOTE {
                 if self.noting {
                     rows.push(self.denial_note(field));
@@ -559,7 +559,7 @@ impl<'a> RequestCard<'a> {
                     self.target,
                     &self.context,
                     self.request,
-                    field,
+                    index,
                     self.answers,
                     self.available,
                     self.asks_with_keys(),
