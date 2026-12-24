@@ -19820,6 +19820,36 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
     assert_eq!(state.cards[2].title, "Repository");
 }
 
+/// A window seeds the daemon with what it restored, so a title an earlier
+/// build saved must be gone before that.
+#[test]
+fn a_restored_browser_card_is_named_by_its_site() {
+    let mut state = WorkspaceState {
+        cards: vec![CardState {
+            id: CardId::new(),
+            generation: 1,
+            title: "Reset code 4711".into(),
+            width_fraction: 0.7,
+            existence: Existence::Open,
+            kind: CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: "https://www.example.test/mail?token=s".parse().unwrap(),
+                history: vec![],
+                history_index: 0,
+                scroll_x: 0.,
+                scroll_y: 0.,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        }]
+        .into(),
+        ..WorkspaceState::default()
+    };
+
+    normalize_restored_titles(&mut state);
+
+    assert_eq!(state.cards[0].title, "example.test");
+}
+
 #[test]
 fn a_path_outside_the_home_directory_is_shown_in_full() {
     // `~` is only an abbreviation when the prefix is actually the home

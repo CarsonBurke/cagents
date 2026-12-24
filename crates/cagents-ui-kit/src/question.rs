@@ -90,6 +90,8 @@ questions! {
     DiscardChanges,
     /// Abandoning a merge, rebase, cherry-pick or revert.
     AbortGitOperation,
+    /// Deleting a stash and the changes in it.
+    DeleteStash,
     /// Marking conflicted files resolved while they still hold conflict
     /// markers, asked once Git has refused to stage them.
     StageConflictMarkers,
@@ -174,6 +176,7 @@ impl Question {
             Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
+            | Self::DeleteStash
             | Self::DeleteSelectedWorktrees
             | Self::DeleteWorktree
             | Self::DismissCandidates
@@ -217,6 +220,7 @@ impl Question {
             | Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
+            | Self::DeleteStash
             | Self::StageConflictMarkers
             | Self::DeleteChannel
             | Self::RemoveProject

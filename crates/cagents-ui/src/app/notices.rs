@@ -176,8 +176,12 @@ pub(super) enum NoticeKey {
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
+    /// Worktrees whose deletion saved unsaved work, and bringing them back.
+    WorktreeRestore(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
+    /// The device's home disk is almost full, said once until it has room.
+    DiskFull,
     /// Preparing to check out the pull request reviewed in this card.
     PrCheckout(CardId),
     /// Queuing the work of the worktree at this path for stewarding.

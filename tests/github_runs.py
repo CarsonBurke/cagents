@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 import github_runs  # noqa: E402
 
 REPOSITORY = "fixture/repository"
-RUST, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/script-contracts.yml"
+RUST, COMPILES, SCRIPTS = ".github/workflows/rust.yml", ".github/workflows/rust-compile.yml", ".github/workflows/script-contracts.yml"
 WEBSITE = ".github/workflows/pages.yml"
 LIST = "actions/runs?"
 
@@ -189,6 +189,31 @@ class Reading(unittest.TestCase):
         self.run_at(2, "failure")
         self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
         self.assertIn("\nRust host: failed in Test\n", self.read()[0][RUST]["detail"])
+
+    def test_main_that_does_not_compile_says_so_before_its_tests_end(self):
+        verdict = {"sha": "a", "lane": "host", "result": "failed", "step": "check", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
+                   "diagnostics": [{"level": "error", "message": "unresolved import", "path": "a.rs", "line": 1}]}
+        self.run_at(1, None, status="in_progress")
+        self.run_at(2, "failure", path=COMPILES)
+        self.job(2, name="Compile host", step="Check and lint every target", log=stamped(json.dumps(verdict)))
+        known, _ = self.read()
+        self.assertNotIn(RUST, known)
+        self.assertEqual(known[COMPILES]["detail"].splitlines()[-2:],
+                         ["Compile host: failed in Check and lint every target", "  a.rs:1: error: unresolved import"])
+        self.assertEqual(known[COMPILES]["lanes"], ["host"])
+        # A warning alone says nothing of tests, which this doesn't run, and a lane that compiles again is off the list.
+        verdict |= {"lane": "ui", "step": "lint", "diagnostics": [{"level": "warning", "message": "said", "path": "a.rs", "line": 1}]}
+        self.run_at(3, "failure", path=COMPILES)
+        self.job(3, name="Compile ui", step="Check and lint every target", log=stamped(json.dumps(verdict)))
+        [jobs] = [answer for answer in self.answers if "runs/103/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Compile host"')
+        entry = self.read()[0][COMPILES]
+        self.assertEqual(entry["detail"].splitlines()[-2:], ["Compile ui: failed only for warnings", "  a.rs:1: warning: said"])
+        self.assertEqual(entry["lanes"], ["ui"])
+        # Without its log, the step says that it was the code.
+        self.run_at(4, "failure", path=COMPILES)
+        self.job(4, name="Compile cli", step="Check the executable as it ships", status=410, log="")
+        self.assertEqual(self.read()[0][COMPILES]["lanes"], ["ui", "cli"])
 
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")

@@ -727,7 +727,7 @@ impl ControlClient {
         read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock
     }
 
-    pub(crate) fn protocol(&self) -> u16 {
+    pub fn protocol(&self) -> u16 {
         self.protocol
     }
 

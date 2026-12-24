@@ -739,6 +739,7 @@ fn create_inner(
             thread: launch.session_id.clone(),
             name_revision: 0,
             start,
+            projects: None,
             alias,
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
@@ -1246,6 +1247,9 @@ struct Codex {
     /// A rename notification can arrive while a metadata request is in flight.
     name_revision: u64,
     start: Value,
+    /// Whether the project is trusted, as the thread's own configuration says
+    /// it. Only for a server this conversation starts itself.
+    projects: Option<Value>,
     alias: Option<PathBuf>,
     cwd: PathBuf,
     expected_home: PathBuf,

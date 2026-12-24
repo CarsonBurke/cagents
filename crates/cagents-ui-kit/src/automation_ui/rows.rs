@@ -302,25 +302,11 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
         }
-        Trigger::PermissionPrompts { prompts, .. } => format!(
-            "{} · {prompts} permission prompt{}",
+        trigger => format!(
+            "{} · {}",
             ago(calendar, firing.created_ms),
-            if *prompts == 1 { "" } else { "s" }
+            event_label(trigger)
         ),
-        Trigger::PullRequestMerged {
-            repository, number, ..
-        } => format!(
-            "{} · {repository}#{number} merged",
-            ago(calendar, firing.created_ms)
-        ),
-        Trigger::StewardQueue { work, mode, .. } => format!(
-            "{} · {}: {work}",
-            ago(calendar, firing.created_ms),
-            mode.label()
-        ),
-        Trigger::RetiredCandidateSteward { .. } => {
-            format!("{} · Candidate steward", ago(calendar, firing.created_ms))
-        }
     };
     format!(
         "{}{origin} · {}{}",
@@ -338,11 +324,36 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     )
 }
 
-/// What came of a run that is over. A skipped one's label says why it was.
+/// What started a run, without when: the event, for one that an event did.
+pub(super) fn event_label(trigger: &crate::automations::Trigger) -> String {
+    use crate::automations::Trigger;
+    match trigger {
+        Trigger::Scheduled { .. } => "Scheduled".into(),
+        Trigger::Manual { .. } => "Manual".into(),
+        Trigger::PermissionPrompts { prompts, .. } => format!(
+            "{prompts} permission prompt{}",
+            if *prompts == 1 { "" } else { "s" }
+        ),
+        Trigger::PullRequestMerged {
+            repository, number, ..
+        } => format!("{repository}#{number} merged"),
+        Trigger::StewardQueue { work, mode, .. } => format!("{}: {work}", mode.label()),
+        Trigger::RetiredCandidateSteward { .. } => "Candidate steward".into(),
+    }
+}
+
+/// What came of a run that is over, or why it never started.
 fn run_outcome(firing: &Firing) -> Option<String> {
     use crate::automations::FiringState;
-    if firing.state.is_active() || firing.state == FiringState::Skipped {
+    if firing.state.is_active() {
         return None;
+    }
+    if let Some(skip) = firing
+        .skip
+        .as_ref()
+        .filter(|_| firing.state == FiringState::Skipped)
+    {
+        return Some(skip.why().into());
     }
     // One that finished may still carry a note on how it started.
     let why = firing

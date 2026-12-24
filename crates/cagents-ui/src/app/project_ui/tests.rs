@@ -4081,7 +4081,7 @@ fn the_notice_keeps_naming_the_snapshots_of_a_groups_earlier_deletions() {
         }));
         let details = app.status.as_ref().unwrap().details.clone().unwrap();
         assert!(
-            details.contains("first: git stash apply --index refs/cagents/snapshots/first"),
+            details.contains("first: cagents work restore first"),
             "{details}"
         );
     }

@@ -1,7 +1,7 @@
 //! Minimal GitHub reads for saved command prompts.
 
 use super::{CancellationToken, GitHubError, GitHubService, ProcessExecutor};
-use crate::commands::{Subject, SubjectKind, UntrustedContext};
+use crate::commands::{Subject, SubjectContext, SubjectKind, UntrustedContext};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -12,6 +12,8 @@ struct Item {
     title: String,
     body: Option<String>,
     branch: Option<String>,
+    #[serde(default)]
+    own_branch: bool,
 }
 
 #[derive(Deserialize)]
@@ -24,7 +26,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         &self,
         subject: &Subject,
         cancellation: &CancellationToken,
-    ) -> Result<UntrustedContext, GitHubError> {
+    ) -> Result<SubjectContext, GitHubError> {
         subject.validate().map_err(GitHubError::Inspection)?;
         let repository = subject
             .repository
@@ -54,7 +56,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
         };
         let output = get(
             &format!("{endpoint}/{resource}/{}", subject.number),
-            "{number, url: .html_url, title, body, branch: .head.ref}",
+            "{number, url: .html_url, title, body, branch: .head.ref, \
+             own_branch: (.head.repo.full_name != null \
+             and .head.repo.full_name == .base.repo.full_name)}",
         )?;
         let item: Item = serde_json::from_slice(&output).map_err(|_| {
             GitHubError::Inspection("GitHub returned invalid command context".into())
@@ -88,10 +92,13 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 subject.number
             )));
         }
-        Ok(UntrustedContext {
-            title: Some(item.title),
-            body: item.body,
-            branch: item.branch,
+        Ok(SubjectContext {
+            text: UntrustedContext {
+                title: Some(item.title),
+                body: item.body,
+                branch: item.branch,
+            },
+            own_branch: item.own_branch,
         })
     }
 }
@@ -111,7 +118,7 @@ mod tests {
     struct Replay(Mutex<VecDeque<Reply>>);
 
     impl Replay {
-        fn context(subject: &Subject, replies: &[Reply]) -> Result<UntrustedContext, GitHubError> {
+        fn context(subject: &Subject, replies: &[Reply]) -> Result<SubjectContext, GitHubError> {
             let replay = Arc::new(Self(Mutex::new(replies.iter().copied().collect())));
             let result = super::super::polling::with_scope("saved-command-context-fixture", || {
                 GitHubService::new("fixture-gh", Arc::clone(&replay))
@@ -170,10 +177,12 @@ mod tests {
             &subject,
             &[(
                 "repos/owner/repo/pulls/42",
-                br#"{"number":42,"url":"https://github.com/OWNER/Repo/pull/42","title":"Example PR","body":"```\nbody","branch":"agent/change"}"#,
+                br#"{"number":42,"url":"https://github.com/OWNER/Repo/pull/42","title":"Example PR","body":"```\nbody","branch":"agent/change","own_branch":true}"#,
             )],
         )
         .unwrap();
+        assert!(context.own_branch);
+        let context = context.text;
         assert_eq!(context.title.as_deref(), Some("Example PR"));
         assert_eq!(context.body.as_deref(), Some("```\nbody"));
         assert_eq!(context.branch.as_deref(), Some("agent/change"));
@@ -194,6 +203,8 @@ mod tests {
             )],
         )
         .unwrap();
+        assert!(!context.own_branch);
+        let context = context.text;
         assert_eq!(context.title.as_deref(), Some("Example issue"));
         assert!(context.body.is_none());
         assert!(context.branch.is_none());
@@ -224,7 +235,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            assert_eq!(context.title.as_deref(), Some("Moved item"));
+            assert_eq!(context.text.title.as_deref(), Some("Moved item"));
         }
     }
 

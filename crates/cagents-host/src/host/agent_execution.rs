@@ -4139,6 +4139,18 @@ pub(super) fn process_request(
     }
 }
 
+/// The usage of the accounts `query` asks for, archived ones included when
+/// `archived`; see
+/// [`crate::terminal_ipc::named::AccountReport`].
+pub(in crate::host) fn account_report(
+    host: &SharedHost,
+    authority: &Authority,
+    query: crate::account::info::Query,
+    archived: bool,
+) -> Result<crate::account::info::Report, String> {
+    account_info::read(host, authority, query, archived)
+}
+
 /// A session listing that says how many sessions of automations that answer
 /// permission prompts it left out; see
 /// [`crate::terminal_ipc::named::SessionListing`].
@@ -4222,7 +4234,7 @@ pub(super) fn process(
             directory::context(host, &authority, scope, standing).map(Reply::Context)
         }
         Operation::AccountInfo(query) => {
-            account_info::read(host, &authority, query).map(Reply::AccountInfo)
+            account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
             let (_, _, handle) = answerable_provider(host, &authority, id)?;
@@ -4901,6 +4913,49 @@ pub(in crate::host) fn interrupt(
         including_subagents,
     };
     control(host, authority, agent, command).map(|(_, interrupted)| interrupted)
+}
+
+/// What each open agent whose status the caller may read lost when it
+/// stopped, those the person didn't start included, unless it still has a run
+/// to go on with by itself; see [`crate::terminal_ipc::named::AgentsLost`].
+pub(in crate::host) fn losses(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<Vec<crate::terminal_ipc::named::AgentLost>, String> {
+    let answerer = Answerer::of(host, authority)?;
+    let Some(unfinished) = host.services().unfinished() else {
+        return Ok(Vec::new());
+    };
+    let owner = (!answerer.person).then_some(&answerer.origin);
+    let registry = registry(host)?;
+    let agents = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agents(owner)?;
+    let mut losses = Vec::new();
+    for agent in agents {
+        let Some(HostedSession::Chat(session)) = &agent.session else {
+            continue;
+        };
+        if !answerer.may_answer(&agent) {
+            continue;
+        }
+        let Some(why) = unfinished.lost(session) else {
+            continue;
+        };
+        let (_, state) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .standing_agent_run_state(agent.id)?;
+        if state.is_terminal() {
+            losses.push(crate::terminal_ipc::named::AgentLost {
+                agent: agent.id,
+                why,
+                name: agent.name,
+            });
+        }
+    }
+    Ok(losses)
 }
 
 enum ConsoleError {

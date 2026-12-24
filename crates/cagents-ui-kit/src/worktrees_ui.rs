@@ -1369,17 +1369,13 @@ impl<'a> View<'a> {
         .into()
     }
 
-    /// Editors run on this computer, so a device's checkouts offer none.
+    /// The editors that open these checkouts; see
+    /// [`SidebarModel::external_editors`](crate::sidebar::SidebarModel::external_editors).
     fn editor_items(
         &self,
         command: impl Fn(ProjectCommand) -> Action,
     ) -> impl Iterator<Item = Element<'a, Action>> {
-        let editors = if self.device.is_some() {
-            &[][..]
-        } else {
-            self.editors
-        };
-        editors.iter().map(move |editor| {
+        self.editors.iter().map(move |editor| {
             popover_item(
                 crate::external_editor::icon(editor),
                 editor.open_label(),
