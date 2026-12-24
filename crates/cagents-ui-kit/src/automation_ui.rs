@@ -1497,14 +1497,6 @@ pub struct State {
     list_unconfirmed: bool,
 }
 
-/// Whether the daemon saved `sent` as `current`: it settles by itself whether
-/// the account was chosen.
-fn saved_as(sent: &Definition, current: &Definition) -> bool {
-    let mut sent = sent.clone();
-    sent.account_chosen = current.account_chosen;
-    sent == *current
-}
-
 /// The run that keeps a blocked `automation` from starting others. Of several
 /// it holds, nothing says which.
 fn blocking_run(automation: &Automation) -> Option<Uuid> {
@@ -2050,7 +2042,10 @@ impl State {
         match draft.definition(&self.models) {
             Ok(definition) => {
                 if draft.base.is_some() {
-                    draft.sent.push(definition.clone());
+                    // As the daemon settles it before saving.
+                    let mut sent = definition.clone();
+                    sent.settle_account(draft.saved.as_deref());
+                    draft.sent.push(sent);
                 }
                 let request = match draft.base {
                     Some((id, revision)) => Request::Edit {
@@ -2084,7 +2079,8 @@ impl State {
             && draft
                 .sent
                 .last()
-                .is_some_and(|sent| saved_as(sent, &current.definition))
+                .filter(|sent| draft.saved.as_deref() != Some(*sent))
+                .is_some_and(|sent| *sent == current.definition)
     }
 
     /// An edit was refused, and `result` is the automation as it is now. One
@@ -2099,10 +2095,7 @@ impl State {
                 let changed = current.revision != *revision;
                 *revision = current.revision;
                 let edited = draft.saved.as_deref() != Some(&current.definition)
-                    && !draft
-                        .sent
-                        .iter()
-                        .any(|sent| saved_as(sent, &current.definition));
+                    && !draft.sent.contains(&current.definition);
                 draft.saved = Some(Box::new(current.definition.clone()));
                 self.selected = Some(*current);
                 changed.then_some(edited)
@@ -2708,7 +2701,13 @@ impl State {
     /// selected, not one a poll read again, and not a selection held back
     /// while they decide about an unsaved draft.
     pub fn take_opened(&mut self) -> Option<Uuid> {
-        self.opened.take()
+        // One read behind the commands is seen once they are left.
+        if self.shows_commands() {
+            return None;
+        }
+        self.opened
+            .take()
+            .filter(|id| self.selected.as_ref().is_some_and(|open| open.id == *id))
     }
 
     /// The runs that failed or were cut off among those a page the user
@@ -3226,7 +3225,7 @@ impl State {
                         self.rows.sort_by_key(|row| row.id);
                     }
                     self.selected = Some(*automation);
-                    if matches!(pending, Pending::Show { .. }) && !self.shows_commands() {
+                    if matches!(pending, Pending::Show { .. }) {
                         self.opened = Some(id);
                     }
                     // It was reviewed, which is what a saved one asks for.

@@ -7464,11 +7464,12 @@ fn enabling_a_saved_automation_clears_its_notice() {
 #[test]
 fn a_save_whose_reply_was_lost_is_found_saved() {
     for read_failed_first in [false, true] {
-        let (mut state, mut now) = editing(None, None);
+        let (mut state, existing) = editing(None, None);
+        let mut now = existing.clone();
         state.update(Action::Field(Field::Name, "Renamed".into()));
         now.revision += 1;
         now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
-        now.definition.account_chosen = !now.definition.account_chosen;
+        now.definition.settle_account(Some(&existing.definition));
         if read_failed_first {
             let lost = Err("Connection lost".to_owned());
             assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
@@ -7499,10 +7500,11 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     ));
 }
 
-/// An automation read behind the saved commands was not seen.
+/// An automation read behind the saved commands is seen once they are left.
 #[test]
-fn an_automation_read_behind_the_commands_is_not_opened() {
+fn an_automation_read_behind_the_commands_opens_when_they_are_left() {
     let row = automation();
+    let id = row.id;
     let mut state = State {
         rows: vec![row.summary(None)].into(),
         ..State::default()
@@ -7516,4 +7518,22 @@ fn an_automation_read_behind_the_commands_is_not_opened() {
         result: std::sync::Arc::new(Ok(Response::Automation(row.into()))),
     });
     assert_eq!(state.take_opened(), None);
+    state.leave_commands();
+    assert_eq!(state.take_opened(), Some(id));
+}
+
+/// Choosing the account it already uses keeps its runs on that account, so an
+/// automation without that choice doesn't have the edit in it.
+#[test]
+fn a_refused_choice_of_the_same_account_is_sent_again() {
+    let (mut state, mut now) = editing(None, None);
+    assert!(!now.definition.account_chosen);
+    state.draft.as_mut().unwrap().account_chosen = true;
+    now.revision += 1;
+    now.enabled = !now.enabled;
+    assert!(matches!(
+        refuse_save(&mut state, "Automation changed; reload it", Ok(now)),
+        Some(Effect::Request { request: Request::Edit { definition, .. }, .. })
+            if definition.account_chosen
+    ));
 }
