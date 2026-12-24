@@ -473,6 +473,7 @@ impl Cagents {
                                     | repository_widget::EditorLspAction::CompleteAt { .. }
                                     | repository_widget::EditorLspAction::Complete
                                     | repository_widget::EditorLspAction::Next(_)
+                                    | repository_widget::EditorLspAction::Refactor(_)
                                     | repository_widget::EditorLspAction::Dismiss,
                                 ..
                             }

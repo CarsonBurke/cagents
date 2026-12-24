@@ -4,18 +4,19 @@
 //! runs the returned cancellation or presentation effect. Each shell decides
 //! which buffers to open and how to present server state.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::{
     lsp::{
         LocationKind, LspCompletionItem, LspDiagnostic, LspDocumentId, LspError, LspEvent,
         LspLanguage, LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
-        shift_diagnostics,
+        LspWorkspaceEdit, shift_diagnostics,
     },
     model::CardId,
     repository_widget::{
-        CompletionTarget, EditorLspAction, LspChangeText, LspIntent, RepositoryRuntime,
+        CompletionTarget, EditorLspAction, LspChangeText, LspIntent, RefactorAction,
+        RefactorPurpose, RepositoryAction, RepositoryRuntime,
     },
 };
 
@@ -190,6 +191,15 @@ pub enum RuntimeEventOutcome {
     /// The server's layout was applied to `runtime`: the shell sends the
     /// edits on, as after any other.
     Formatted,
+    /// The server offered fixes, which `runtime` shows.
+    FixesListed,
+    /// The server answered with the edits of a rename or a fix. The shell
+    /// hands them to [`RepositoryRuntime::apply_workspace_edit`] with the
+    /// files its other panes hold unsaved edits of.
+    WorkspaceEdit {
+        edit: LspWorkspaceEdit,
+        purpose: RefactorPurpose,
+    },
     /// Server status changed for this document.
     Status(LspStatus),
     /// Server progress changed (`Some(label)` while active, `None` when done).
@@ -238,6 +248,23 @@ pub struct AttachmentState {
     navigation_request: Option<LspRequestId>,
     references_request: Option<LspRequestId>,
     formatting_request: Option<LspRequestId>,
+    refactor_request: Option<(LspRequestId, RefactorRequest)>,
+}
+
+/// What the pending step of a rename or a fix asked the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefactorRequest {
+    Fixes,
+    Edit(RefactorPurpose),
+}
+
+impl RefactorRequest {
+    fn failed(&self) -> String {
+        match self {
+            Self::Fixes => "Couldn't look for fixes".to_owned(),
+            Self::Edit(purpose) => purpose.failed(),
+        }
+    }
 }
 
 /// The one hover this buffer is waiting on, and what it was asked about.
@@ -384,6 +411,9 @@ impl AttachmentState {
         manager: &mut LspManager,
         runtime: &RepositoryRuntime,
     ) {
+        if self.completion_intent != runtime.editor_completion_intent() {
+            self.cancel_refactor(manager);
+        }
         if let Some(request) = self.reconcile_completion_intent(runtime.editor_completion_intent())
         {
             manager.cancel(request);
@@ -407,6 +437,7 @@ impl AttachmentState {
         self.navigation_request = None;
         self.references_request = None;
         self.formatting_request = None;
+        self.refactor_request = None;
     }
 
     /// Dismisses transient editor popups (hover and completion) and cancels
@@ -414,6 +445,7 @@ impl AttachmentState {
     /// navigation request.
     pub fn dismiss_editor_popups(&mut self, manager: &mut LspManager) {
         self.cancel_hover(manager);
+        self.cancel_refactor(manager);
         if let Some((request, _)) = self.completion_request.take() {
             manager.cancel(request);
         }
@@ -452,8 +484,13 @@ impl AttachmentState {
         edits: &[LspTextEdit],
         text: LspChangeText,
     ) {
+        let refactor = self.refactor_request.take();
         if let Some(request) = self.synchronize_change(manager, version, edits, text) {
             manager.cancel(request);
+        }
+        if let Some((request, asked)) = refactor {
+            manager.cancel(request);
+            runtime.refactor_failed(asked.failed(), &LspError::ContentModified);
         }
         runtime.set_editor_diagnostics(self.results.diagnostics.clone());
     }
@@ -639,6 +676,88 @@ impl AttachmentState {
             && let Some(indentation) = runtime.editor_indentation()
         {
             self.formatting_request = Some(manager.request_formatting(doc, indentation));
+        }
+    }
+
+    fn cancel_refactor(&mut self, manager: &mut LspManager) {
+        if let Some((request, _)) = self.refactor_request.take() {
+            manager.cancel(request);
+        }
+    }
+
+    /// Takes a step of renaming a symbol or taking a fix. `unsaved` names the
+    /// files other panes hold unsaved edits of.
+    pub fn refactor(
+        &mut self,
+        card: CardId,
+        manager: &mut LspManager,
+        runtime: &mut RepositoryRuntime,
+        action: RefactorAction,
+        unsaved: Vec<PathBuf>,
+    ) -> cosmic::iced::Task<RepositoryAction> {
+        use cosmic::iced::Task;
+        runtime.clear_context_menu_at();
+        let doc = match action {
+            RefactorAction::Undo => return runtime.undo_workspace_edit(card, unsaved),
+            RefactorAction::CloseNotice => {
+                runtime.close_refactor_notice();
+                return runtime.focus_editor(card);
+            }
+            _ => self.document,
+        };
+        let Some(doc) = doc else {
+            runtime.say_refactor(
+                "No language server for this file",
+                "Renaming and fixes come from the file's language server.",
+            );
+            return Task::none();
+        };
+        match action {
+            RefactorAction::StartRename(at) => {
+                self.cancel_refactor(manager);
+                runtime.start_rename(card, at)
+            }
+            RefactorAction::RenameInput(name) => {
+                self.cancel_refactor(manager);
+                runtime.set_rename_input(name);
+                Task::none()
+            }
+            RefactorAction::Rename if runtime.rename_is_unchanged() => {
+                runtime.dismiss_editor_results();
+                runtime.focus_editor(card)
+            }
+            RefactorAction::Rename => {
+                self.reconcile_runtime_completion(manager, runtime);
+                if let Some((at, old, new)) = runtime.take_rename_request() {
+                    let request = manager.request_rename(doc, at, new.clone());
+                    self.refactor_request = Some((
+                        request,
+                        RefactorRequest::Edit(RefactorPurpose::Rename { old, new }),
+                    ));
+                }
+                Task::none()
+            }
+            RefactorAction::ListFixes(at) => {
+                if let Some((range, problems)) = runtime.fix_request(at) {
+                    self.reconcile_runtime_completion(manager, runtime);
+                    self.cancel_refactor(manager);
+                    let request = manager.request_code_actions(doc, range, &problems);
+                    self.refactor_request = Some((request, RefactorRequest::Fixes));
+                }
+                Task::none()
+            }
+            RefactorAction::TakeFix { index, list } => {
+                self.reconcile_runtime_completion(manager, runtime);
+                if let Some(fix) = runtime.take_fix(index, list) {
+                    let request = manager.request_code_action_edit(doc, &fix);
+                    self.refactor_request = Some((
+                        request,
+                        RefactorRequest::Edit(RefactorPurpose::Fix { title: fix.title }),
+                    ));
+                }
+                runtime.focus_editor(card)
+            }
+            RefactorAction::Undo | RefactorAction::CloseNotice => Task::none(),
         }
     }
 
@@ -959,6 +1078,29 @@ impl AttachmentState {
                         RuntimeEventOutcome::Ignored
                     }
                 }
+                LspEvent::CodeActions { request, items, .. } => {
+                    if self.refactor_request != Some((request, RefactorRequest::Fixes)) {
+                        return RuntimeEventOutcome::Ignored;
+                    }
+                    self.refactor_request = None;
+                    if let Some(rt) = runtime
+                        && rt.editable_surface_visible()
+                    {
+                        rt.show_fixes(items);
+                    }
+                    RuntimeEventOutcome::FixesListed
+                }
+                LspEvent::WorkspaceEdit { request, edit, .. } => {
+                    match self
+                        .refactor_request
+                        .take_if(|(pending, _)| *pending == request)
+                    {
+                        Some((_, RefactorRequest::Edit(purpose))) => {
+                            RuntimeEventOutcome::WorkspaceEdit { edit, purpose }
+                        }
+                        _ => RuntimeEventOutcome::Ignored,
+                    }
+                }
                 LspEvent::Status { status, .. } => RuntimeEventOutcome::Status(status),
                 LspEvent::Progress { progress, .. } => {
                     let label = (!progress.done).then(|| {
@@ -975,6 +1117,17 @@ impl AttachmentState {
                 }
                 LspEvent::ServerMessage { text, .. } => RuntimeEventOutcome::ServerMessage(text),
                 LspEvent::RequestFailed { request, error, .. } => {
+                    // Said where the reader asked, rather than as something
+                    // wrong with the server.
+                    if let Some((_, asked)) = self
+                        .refactor_request
+                        .take_if(|(pending, _)| *pending == request)
+                    {
+                        if let Some(rt) = runtime {
+                            rt.refactor_failed(asked.failed(), &error);
+                        }
+                        return RuntimeEventOutcome::Ignored;
+                    }
                     // Correlated by request identity first: a failure of a
                     // request this buffer has moved past says nothing about
                     // what is on screen, whatever its reason.

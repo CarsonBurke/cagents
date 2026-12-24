@@ -1435,6 +1435,7 @@ impl Editor {
                         tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
+                LspIntent::FilesChanged(paths) => self.lsp.files_changed(&paths),
                 LspIntent::Close => {
                     self.close_document(id);
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)

@@ -1234,6 +1234,26 @@ impl RequestKind {
     ];
 }
 
+/// `edits`, whose columns count UTF-16 units, counting the characters of
+/// `text` instead.
+pub(crate) fn scalar_edits(
+    text: &str,
+    edits: Vec<LspTextEdit>,
+) -> Result<Vec<LspTextEdit>, LspError> {
+    let snapshot = Snapshot::new(0, Arc::from(text));
+    let position = |at: LspPosition| lsp_types::Position::new(at.line, at.character);
+    edits
+        .into_iter()
+        .map(|edit| {
+            let range = lsp_types::Range::new(position(edit.range.start), position(edit.range.end));
+            Ok(LspTextEdit {
+                range: snapshot.native_range(range)?,
+                new_text: edit.new_text,
+            })
+        })
+        .collect()
+}
+
 /// What one request asks, beyond the document and position it is about.
 #[derive(Debug, Clone)]
 enum Ask {

@@ -171,6 +171,7 @@ impl RepositoryRuntime {
             next_save_ticket: 0,
             lsp_document: None,
             language: EditorLanguageState::default(),
+            refactors: Refactors::default(),
             lsp_intents: Vec::new(),
             pending_lsp_change: None,
             lsp_edits: Vec::new(),
@@ -1403,6 +1404,7 @@ impl RepositoryRuntime {
     #[must_use]
     pub fn has_editor_results(&self) -> bool {
         !self.language.completions.is_empty()
+            || self.language.refactor.is_some()
             || !self.language.hover_items().is_empty()
             || self.language.hover_diagnostic.is_some()
     }
@@ -1507,6 +1509,7 @@ impl RepositoryRuntime {
         self.language.selected = items.iter().position(|item| item.preselect).unwrap_or(0);
         self.language.completion_epoch = CompletionEpoch::new();
         self.language.completions = items.into_iter().map(Arc::new).collect();
+        self.language.refactor = None;
         self.language.hide_hover();
     }
 

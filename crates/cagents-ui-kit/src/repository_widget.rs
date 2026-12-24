@@ -26,6 +26,7 @@ mod document_watch;
 mod file_history;
 mod file_host;
 mod match_target;
+mod refactor;
 mod runtime;
 mod save_and_reload;
 mod trail;
@@ -35,6 +36,8 @@ mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
+pub use refactor::{FileChange, RefactorAction, RefactorPurpose};
+use refactor::{RefactorNotice, RefactorPopup, Refactors};
 pub use trail::Travel;
 pub use typing::LineEdit;
 #[cfg(test)]
@@ -503,6 +506,8 @@ pub enum LspIntent {
     Change { version: i32, text: LspChangeText },
     /// The buffer reached disk. `text` is what was written.
     Save { text: String },
+    /// Files other than the buffer's were written, which no document says.
+    FilesChanged(Vec<PathBuf>),
     /// The buffer is gone: another file was opened over it, or the card
     /// returned to its file list.
     Close,
@@ -561,6 +566,8 @@ pub enum EditorLspAction {
     References(Option<LspPosition>),
     /// Lays the whole file out.
     Format,
+    /// Renames a symbol, or takes a fix the server offers.
+    Refactor(RefactorAction),
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -591,6 +598,9 @@ struct EditorLanguageState {
     completions: Vec<Arc<LspCompletionItem>>,
     completion_epoch: CompletionEpoch,
     selected: usize,
+    /// The rename field or the offered fixes, which stand where completions
+    /// do and never beside them.
+    refactor: Option<RefactorPopup>,
     hover: Arc<[markdown::Item]>,
     hover_source: Option<Box<str>>,
     hover_visible: bool,
@@ -610,6 +620,7 @@ impl EditorLanguageState {
     fn retire_completions(&mut self, intent: &mut u64) {
         *intent = intent.wrapping_add(1);
         self.completions.clear();
+        self.refactor = None;
     }
 
     fn hover_items(&self) -> &[markdown::Item] {
@@ -859,6 +870,18 @@ pub enum RepositoryAction {
     Language {
         card: CardId,
         action: EditorLspAction,
+    },
+    /// The files a change reaches beyond the buffer were read.
+    WorkspaceEditRead {
+        card: CardId,
+        ticket: u64,
+        result: Result<Arc<[FileChange]>, String>,
+    },
+    /// Those files were written, or put back.
+    WorkspaceEditWritten {
+        card: CardId,
+        ticket: u64,
+        result: Result<(), String>,
     },
     /// A command of the comparison's own menu, on the text selected in it.
     DiffText {
@@ -1263,6 +1286,8 @@ impl RepositoryAction {
             | Self::EditorAction { card, .. }
             | Self::EditLines { card, .. }
             | Self::Language { card, .. }
+            | Self::WorkspaceEditRead { card, .. }
+            | Self::WorkspaceEditWritten { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
             | Self::Clipboard { card, .. }
@@ -1382,6 +1407,8 @@ impl RepositoryAction {
                 | Self::DiffColored { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
+                | Self::WorkspaceEditRead { .. }
+                | Self::WorkspaceEditWritten { .. }
                 | Self::SaveFinished { .. }
                 | Self::DeviceSaveFinished { .. }
                 | Self::RetainedSaveFinished { .. }
@@ -3425,6 +3452,7 @@ pub struct RepositoryRuntime {
     /// the application, which owns the manager, can mint one.
     lsp_document: Option<LspDocumentId>,
     language: EditorLanguageState,
+    refactors: Refactors,
     /// Protocol notifications this buffer has earned but nobody has performed
     /// yet, oldest first.
     ///

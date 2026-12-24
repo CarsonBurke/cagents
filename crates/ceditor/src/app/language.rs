@@ -140,7 +140,26 @@ impl Editor {
                     }
                 };
             }
-            RuntimeEventOutcome::CompletionsApplied | RuntimeEventOutcome::HoverApplied => {
+            RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
+                tab.lsp_error = None;
+                // Git is rewriting the files the answer was about.
+                if tab.mutation.is_some_and(MutationKind::rewrites_files) {
+                    tab.runtime.say_refactor(
+                        purpose.failed(),
+                        "Something else is changing these files. Try again when it's done.",
+                    );
+                    return Task::none();
+                }
+                let unsaved = self.unsaved_elsewhere(id);
+                let Some(tab) = self.tab_mut(id) else {
+                    return Task::none();
+                };
+                let task = tab.runtime.apply_workspace_edit(id, edit, purpose, unsaved);
+                return Task::batch([repository_task(task), self.drain(id)]);
+            }
+            RuntimeEventOutcome::CompletionsApplied
+            | RuntimeEventOutcome::HoverApplied
+            | RuntimeEventOutcome::FixesListed => {
                 tab.lsp_error = None;
             }
             RuntimeEventOutcome::Formatted => {
@@ -229,6 +248,16 @@ impl Editor {
                 }
                 Task::none()
             }
+            Action::Refactor(step) => {
+                let unsaved = self.unsaved_elsewhere(card);
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == card) else {
+                    return Task::none();
+                };
+                let task =
+                    tab.attachment
+                        .refactor(card, &mut self.lsp, &mut tab.runtime, step, unsaved);
+                Task::batch([repository_task(task), self.drain(card)])
+            }
             Action::Diagnostics => {
                 if let Some(tab) = self.tab_mut(card) {
                     tab.problems_shown = true;
@@ -255,6 +284,15 @@ impl Editor {
                 })
             }
         }
+    }
+
+    /// The files tabs other than `card`'s hold unsaved edits of.
+    fn unsaved_elsewhere(&self, card: CardId) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.id != card)
+            .filter_map(|tab| tab.runtime.unsaved_file())
+            .collect()
     }
 
     /// The document and caret a caret-anchored request asks about. Only Edit
