@@ -28,6 +28,7 @@ fn counted_wire_firing() -> Firing {
             last_occurrence_ms: 6_000_000,
         }),
         account: None,
+        said: None,
     }
 }
 #[test]
@@ -78,6 +79,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         };
         let firing = Firing {
             account: Some(used),
+            said: Some("Labelled 4 issues.".into()),
             ..without.clone()
         };
         let described = firing.describe_account(|_| "Spare".into());

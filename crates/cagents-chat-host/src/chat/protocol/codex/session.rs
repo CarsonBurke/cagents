@@ -2297,7 +2297,7 @@ impl Codex {
                             .into(),
                     );
                     let folder = crate::chat::readable::value(&params["grantRoot"]);
-                    beyond_parts.push_str(&format!("\nRequested root:\n{folder}"));
+                    beyond_parts.push_str(&format!("\nAsks to write in:\n{folder}"));
                     subject.detail("Asks to write in", folder);
                 }
                 subject.unshown = unshown.join(" ");

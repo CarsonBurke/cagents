@@ -887,8 +887,9 @@ mod tests {
         loaded.pull_request = review::pull_request(7);
         loaded.range.number = 7;
         review::finish_load(&mut pane.review, loaded);
-        pane.review
-            .describe_now("Reads it once.\n\n## Testing\n\nRan it. Twice.");
+        pane.review.describe_now(
+            "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```",
+        );
         card
     }
 

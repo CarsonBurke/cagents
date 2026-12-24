@@ -32,6 +32,15 @@ const STARTUP_WAIT_DEVICE: &str = "--device";
 
 cagents::stamp_version!();
 
+/// Whether a display is named for this process. Only Linux has sessions
+/// without one that can still start programs, such as a login over SSH.
+fn has_desktop() -> bool {
+    !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 pub(crate) fn main() -> std::process::ExitCode {
     main_with_before_start(|| Ok(()))
 }
@@ -142,9 +151,13 @@ pub(crate) fn main_with_before_start(
         // panic has to release it before this process dies. The crash record
         // itself is written by the hook installed above, which runs next.
         if std::thread::current().id() == main_thread {
-            let _ = cagents::instance::report_ui_startup(&Err(format!(
-                "UI initialization failed: {panic}"
-            )));
+            let _ = cagents::instance::report_ui_startup(&Err(if has_desktop() {
+                format!("UI initialization failed: {panic}")
+            } else {
+                "there is no desktop to open a window on. Open cagents from a terminal in your \
+                 graphical session; over SSH, use the other commands in `cagents --help`"
+                    .to_owned()
+            }));
         }
         previous_hook(panic);
     }));

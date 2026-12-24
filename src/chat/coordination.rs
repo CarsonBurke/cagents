@@ -1947,10 +1947,9 @@ mod tests {
             "cagents sessions | grep -r Relocate",
             "cagents inbox | grep -rn error",
             "cagents sessions | grep --recursive Relocate",
-            // What is piped into a command that does not read it: `--file -`
-            // opens a file called `-`.
+            // What is piped into a command that does not read it.
             "cat review.md | cagents sessions",
-            "echo hi | cagents send reviewer --file -",
+            "echo hi | cagents send reviewer --file ./-",
         ] {
             assert!(steps(line, output).is_empty(), "{line}");
         }

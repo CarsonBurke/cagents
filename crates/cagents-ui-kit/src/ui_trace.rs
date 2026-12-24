@@ -65,7 +65,7 @@ pub fn enabled() -> bool {
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ENABLED.get_or_init(|| {
-            let enabled = std::env::var_os("CAGENTS_UI_TRACE").is_some();
+            let enabled = cagents::diagnostics::ui_trace_log::requested();
             if enabled {
                 cosmic::iced::runtime::frame::observe(frame);
             }
@@ -83,34 +83,9 @@ macro_rules! log {
     ($($line:tt)*) => { write_line(format!($($line)*)) };
 }
 
-/// Hands a line to the thread that writes them. The UI thread writing them
-/// itself would wait whenever the disk or pipe behind stderr is busy, and the
-/// trace would report its own wait as a slow frame. Lines still queued when
-/// the process ends are lost.
-fn write_line(line: String) {
-    use std::io::Write as _;
-    use std::sync::{LazyLock, mpsc};
-
-    static LINES: LazyLock<Option<mpsc::Sender<String>>> = LazyLock::new(|| {
-        let (sender, lines) = mpsc::channel::<String>();
-        std::thread::Builder::new()
-            .name("ui-trace".to_owned())
-            .spawn(move || {
-                while let Ok(mut text) = lines.recv() {
-                    text.push('\n');
-                    for line in lines.try_iter() {
-                        text.push_str(&line);
-                        text.push('\n');
-                    }
-                    let _ = std::io::stderr().write_all(text.as_bytes());
-                }
-            })
-            .ok()
-            .map(|_| sender)
-    });
-    if let Some(lines) = &*LINES {
-        let _ = lines.send(line);
-    }
+fn write_line(mut line: String) {
+    line.push('\n');
+    cagents::diagnostics::ui_trace_log::write(line.into_bytes());
 }
 
 /// Reads the setting before the shell starts, so that its frame clock finds

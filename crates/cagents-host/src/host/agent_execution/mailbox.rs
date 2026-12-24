@@ -2027,6 +2027,11 @@ impl Handle {
         let replanned =
             std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
+        // A window lists what waits without attaching to it, and reads the list
+        // when it is told that something changed.
+        if !replanned.is_empty() {
+            watchers.notifications_changed();
+        }
         for (id, subscribers) in streams {
             let limit = limits.get(&id).cloned().map(|mut limit| {
                 if let Some(until) = until.get(&id) {

@@ -2971,16 +2971,14 @@ impl Cagents {
                         .on_submit(|_| Message::ChromeUi(Action::RenameSubmit))
                         .into(),
                     design::caption(caption).into(),
-                    widget::row::with_children(vec![
+                    dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
-                            .on_press(Message::ChromeUi(Action::RenameCancel))
-                            .into(),
+                            .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
-                            .on_press_maybe(submit.map(|_| Message::ChromeUi(Action::RenameSubmit)))
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .into(),
+                            .on_press_maybe(
+                                submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
+                            ),
+                    ),
                 ])
                 .spacing(space::S),
             )
