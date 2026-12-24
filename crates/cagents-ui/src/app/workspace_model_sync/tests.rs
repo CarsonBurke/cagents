@@ -7701,7 +7701,7 @@ fn first_message(task: Task<Message>) -> Option<Message> {
     first_matching_message(task, |message| !matches!(message, Message::Start(_)))
 }
 
-fn first_matching_message(
+pub(in crate::app) fn first_matching_message(
     task: Task<Message>,
     mut matches: impl FnMut(&Message) -> bool,
 ) -> Option<Message> {
@@ -8067,6 +8067,62 @@ fn a_fresh_window_adopts_the_shared_folder_kind_without_git_rediscovery() {
     assert_eq!(project.kind, ProjectKind::Folder);
     assert!(project.worktrees.is_empty());
     assert!(app.durable.cards.is_empty());
+}
+
+/// Another window noticed the repository first. This one's row follows it, and
+/// what this window published of the folder before that brings nothing back.
+#[test]
+fn a_folder_another_window_found_a_repository_in_becomes_a_git_project_here() {
+    let Some(checkout) = git_checkout() else {
+        return;
+    };
+    let repository = checkout.path().canonicalize().unwrap();
+    let project = ProjectId::new();
+    let channel = ChannelId::new();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            project,
+            RepositoryId(project.as_uuid()),
+            "Notes".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    let mut held = local(channel, project, "Plan", 1);
+    held.shared = true;
+    Arc::make_mut(&mut app.durable).channels.push(held);
+    let folder = ModelProject {
+        repository: repository.clone(),
+        name: "Notes".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    };
+    let mut model = registry(vec![shared(channel, &repository, "Plan", 1)]);
+    model.projects.push(folder);
+    app.workspace_model = model.clone().into();
+
+    model.sequence += 1;
+    model.projects[0].kind = ProjectKind::Git;
+    let task = app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Read(model),
+    )));
+    let loaded = first_matching_message(task, |message| {
+        matches!(message, Message::RepositoryLoaded { .. })
+    })
+    .expect("the row reads its repository");
+    drop(app.update(loaded));
+
+    assert_eq!(app.sidebar_model.projects.len(), 1);
+    let row = app.sidebar_model.project(project).unwrap();
+    assert_eq!(row.kind, ProjectKind::Git);
+    assert_eq!(row.repository, repository);
+    assert_eq!(row.worktrees.len(), 1);
+    assert_eq!(app.durable.channels.len(), 1);
+    assert_eq!(app.durable.channels[0].id, channel);
+    assert_eq!(app.durable.channels[0].project_id, project);
 }
 
 #[test]

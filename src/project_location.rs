@@ -1006,6 +1006,101 @@ mod tests {
         ));
     }
 
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn an_open_folder_becomes_a_git_project_only_as_its_own_main_checkout() {
+        use crate::workspace_model::{ModelProject, WorkspaceModel};
+
+        if isolated_git_case(concat!(
+            module_path!(),
+            "::an_open_folder_becomes_a_git_project_only_as_its_own_main_checkout"
+        )) {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let run = |directory: &str, arguments: &[&str]| {
+            let arguments = arguments.iter().map(std::ffi::OsStr::new);
+            git(&root.join(directory), &arguments.collect::<Vec<_>>());
+        };
+        for folder in ["notes/src", "separate", "broken/.git"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let open = |folders: &[&str]| WorkspaceModel {
+            projects: folders
+                .iter()
+                .map(|folder| ModelProject {
+                    repository: root.join(folder),
+                    name: "Notes".into(),
+                    ordinal: 0,
+                    kind: ProjectKind::Folder,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let resolved = |folder: &str, model: &WorkspaceModel| {
+            let location = resolve(&root.join(folder), Some(model)).unwrap();
+            let key = location.key.strip_prefix(&root).unwrap().to_owned();
+            (key.to_str().unwrap().to_owned(), location.kind)
+        };
+        let notes = open(&["notes"]);
+        let folder = |key: &str| (key.to_owned(), ProjectKind::Folder);
+        let repository = |key: &str| (key.to_owned(), ProjectKind::Git);
+        assert_eq!(resolved("notes", &notes), folder("notes"));
+
+        run("notes", &["init", "--quiet"]);
+        assert_eq!(resolved("notes", &notes), repository("notes"));
+        assert_eq!(resolved("notes/src", &notes), repository("notes"));
+        assert_eq!(
+            resolved("notes", &WorkspaceModel::default()),
+            repository("notes/.git")
+        );
+
+        run(
+            "notes",
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "root",
+            ],
+        );
+        run("notes", &["worktree", "add", "--quiet", "../linked"]);
+        assert_eq!(resolved("linked", &notes), repository("notes"));
+
+        run("", &["init", "--quiet", "--bare", "bare"]);
+        run(
+            "separate",
+            &["init", "--quiet", "--separate-git-dir", "../metadata"],
+        );
+        fs::write(root.join("broken/.git/HEAD"), "invalid ref\n").unwrap();
+        for other in ["notes/src", "linked", "bare", "separate", "broken"] {
+            assert_eq!(resolved(other, &open(&[other])), folder(other), "{other}");
+        }
+
+        // Both keys can be open: neither project takes the other's place.
+        let both = open(&["notes", "notes/.git"]);
+        assert_eq!(resolved("notes", &both), folder("notes"));
+
+        let mut closed = WorkspaceModel {
+            closed_projects: vec![root.join("notes")],
+            ..Default::default()
+        };
+        assert_eq!(resolved("notes", &closed), repository("notes"));
+        closed.closed_projects.push(root.join("notes/.git"));
+        assert_eq!(resolved("notes", &closed), repository("notes/.git"));
+
+        fs::remove_dir_all(root.join("notes/.git")).unwrap();
+        let mut upgraded = open(&["notes"]);
+        upgraded.projects[0].kind = ProjectKind::Git;
+        assert_eq!(resolved("notes", &upgraded), repository("notes"));
+    }
+
     #[test]
     fn plain_folders_have_canonical_folder_identity() {
         let root = tempfile::tempdir().unwrap();
@@ -1119,5 +1214,13 @@ mod tests {
         assert_eq!(place(&module, &model).project, Some(key.clone()));
         assert_eq!(place(&repository.join("src"), &model).project, Some(key));
         assert_eq!(place(root.path(), &model).project, Some(enclosing));
+
+        // A project opened before Git was set up in it is kept under its folder.
+        let folder = repository.canonicalize().unwrap();
+        model.projects[0].repository.clone_from(&folder);
+        assert_eq!(
+            place(&root.path().join("linked"), &model).project,
+            Some(folder)
+        );
     }
 }

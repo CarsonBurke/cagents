@@ -603,6 +603,28 @@ fn transfer_agent(
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn browser_pane(title: &str) -> crate::workspace_model::views::Pane {
+    crate::workspace_model::views::Pane {
+        id: crate::model::CardId::new(),
+        title: title.into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: None,
+        kind: crate::model::CardKind::Browser(crate::model::BrowserSession {
+            id: crate::model::BrowserId::new(),
+            current_url: "https://example.com".parse().unwrap(),
+            history: vec![],
+            history_index: 0,
+            scroll_x: 0.,
+            scroll_y: 0.,
+            fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+        }),
+    }
+}
+
 /// A channel whose view was emptied by closing its only pane, as nearly every
 /// view in a long-lived store is.
 #[cfg(test)]
@@ -630,24 +652,7 @@ impl EmptiedView {
             })
             .unwrap();
         let scope = Scope::Channel(channel);
-        let pane = crate::workspace_model::views::Pane {
-            id: crate::model::CardId::new(),
-            title: "closed".into(),
-            user_title: None,
-            agent_title: None,
-            pending_terminal_start: false,
-            width_fraction: 0.5,
-            scope: None,
-            kind: crate::model::CardKind::Browser(crate::model::BrowserSession {
-                id: crate::model::BrowserId::new(),
-                current_url: "https://example.com".parse().unwrap(),
-                history: vec![],
-                history_index: 0,
-                scroll_x: 0.,
-                scroll_y: 0.,
-                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
-            }),
-        };
+        let pane = browser_pane("closed");
         let id = pane.id;
         for change in [Change::Insert { pane, before: None }, Change::Remove { id }] {
             registry

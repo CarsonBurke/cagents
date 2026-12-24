@@ -3186,15 +3186,184 @@ mod tests {
         };
         let applied = registry.apply(&repeat).unwrap();
         observed.fold(applied.model.sequence, &repeat);
-        assert_eq!(applied.model.projects[0].kind, ProjectKind::Folder);
-        assert_eq!(observed.projects[0].kind, ProjectKind::Folder);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
+        assert_eq!(observed.projects, applied.model.projects);
+        let stale = ModelEdit::ReopenProject {
+            repository: "/folder".into(),
+            name: "Renamed".into(),
+            kind: ProjectKind::Folder,
+        };
+        let applied = registry.apply(&stale).unwrap();
+        assert!(!applied.changed);
+        assert_eq!(applied.model.projects[0].kind, ProjectKind::Git);
         registry
             .apply(&ModelEdit::CloseProject {
                 repository: "/folder".into(),
             })
             .unwrap();
-        let reopened = registry.apply(&repeat).unwrap();
+        let reopened = registry.apply(&stale).unwrap();
+        assert_eq!(reopened.model.projects[0].kind, ProjectKind::Folder);
+    }
+
+    #[test]
+    fn a_folder_that_becomes_a_git_project_keeps_all_that_is_in_it() {
+        use crate::workspace_model::NavigationItem;
+
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let opened = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&open("/work/before/.git")).unwrap();
+        registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        registry.apply(&open("/work/after/.git")).unwrap();
+        let channels = [ChannelId::new(), ChannelId::new()];
+        for channel in channels {
+            registry
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: folder.clone(),
+                    title: "Draft".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+        }
+        for scope in [
+            views::Scope::Channel(channels[0]),
+            views::Scope::Worktree {
+                repository: folder.clone(),
+                path: folder.clone(),
+            },
+        ] {
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    expected_revision: registry.view_revision(&scope).unwrap(),
+                    scope,
+                    operation: Uuid::new_v4(),
+                    change: views::Change::Insert {
+                        pane: views::browser_pane("Reference"),
+                        before: None,
+                    },
+                })
+                .unwrap();
+        }
+        registry
+            .apply(&ModelEdit::ReorderNavigation {
+                repository: folder.clone(),
+                source: NavigationItem::Channel(channels[1]),
+                before: Some(NavigationItem::Channel(channels[0])),
+                fallback: channels.map(NavigationItem::Channel).into(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::ReorderProjects {
+                source: folder.clone(),
+                before: Some("/work/before/.git".into()),
+                fallback: vec![
+                    "/work/before/.git".into(),
+                    folder.clone(),
+                    "/work/after/.git".into(),
+                ],
+            })
+            .unwrap();
+
+        let before = registry.model().unwrap();
+        assert_eq!(before.navigation_orders.len(), 1);
+        assert_eq!(before.project_order.first(), Some(&folder));
+        let mut observed = before.clone();
+        let applied = registry.apply(&opened(ProjectKind::Git)).unwrap();
+        assert!(applied.changed);
+        observed.fold(applied.model.sequence, &opened(ProjectKind::Git));
+        let mut expected = before;
+        expected.sequence = applied.model.sequence;
+        expected
+            .projects
+            .iter_mut()
+            .find(|project| project.repository == folder)
+            .unwrap()
+            .kind = ProjectKind::Git;
+        assert_eq!(applied.model, expected);
+        assert_eq!(observed.projects, expected.projects);
+
+        // A window that has yet to hear of it still publishes a folder.
+        let stale = registry.apply(&opened(ProjectKind::Folder)).unwrap();
+        assert!(!stale.changed);
+        assert_eq!(stale.model, expected);
+    }
+
+    #[test]
+    fn a_folder_stays_one_while_its_repository_is_open_on_its_own() {
+        let (mut registry, _directory) = registry();
+        let opened = |repository: &str, kind| ModelEdit::OpenProject {
+            repository: repository.into(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry
+            .apply(&opened("/work/notes", ProjectKind::Folder))
+            .unwrap();
+        registry
+            .apply(&opened("/work/notes/.git", ProjectKind::Git))
+            .unwrap();
+        let repeat = registry
+            .apply(&opened("/work/notes", ProjectKind::Git))
+            .unwrap();
+        assert!(!repeat.changed);
+        assert_eq!(
+            repeat
+                .model
+                .projects
+                .iter()
+                .map(|project| project.kind)
+                .collect::<Vec<_>>(),
+            [ProjectKind::Folder, ProjectKind::Git]
+        );
+        let common = Path::new("/work/notes/.git");
+        assert_eq!(
+            registry.project_of_repository(common).unwrap().as_deref(),
+            Some(common)
+        );
+    }
+
+    #[test]
+    fn a_closed_folder_with_a_repository_reopens_only_when_asked_for() {
+        let (mut registry, _directory) = registry();
+        let folder = PathBuf::from("/work/notes");
+        let common = folder.join(".git");
+        let edit = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&edit(ProjectKind::Folder)).unwrap();
+        assert_eq!(registry.project_of_repository(&common).unwrap(), None);
+        registry.apply(&edit(ProjectKind::Git)).unwrap();
+        assert_eq!(
+            registry.project_of_repository(&common).unwrap(),
+            Some(folder.clone())
+        );
+        registry
+            .apply(&ModelEdit::CloseProject {
+                repository: folder.clone(),
+            })
+            .unwrap();
+        for kind in [ProjectKind::Folder, ProjectKind::Git] {
+            let stale = registry.apply(&edit(kind)).unwrap();
+            assert!(!stale.changed && stale.model.projects.is_empty());
+        }
+        let reopened = registry
+            .apply(&ModelEdit::ReopenProject {
+                repository: folder.clone(),
+                name: "Notes".into(),
+                kind: ProjectKind::Git,
+            })
+            .unwrap();
+        assert_eq!(reopened.model.projects[0].repository, folder);
         assert_eq!(reopened.model.projects[0].kind, ProjectKind::Git);
+        assert!(reopened.model.closed_projects.is_empty());
     }
 
     #[test]

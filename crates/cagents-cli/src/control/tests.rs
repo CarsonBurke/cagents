@@ -1819,6 +1819,46 @@ fn open_folder_identity_survives_git_initialization_for_projects_and_channels() 
 }
 
 #[test]
+fn an_open_folder_becomes_a_git_project_under_its_own_key() {
+    let Some(checkout) = git_checkout() else {
+        return;
+    };
+    let root = checkout.path().canonicalize().unwrap();
+    let inside = root.join("inside");
+    std::fs::create_dir(&inside).unwrap();
+    let resolved = |path: &Path| {
+        let model = WorkspaceModel {
+            projects: vec![ModelProject {
+                kind: cagents::model::ProjectKind::Folder,
+                repository: path.to_owned(),
+                name: "Folder".into(),
+                ordinal: 0,
+            }],
+            ..Default::default()
+        };
+        let ResolvedProject::Open {
+            repository, kind, ..
+        } = (ProjectCommand::Open {
+            path: Some(path.to_owned()),
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap()
+        else {
+            panic!("expected open");
+        };
+        (repository, kind)
+    };
+    assert_eq!(
+        resolved(&root),
+        (root.clone(), cagents::model::ProjectKind::Git)
+    );
+    assert_eq!(
+        resolved(&inside),
+        (inside.clone(), cagents::model::ProjectKind::Folder)
+    );
+}
+
+#[test]
 fn project_resolution_rejects_files_and_accepts_plain_folders() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("file");

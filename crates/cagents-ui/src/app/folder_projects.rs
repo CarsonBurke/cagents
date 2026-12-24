@@ -159,3 +159,243 @@ fn watch(
         }
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{workspace_model_sync::tests::first_matching_message, *};
+    use crate::workspace_model::ModelEdit;
+
+    /// Three open folders, the middle one holding the channel and pane shown.
+    fn window(root: &Path) -> (Cagents, ProjectId, ChannelId) {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        for name in ["alpha", "notes", "zeta"] {
+            let folder = root.join(name);
+            std::fs::create_dir_all(folder.join("inside")).unwrap();
+            read(&mut app, folder, ProjectId::new());
+        }
+        let folder = root.join("notes");
+        let project = app
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.repository == folder)
+            .unwrap()
+            .id;
+        let card = app.durable.cards[0].id;
+        let channel = ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.push(crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id: channel,
+            project_id: project,
+            title: "Plan".into(),
+            ordinal: 0,
+            shared: false,
+            cards: vec![card],
+            focused: Some(card),
+            checkout: None,
+        });
+        drop(app.select_channel(channel));
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert!(app.active_folder_scope());
+        (app, project, channel)
+    }
+
+    fn read(app: &mut Cagents, folder: PathBuf, project: ProjectId) {
+        let task = app.begin_repository_load(folder, project, false, None);
+        land(app, task);
+    }
+
+    fn land(app: &mut Cagents, task: Task<Message>) {
+        let loaded = first_matching_message(task, |message| {
+            matches!(message, Message::RepositoryLoaded { .. })
+        })
+        .expect("the project was read");
+        drop(app.update(loaded));
+    }
+
+    fn found(app: &Cagents) -> Vec<(ProjectId, PathBuf)> {
+        let Some(Message::GitUi(git_ui::Action::RepositoriesFound(found))) =
+            first_matching_message(app.look_for_new_repositories(), |_| true)
+        else {
+            panic!("the open folders were checked");
+        };
+        found
+    }
+
+    fn init(directory: &Path) {
+        let output = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(directory)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn git_set_up_in_an_open_folder_changes_only_its_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        let (mut app, project, channel) = window(&root);
+        assert!(found(&app).is_empty());
+        let rows = |app: &Cagents| {
+            app.sidebar_model
+                .projects
+                .iter()
+                .map(|row| (row.id, row.name.clone(), row.repository.clone()))
+                .collect::<Vec<_>>()
+        };
+        let held = |app: &Cagents| {
+            (
+                rows(app),
+                app.durable.channels.clone(),
+                app.durable.active_channel,
+                app.durable
+                    .cards
+                    .iter()
+                    .map(|card| card.id)
+                    .collect::<Vec<_>>(),
+                app.workspace.order().collect::<Vec<_>>(),
+                app.workspace.focused(),
+                app.active_workspace.clone(),
+            )
+        };
+        let before = held(&app);
+        let (publisher, published) = workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+
+        init(&folder);
+        let repositories = found(&app);
+        assert_eq!(repositories, [(project, folder.clone())]);
+        let task = app.update(Message::GitUi(git_ui::Action::RepositoriesFound(
+            repositories,
+        )));
+        land(&mut app, task);
+
+        assert_eq!(held(&app), before);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Git);
+        assert_eq!(row.worktrees.len(), 1);
+        assert_eq!(row.worktrees[0].path, folder);
+        assert!(!app.active_folder_scope());
+        let selected = app.sidebar_state.active_worktree().unwrap();
+        assert_eq!(selected.canonical_path, folder);
+        assert!(app.sidebar_model.contains_worktree(selected));
+        let opened = std::iter::from_fn(|| published.try_recv().ok())
+            .filter_map(|edit| match edit {
+                ModelEdit::OpenProject {
+                    repository, kind, ..
+                } => Some((repository, kind)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(opened, [(folder.clone(), ProjectKind::Git)]);
+        assert!(found(&app).is_empty(), "it is no longer an open folder");
+
+        std::fs::remove_dir_all(folder.join(".git")).unwrap();
+        read(&mut app, folder.clone(), project);
+        assert_eq!(held(&app), before, "losing the repository loses no work");
+        assert_eq!(
+            app.sidebar_model.project(project).unwrap().kind,
+            ProjectKind::Git
+        );
+        init(&folder);
+        read(&mut app, folder, project);
+        assert!(
+            app.sidebar_model
+                .project(project)
+                .unwrap()
+                .unreachable
+                .is_none()
+        );
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|known| known.id == channel && known.project_id == project)
+        );
+    }
+
+    /// As at the start of a window, which reads each project it held.
+    #[test]
+    fn a_folder_read_after_git_was_set_up_in_it_is_a_git_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (mut app, project, channel) = window(&root);
+        init(&root.join("notes"));
+        read(&mut app, root.join("notes"), project);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Git);
+        assert_eq!(row.repository, root.join("notes"));
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert_eq!(app.sidebar_model.projects.len(), 3);
+    }
+
+    #[test]
+    fn a_folder_inside_a_repository_stays_a_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (mut app, project, _) = window(&root);
+        init(&root);
+        assert!(found(&app).is_empty());
+        read(&mut app, root.join("notes"), project);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Folder);
+        assert_eq!(row.repository, root.join("notes"));
+    }
+
+    #[test]
+    fn choosing_an_open_folder_again_reads_the_repository_it_became() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        let (mut app, project, channel) = window(&root);
+        init(&folder);
+        let task = app.resolve_picked_repository(folder.clone(), ProjectId::new(), None);
+        let resolved = first_matching_message(task, |_| true).unwrap();
+        let task = app.update(resolved);
+        land(&mut app, task);
+        assert_eq!(app.sidebar_model.projects.len(), 3);
+        assert!(
+            app.refresh_ui.projects.contains_key(&project),
+            "its own row reads the repository"
+        );
+        read(&mut app, folder.clone(), project);
+        let row = app.sidebar_model.project(project).unwrap();
+        assert_eq!(row.kind, ProjectKind::Git);
+        assert_eq!(row.repository, folder);
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|known| known.id == channel && known.project_id == project)
+        );
+    }
+
+    #[test]
+    fn a_repository_set_up_in_a_watched_folder_is_noticed() {
+        use cosmic::iced::futures::StreamExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().canonicalize().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut events = watch(&[folder.clone()].into());
+                let mut next =
+                    async || tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+                assert_eq!(next().await, Ok(Some(())), "the watch is armed");
+                init(&folder);
+                assert_eq!(next().await, Ok(Some(())));
+                assert!(crate::project_location::is_main_checkout(&folder));
+            });
+    }
+}

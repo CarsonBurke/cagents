@@ -4324,6 +4324,31 @@ fn completed_interrupted_precheck_pauses_without_accepting_or_inventing_an_agent
 }
 
 #[test]
+fn automations_stay_with_a_folder_that_becomes_a_git_project() {
+    let (mut registry, _directory, definition) = fixture();
+    let repository = definition.agent.target.repository.clone();
+    let created = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let upgraded = registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Automation fixture".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    assert_eq!(upgraded.model.projects[0].kind, ProjectKind::Git);
+    assert_eq!(registry.automation(created.id).unwrap(), created);
+    assert_eq!(
+        registry
+            .project_automations(&repository, None, 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn failed_project_pause_attention_keeps_project_definition_and_audit_at_one_commit() {
     let (mut registry, _directory, definition) = fixture();
     let created = registry
