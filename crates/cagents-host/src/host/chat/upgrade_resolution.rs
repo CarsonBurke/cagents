@@ -190,8 +190,8 @@ enum MissingProvider {
     LeaveStopped,
 }
 
-/// How long a finished run waits for whatever keeps its transcript from
-/// opening right after a restart, such as another window opening it.
+/// How long a finished run waits for what keeps its transcript from opening
+/// but passes by itself: another window opening it, or an account operation.
 const FINISHED_RUN_WAIT: Duration = Duration::from_secs(2);
 
 /// Opens a finished automation run as its saved transcript. False when
@@ -208,14 +208,13 @@ fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, Protoc
             Ok(opened) => return Ok(opened.is_some()),
             Err(failure) => failure,
         };
-        let resident = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&source.id);
-        if resident {
-            return Ok(true);
-        }
+        let opening = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.chats.contains_key(&source.id) {
+                return Ok(true);
+            }
+            state.chat_spawning.contains_key(&source.id)
+        };
         let finished = super::super::agent_execution::registry(host)
             .map_err(retryable_unavailable)?
             .lock()
@@ -225,7 +224,8 @@ fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, Protoc
         if !finished {
             return Ok(false);
         }
-        if !failure.retryable || Instant::now() >= deadline {
+        let passes = opening || super::super::account_lifecycle::ensure_idle(host).is_err();
+        if !passes || Instant::now() >= deadline {
             tracing::warn!(chat = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalNotFound,

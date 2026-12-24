@@ -3402,10 +3402,11 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             0 | 3 => assert!(
                 matches!(result, Ok(ClientRequest::ChatStart { session, source: None, terminate_source: false, .. }) if session == hosted)
             ),
-            1 | 7 => assert!(
+            // Read under an earlier daemon, a transcript opens again as such.
+            1 | 4 | 7 => assert!(
                 matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == hosted)
             ),
-            2 | 4 => assert!(
+            2 => assert!(
                 result
                     .unwrap_err()
                     .message

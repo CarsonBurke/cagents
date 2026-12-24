@@ -468,6 +468,21 @@ pub fn archived_console_matches(
         .is_some_and(|issued| issued.same_terminal(current))
 }
 
+/// Whether `reader` is the saved transcript of a finished run of `agent`. It
+/// carries the proof of the daemon that opened it, while its agent keeps the
+/// proof of the one that ran it, so the two differ from then on. A reader
+/// starts nothing.
+pub fn reads_finished_run(
+    agent: &crate::agent_execution::Agent,
+    reader: &crate::chat::Session,
+) -> bool {
+    use crate::agent_execution::{HostedSession, Origin};
+    matches!(agent.origin, Origin::Automation { .. })
+        && matches!(&agent.session, Some(HostedSession::Chat(original))
+            if original.native_continuity.retains_provider()
+                && reader.is_saved_history_projection_of(original))
+}
+
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
     use crate::agent_execution::HostedSession;
     if let CardKind::Terminal(current) = &pane.kind
@@ -505,17 +520,7 @@ pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: 
     {
         return true;
     }
-    // A finished run's pane reads its saved transcript, under the proof of
-    // the daemon that opened it. Its agent keeps the proof of the one that ran
-    // it, so the two differ from then on. A reader starts nothing.
-    if matches!(
-        agent.origin,
-        crate::agent_execution::Origin::Automation { .. }
-    ) && let (Some(HostedSession::Chat(original)), HostedSession::Chat(reader)) =
-        (&agent.session, &current)
-        && original.native_continuity.retains_provider()
-        && reader.is_saved_history_projection_of(original)
-    {
+    if matches!(&current, HostedSession::Chat(reader) if reads_finished_run(agent, reader)) {
         return true;
     }
     // A stopped pane retains its managed identity while paging the captured

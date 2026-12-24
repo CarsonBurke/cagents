@@ -742,51 +742,69 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
     crate::host::finish_chat_shutdown(&host).unwrap();
     drop(host);
     drop(lease);
-    let proof = HostSessionProof {
-        host_session_id: HostSessionId::new("restarted-fixture"),
-        boot_id: proof.boot_id,
-        host_incarnation: HostIncarnation::new("restarted-incarnation"),
+    let restart = |name: &str| {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let mut state = HostState::new(proof);
+        state.install_model(Registry::at(&path).unwrap());
+        state.register_client(window);
+        (Arc::new(crate::host::state::HostLock::new(state)), lease)
     };
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
-    let mut state = HostState::new(proof.clone());
-    state.install_model(Registry::at(&path).unwrap());
-    state.register_client(window);
-    let host = Arc::new(crate::host::state::HostLock::new(state));
-    let ended = || {
-        registry(&host)
+    let ended = |host: &SharedHost| {
+        registry(host)
             .unwrap()
             .lock()
             .unwrap()
             .agent_process_ended(accepted.agent.id)
             .unwrap()
     };
-
-    // Its transcript is out of reach for now, as on a disk not yet mounted.
     let projects = path.parent().unwrap().join("home/.claude/projects");
     let aside = projects.with_extension("aside");
-    std::fs::rename(&projects, &aside).unwrap();
-    let refused = upgrade_resolution::resolve(&host, window, &source).unwrap_err();
-    assert_eq!(
-        (refused.code, refused.retryable),
-        (
-            crate::terminal_ipc::ProtocolErrorCode::TerminalNotFound,
-            true
-        ),
-        "{refused:?}"
-    );
-    assert!(ended() && host.lock().unwrap().chats.is_empty());
 
-    std::fs::rename(&aside, &projects).unwrap();
-    let resolved = upgrade_resolution::resolve(&host, window, &source).unwrap();
-    assert!(resolved.is_saved_history_projection_of(&source));
-    assert_eq!(resolved.proof.as_ref(), Some(&proof));
-    assert!(ended());
-    assert!(
-        host.lock().unwrap().chats[&source.id]
-            .handle()
-            .is_read_only_history()
+    // Again after a second restart, from the reader the first one opened.
+    let mut shown = source.clone();
+    for name in ["restarted", "restarted-again"] {
+        let (host, lease) = restart(name);
+        // Its transcript is out of reach for now, as on a disk not mounted.
+        std::fs::rename(&projects, &aside).unwrap();
+        let refused = upgrade_resolution::resolve(&host, window, &shown).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.retryable),
+            (
+                crate::terminal_ipc::ProtocolErrorCode::TerminalNotFound,
+                true
+            ),
+            "{name}: {refused:?}"
+        );
+        assert!(ended(&host) && host.lock().unwrap().chats.is_empty());
+
+        std::fs::rename(&aside, &projects).unwrap();
+        let resolved = upgrade_resolution::resolve(&host, window, &shown).unwrap();
+        assert!(resolved.is_saved_history_projection_of(&source), "{name}");
+        assert_eq!(resolved.proof.as_ref(), Some(host.proof()));
+        assert!(ended(&host));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle()
+                .is_read_only_history()
+        );
+        shown = resolved;
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(host);
+        drop(lease);
+    }
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "nothing ran the finished run's conversation again"
     );
-    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 /// #4327, end to end: a retained Claude conversation whose provider stopped

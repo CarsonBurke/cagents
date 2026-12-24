@@ -867,7 +867,12 @@ pub(super) fn restore(
                     && restored.proof.as_ref() == Some(proof)
                     && restored.launch.provider == session.launch.provider =>
             {
-                if retry_explicit_start && restored.is_saved_claude_history() {
+                // A finished run that could not be read before opens as its
+                // transcript now. Only a retry from that starts a provider.
+                if retry_explicit_start
+                    && restored.is_saved_claude_history()
+                    && !(restored != session && restored.is_saved_history_projection_of(&session))
+                {
                     if restored != session {
                         return Err(
                             "The saved-history reader changed the explicit retry request".into(),
