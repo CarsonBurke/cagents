@@ -129,8 +129,10 @@ pub enum Message {
     RetainedTerminalAttached {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Option<TerminalSurface>, String>,
+        result: Result<Option<TerminalSurface>, terminal_end_ui::NoRetainedOutput>,
     },
+    /// A card whose final screen could not be had may ask for it again.
+    RetainedOutputDue(CardId),
     /// A terminal's program finished a moment ago, and what still used the
     /// terminal then has had time to end too.
     TerminalProgramExited {

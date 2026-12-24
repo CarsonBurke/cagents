@@ -487,8 +487,13 @@ impl Cagents {
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
             Message::TerminalProgramExited { card, worker } => {
-                self.terminal_program_exited(card, worker);
+                self.terminal_outlived_program(card, worker);
+                projection = Projection::Unchanged;
                 Task::none()
+            }
+            Message::RetainedOutputDue(card) => {
+                projection = Projection::Unchanged;
+                self.retained_output_due(card)
             }
             Message::TerminalRejoined {
                 card,

@@ -1,5 +1,6 @@
 //! Card presence/residency, chrome/title projection, failure recovery, and terminal teardown for [`Cagents`].
 
+use super::terminal_ui::ProgramExit;
 use super::*;
 use cosmic::app::Task;
 
@@ -127,12 +128,42 @@ impl Cagents {
         )
     }
 
-    /// Records that a terminal's program finished and left the terminal to
-    /// something it started, unless the terminal has ended or been replaced.
-    pub(super) fn terminal_program_exited(&mut self, id: CardId, worker: Option<uuid::Uuid>) {
-        if self.ended_terminal(id).is_none() && self.terminal_runs_worker(id, worker) {
-            self.terminal_ui.program_exited.insert(id, worker);
+    /// Records that a terminal's program ended, and looks a moment later at
+    /// whether the terminal has: an ordinary end completes it meanwhile.
+    pub(super) fn terminal_program_exited(
+        &mut self,
+        id: CardId,
+        worker: Option<uuid::Uuid>,
+    ) -> Task<Message> {
+        self.terminal_ui.program_exits.insert(
+            id,
+            ProgramExit {
+                worker,
+                left: false,
+            },
+        );
+        terminal_end_ui::look_after_exit(id, worker)
+    }
+
+    /// Records that a terminal's program left the terminal to something it
+    /// started, unless the terminal has ended or been replaced since.
+    pub(super) fn terminal_outlived_program(&mut self, id: CardId, worker: Option<uuid::Uuid>) {
+        if let Some(exit) = self.terminal_ui.program_exits.get_mut(&id)
+            && exit.worker == worker
+        {
+            exit.left = true;
         }
+    }
+
+    /// Whether something the terminal's program started still runs, or still
+    /// uses the terminal, after it.
+    pub(super) fn program_left_terminal(&self, id: CardId) -> bool {
+        self.program_left_something_running(id)
+            || self
+                .terminal_ui
+                .program_exits
+                .get(&id)
+                .is_some_and(|exit| exit.left && self.terminal_runs_worker(id, exit.worker))
     }
 
     /// A terminal whose program finished while something it started still runs.
@@ -141,14 +172,7 @@ impl Cagents {
     pub(super) fn terminal_left_running(&self, id: CardId) -> Option<&TerminalSession> {
         self.settled_terminal(id)
             .filter(|session| !terminal_ended(session))
-            .filter(|_| {
-                self.program_left_something_running(id)
-                    || self
-                        .terminal_ui
-                        .program_exited
-                        .get(&id)
-                        .is_some_and(|worker| self.terminal_runs_worker(id, *worker))
-            })
+            .filter(|_| self.program_left_terminal(id))
     }
 
     /// Whether a program is there to take what is typed or pasted.

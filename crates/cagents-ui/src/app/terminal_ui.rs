@@ -931,15 +931,22 @@ impl Find {
     }
 }
 
+/// The end of a program whose terminal has yet to end.
+pub(super) struct ProgramExit {
+    pub(super) worker: Option<uuid::Uuid>,
+    /// Something the program started has kept the terminal past its end, and
+    /// may still read what is typed.
+    pub(super) left: bool,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) working_directories: HashMap<CardId, PathBuf>,
     /// Terminals whose program ended while something it started still runs,
     /// by the worker that said so: a relaunch is another worker.
     pub(super) left_running: HashMap<CardId, Option<uuid::Uuid>>,
-    /// Terminals whose program finished while something it started still uses
-    /// them, and may still read what is typed; by worker, as above.
-    pub(super) program_exited: HashMap<CardId, Option<uuid::Uuid>>,
+    /// Terminals whose program ended and that have yet to end themselves.
+    pub(super) program_exits: HashMap<CardId, ProgramExit>,
     pub(super) find: HashMap<CardId, Find>,
     pub(super) review_card: Option<CardId>,
     pub(super) review_revision: u64,
@@ -987,7 +994,7 @@ impl State {
     pub(super) fn retain_cards(&mut self, keep: impl Fn(&CardId) -> bool) {
         self.working_directories.retain(|card, _| keep(card));
         self.left_running.retain(|card, _| keep(card));
-        self.program_exited.retain(|card, _| keep(card));
+        self.program_exits.retain(|card, _| keep(card));
         self.find.retain(|card, _| keep(card));
     }
 
@@ -1007,7 +1014,7 @@ impl State {
     pub(super) fn retire_card(&mut self, card: CardId) {
         self.working_directories.remove(&card);
         self.left_running.remove(&card);
-        self.program_exited.remove(&card);
+        self.program_exits.remove(&card);
         self.find.remove(&card);
         if self.context.as_ref().is_some_and(|ctx| ctx.card == card) {
             self.context = None;

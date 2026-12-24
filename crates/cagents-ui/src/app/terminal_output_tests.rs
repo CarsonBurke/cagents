@@ -2476,6 +2476,48 @@ fn a_failed_program_that_leaves_a_process_running_says_so_until_it_ends() {
     assert!(!left_running(&app));
 }
 
+/// `sleep 600 &`, a command that fails, then `exit`: the job has the terminal,
+/// so nothing but its staying open says that anything is left.
+#[test]
+fn a_failed_program_whose_terminal_is_still_used_says_so_until_it_ends() {
+    let (mut app, card, mut peer) = fixture();
+    let left_running = |app: &Cagents| match app.terminal_footer_props(card, false, false) {
+        Some(crate::app::pane_retention::TerminalFooterProps::Ended(footer)) => footer.left_running,
+        _ => panic!("the footer says how the program ended"),
+    };
+    let (exit_code, signal, intentional) = (3, None, false);
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Exited {
+            exit_code,
+            signal: signal.clone(),
+            intentional,
+        }),
+    );
+    let Some(CardRuntime::Terminal(handle)) = app.cards.get(&card) else {
+        panic!("the terminal stays");
+    };
+    let worker = handle.execution_instance();
+    assert!(!left_running(&app));
+    drop(app.update(Message::TerminalProgramExited { card, worker }));
+    assert!(left_running(&app));
+    apply(
+        &mut app,
+        card,
+        &mut peer,
+        Some(WireTerminalEvent::Completed {
+            exit_code,
+            signal,
+            intentional,
+        }),
+    );
+    assert!(!left_running(&app));
+    drop(app.update(Message::TerminalProgramExited { card, worker }));
+    assert!(!left_running(&app));
+}
+
 #[test]
 fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_reattach() {
     use crate::agent::{Activity, ActivityState, Provider};

@@ -765,11 +765,13 @@ impl Cagents {
             let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
                 return (Task::none(), Projection::Unchanged);
             };
-            let events = handle.events();
+            // Before the worker: a surface that attaches hears which one it
+            // has ahead of what that worker reported.
+            let collected = handle.events().try_iter().collect::<Vec<_>>();
             (
                 handle.host_proof(),
                 handle.execution_instance(),
-                events.try_iter().collect::<Vec<_>>(),
+                collected,
                 handle.take_scrollback_clear_updates(),
                 handle.take_input_resumed(),
             )
@@ -926,13 +928,14 @@ impl Cagents {
                     signal: None,
                     ..
                 } => {
-                    exit_look = terminal_end_ui::look_after_exit(card, worker);
+                    exit_look = self.terminal_program_exited(card, worker);
                 }
                 TerminalEvent::Exited {
                     exit_code,
                     signal,
                     intentional,
                 } => {
+                    exit_look = self.terminal_program_exited(card, worker);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     durable_changed = true;
                 }
@@ -942,7 +945,7 @@ impl Cagents {
                     intentional,
                 } => {
                     self.terminal_ui.left_running.remove(&card);
-                    self.terminal_ui.program_exited.remove(&card);
+                    self.terminal_ui.program_exits.remove(&card);
                     self.retire_ended_terminal(card, exit_code, signal.as_deref(), intentional);
                     self.refresh_completed_terminal_find(card);
                     durable_changed = true;
