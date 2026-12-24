@@ -1190,6 +1190,7 @@ impl RepositoryRuntime {
             }
             self.kept_read_attested = false;
             self.selected = None;
+            self.leave_diff_text();
             self.pending_preview_scroll = None;
             self.preview_user_scrolled.set(false);
         }

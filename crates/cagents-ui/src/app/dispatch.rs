@@ -3889,7 +3889,7 @@ impl Cagents {
         let keyboard = Task::batch([
             self.settle_owed_keyboard(),
             self.settle_opened_file(),
-            self.settle_emptied_diff(),
+            self.settle_diff_keyboard(),
         ]);
         let preview = self.settle_workspace_switcher_preview();
         self.settle_resume_preview();

@@ -1849,6 +1849,7 @@ impl RepositoryRuntime {
                 self.retain_current_file_history();
                 self.push_lsp_close();
                 self.selected = None;
+                self.leave_diff_text();
                 self.committed_selection = None;
                 self.document = DocumentState::None;
                 self.document_watch = None;

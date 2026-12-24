@@ -10795,6 +10795,26 @@ mod repository_clone_navigation {
         .expect("actual clone file worker and application callbacks finish");
     }
 
+    /// Runs `task` on `card`'s runtime alone, without what the application
+    /// does after each of its updates.
+    async fn settle_runtime(app: &mut Cagents, card: CardId, task: iced::Task<RepositoryAction>) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut pending = VecDeque::from([task]);
+            while let Some(task) = pending.pop_front() {
+                let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        pending.push_back(repository_runtime_mut(app, card).update(action));
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the pane's reads finish");
+    }
+
     /// Binds the sidebar to the fixture worktree, as selecting it does.
     fn bind_sidebar(app: &mut Cagents, fixture: &Fixture, card: CardId) -> ActiveWorktreeKey {
         let project = runtime(app, card).descriptor.project;
@@ -11567,29 +11587,31 @@ mod repository_clone_navigation {
         assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
-        // Its last change goes: with the keyboard in it that is back on the
-        // row at once, and from anywhere else it stays where it is.
-        let empty = |app: &mut Cagents| {
-            repository_widget::test_support::finish_comparison(
-                repository_runtime_mut(app, card),
-                "same\n",
-                "same\n",
-            );
-        };
+        // Its change is discarded: with the keyboard in it that is back on
+        // the row, once Git has said so, and from anywhere else it stays
+        // where it is.
         for held in [false, true] {
             let task = app.update(open("current.txt"));
             settle(&mut app, task).await;
             if held {
-                repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(
-                    &mut app, card,
-                ));
+                repository_widget::test_support::hold_diff_keyboard(runtime(&app, card));
             }
-            empty(&mut app);
-            let task = app.settle_emptied_diff();
-            assert_eq!(app.input_focus.reviewed.is_none(), held);
+            git(&fixture, &["checkout", "--", "current.txt"]);
+            let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+            settle_runtime(&mut app, card, refresh).await;
+            assert!(runtime(&app, card).diff_focus_target(card).is_none());
+            let offer = app.settle_diff_keyboard();
+            assert_eq!(iced::runtime::task::into_stream(offer).is_some(), held);
+            assert!(app.input_focus.reviewed.is_some());
             if held {
+                let finished = |card| Message::BranchUi(branch_ui::Action::DiffFinished(card));
+                drop(app.update(finished(None)));
+                assert!(app.input_focus.reviewed.is_some(), "it is elsewhere");
+                let task = app.update(finished(Some(card)));
                 assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+                assert!(app.input_focus.reviewed.is_none());
             }
+            std::fs::write(fixture.root.join("current.txt"), "changed\n").unwrap();
         }
 
         let task = app.update(open("current.txt"));
@@ -11614,11 +11636,22 @@ mod repository_clone_navigation {
             row("other.txt", ChangeArea::Staged)
         );
 
-        // Opened from no row, it leaves the keyboard with the pane.
+        // Staged while the keyboard is in its text, the change is still on
+        // screen to read, so the keyboard stays.
+        std::fs::write(fixture.root.join("current.txt"), "again\n").unwrap();
+        read(&mut app);
+        let task = app.update(open("current.txt"));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::IndexToWorktree);
+        assert!(app.input_focus.reviewed.is_some());
         repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(&mut app, card));
-        empty(&mut app);
-        let task = app.settle_emptied_diff();
-        assert!(iced::runtime::task::into_stream(task).is_some());
+        stage("current.txt");
+        read(&mut app);
+        let refresh = repository_runtime_mut(&mut app, card).refresh_after_mutation(card);
+        settle(&mut app, repository_task(refresh)).await;
+        assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
+        assert!(runtime(&app, card).diff_focus_target(card).is_some());
+        assert!(app.input_focus.reviewed.is_some(), "it stays in the text");
     }
 
     /// A search of the worktree's files from a pane's inspector, a match gone

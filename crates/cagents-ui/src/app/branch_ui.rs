@@ -2,7 +2,7 @@ use super::shared_views::RetainedEditorBlocker;
 use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
-    repository_widget::{DiffBasisRefusal, DiffStart},
+    repository_widget::{DiffBasisRefusal, DiffKeyboard, DiffStart},
     sidebar::{
         BranchChanges, BranchChangesModel, ReviewEntry, ReviewFile, ReviewPosition, ReviewScope,
     },
@@ -133,6 +133,9 @@ pub enum Action {
         identity: Identity,
         result: Result<Box<BranchComparison>, String>,
     },
+    /// The comparison in this pane has nothing left to read and nothing has
+    /// the keyboard, or `None` where the person has put it somewhere.
+    DiffFinished(Option<CardId>),
 }
 
 /// Whether the checked-out branch is `base` itself, or the local branch of
@@ -358,11 +361,16 @@ impl Cagents {
     }
 
     pub(super) fn update_branch_ui(&mut self, action: Action) -> Task<Message> {
-        let Action::Loaded {
-            generation,
-            identity,
-            result,
-        } = action;
+        let (generation, identity, result) = match action {
+            Action::Loaded {
+                generation,
+                identity,
+                result,
+            } => (generation, identity, result),
+            Action::DiffFinished(card) => {
+                return card.map_or_else(Task::none, |card| self.leave_finished_diff(card));
+            }
+        };
         let current = self.branch_ui.pending.as_ref().is_some_and(|pending| {
             pending.generation == generation && pending.identity == identity
         });
@@ -692,24 +700,63 @@ impl Cagents {
             .then_some(reviewed.opener)
     }
 
-    /// Moves the keyboard on from a comparison whose last change was just
-    /// staged, unstaged or reverted under it, which leaves no text to hold it:
-    /// to the row its file was opened from, or else to the pane itself.
-    pub(super) fn settle_emptied_diff(&mut self) -> Task<Message> {
-        let Some(card) = self
-            .workspace
-            .focused()
-            .filter(|card| self.card_holds_keyboard(*card))
-        else {
+    /// Moves the keyboard on once the diff's text that had it has left the
+    /// screen: back into the text where the pane shows some again, as after a
+    /// step to another file, or else to the pane. A file with nothing left to
+    /// read gives it to the row it was opened from.
+    pub(super) fn settle_diff_keyboard(&mut self) -> Task<Message> {
+        let focused = self.workspace.focused();
+        for (card, runtime) in &self.cards {
+            if focused != Some(*card)
+                && let CardRuntime::Repository(runtime) = runtime
+            {
+                runtime.release_diff_keyboard();
+            }
+        }
+        let Some(card) = focused.filter(|card| self.card_holds_keyboard(*card)) else {
             return Task::none();
         };
-        if !matches!(
-            self.cards.get(&card),
-            Some(CardRuntime::Repository(runtime)) if runtime.take_emptied_diff()
-        ) {
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let text = repository_widget::diff_focus_id(card);
+        match runtime.settle_diff_keyboard() {
+            None => Task::none(),
+            Some(DiffKeyboard::Text) => {
+                workspace_widget::focus_after_loading(self.card_header_widget_id(card), text)
+                    .map(cosmic::Action::App)
+            }
+            // The person may have chosen a control while Git was answering.
+            Some(DiffKeyboard::Finished) if self.review_opener(card).is_some() => {
+                workspace_widget::offer_focus(
+                    [text.clone(), text],
+                    self.card_keyboard_focus(card),
+                    Message::BranchUi(Action::DiffFinished(Some(card))),
+                    Message::BranchUi(Action::DiffFinished(None)),
+                )
+                .map(cosmic::Action::App)
+            }
+            Some(DiffKeyboard::Finished | DiffKeyboard::Pane) => {
+                workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                    .map(cosmic::Action::App)
+            }
+        }
+    }
+
+    /// Goes back to the row the comparison in `card` was opened from, now
+    /// that it has nothing left to read and nothing has the keyboard.
+    fn leave_finished_diff(&mut self, card: CardId) -> Task<Message> {
+        if self.workspace.focused() != Some(card) || !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.return_to_review_row().unwrap_or_else(|| {
+        let shows_text = matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if runtime.diff_focus_target(card).is_some());
+        let row = if shows_text {
+            None
+        } else {
+            self.return_to_review_row()
+        };
+        row.unwrap_or_else(|| {
             workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
                 .map(cosmic::Action::App)
         })

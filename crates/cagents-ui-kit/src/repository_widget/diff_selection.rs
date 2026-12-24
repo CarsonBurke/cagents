@@ -21,6 +21,30 @@ pub(super) struct DiffTextState {
     keyboard: bool,
     /// The caret was put somewhere the reader asked to see.
     reveal: bool,
+    /// The text left the screen with the keyboard in it.
+    adrift: Option<Adrift>,
+}
+
+/// The keyboard, from when the text that had it leaves the screen until it
+/// has another place.
+#[derive(Clone, Copy)]
+struct Adrift {
+    /// The pane went on to another file.
+    stepped: bool,
+    /// The newest file list there was, which may be older than what emptied
+    /// the comparison.
+    list: u64,
+}
+
+/// Where the keyboard goes once the text that had it has left the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKeyboard {
+    /// Back into the pane's text, which is drawn again.
+    Text,
+    /// On from the file, which has no more to read in this comparison.
+    Finished,
+    /// To the pane, which shows something else.
+    Pane,
 }
 
 /// The two texts of a comparison, as its identity: another comparison, or the
@@ -715,25 +739,116 @@ impl RepositoryRuntime {
         self.diff_text_visible().then(|| diff_focus_id(card))
     }
 
-    /// Whether the comparison's text had the keyboard when its last change
-    /// went, and the text from the screen with it. True once.
-    pub fn take_emptied_diff(&self) -> bool {
-        if !self.has_keyboard() || self.diff_text_visible() {
+    /// Notes that the pane goes on to another file, whose text gets the
+    /// keyboard if this one's had it.
+    pub(super) fn leave_diff_text(&self) {
+        let mut state = self.diff_text.borrow_mut();
+        if std::mem::take(&mut state.keyboard) || state.adrift.is_some() {
+            state.adrift = Some(Adrift {
+                stepped: true,
+                list: self.file_list_generation,
+            });
+        }
+    }
+
+    /// Lets go of a text that isn't on screen to have the keyboard: the
+    /// person is in another pane.
+    pub fn release_diff_keyboard(&self) {
+        let visible = self.diff_text_visible();
+        let mut state = self.diff_text.borrow_mut();
+        state.keyboard &= visible;
+        state.adrift = None;
+    }
+
+    /// Where the keyboard goes once the text that had it has left the screen,
+    /// said once. `None` while there is nothing to move, or while text may
+    /// still come.
+    pub fn settle_diff_keyboard(&self) -> Option<DiffKeyboard> {
+        if self.diff_text_visible() {
+            let adrift = self.diff_text.borrow_mut().adrift.take()?;
+            if adrift.stepped && self.selection().is_none() {
+                // On the change the file was opened at, as a step to it
+                // within the file does.
+                let caret = self.diff_model().and_then(|model| {
+                    let row = *model.change_starts(self.diff_mode).get(self.diff_change)?;
+                    Some(caret_on(model, self.diff_mode, row))
+                });
+                self.select(caret);
+            }
+            return Some(DiffKeyboard::Text);
+        }
+        let saves = self.is_saving() || self.auto_save_revision().is_some();
+        let adrift = {
+            let mut state = self.diff_text.borrow_mut();
+            if std::mem::take(&mut state.keyboard) {
+                state.adrift = Some(Adrift {
+                    stepped: false,
+                    list: self.file_list_generation,
+                });
+            }
+            let adrift = state.adrift.as_mut()?;
+            if saves {
+                // Only a list read after the save has what it changed.
+                adrift.list = self.file_list_generation;
+            }
+            *adrift
+        };
+        if self.awaits_diff_text(adrift, saves) {
+            return None;
+        }
+        self.diff_text.borrow_mut().adrift = None;
+        let finished = !adrift.stepped
+            && !self.is_dirty()
+            && self.source_surface == SourceSurface::Diff
+            && self.basis_resolution.is_none()
+            && self.current_disk_comparison().is_none()
+            && self
+                .diff_model()
+                .is_none_or(|model| model.hidden_whitespace() == 0);
+        Some(if finished {
+            DiffKeyboard::Finished
+        } else {
+            DiffKeyboard::Pane
+        })
+    }
+
+    /// Whether the pane, which shows no comparison's text, is yet to learn if
+    /// it will. `saves` says that the buffer is being saved, or is about to be.
+    fn awaits_diff_text(&self, adrift: Adrift, saves: bool) -> bool {
+        if self.source_surface == SourceSurface::Editor {
+            return matches!(self.document, DocumentState::Loading { predecessor: None });
+        }
+        if self.current_disk_comparison().is_some() || self.working_diff_failure().is_some() {
             return false;
         }
-        let shown = self.source_surface == SourceSurface::Diff;
-        // What is still being read may come back as text.
-        if shown
-            && (self.basis_resolution.is_some()
-                || matches!(
-                    self.displayed_diff_state(),
-                    None | Some(DiffState::Loading { .. })
-                ))
-        {
-            return false;
+        if let Some(resolution) = &self.basis_resolution {
+            return matches!(resolution, BasisResolution::Resolving(_));
         }
-        self.set_keyboard(false);
-        shown && self.diff_model().is_some_and(DiffModel::is_empty)
+        let mutable = !self.diff_basis.is_immutable();
+        let mutating = self.index_mutation_in_flight
+            || (self.mutation_refresh_pending && !matches!(self.files, FileListState::Failed(_)));
+        if (mutable && mutating) || (self.finds_change() && !self.search_failed()) {
+            return true;
+        }
+        match self.displayed_diff_state() {
+            None => saves,
+            Some(DiffState::Loading { .. }) => true,
+            // Git may not have said yet where the last change went. A file
+            // that was only renamed, or made executable, stays listed.
+            Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => {
+                let read =
+                    self.file_list_generation != adrift.list && !self.file_list_read_outstanding();
+                mutable
+                    && !adrift.stepped
+                    && model.hidden_whitespace() == 0
+                    && (saves || !(read || self.is_dirty()))
+                    && self.descriptor.selected_file.is_none()
+                    && self
+                        .subject_file()
+                        .is_some_and(|file| self.file_has_basis(&file, &self.diff_basis))
+            }
+            Some(DiffState::Ready(..)) => false,
+        }
     }
 
     /// Brings the caret into view once the comparison is drawn again.

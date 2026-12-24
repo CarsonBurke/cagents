@@ -465,6 +465,9 @@ impl RepositoryRuntime {
         self.retain_viewports();
         let follows = follows && self.hand_over_rows(&basis);
         self.retain_current_file_history();
+        if self.selected_path() != Some(path.as_path()) {
+            self.leave_diff_text();
+        }
         // What the reader looks for in one file of a review they look for in
         // the next.
         let find = self.find_carried_to_next_diff();
@@ -643,6 +646,7 @@ impl RepositoryRuntime {
         // hold them, which would keep it open unseen until one does.
         if !reopening {
             self.toolbar_overflow_open = false;
+            self.leave_diff_text();
         }
         // Reading the open file again keeps the reader's place in it, the
         // way a change on disk does.
@@ -830,6 +834,7 @@ impl RepositoryRuntime {
         };
         self.diffs.clear();
         self.stale_diff = None;
+        self.leave_diff_text();
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;
