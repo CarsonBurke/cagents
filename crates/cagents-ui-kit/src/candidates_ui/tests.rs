@@ -1288,10 +1288,11 @@ fn read_looks(state: &mut State, candidates: Vec<Candidate>, looks: Looks) {
 
 /// What the look at a row of `item` is kept under.
 fn named(item: &Item) -> ItemRef {
-    match &item.pull_request {
-        Some(shown) => ItemRef::of_pull_request(shown.url.clone(), &shown.head_ref_name),
-        None => ItemRef::of(item),
+    let mut name = ItemRef::of(item);
+    if name.pull_request.is_some() {
+        name.project = PathBuf::new();
     }
+    name
 }
 
 /// Each of these as last looked at an hour and a half ago, at this commit.
