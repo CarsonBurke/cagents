@@ -732,7 +732,13 @@ impl Draft {
                         let checkout = crate::workspace_model::primary_checkout(
                             &definition.agent.target.repository,
                         );
-                        (folder_name(checkout), BTreeMap::new(), Arc::default())
+                        // Its only checkout goes unlisted, so the project
+                        // says that it is gone.
+                        (
+                            format!("{} (no longer listed)", folder_name(checkout)),
+                            BTreeMap::new(),
+                            Arc::default(),
+                        )
                     },
                     |entry| {
                         (
@@ -742,12 +748,23 @@ impl Draft {
                         )
                     },
                 );
+            let label = self
+                .targets
+                .iter()
+                .find(|entry| entry.target.directory == definition.agent.target.directory)
+                .map_or_else(
+                    || {
+                        format!(
+                            "{} (no longer listed)",
+                            folder_name(&definition.agent.target.directory)
+                        )
+                    },
+                    // The checkout is there; the runs go to a channel of it.
+                    |entry| format!("{}, in its own channel", entry.label),
+                );
             self.targets.push(TargetChoice {
                 project,
-                label: format!(
-                    "{} (no longer listed)",
-                    folder_name(&definition.agent.target.directory)
-                ),
+                label,
                 target: definition.agent.target.clone(),
                 defaults,
                 may_leave,
@@ -3587,6 +3604,7 @@ impl State {
                         draft.provider = index;
                         draft.choose_account(DraftAccount::Auto);
                         draft.choose_model(ModelChoice::Default, &self.models);
+                        draft.permission.clear();
                         // Its agent was changed for it, which is to be seen.
                         draft.advanced = true;
                     }
@@ -3764,6 +3782,12 @@ impl State {
                         }
                     }
                     draft.cursor_placed = true;
+                    // What is selected stays, and the placeholder follows it.
+                    if draft.prompt.selection().is_some() {
+                        draft
+                            .prompt
+                            .perform(text_editor::Action::Move(text_editor::Motion::Right));
+                    }
                     draft
                         .prompt
                         .perform(text_editor::Action::Edit(text_editor::Edit::Paste(

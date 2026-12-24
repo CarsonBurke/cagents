@@ -7384,11 +7384,28 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     outline.text(
         "Allow changes inside the chat's folder. A run that has to ask stops until you answer it, and later runs are skipped until then.",
     );
-    state.update(Action::Permission(3));
-    Outline::of(&state, 900.0, 1600.0).text("Skip approval checks. A run never stops to ask you.");
+    state.update(Action::Permission(5));
+    Outline::of(&state, 900.0, 1600.0)
+        .text("Skip approval checks. A run never stops for approval.");
 
     state.update(Action::Provider(provider_index(Provider::Claude).unwrap()));
     assert_eq!(saved(&state), None, "Codex's name means nothing to Claude");
+    // Answering prompts takes an agent that can only read, so the choice of
+    // one goes with the agent it was made for.
+    let accept_edits = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .permission_choices()
+        .iter()
+        .position(|mode| mode == "acceptEdits")
+        .unwrap();
+    state.update(Action::Permission(accept_edits));
+    state.update(Action::Trigger(PERMISSION_PROMPT));
+    state.update(Action::Trigger(0));
+    let draft = state.draft.as_ref().unwrap();
+    assert_ne!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
+    assert_eq!(saved(&state), None);
 
     let (mut state, _) = editing(None, None);
     state.draft = None;
