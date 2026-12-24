@@ -1630,6 +1630,9 @@ impl Cagents {
             | Action::PasteRefused(..)
             | Action::ImageSaved(..)
             | Action::AttachmentProgress(..)
+            | Action::CancelAttachmentTransfers(..)
+            | Action::RetryUnsentAttachments(..)
+            | Action::DiscardUnsentAttachments(..)
             | Action::AttachmentsPrepared(..)
             | Action::DropPrepared(..)) => return self.handle_attachment_action(action),
             Action::AppendProviderDraft(target) => {

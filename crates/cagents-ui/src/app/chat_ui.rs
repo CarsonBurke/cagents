@@ -1203,6 +1203,10 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Attachments a device didn't receive, of cards whose chat runtime has
+    /// been dropped, until the next one opens. They last as long as the
+    /// window: what they were made from is on this computer.
+    unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1339,6 +1343,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            unsent_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1440,6 +1445,7 @@ impl State {
             waiting,
             restored_queues,
             restored_draft_queues,
+            unsent_attachments,
             confirmed_losses,
             parked,
             fresh_offers,
@@ -1520,6 +1526,7 @@ impl State {
         waiting.remove(&card);
         restored_queues.remove(&card);
         restored_draft_queues.remove(&card);
+        unsent_attachments.remove(&card);
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
