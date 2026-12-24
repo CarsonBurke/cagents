@@ -218,7 +218,7 @@ pub enum ControlError {
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
     #[cfg(feature = "ui")]
-    #[error("the window could not keep up with workspace changes during a daemon request")]
+    #[error("the window could not keep up with changes while it waited for the background service")]
     WorkspaceObservationOverflow,
     #[cfg(feature = "ui")]
     #[error("the window could not keep up with terminal creations during a daemon request")]
@@ -327,9 +327,9 @@ impl ControlError {
     }
 
     /// The daemon's own sentence for a person; every other failure as it stands.
-    pub fn reason(self) -> String {
+    pub fn reason(&self) -> String {
         match self {
-            Self::Remote { message, .. } => message,
+            Self::Remote { message, .. } => message.clone(),
             other => other.to_string(),
         }
     }

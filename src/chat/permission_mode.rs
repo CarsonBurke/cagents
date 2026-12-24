@@ -128,7 +128,7 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         // Antigravity's own descriptions of its modes.
         (Provider::Antigravity, "default") => "Ask before edits and commands",
         (Provider::Antigravity, "acceptEdits") => {
-            "Approve file edits in the workspace without asking"
+            "Approve file edits in the chat's folder without asking"
         }
         (Provider::Antigravity, "auto") => {
             "Approve edits and safe commands; ask before irreversible actions"

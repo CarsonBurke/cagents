@@ -8,7 +8,11 @@ use std::{
 };
 
 pub use cagents_repository::DEFAULT_MANAGED_WORKTREE_DIRECTORY;
+mod file;
 mod shortcuts;
+pub use file::{FileProblem, FileRead, UnusedValues, adopt_file, read_file, save_if_missing};
+#[cfg(feature = "ui")]
+pub use file::{apply_changes, keep_copy, reset};
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use shortcuts::*;
@@ -2541,20 +2545,6 @@ impl AppSettings {
         }
     }
 
-    /// Takes the experiments another window chose, with what turning each
-    /// on does here, as [`Self::set_experiment`] says.
-    pub fn adopt_experiments(&mut self, from: &AppSettings) {
-        let turned_on: Vec<Experiment> = Experiment::ALL
-            .iter()
-            .copied()
-            .filter(|experiment| !self.experiment(*experiment) && from.experiment(*experiment))
-            .collect();
-        self.experiments = from.experiments.clone();
-        for experiment in turned_on {
-            self.restore_unbound_shortcuts_of(experiment);
-        }
-    }
-
     fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
         self.restore_unbound_shortcuts(|index| {
             Experiment::of_shortcut_action(index) == Some(experiment)
@@ -3278,7 +3268,13 @@ pub fn save_merged_with_chat_preferences(
     let path = path.as_ref();
     let _lock = settings_lock(path)?;
     let current = load_unlocked(path)?.settings;
-    let mut current = toml::Value::try_from(current)?;
+    // A file deleted since `base` says nothing about any setting, so nothing
+    // the caller still shows goes back to its default.
+    let mut current = if file::missing(path) {
+        toml::Value::try_from(base)?
+    } else {
+        toml::Value::try_from(current)?
+    };
     merge_changed_fields(
         &toml::Value::try_from(base)?,
         &toml::Value::try_from(desired)?,
@@ -3661,20 +3657,24 @@ impl Loaded {
         }
     }
 
-    /// One line per value in the file that this build could not use, for the
-    /// reader. A key this build does not know is expected of a newer build's
-    /// file and only logged; a value it knows but cannot use changes what the
-    /// app does, so it is said.
-    pub fn set_aside(&self) -> impl Iterator<Item = String> + '_ {
+    /// Each value in the file that this build knows but could not use, and
+    /// why. A key it does not know is expected of a newer build's file and
+    /// only logged; a value set aside changes what the app does.
+    fn unusable(&self) -> impl Iterator<Item = (&[Segment], &str)> {
         self.foreign
             .iter()
             .filter_map(|setting| match &setting.reason {
                 ForeignReason::UnknownKey => None,
-                ForeignReason::UnreadableValue(error) => Some(format!(
-                    "settings.toml: “{}” was not used ({error}), so its default is in effect. The file keeps the value until the setting is changed here.",
-                    dotted(&setting.path)
-                )),
+                ForeignReason::UnreadableValue(reason) => {
+                    Some((setting.path.as_slice(), reason.as_str()))
+                }
             })
+    }
+
+    /// Whether the file holds a value this build could not use; see
+    /// [`read_file`] for which and why.
+    pub fn is_partial(&self) -> bool {
+        self.unusable().next().is_some()
     }
 }
 
@@ -4243,6 +4243,17 @@ fn get_mut<'a>(value: &'a mut toml::Value, path: &[Segment]) -> Option<&'a mut t
 }
 
 fn migrate_legacy(path: &Path) -> Result<AppSettings, SettingsError> {
+    let Some((settings, legacy_path)) = read_legacy(path)? else {
+        return Ok(AppSettings::default());
+    };
+    save_unlocked(path, &settings)?;
+    let _ = fs::remove_file(legacy_path);
+    Ok(settings)
+}
+
+/// The settings in the file an older version kept beside `path`, and that
+/// file. `None` when there is none.
+fn read_legacy(path: &Path) -> Result<Option<(AppSettings, PathBuf)>, SettingsError> {
     let legacy_path = path.with_file_name("settings.json");
     reject_symlink_components(&legacy_path)?;
     match fs::symlink_metadata(&legacy_path) {
@@ -4253,11 +4264,9 @@ fn migrate_legacy(path: &Path) -> Result<AppSettings, SettingsError> {
                 return Err(SettingsError::UnsupportedSchema(legacy.schema_version));
             }
             let settings = AppSettings::from(legacy).validate()?;
-            save_unlocked(path, &settings)?;
-            let _ = fs::remove_file(legacy_path);
-            Ok(settings)
+            Ok(Some((settings, legacy_path)))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(AppSettings::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

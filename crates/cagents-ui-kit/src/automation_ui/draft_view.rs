@@ -502,13 +502,13 @@ impl Draft {
 
     pub(super) fn model_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
         self.launch
-            .model_picker(provider(self.provider), models, Action::Model, |value| {
+            .model_picker(self.models(models), Action::Model, |value| {
                 Action::Field(Field::Model, value)
             })
     }
 
     pub(super) fn effort_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
         self.launch
-            .effort_picker(provider(self.provider), models, Action::Effort)
+            .effort_picker(self.models(models), Action::Effort)
     }
 }

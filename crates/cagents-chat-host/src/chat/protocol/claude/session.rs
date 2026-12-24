@@ -609,7 +609,7 @@ impl Claude {
                     str::to_owned,
                 )
         });
-        self.finish_without_result(id, outcome, reason, format!("Claude command {state}"), step);
+        self.finish_without_result(id, outcome, reason, "Claude turn complete".into(), step);
     }
 
     pub(super) fn finish_without_result(

@@ -2,6 +2,7 @@
 
 use super::*;
 use cosmic::app::Task;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Settings save-generation tracking, chat-preference dirty set, and
 /// serialized disk save lanes for both settings and window-view state.
@@ -12,7 +13,29 @@ pub(super) struct State {
     pub(super) save_generation: u64,
     pub(super) pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
     pub(super) ack_generation: u64,
+    /// The newest save that failed, written by the save itself whichever
+    /// part of the app asked for it; see [`Self::is_settled_at`].
+    pub(super) failed_generation: Arc<AtomicU64>,
     pub(super) reset_generation: Option<u64>,
+    /// The newest reset a save has made, written by the save itself, so a
+    /// later save that fails is not mistaken for the reset failing.
+    pub(super) made_reset: Arc<AtomicU64>,
+    /// The newest save that would make the pending reset.
+    reset_carried: u64,
+    /// The last reset the person was told of. A later save can finish it, or
+    /// be heard of before it.
+    told_reset: u64,
+    /// The copy of the settings file made for the reset under way.
+    pub(super) kept_copy: Option<PathBuf>,
+    /// The settings the reset under way took out of force, and whether they
+    /// could be saved, for a reset that doesn't go through.
+    before_reset: Option<(Box<AppSettings>, bool)>,
+    /// What the last read found wrong with the settings file, as reported
+    /// under [`NoticeKey::SettingsFile`].
+    pub(super) file_problem: Option<settings::FileProblem>,
+    /// Whether the file was mended, so changes that could not be saved to it
+    /// are saved once it is adopted.
+    pub(super) file_mended: bool,
     pub(super) save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
     pub(super) window_view_save_lane: Arc<std::sync::Mutex<u64>>,
     pub(super) window_view_save_pending: bool,
@@ -30,7 +53,15 @@ impl State {
             save_generation: 0,
             pending_chat_preferences: HashMap::new(),
             ack_generation: 0,
+            failed_generation: Default::default(),
             reset_generation: None,
+            made_reset: Default::default(),
+            reset_carried: 0,
+            told_reset: 0,
+            kept_copy: None,
+            before_reset: None,
+            file_problem: None,
+            file_mended: false,
             save_lane: Arc::new(std::sync::Mutex::new(None)),
             window_view_save_lane: Default::default(),
             window_view_save_pending: false,
@@ -43,8 +74,25 @@ impl State {
         self.ack_generation < self.save_generation
     }
 
+    /// Whether a read of the file made at `generation` is newer than every
+    /// save: the last one is acknowledged, or failed and changed nothing.
     pub(super) fn is_settled_at(&self, generation: u64) -> bool {
-        generation == self.ack_generation && self.save_generation == self.ack_generation
+        generation == self.ack_generation
+            && (self.save_generation == self.ack_generation
+                || self.save_generation == self.failed_generation())
+    }
+
+    pub(super) fn failed_generation(&self) -> u64 {
+        self.failed_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether the pending reset was not made and no save can still make it:
+    /// every one that carried it failed.
+    fn reset_failed(&self) -> bool {
+        self.reset_generation.is_some_and(|reset| {
+            self.failed_generation() >= self.reset_carried
+                && self.made_reset.load(Ordering::Acquire) < reset
+        })
     }
 
     pub(super) fn record_chat_preference(&mut self, preference: settings::ChatPreference) {
@@ -54,6 +102,7 @@ impl State {
 
     pub(super) fn mark_reset_pending(&mut self) {
         self.reset_generation = Some(self.save_generation + 1);
+        self.reset_carried = self.save_generation + 1;
     }
 
     pub(super) fn advance_save_generation(&mut self) -> u64 {
@@ -74,8 +123,19 @@ impl State {
         if self
             .reset_generation
             .is_some_and(|generation| saved.generation >= generation)
+            // One that failed is undone instead.
+            && !self.reset_failed()
         {
             self.reset_generation = None;
+            self.kept_copy = None;
+            self.before_reset = None;
+        } else if saved.reset.is_some()
+            && let Some((before, write_blocked)) = &mut self.before_reset
+        {
+            // Another reset is under way. If it fails, the file is as this
+            // one left it.
+            **before = (*self.base).clone();
+            *write_blocked = false;
         }
         Some(saved.path)
     }
@@ -371,21 +431,44 @@ impl Cagents {
         let view = self.capture_window_view();
         let view_save = self.next_window_view_save();
         let generation = self.settings_persistence.advance_save_generation();
+        // A save must not write the defaults of a reset that failed, nor
+        // reset the file after all, before the window hears of the failure.
+        // The save lane can fail it at any moment, so this is asked once.
+        let reset_failed = self.settings_persistence.reset_failed();
+        let undone = reset_failed
+            .then(|| self.settings_without_reset())
+            .flatten();
+        let reset_generation = self
+            .settings_persistence
+            .reset_generation
+            .filter(|_| !reset_failed);
+        if reset_generation.is_some() {
+            self.settings_persistence.reset_carried = generation;
+        }
         Ok(SettingsSave {
             generation,
             path,
             base: Arc::clone(&self.settings_persistence.base),
-            desired: self.settings.clone(),
+            desired: undone.unwrap_or_else(|| self.settings.clone()),
             view,
             view_save,
             store: self.session.as_ref().map(SessionRuntime::operation_store),
             lane: Arc::clone(&self.settings_persistence.save_lane),
+            failed: Arc::clone(&self.settings_persistence.failed_generation),
+            made_reset: Arc::clone(&self.settings_persistence.made_reset),
             chat_preferences: self.settings_persistence.pending_chat_preferences.clone(),
-            reset_generation: self.settings_persistence.reset_generation,
+            reset_generation,
+            kept_copy: self.settings_persistence.kept_copy.clone(),
         })
     }
 
     pub(super) fn acknowledge_settings_save(&mut self, saved: SettingsSaved) {
+        if let Some(reset) = &saved.reset
+            && reset.generation > self.settings_persistence.told_reset
+        {
+            self.settings_persistence.told_reset = reset.generation;
+            self.report_settings_reset(reset.kept.as_deref());
+        }
         if let Some(path) = self.settings_persistence.acknowledge_save(saved) {
             self.settings_path = Some(path);
         }
@@ -822,6 +905,168 @@ impl Cagents {
         }
     }
 
+    /// Reports what a read of the settings file found wrong, once, and
+    /// withdraws the report when a later read finds it mended.
+    pub(super) fn settings_file_checked(
+        &mut self,
+        generation: u64,
+        problem: Option<settings::FileProblem>,
+    ) {
+        if !self.settings_persistence.is_settled_at(generation) {
+            return;
+        }
+        let refused = |problem: &Option<settings::FileProblem>| {
+            problem
+                .as_ref()
+                .is_some_and(settings::FileProblem::refuses_file)
+        };
+        let was_refused =
+            self.settings_write_blocked || refused(&self.settings_persistence.file_problem);
+        if was_refused && !refused(&problem) {
+            // Nothing could be saved while the file could not be read.
+            self.settings_persistence.file_mended = true;
+            self.settings_write_blocked = false;
+            self.settings_ui.save_error = None;
+            self.refresh_settings_feedback();
+            self.resolve_notice(NoticeKey::SettingsFile);
+        }
+        if problem == self.settings_persistence.file_problem {
+            return;
+        }
+        self.resolve_notice(NoticeKey::SettingsFile);
+        if let Some(problem) = &problem {
+            self.status = Some(settings_file_notice(
+                problem,
+                "this window keeps the settings it has",
+            ));
+        }
+        self.settings_persistence.file_problem = problem;
+    }
+
+    /// Brings the window in step with the settings file as another window, or
+    /// the person's editor, left it. What this window changed and has not
+    /// saved stays, by the same rule a save merges by.
+    pub(super) fn adopt_settings_file(
+        &mut self,
+        generation: u64,
+        file: &AppSettings,
+    ) -> Task<Message> {
+        // A local edit owns the settings until its save is acknowledged. A
+        // read queued by an earlier subscription can arrive after that
+        // acknowledgment; only the current save generation may apply.
+        if !self.settings_persistence.is_settled_at(generation) {
+            return Task::none();
+        }
+        let lane = Arc::clone(&self.settings_persistence.save_lane);
+        // Never wait for a disk save on the event loop. The end of the save
+        // restarts this observation.
+        let Ok(mut lane) = lane.try_lock() else {
+            return Task::none();
+        };
+        let mended = std::mem::take(&mut self.settings_persistence.file_mended);
+        if *file == self.settings && *file == *self.settings_persistence.base {
+            return Task::none();
+        }
+        let unused = self
+            .settings_persistence
+            .file_problem
+            .as_ref()
+            .and_then(|problem| problem.unused.clone())
+            .unwrap_or_default();
+        let (adopted, base) = match settings::adopt_file(
+            file,
+            &self.settings_persistence.base,
+            &self.settings,
+            &unused,
+        ) {
+            Ok(adopted) => adopted,
+            Err(error) => {
+                tracing::warn!(%error, "settings.toml does not fit this window's unsaved changes");
+                return Task::none();
+            }
+        };
+        let base = Arc::new(base);
+        if let Some(saved) = lane.as_mut() {
+            saved.settings = Arc::clone(&base);
+        }
+        drop(lane);
+        self.settings_persistence.base = base;
+
+        let mut tasks = Vec::new();
+        if adopted != self.settings {
+            let new_chats = self.new_chat_defaults();
+            let previous = std::mem::replace(&mut self.settings, adopted);
+            self.refresh_settings_draft();
+            tasks.push(self.synchronize_settings(&previous));
+            if previous.notify_merged_worktrees != self.settings.notify_merged_worktrees {
+                // The file already says so; no save of this window's will.
+                self.settings_persistence.merged_worktree_reload_generation = None;
+                self.notification_ui
+                    .preferences(self.settings.notifications);
+            }
+            tasks.push(self.new_chat_defaults_changed(&new_chats));
+        }
+        if mended && self.settings != *self.settings_persistence.base {
+            tasks.push(self.save_settings_task(false));
+            self.refresh_settings_feedback();
+        }
+        tasks.push(self.settle_project_trust(None));
+        Task::batch(tasks)
+    }
+
+    /// Shows the settings now in force in the Settings pane, except in a
+    /// field whose text is still being typed or was refused.
+    fn refresh_settings_draft(&mut self) {
+        let mut draft = SettingsDraft::from_settings(&self.settings);
+        for field in self
+            .settings_ui
+            .pending
+            .keys()
+            .chain(self.settings_ui.invalid.keys())
+        {
+            draft.keep_typed(*field, &self.settings_ui.draft);
+        }
+        self.settings_ui.draft = draft;
+    }
+
+    /// Opens the settings file where the person edits files, making it first
+    /// from the settings in force when there is none.
+    pub(super) fn open_settings_file(&mut self) -> Task<Message> {
+        let Some(path) = self.settings_path.clone() else {
+            self.status = Some(TransientNotice::error(
+                Raised::Asked,
+                "Couldn’t find where to keep your settings, so there is no settings.toml to open.",
+            ));
+            return Task::none();
+        };
+        let settings = self.settings.clone();
+        cosmic::task::future(async move {
+            let ready = tokio::task::spawn_blocking(move || {
+                settings::save_if_missing(&path, &settings).map(|()| path)
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|made| made.map_err(|error| error.to_string()));
+            Message::SettingsFileReady(ready)
+        })
+    }
+
+    pub(super) fn settings_file_ready(&mut self, ready: Result<PathBuf, String>) -> Task<Message> {
+        match ready {
+            // A pane of a device window reads the device's files.
+            Ok(path) if crate::device::is_remote() => self.open_file_in_system(path),
+            Ok(path) => self.open_file_in_pane(None, path, None),
+            Err(error) => {
+                self.status = Some(TransientNotice::failure(
+                    Raised::Asked,
+                    "Couldn’t make settings.toml.",
+                    error,
+                ));
+                Task::none()
+            }
+        }
+    }
+
     /// Applies every live effect of the settings changing from `previous` to
     /// the ones now in force.
     ///
@@ -1036,8 +1281,99 @@ impl Cagents {
         iced::widget::operation::focus(target).map(cosmic::Action::App)
     }
 
+    /// Resets every setting once the file they are in has a copy beside it.
+    /// Without the copy nothing is reset.
     pub(super) fn reset_settings(&mut self) -> Task<Message> {
+        let Some(path) = self.settings_path.clone() else {
+            return self.reset_settings_keeping(None);
+        };
+        cosmic::task::future(async move {
+            let kept = tokio::task::spawn_blocking(move || settings::keep_copy(path))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|kept| kept.map_err(|error| error.to_string()));
+            Message::SettingsCopyKept(kept)
+        })
+    }
+
+    pub(super) fn settings_copy_kept(
+        &mut self,
+        kept: Result<Option<PathBuf>, String>,
+    ) -> Task<Message> {
+        match kept {
+            Ok(kept) => self.reset_settings_keeping(kept),
+            Err(error) => {
+                self.status = Some(
+                    TransientNotice::failure(
+                        Raised::Asked,
+                        "Couldn’t keep a copy of settings.toml, so your settings were not reset.",
+                        error,
+                    )
+                    .with_key(NoticeKey::SettingsReset),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    /// Says a saved reset is done, and where the settings it replaced are.
+    fn report_settings_reset(&mut self, kept: Option<&Path>) {
+        let notice = match kept {
+            Some(copy) => {
+                let name = copy
+                    .file_name()
+                    .unwrap_or(copy.as_os_str())
+                    .to_string_lossy();
+                TransientNotice::success(
+                    Raised::Asked,
+                    format!(
+                        "Settings reset. Your previous ones are in {name}, beside settings.toml."
+                    ),
+                )
+                .with_details(copy.display().to_string())
+                // The name is the way back, so it waits to be read.
+                .until_dismissed()
+            }
+            None => TransientNotice::success(Raised::Asked, "Settings reset."),
+        };
+        self.status = Some(notice.with_key(NoticeKey::SettingsReset));
+    }
+
+    /// The settings in force before the pending reset, with what the person
+    /// has changed since.
+    fn settings_without_reset(&self) -> Option<AppSettings> {
+        let (before, _) = self.settings_persistence.before_reset.as_ref()?;
+        settings::apply_changes(&AppSettings::default(), &self.settings, before)
+            .inspect_err(|error| tracing::warn!(%error, "changes made after a reset were dropped"))
+            .ok()
+            .or_else(|| Some((**before).clone()))
+    }
+
+    /// Puts the settings in force before a reset back when the file could not
+    /// be replaced, so the window doesn't show defaults that nobody has.
+    /// `None` while a save may still make the reset, or when none failed.
+    pub(super) fn undo_failed_reset(&mut self) -> Option<Task<Message>> {
+        if !self.settings_persistence.reset_failed() {
+            return None;
+        }
+        let settings = self.settings_without_reset();
+        self.settings_persistence.reset_generation = None;
+        self.settings_persistence.kept_copy = None;
+        let (_, write_blocked) = self.settings_persistence.before_reset.take()?;
+        self.settings_write_blocked = write_blocked;
+        let previous = std::mem::replace(&mut self.settings, settings?);
+        self.refresh_settings_draft();
+        Some(self.synchronize_settings(&previous))
+    }
+
+    pub(super) fn reset_settings_keeping(&mut self, kept: Option<PathBuf>) -> Task<Message> {
+        self.settings_persistence.kept_copy = kept;
         let previous = std::mem::take(&mut self.settings);
+        // A second reset asked for while the first is still being saved goes
+        // back to what was there before either.
+        self.settings_persistence
+            .before_reset
+            .get_or_insert_with(|| (Box::new(previous.clone()), self.settings_write_blocked));
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();
@@ -1047,6 +1383,19 @@ impl Cagents {
         let effects = self.synchronize_settings(&previous);
         Task::batch([save, effects])
     }
+}
+
+/// What the person is told of a settings file cagents could not fully use.
+/// `kept` is what stands in for the values it could not.
+pub(super) fn settings_file_notice(problem: &settings::FileProblem, kept: &str) -> TransientNotice {
+    let message = if problem.refuses_file() {
+        format!("settings.toml can’t be read, so {kept}.")
+    } else {
+        format!("Some of settings.toml can’t be used, so {kept} for that.")
+    };
+    TransientNotice::warning(Raised::Background, message)
+        .with_details(problem.details.clone())
+        .with_key(NoticeKey::SettingsFile)
 }
 
 /// A terminal theme that didn't reach one pane, named with its card, or some
@@ -1133,6 +1482,7 @@ mod tests {
                 generation: 2,
                 path: path.clone(),
                 settings: Arc::new(defaults.clone()),
+                reset: None,
             }),
             Some(path.clone())
         );
@@ -1145,6 +1495,7 @@ mod tests {
                 generation: 1,
                 path: PathBuf::from("/tmp/stale.toml"),
                 settings: Arc::new(defaults),
+                reset: None,
             }),
             None
         );

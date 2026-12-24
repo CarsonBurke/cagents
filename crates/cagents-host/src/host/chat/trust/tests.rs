@@ -212,6 +212,28 @@ fn trust_is_withheld_from_an_agents_start_and_without_settings() {
     }
 }
 
+/// A choice typed wrong in the file is not the default, which trusts.
+#[test]
+fn a_choice_that_cannot_be_used_is_not_taken_for_trust() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("settings.toml");
+    let read = |text: &str| {
+        fs::write(&path, text).unwrap();
+        readable(crate::settings::read_file(&path))
+    };
+    assert!(readable(crate::settings::read_file(&path)).is_some_and(|s| s.trust_projects_in_chats));
+    assert!(read("trust_projects_in_chats = false").is_some_and(|s| !s.trust_projects_in_chats));
+    assert!(read("sidebar_worktrees = 7").is_some());
+    for text in [
+        "trust_projects_in_chats = \"no\"",
+        "project_trust = false",
+        "[project_trust]\n\"/a\" = \"no\"",
+        "trust_projects_in_chats = ",
+    ] {
+        assert_eq!(read(text), None, "{text}");
+    }
+}
+
 #[test]
 fn a_folder_that_is_no_project_is_left_to_the_provider() {
     let mut fixture = Fixture::new();

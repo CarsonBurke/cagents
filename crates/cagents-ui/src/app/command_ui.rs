@@ -143,7 +143,7 @@ impl Cagents {
                     .pane
                     .set_catalog(&self.commands.rows, self.commands.catalog.clone());
                 // An open palette lists the commands as they are now.
-                self.refresh_palette();
+                self.show_read_commands();
                 let reread = if std::mem::take(&mut self.commands.stale) {
                     self.update_commands(Action::Changed)
                 } else {

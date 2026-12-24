@@ -10,7 +10,7 @@ use crate::{
         protocol::{Adapter, ProcessSpec, TransportSpec},
     },
     project_trust::{self, Decision, Place},
-    settings::AppSettings,
+    settings::{AppSettings, FileRead},
 };
 
 /// The row that says what is off in a chat of an untrusted project. A chat
@@ -27,12 +27,27 @@ pub(super) fn apply(
     adapter: &mut dyn Adapter,
 ) -> Option<Item> {
     let settings = || {
-        crate::instance::settings_path()
-            .map_or_else(|| Ok(AppSettings::default()), crate::settings::load)
-            .inspect_err(|error| tracing::warn!(%error, "Cannot read whether to trust projects"))
-            .ok()
+        readable(
+            crate::instance::settings_path()
+                .map(|path| crate::settings::read_file(&path))
+                .unwrap_or_default(),
+        )
     };
     apply_with(host, session, managed, settings, spec, adapter)
+}
+
+/// The settings read, unless what they say about trust can't be used. A value
+/// that can't be must not turn into the default, which trusts.
+fn readable(read: FileRead) -> Option<AppSettings> {
+    if let Some(problem) = &read.problem
+        && ["trust_projects_in_chats", "project_trust"]
+            .iter()
+            .any(|name| problem.hides(name))
+    {
+        tracing::warn!(details = %problem.details, "Cannot read whether to trust projects");
+        return None;
+    }
+    Some(read.settings.unwrap_or_default())
 }
 
 fn apply_with(

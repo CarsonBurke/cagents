@@ -683,6 +683,147 @@ mod tests {
         assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
     }
 
+    /// The desktop's primary selection, answered at once.
+    struct PrimarySelection(String);
+
+    impl Clipboard for PrimarySelection {
+        fn read_text(&self, kind: clipboard::Kind, reply: PasteReply) {
+            assert_eq!(kind, clipboard::Kind::Primary);
+            reply(Some(self.0.clone()));
+        }
+
+        fn write(&mut self, kind: clipboard::Kind, contents: String) {
+            assert_eq!(kind, clipboard::Kind::Primary);
+            self.0 = contents;
+        }
+    }
+
+    const FIELD: Size = Size::new(400.0, 60.0);
+
+    /// What `field` answers to `event`, with the pointer at `x`.
+    fn point<Message: Clone + 'static>(
+        field: &mut dyn Widget<Message, Theme, Renderer>,
+        tree: &mut Tree,
+        clipboard: &mut PrimarySelection,
+        x: f32,
+        event: Event,
+    ) -> Vec<Message> {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let node = field.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, FIELD));
+        let layout = Layout::new(&node);
+        let position = cosmic::iced::Point::new(x, node.bounds().height / 2.0);
+        let mut messages = Vec::new();
+        field.update(
+            tree,
+            &event,
+            layout,
+            mouse::Cursor::Available(position),
+            &renderer,
+            clipboard,
+            &mut Shell::new(&mut messages),
+            &layout.bounds(),
+        );
+        messages
+    }
+
+    fn pressed(button: mouse::Button) -> Event {
+        Event::Mouse(mouse::Event::ButtonPressed(button))
+    }
+
+    fn moved(x: f32) -> Event {
+        Event::Mouse(mouse::Event::CursorMoved {
+            position: cosmic::iced::Point::new(x, 10.0),
+        })
+    }
+
+    fn redraw() -> Event {
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))
+    }
+
+    #[test]
+    fn a_middle_click_pastes_the_primary_selection_into_a_field() {
+        let mut field = TextInput::new("Search settings", "find").on_input(|value| value);
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let mut primary = PrimarySelection("res\nult ".into());
+        let middle = pressed(mouse::Button::Middle);
+        assert!(point(&mut field, &mut tree, &mut primary, 1.0, middle).is_empty());
+        assert_eq!(
+            point(&mut field, &mut tree, &mut primary, 1.0, redraw()),
+            ["result find"],
+            "it lands where the click was"
+        );
+    }
+
+    #[test]
+    fn selecting_in_a_field_sets_the_primary_selection_unless_it_is_secret() {
+        for (secret, held) in [(false, "find"), (true, "before")] {
+            let mut field = TextInput::new("Token", "find")
+                .secure(secret)
+                .on_input(|value| value);
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let mut primary = PrimarySelection("before".into());
+            let released = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+            for (x, event) in [
+                (1.0, pressed(mouse::Button::Left)),
+                (390.0, moved(390.0)),
+                (390.0, released),
+            ] {
+                point(&mut field, &mut tree, &mut primary, x, event);
+            }
+            assert_eq!(primary.0, held);
+        }
+    }
+
+    #[test]
+    fn a_text_editor_shares_its_selection_and_pastes_on_a_middle_click() {
+        use cosmic::iced::widget::text_editor::{self, Action, Edit};
+
+        let mut content = text_editor::Content::with_text("one line");
+        let mut primary = PrimarySelection("before".into());
+        let mut tree = Tree::new(
+            &cosmic::iced::widget::text_editor(&content).on_action(|action| action)
+                as &dyn Widget<Action, Theme, Renderer>,
+        );
+        let mut send = |content: &mut text_editor::Content<Renderer>, x, event| {
+            let actions = {
+                let mut editor =
+                    cosmic::iced::widget::text_editor(&*content).on_action(|action| action);
+                point(&mut editor, &mut tree, &mut primary, x, event)
+            };
+            for action in &actions {
+                content.perform(action.clone());
+            }
+            (actions, primary.0.clone())
+        };
+        let released = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+        // A release that ends no press here publishes nothing.
+        content.perform(Action::SelectAll);
+        assert_eq!(send(&mut content, 1.0, released()).1, "before");
+
+        send(&mut content, 1.0, pressed(mouse::Button::Left));
+        send(&mut content, 390.0, moved(390.0));
+        assert_eq!(send(&mut content, 390.0, released()).1, "one line");
+
+        let (actions, _) = send(&mut content, 390.0, pressed(mouse::Button::Middle));
+        assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+        let (actions, _) = send(&mut content, 390.0, redraw());
+        assert!(
+            matches!(actions[..], [Action::Edit(Edit::Paste(_))]),
+            "{actions:?}"
+        );
+        assert_eq!(content.text().trim_end(), "one lineone line");
+
+        // A double click where there is no text to select publishes nothing.
+        let mut empty = text_editor::Content::with_text("");
+        for _ in 0..2 {
+            send(&mut empty, 1.0, pressed(mouse::Button::Left));
+            assert_eq!(send(&mut empty, 1.0, released()).1, "one line");
+        }
+    }
+
     #[test]
     fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
         use cosmic::iced::{

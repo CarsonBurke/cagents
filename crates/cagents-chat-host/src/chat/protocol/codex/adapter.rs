@@ -364,7 +364,6 @@ impl Adapter for Codex {
                     PromptMode::Queue => {
                         self.call(&mut step, "thread/queue/add", json!({"threadId":self.thread,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),"input":input}), Pending::QueueAdd)?;
                         step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(&step, "thread/queue/add")?));
-                        step.events.push(Event::Status { busy: self.activity.is_busy(), detail: "Submitting to Codex's native queue".into() });
                     }
                 }
             }

@@ -248,6 +248,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+mod wakes;
 mod warm;
 mod worked;
 
@@ -4865,26 +4866,6 @@ fn known_append(
 ) -> bool {
     handle.is_some_and(|handle| handle.known_append(previous, current))
         || prose.proves(previous, current)
-}
-
-#[derive(Clone)]
-struct Source(async_channel::Receiver<(Target, Wake)>);
-impl PartialEq for Source {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.same_channel(&other.0)
-    }
-}
-impl Eq for Source {}
-impl std::hash::Hash for Source {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::any::TypeId::of::<Self>().hash(state);
-    }
-}
-fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = (Target, Wake)> + Send>> {
-    Box::pin(iced::futures::stream::unfold(
-        source.0.clone(),
-        |receiver| async move { receiver.recv().await.ok().map(|wake| (wake, receiver)) },
-    ))
 }
 
 fn observed_launch(session: &TerminalSession) -> Option<LaunchRecipe> {

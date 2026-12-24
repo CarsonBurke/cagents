@@ -17,7 +17,7 @@ pub(super) struct State {
     pub(super) generation: u64,
     pub(super) invalid: HashMap<SettingsField, String>,
     pub(super) save_error: Option<String>,
-    /// Resetting settings destroys every customization with no undo, so it
+    /// Resetting settings discards every customization at once, so it
     /// confirms first like every other destructive action in the shell.
     pub(super) reset_confirm: bool,
     pub(super) reset_keyboard_nav: Option<bool>,
@@ -90,6 +90,10 @@ const SHARED_PREFERENCES_EVENT_KINDS: notify::EventKindMask = notify::EventKindM
     .union(notify::EventKindMask::MODIFY_DATA)
     .union(notify::EventKindMask::MODIFY_NAME);
 const SHARED_PREFERENCES_WATCH_RETRY: Duration = Duration::from_secs(10);
+/// How long the file is left alone after a change before it is read. An
+/// editor may empty it, write it in parts, or move it aside first, and a read
+/// in between would find a file nobody saved.
+const SHARED_PREFERENCES_SETTLE: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SharedPreferencesWake {
@@ -114,11 +118,10 @@ fn shared_preferences_wake(
     .then_some(SharedPreferencesWake::Reload)
 }
 
-async fn load_shared_preferences(path: PathBuf) -> Option<AppSettings> {
-    tokio::task::spawn_blocking(move || settings::load(path).ok())
+async fn load_shared_preferences(path: PathBuf) -> Option<settings::FileRead> {
+    tokio::task::spawn_blocking(move || settings::read_file(&path))
         .await
         .ok()
-        .flatten()
 }
 
 /// Which step of arming a watch a test makes fail.
@@ -144,7 +147,7 @@ struct SharedPreferencesProbe {
 fn shared_preferences_stream_inner(
     path: Option<PathBuf>,
     #[cfg(test)] probe: SharedPreferencesProbe,
-) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
+) -> impl cosmic::iced::futures::Stream<Item = settings::FileRead> {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -176,31 +179,12 @@ fn shared_preferences_stream_inner(
                 if let Some(load_count) = &probe.load_count {
                     load_count.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(settings) = load_shared_preferences(path.clone()).await {
-                    let current = (
-                        settings.sidebar_worktrees,
-                        settings.sidebar_worktree_overrides.clone(),
-                        settings.account_usage_display,
-                        settings.context_usage_display,
-                        settings.composer_status_bar,
-                        settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
-                        settings.sidebar_worktrees_when_shown,
-                        (settings.providers.clone(), settings.usage_history.clone()),
-                        settings.experiments.clone(),
-                        settings.candidates_enabled,
-                        (
-                            settings.chat_permission_modes.clone(),
-                            settings.chat_model_preferences.clone(),
-                            settings.new_agents.clone(),
-                            settings.trust_projects_in_chats,
-                            settings.project_trust.clone(),
-                        ),
-                    );
-                    if previous.as_ref() != Some(&current) {
-                        previous = Some(current);
-                        if output.send(settings).await.is_err() {
-                            return;
-                        }
+                if let Some(read) = load_shared_preferences(path.clone()).await
+                    && previous.as_ref() != Some(&read)
+                {
+                    previous = Some(read.clone());
+                    if output.send(read).await.is_err() {
+                        return;
                     }
                 }
             };
@@ -289,19 +273,25 @@ fn shared_preferences_stream_inner(
                 {
                     break;
                 }
+                tokio::time::sleep(SHARED_PREFERENCES_SETTLE).await;
+                // What arrived meanwhile is covered by the read below.
+                while receiver.try_recv().is_ok() {}
+                if rearm_requested.swap(false, Ordering::AcqRel) {
+                    break;
+                }
                 load_and_emit!();
             }
         }
     })
 }
 
-/// Observe shared display preferences, confirmations, provider availability
-/// and the permission modes new conversations start in off the UI thread.
+/// Reads the settings file off the UI thread, now and whenever another window
+/// or the person's editor changes it: what it holds and what is wrong with it.
 /// The subscription restarts after a local save, so a skipped observation
 /// during that save is read again.
 pub(super) fn shared_preferences_stream(
     path: Option<PathBuf>,
-) -> impl cosmic::iced::futures::Stream<Item = AppSettings> {
+) -> impl cosmic::iced::futures::Stream<Item = settings::FileRead> {
     shared_preferences_stream_inner(
         path,
         #[cfg(test)]
@@ -323,7 +313,7 @@ mod tests {
     fn watched_stream(
         path: &Path,
     ) -> (
-        impl cosmic::iced::futures::Stream<Item = AppSettings>,
+        impl cosmic::iced::futures::Stream<Item = settings::FileRead>,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         let probe = SharedPreferencesProbe::default();
@@ -341,11 +331,26 @@ mod tests {
         arm_failures: &std::sync::atomic::AtomicUsize,
     ) -> AppSettings
     where
-        S: cosmic::iced::futures::Stream<Item = AppSettings>,
+        S: cosmic::iced::futures::Stream<Item = settings::FileRead>,
+    {
+        loop {
+            // A read between two writes may find no file.
+            if let Some(settings) = observe_file(stream, arm_failures).await.settings {
+                return settings;
+            }
+        }
+    }
+
+    async fn observe_file<S>(
+        stream: &mut std::pin::Pin<&mut S>,
+        arm_failures: &std::sync::atomic::AtomicUsize,
+    ) -> settings::FileRead
+    where
+        S: cosmic::iced::futures::Stream<Item = settings::FileRead>,
     {
         use cosmic::iced::futures::StreamExt;
         match tokio::time::timeout(OBSERVE, stream.next()).await {
-            Ok(settings) => settings.expect("the stream stays open"),
+            Ok(read) => read.expect("the stream stays open"),
             Err(_) => panic!(
                 "the stream published nothing within {OBSERVE:?}; {} attempts to arm its watch failed",
                 arm_failures.load(std::sync::atomic::Ordering::Relaxed)
@@ -634,6 +639,38 @@ mod tests {
             observed.account_usage_display,
             settings::AccountUsageDisplay::Used
         );
+    }
+
+    /// A file moved into place, as most editors save, is read once settled;
+    /// one that breaks is reported with its line, and mended says so.
+    #[tokio::test]
+    async fn an_editors_save_a_broken_file_and_its_repair_are_each_published() {
+        use cosmic::iced::futures::pin_mut;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        settings::save(&path, &AppSettings::default()).unwrap();
+        let (stream, arm_failures) = watched_stream(&path);
+        pin_mut!(stream);
+        drop(observe(&mut stream, &arm_failures).await);
+
+        let replace = |text: &str| {
+            let draft = directory.path().join(".settings.toml.swp");
+            std::fs::write(&draft, text).unwrap();
+            std::fs::rename(&draft, &path).unwrap();
+        };
+        replace("schema_version = 3\nterminal_font_size = 18.0\n");
+        let read = observe_file(&mut stream, &arm_failures).await;
+        assert_eq!(read.settings.unwrap().terminal_font_size, 18.0);
+        replace("schema_version = 3\nterminal_font_size =\n");
+        let read = observe_file(&mut stream, &arm_failures).await;
+        assert_eq!(read.settings, None);
+        assert!(read.problem.unwrap().details.starts_with("Line 2: "));
+        // Emptied and then written, the file is read only as it ends up.
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&path, "schema_version = 3\nterminal_font_size = 16.0\n").unwrap();
+        let read = observe_file(&mut stream, &arm_failures).await;
+        assert_eq!(read.problem, None);
+        assert_eq!(read.settings.unwrap().terminal_font_size, 16.0);
     }
 
     #[tokio::test]
