@@ -1095,7 +1095,7 @@ impl SidebarState {
     /// each card's runs ended: Failed, or ended without an outcome. This
     /// never changes live activity, and never treats cancellation or an
     /// unknown outcome as failure.
-    /// Sets how many paused automations Automations counts; see
+    /// Sets how many automations need a look, which Automations counts; see
     /// [`Self::automation_attention`]. Whether it changed.
     pub fn set_automation_attention(&mut self, count: usize) -> bool {
         std::mem::replace(&mut self.automation_attention, count) != count

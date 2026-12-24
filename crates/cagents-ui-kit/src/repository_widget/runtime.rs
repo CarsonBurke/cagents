@@ -3908,17 +3908,82 @@ impl RepositoryRuntime {
     }
 
     pub(super) fn wanted_working_diff(&self) -> Option<(u64, u64, Arc<str>)> {
-        if !self.editable_working_diff() || self.mutation_refresh_pending {
+        if self.mutation_refresh_pending {
             return None;
         }
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        Some((
-            self.generation,
-            document.revision,
-            Arc::clone(self.working_baseline()?),
-        ))
+        let baseline = if self.editable_working_diff() {
+            self.working_baseline()?
+        } else {
+            self.clean_baseline()?
+        };
+        Some((self.generation, document.revision, Arc::clone(baseline)))
+    }
+
+    /// The text a clean file's typed lines are marked against, while Git has
+    /// given no comparison of it.
+    fn clean_baseline(&self) -> Option<&Arc<str>> {
+        let (path, text) = self.working_diff.clean_baseline.as_ref()?;
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        (*path == document.path
+            && self.source_surface == SourceSurface::Editor
+            && self.basis_resolution.is_none()
+            && !self.diff_basis.is_immutable())
+        .then_some(text)
+    }
+
+    /// Keeps what the index holds of a clean file from its first unsaved edit
+    /// until Git compares the file, which it does once a save has changed it.
+    /// The buffer's saved text is that only until the save.
+    fn track_clean_baseline(&mut self) {
+        let kept = self.working_diff.clean_baseline.is_some();
+        let DocumentState::Editable(document) = &self.document else {
+            self.working_diff.clean_baseline = None;
+            return;
+        };
+        if !kept && !document.dirty {
+            return;
+        }
+        let compared = matches!(
+            self.diff_state(&DiffBasis::IndexToWorktree),
+            Some(DiffState::Ready(..))
+        );
+        let clean = self
+            .subject_file()
+            .is_some_and(|file| !file.changed() && !file.directory);
+        if compared || self.directory_only || (clean && !document.dirty) {
+            self.working_diff.clean_baseline = None;
+            return;
+        }
+        if !clean
+            || self
+                .working_diff
+                .clean_baseline
+                .as_ref()
+                .is_some_and(|(path, _)| *path == document.path)
+        {
+            return;
+        }
+        self.working_diff.clean_baseline = None;
+        let generations = (self.generation, self.file_list_generation);
+        if self.working_diff.without_clean_baseline == Some(generations) {
+            return;
+        }
+        // Git lists every file it tracks. One it ignores, or a pane that
+        // reads no list, has no index text to compare with.
+        if self
+            .file(&document.source)
+            .is_some_and(|file| !file.changed() && !file.directory)
+        {
+            self.working_diff.clean_baseline =
+                Some((document.path.clone(), document.saved_text.as_str().into()));
+        } else if matches!(self.files, FileListState::Ready(_)) {
+            self.working_diff.without_clean_baseline = Some(generations);
+        }
     }
 
     /// The index text a live comparison is built against: the current
@@ -4016,7 +4081,7 @@ impl RepositoryRuntime {
     /// Whether the editor's gutter addition markers match the current buffer revision.
     pub(super) fn working_annotations_current(&self) -> bool {
         let wanted = self.wanted_working_diff();
-        self.editable_working_diff()
+        wanted.is_some()
             && (same_diff_revision(&self.working_diff.gutter_applied, &wanted)
                 || same_diff_revision(&self.working_diff.applied, &wanted))
             && self.working_diff.error.is_none()
@@ -4034,6 +4099,7 @@ impl RepositoryRuntime {
     /// one timer or one immutable CPU snapshot exists, even under continuous
     /// typing or selection/basis churn. The timer observes the latest deadline.
     pub fn working_diff_task(&mut self, card: CardId) -> Task<RepositoryAction> {
+        self.track_clean_baseline();
         let wanted = self.wanted_working_diff();
         let mode = self.wanted_working_diff_mode();
         if !same_diff_revision(&wanted, &self.working_diff.desired) {

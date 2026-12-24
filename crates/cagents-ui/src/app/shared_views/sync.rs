@@ -351,6 +351,7 @@ impl Cagents {
         close_retry: Option<PendingPaneClose>,
         error: &str,
     ) {
+        self.index_cards();
         let Some(kept) = self
             .workspace_model
             .views
@@ -361,6 +362,19 @@ impl Cagents {
             tracing::debug!(?scope, %operation, %error, %card, "a refused close's pane is already gone");
             return;
         };
+        // A worktree's close names its own operation, so its pane never comes
+        // back to have its removal sent again as a channel's does.
+        let own_close =
+            close_retry.filter(|close| self.worktree_close_retry_revision(close).is_some());
+        if let (Some(close), CardKind::Chat(session)) = (&own_close, &kept.kind)
+            && self.chat_close_yet_to_stop(card, session)
+        {
+            tracing::debug!(?scope, %operation, %error, %card, "a worktree close is sent again once its chat has stopped");
+            self.shared_views
+                .worktree_closes_after_stop
+                .insert(card, (close.clone(), error.to_owned()));
+            return;
+        }
         if self
             .shared_views
             .pending
@@ -371,8 +385,9 @@ impl Cagents {
                 _ => false,
             })
             || self.detached_close_waiting_for(kept)
-            || matches!(&kept.kind, CardKind::Chat(session)
-                if self.chat_close_can_retry_removal(card, session))
+            || (own_close.is_none()
+                && matches!(&kept.kind, CardKind::Chat(session)
+                    if self.chat_close_can_retry_removal(card, session)))
         {
             // The close is still settling, or reconciliation has already
             // sent the removal of a pane whose conversation stopped.
@@ -389,15 +404,12 @@ impl Cagents {
         .map(str::trim)
         .find(|title| !title.is_empty())
         .map(str::to_owned);
-        self.index_cards();
         if self.closed_here(card) {
             // The pane stays closed here whatever the registry kept: storage
             // holds its tombstone, and the view does not bring it back.
             tracing::warn!(?scope, %operation, %error, %card, "the registry kept a pane closed here");
             let title = self.closed_pane_notice_title(card, scope);
-            if let Some(close) = close_retry
-                && self.worktree_close_retry_revision(&close).is_some()
-            {
+            if let Some(close) = own_close {
                 self.report_worktree_close_retry(card, close, title.as_deref(), error);
             } else {
                 let notice = pane_closed_here_kept_elsewhere(title.as_deref());

@@ -524,7 +524,7 @@ pub(super) fn perform(
         })
         .transpose()
         .map_err(|error| {
-            invalid(format!("The replacement background service could not start. Your current workspace is still open. {error}"))
+            invalid(format!("The replacement background service could not start. Everything you had open still is. {error}"))
         })?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[cfg(target_os = "macos")]

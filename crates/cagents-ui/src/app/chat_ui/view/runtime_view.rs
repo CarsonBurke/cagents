@@ -1126,6 +1126,8 @@ impl Runtime {
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
+            // Restored after an update, they may have gone already.
+            _ if self.checks_restored_prompts() => queued("checking what was sent"),
             _ if self.provider_stopped()
                 && !self.silently_parked()
                 && !self.goes_on_after_limit()

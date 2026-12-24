@@ -708,7 +708,7 @@ impl State {
         if selected {
             let all: Vec<_> = self.stewardable().map(ItemRef::of).collect();
             if all.len() > 1 {
-                return steward_ui::choices_for_all(&all);
+                return steward_ui::choices_for_all(queue, &all);
             }
         }
         steward_ui::choices(queue, &ItemRef::of(item))

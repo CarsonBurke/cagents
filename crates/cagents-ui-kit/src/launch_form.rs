@@ -2,13 +2,32 @@
 //! later, automations and saved commands: a titled section, and the model and
 //! reasoning effort chosen for a provider from the catalog the chat composer
 //! lists.
-use crate::{agent::Provider, chat::Model, design::space};
+use crate::{account::AccountId, agent::Provider, chat::Model, design::space};
 use cosmic::{Element, iced::Length, widget};
 use std::collections::BTreeMap;
 
-/// The models each provider last listed: the catalog the chat composer
-/// offers. A provider absent here has not listed any yet.
-pub type Models = BTreeMap<Provider, Vec<Model>>;
+/// The models a saved launch can choose from: the catalogs the chat composer
+/// offers.
+#[derive(Debug, Clone, Default)]
+pub struct Models {
+    /// What each provider last listed, on any account. One absent here has not
+    /// listed any yet.
+    pub latest: BTreeMap<Provider, Vec<Model>>,
+    /// What each account offers, where that is known.
+    pub accounts: BTreeMap<AccountId, Vec<Model>>,
+}
+
+impl Models {
+    /// What `provider` offers on `account`, or lists at all while the account
+    /// or its own list is unknown.
+    pub fn of(&self, provider: Provider, account: Option<&AccountId>) -> &[Model] {
+        account
+            .and_then(|account| self.accounts.get(account))
+            .or_else(|| self.latest.get(&provider))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
 
 /// The providers saved agent work can start, in the order the editors list
 /// them: those with native chat, which every saved launch runs as.
@@ -77,23 +96,23 @@ impl ModelSelection {
     }
 
     /// The listed model this selection names, whose efforts it chooses among.
-    pub fn listed<'a>(&self, provider: Provider, models: &'a Models) -> Option<&'a Model> {
+    pub fn listed<'a>(&self, models: &'a [Model]) -> Option<&'a Model> {
         let id = self.model.trim();
-        models.get(&provider)?.iter().find(|model| model.id == id)
+        models.iter().find(|model| model.id == id)
     }
 
-    /// Whether the model is a typed ID: chosen as one, or saved as one the
-    /// provider does not list.
-    pub fn is_custom(&self, provider: Provider, models: &Models) -> bool {
-        self.custom || (!self.model.trim().is_empty() && self.listed(provider, models).is_none())
+    /// Whether the model is a typed ID: chosen as one, or saved as one `models`
+    /// doesn't list.
+    pub fn is_custom(&self, models: &[Model]) -> bool {
+        self.custom || (!self.model.trim().is_empty() && self.listed(models).is_none())
     }
 
     /// The efforts the picker offers: the listed model's own, as the chat
     /// composer offers them, and a saved effort it does not list, which stays
     /// visible so that it can be reviewed and cleared.
-    pub fn efforts(&self, provider: Provider, models: &Models) -> Vec<String> {
+    pub fn efforts(&self, models: &[Model]) -> Vec<String> {
         let mut efforts = self
-            .listed(provider, models)
+            .listed(models)
             .map(|model| model.reasoning.clone())
             .unwrap_or_default();
         if let Some(effort) = &self.effort
@@ -104,7 +123,7 @@ impl ModelSelection {
         efforts
     }
 
-    pub fn choose(&mut self, choice: ModelChoice, provider: Provider, models: &Models) {
+    pub fn choose(&mut self, choice: ModelChoice, models: &[Model]) {
         match choice {
             ModelChoice::Default => {
                 self.model.clear();
@@ -118,12 +137,12 @@ impl ModelSelection {
         }
         // An effort carries over to a model that offers it, as it does in the
         // composer. A typed model's efforts are unknown, so it keeps its own.
-        let offered = match self.listed(provider, models) {
+        let offered = match self.listed(models) {
             Some(model) => self
                 .effort
                 .as_ref()
                 .is_some_and(|effort| model.reasoning.contains(effort)),
-            None => self.is_custom(provider, models),
+            None => self.is_custom(models),
         };
         if !offered {
             self.effort = None;
@@ -132,8 +151,8 @@ impl ModelSelection {
 
     /// Refuses an effort the listed model does not offer, by name. A typed
     /// model's efforts are the provider's to check.
-    pub fn check(&self, provider: Provider, models: &Models) -> Result<(), String> {
-        match (self.listed(provider, models), &self.effort) {
+    pub fn check(&self, models: &[Model]) -> Result<(), String> {
+        match (self.listed(models), &self.effort) {
             (Some(model), Some(effort)) if !model.reasoning.contains(effort) => Err(format!(
                 "{} does not offer the {effort} reasoning effort; choose one it lists",
                 model.label
@@ -142,18 +161,16 @@ impl ModelSelection {
         }
     }
 
-    /// The provider's listed models, as the composer offers them, or a typed
+    /// The listed models, as the composer offers them, or a typed
     /// ID for one it does not list. Before a provider has listed any, the
     /// model is typed.
     pub fn model_picker<'a, Message: Clone + 'static>(
         &'a self,
-        provider: Provider,
-        models: &'a Models,
+        models: &'a [Model],
         choose: impl Fn(ModelChoice) -> Message + Send + Sync + 'static,
         typed: impl Fn(String) -> Message + 'static,
     ) -> Element<'a, Message> {
-        let listed = models.get(&provider).map(Vec::as_slice).unwrap_or_default();
-        if listed.is_empty() {
+        if models.is_empty() {
             return widget::column::with_children(vec![
                 crate::design::caption("Model").into(),
                 crate::ui_controls::field::text("The agent's default", &self.model)
@@ -164,19 +181,19 @@ impl ModelSelection {
             .spacing(space::XS)
             .into();
         }
-        let custom = self.is_custom(provider, models);
+        let custom = self.is_custom(models);
         let labels = std::iter::once("The agent's default".to_owned())
-            .chain(listed.iter().map(|model| model.label.clone()))
+            .chain(models.iter().map(|model| model.label.clone()))
             .chain(std::iter::once("Another model…".to_owned()))
             .collect::<Vec<_>>();
         let selected = if custom {
             labels.len() - 1
         } else {
-            self.listed(provider, models)
-                .and_then(|model| listed.iter().position(|entry| entry.id == model.id))
+            self.listed(models)
+                .and_then(|model| models.iter().position(|entry| entry.id == model.id))
                 .map_or(0, |index| index + 1)
         };
-        let ids = listed
+        let ids = models
             .iter()
             .map(|model| model.id.clone())
             .collect::<Vec<_>>();
@@ -207,15 +224,14 @@ impl ModelSelection {
     /// model that advertises none, runs at the provider's default effort.
     pub fn effort_picker<'a, Message: Clone + 'static>(
         &'a self,
-        provider: Provider,
-        models: &'a Models,
+        models: &'a [Model],
         choose: impl Fn(Option<String>) -> Message + Send + Sync + 'static,
     ) -> Element<'a, Message> {
-        let efforts = self.efforts(provider, models);
+        let efforts = self.efforts(models);
         if efforts.is_empty() {
             return widget::column::with_children(vec![
                 crate::design::body("Reasoning effort").into(),
-                crate::design::caption(if self.listed(provider, models).is_some() {
+                crate::design::caption(if self.listed(models).is_some() {
                     "This model has no choice of effort."
                 } else {
                     "Choose a model from the list to pick its effort."
