@@ -712,6 +712,8 @@ pub struct SourceControlModel {
     /// pushed. The label the header shows is separate and may be lossy.
     pub branch: Option<ValidatedBranchName>,
     pub detached: bool,
+    /// What Git said is checked out, for an action to be held to.
+    pub head: HeadState,
     /// The commit `HEAD` names, or `None` when `HEAD` is unborn or could not be
     /// read. History is a walk from `HEAD`, so a `HEAD` that moved invalidates
     /// every page already loaded.
