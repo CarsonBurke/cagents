@@ -119,7 +119,7 @@ pub(super) enum NoticeKey {
     PaneUnload(CardId),
     /// Saving this window's changes, for which the daemon's disk has no room.
     /// The first one saved withdraws it.
-    DiskFull,
+    ChangesUnsaved,
     /// Reading the settings file, which holds something cagents can't use. A
     /// later read of it mended withdraws this.
     SettingsFile,
