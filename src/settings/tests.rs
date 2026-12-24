@@ -321,7 +321,11 @@ fn finished_worktrees_are_deleted_only_when_the_file_says_so() {
         ..Default::default()
     };
     super::save(&path, &saved).unwrap();
-    assert!(super::finished_worktrees_deleted_in(&path).unwrap().is_some());
+    assert!(
+        super::finished_worktrees_deleted_in(&path)
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// The notice's option was saved under a name that said it deleted

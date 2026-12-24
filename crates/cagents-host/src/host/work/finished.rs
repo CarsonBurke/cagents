@@ -139,15 +139,14 @@ impl Inner {
                 continue;
             }
             let started = Instant::now();
-            let removed = work.remove_finished(host, item, &path, |board, item| {
-                match allowed_in(host)? {
+            let removed =
+                work.remove_finished(host, item, &path, |board, item| match allowed_in(host)? {
                     Some(managed) => finished(board, item, &managed, SystemTime::now())
                         .filter(|now| *now == path)
                         .map(drop)
                         .ok_or_else(|| "it is no longer finished".to_owned()),
                     None => Err("the setting was turned off".to_owned()),
-                }
-            });
+                });
             match removed {
                 Ok(removed) => tracing::info!(
                     path = %removed.path.display(),
@@ -246,7 +245,7 @@ impl Handle {
     /// nothing would be lost by it, or says why it stays. `still` judges the
     /// card as the board has it by then, both before the worktree is read and
     /// once nothing new can start in it.
-    fn remove_finished(
+    pub(super) fn remove_finished(
         &self,
         host: &SharedHost,
         card: &Item,

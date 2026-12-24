@@ -272,6 +272,84 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
+    let Some(root) = isolated("a_finished_worktree_goes_only_if_nothing_would_miss_it") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let handle = fixture.service.handle();
+    let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
+    let card = Handle::card(&board, "landed").unwrap();
+    let judged = std::cell::Cell::new(0);
+    let remove = |allowed: usize| {
+        judged.set(0);
+        handle.remove_finished(&fixture.host, &card, &landed, |_, item| {
+            assert_eq!(item.key, card.key);
+            judged.set(judged.get() + 1);
+            if judged.get() > allowed {
+                return Err("no longer allowed".into());
+            }
+            Ok(())
+        })
+    };
+    // As if nobody had been there for two days.
+    let age = || {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        let times = std::fs::FileTimes::new().set_modified(then);
+        let entries = std::fs::read_dir(&landed).unwrap();
+        for path in entries
+            .map(|entry| entry.unwrap().path())
+            .chain([landed.clone()])
+        {
+            std::fs::File::open(path).unwrap().set_times(times).unwrap();
+        }
+    };
+    let stays = |allowed, why: &str| {
+        let error = remove(allowed).unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert!(landed.join("readme").exists());
+    };
+
+    stays(2, "changed within the last day");
+    age();
+    stays(0, "no longer allowed");
+    // Turned off while the worktree was being read.
+    stays(1, "no longer allowed");
+    assert_eq!(judged.get(), 2);
+
+    // An agent that isn't running would come back to it.
+    let db = rusqlite::Connection::open(root.join("data/registry.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO agents(id,origin,record,closed)
+         VALUES('fixture','\"user\"',json_object('directory',?1),0)",
+        [landed.to_str().unwrap()],
+    )
+    .unwrap();
+    stays(2, "an agent");
+    db.execute("DELETE FROM agents WHERE id='fixture'", [])
+        .unwrap();
+
+    let note = landed.join("note");
+    std::fs::write(&note, "a person's\n").unwrap();
+    age();
+    stays(2, "would lose");
+    std::fs::remove_file(&note).unwrap();
+    age();
+
+    let removed = remove(2).unwrap();
+    assert_eq!(removed.path, landed);
+    assert_eq!(removed.deleted_branch, None);
+    assert!(!landed.exists());
+    assert!(!fixture.worktrees().contains(".worktrees/landed"));
+    git(
+        &fixture.repository,
+        &["rev-parse", "--verify", "refs/heads/landed"],
+    );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn an_archived_automation_does_not_block_worktree_removal() {
     use crate::{
         agent::Provider,
