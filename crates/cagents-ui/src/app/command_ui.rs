@@ -169,7 +169,8 @@ impl Cagents {
                     self.refresh_command_choices();
                 }
                 let effect = self.commands.pane.update(action);
-                self.command_pane_effect(effect)
+                let saved = self.save_unsent_text_soon();
+                Task::batch([self.command_pane_effect(effect), saved])
             }
         }
     }

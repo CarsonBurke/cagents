@@ -105,6 +105,64 @@ fn automation_draft_dirty_baseline_tracks_values_and_restored_edits() {
         assert!(draft.dirty(), "invalid input is still unsaved work");
     }
 }
+/// What the window saved comes back in the form it was written in, and goes
+/// when it is discarded.
+#[test]
+fn what_was_written_in_an_automation_comes_back_with_its_form() {
+    let reopened = |written: &State| {
+        let saved = serde_json::to_string(&written.unsent()).unwrap();
+        let mut state = State {
+            targets: written.targets.clone(),
+            accounts: written.accounts.clone(),
+            ..State::default()
+        };
+        state.restore_unsent(serde_json::from_str(&saved).unwrap());
+        assert_eq!(
+            state.unsent(),
+            written.unsent(),
+            "kept until its form opens"
+        );
+        state
+    };
+    let write = |state: &mut State| {
+        state.update(Action::Field(Field::Name, "Morning review".into()));
+        state.update(Action::Schedule(3));
+        state.update(Action::Weekday(4));
+        state.update(Action::Reuse(true));
+    };
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.unsent().is_empty(), "nothing is written yet");
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(state.draft.as_ref().unwrap().values() == written);
+    assert_eq!(state.unsent().len(), 1);
+    state.update(Action::CancelEdit);
+    let asked = state.discard_generation;
+    state.update(Action::DiscardDraft(asked));
+    assert!(state.unsent().is_empty());
+
+    // An edit comes back to its own automation, against the revision it was
+    // written on: a later one is not replaced unasked.
+    let (mut state, _) = editing(None, None);
+    write(&mut state);
+    let written = state.draft.as_ref().unwrap().values();
+    let base = state.draft.as_ref().unwrap().base;
+    let mut selected = state.selected.clone().unwrap();
+    let mut state = reopened(&state);
+    state.update(Action::New);
+    assert!(!state.draft_dirty(), "a new one is another form");
+    state.update(Action::CancelEdit);
+    selected.revision += 1;
+    state.selected = Some(selected);
+    state.update(Action::Edit);
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.values() == written);
+    assert_eq!(draft.base, base);
+    assert_eq!(draft.saved, None);
+}
 #[test]
 fn automation_draft_navigation_requires_generation_fenced_discard() {
     let mut state = State::default();

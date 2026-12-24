@@ -725,6 +725,43 @@ pub struct Precheck {
     pub timeout_seconds: u32,
 }
 
+/// What a person wrote in the form of an automation and has not saved, as
+/// their window saves it. The daemon never sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentAutomation {
+    /// The automation it changes and the revision that was read; none for a
+    /// new one.
+    pub base: Option<(Uuid, u64)>,
+    /// The built-in it began as.
+    pub builtin: Option<builtin::Reference>,
+    pub name: String,
+    pub prompt: String,
+    pub agent: crate::commands::UnsentAgent,
+    /// The account chosen or saved; none under Auto.
+    pub account: Option<crate::account::AccountId>,
+    pub account_chosen: bool,
+    /// Where it runs, unless its path can't be saved.
+    pub target: Option<crate::agent_execution::Target>,
+    /// What starts it, and how often, as the form names them, so that a
+    /// version with other choices takes none for another.
+    pub trigger: String,
+    pub schedule: String,
+    pub scope: PromptScope,
+    pub at_once: u32,
+    pub timezone: String,
+    pub time: String,
+    pub minute: String,
+    pub cron: String,
+    pub weekday: usize,
+    pub visibility: Visibility,
+    pub reuse: bool,
+    pub reuse_minutes: Option<u32>,
+    /// Whether a command decides if it runs, which, and for how long at most.
+    pub precheck: bool,
+    pub shell: String,
+    pub timeout: String,
+}
+
 /// Whether the automation's agent should appear automatically at its destination.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
