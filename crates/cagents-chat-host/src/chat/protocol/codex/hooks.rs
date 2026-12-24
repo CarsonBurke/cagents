@@ -572,8 +572,7 @@ mod tests {
                 list(&mut codex, json!([queued("one")]));
                 turn(&mut codex, "turn/started");
                 send(&mut codex, "steered", PromptMode::Steer);
-                started(&mut codex);
-                assert!(hook(&mut codex, "userPromptSubmit", "blocked", json!([])).is_empty());
+                held(&mut codex);
                 if ended {
                     codex.submissions.turn_ended();
                 }

@@ -1550,8 +1550,11 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        if self.submissions.turn_started() {
-                            self.read_queue(&mut step)?;
+                        // Without it, a refusal asks again.
+                        if self.submissions.turn_started()
+                            && let Err(error) = self.read_queue(&mut step)
+                        {
+                            tracing::debug!(%error, "Could not read the queue a turn may have used");
                         }
                     }
                 }
