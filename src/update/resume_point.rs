@@ -43,6 +43,29 @@ pub struct ResumePoint {
     turn: String,
 }
 
+/// Shows `found` the whole records at the end of a provider's file of `len`
+/// bytes, the latest first, until it returns true.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(super) fn latest_records(
+    file: &File,
+    len: u64,
+    found: impl FnMut(&[u8]) -> bool,
+) -> Option<()> {
+    let start = len.saturating_sub(CODEX_TAIL_BYTES);
+    let mut bytes = vec![0; (len - start) as usize];
+    file.read_exact_at(&mut bytes, start).ok()?;
+
+    // A writer can be in the middle of appending its next record.
+    let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
+    let first = if start == 0 {
+        0
+    } else {
+        bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
+    };
+    bytes[first..end].rsplit(|byte| *byte == b'\n').any(found);
+    Some(())
+}
+
 impl ResumePoint {
     pub fn capture(provider: Provider, snapshot: &Snapshot) -> Option<Self> {
         let session = snapshot.session_id.as_ref()?;
@@ -74,6 +97,11 @@ impl ResumePoint {
     /// The turn it stands for, as [`Self::message_id`] names it.
     pub fn turn(&self) -> &str {
         &self.turn
+    }
+
+    #[cfg(feature = "host")]
+    pub(super) fn session(&self) -> &str {
+        &self.session
     }
 
     pub fn matches_launch(&self, launch: &crate::chat::Launch) -> bool {
@@ -355,23 +383,9 @@ impl ResumePoint {
         if header["type"] != "session_meta" || header["payload"]["id"] != session {
             return None;
         }
-        let start = len.saturating_sub(CODEX_TAIL_BYTES);
-        let mut bytes = vec![0; (len - start) as usize];
-        file.read_exact_at(&mut bytes, start).ok()?;
-
-        // A writer can be in the middle of appending its next record.
-        let end = bytes.iter().rposition(|byte| *byte == b'\n')?;
-        let first = if start == 0 {
-            0
-        } else {
-            bytes[..end].iter().position(|byte| *byte == b'\n')? + 1
-        };
-        for line in bytes[first..end].rsplit(|byte| *byte == b'\n') {
-            if Self::saved_codex_turn(line).is_some_and(|turn| found(&turn)) {
-                break;
-            }
-        }
-        Some(())
+        latest_records(file, len, |line| {
+            Self::saved_codex_turn(line).is_some_and(|turn| found(&turn))
+        })
     }
 
     fn saved_codex_turn(line: &[u8]) -> Option<String> {

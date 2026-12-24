@@ -1,8 +1,10 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.WorkReading
+import dev.cagents.mobile.client.committedCount
 import dev.cagents.mobile.client.everyFile
 import dev.cagents.mobile.client.readWork
+import dev.cagents.mobile.client.uncommittedCount
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.PullRequestPage
 import dev.cagents.mobile.protocol.WorkChanges
@@ -107,5 +109,16 @@ class WorkReadingTest {
         assertEquals(listOf(null, "a..b"), files.map { it.range })
         assertEquals("w", files[1].call("i", "next").from)
         assertEquals("next", files[1].call("i", "next").cursor)
+    }
+
+    @Test
+    fun filesTooManyToListAreCountedWhereTheyBelong() {
+        fun counts(changes: WorkChanges) = changes.uncommittedCount to changes.committedCount
+        val two = listOf(FileChange("a"), FileChange("b"))
+        assertEquals(2L to 2L, counts(WorkChanges(files = two, uncommitted = two)))
+        assertEquals(205L to 40L, counts(WorkChanges(uncommitted = two, moreFiles = 243, moreUncommitted = 203)))
+        // An older computer doesn't say, but listed all that isn't committed before any of the commits' files.
+        assertEquals(2L to 42L, counts(WorkChanges(files = two, uncommitted = two, moreFiles = 40)))
+        assertEquals(null to null, counts(WorkChanges(uncommitted = two, moreFiles = 40)))
     }
 }

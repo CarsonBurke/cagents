@@ -52,6 +52,8 @@ enum Keeps {
     /// Finished, with a command it started still running.
     LeftRunning,
     Scheduled,
+    /// Idle, with messages here that wait to be sent.
+    Queued,
     Unseen,
     /// This window hasn't heard yet what it is doing.
     Unknown,
@@ -83,6 +85,7 @@ impl Keeps {
             Self::Working => format!("Still working: {name}"),
             Self::LeftRunning => format!("A command it started is still running: {name}"),
             Self::Scheduled => format!("Still scheduled: {name}"),
+            Self::Queued => format!("Messages still waiting to be sent: {name}"),
             Self::Unseen | Self::Unknown => format!("Still open: {name}"),
         }
     }
@@ -94,6 +97,7 @@ impl Keeps {
             Self::Working => "Working",
             Self::LeftRunning => "A command it started is still running",
             Self::Scheduled => "Scheduled",
+            Self::Queued => "Messages waiting to be sent",
             Self::Unseen => "New since you last looked",
             Self::Unknown => "",
         }
@@ -166,6 +170,7 @@ impl Cagents {
                             }
                         })
                     })
+                    .or_else(|| self.chat_has_queue(card).then_some(Keeps::Queued))
                     .or_else(|| {
                         // The one in front is being looked at.
                         (self.sidebar_state.has_card_update(card)
@@ -176,6 +181,12 @@ impl Cagents {
             }
             _ => None,
         }
+    }
+
+    /// Whether messages wait in `card`'s chat for its next turn.
+    fn chat_has_queue(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+            if runtime.sends_while_hidden())
     }
 
     /// What `card`'s own connection says keeps it going, which can be ahead
