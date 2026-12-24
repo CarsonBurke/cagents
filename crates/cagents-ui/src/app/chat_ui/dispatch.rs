@@ -2941,9 +2941,10 @@ impl Cagents {
                 let changed = answers
                     .iter()
                     .any(|(_, became)| *became != chat::sent::Became::Pending);
+                let boot = runtime.session.proof.as_ref().map(|proof| &proof.boot_id);
                 let returned: Vec<_> = answers
                     .into_iter()
-                    .filter_map(|(key, became)| runtime.commands.became(key, became))
+                    .filter_map(|(key, became)| runtime.commands.became(key, became, boot))
                     .collect();
                 let came_back = !returned.is_empty();
                 if came_back {
@@ -3052,6 +3053,7 @@ impl Cagents {
                 };
                 let mut followups_sent = false;
                 let mut resave = false;
+                let mut save_accepted = false;
                 let mut due = Task::none();
                 // A message whose outcome is unknown, with what the
                 // provider said of it, where it said anything. A copy of
@@ -3102,6 +3104,7 @@ impl Cagents {
                         if runtime.commands.turn_coming(&snapshot) {
                             due = commands_due(target);
                         }
+                        save_accepted = runtime.commands.take_accepted_changed();
                         if pending.page == Some(view::Page::Latest)
                             && runtime.deferred_page == Some(HistoryNavigation::Latest)
                         {
@@ -3314,6 +3317,10 @@ impl Cagents {
                 // Those that came back are the draft's again.
                 if followups_sent || resave {
                     self.persist();
+                } else if save_accepted {
+                    // Soon rather than now: the conversation shows most of
+                    // what a provider takes at once.
+                    due = Task::batch([due, self.save_snapshot_soon()]);
                 }
                 if let Some((prompt, has_image)) = first_prompt {
                     self.name_channel_from_prompt(target, &prompt, has_image);

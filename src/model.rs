@@ -690,6 +690,10 @@ pub struct UnconfirmedMessage {
     pub mode: crate::chat::PromptMode,
     #[serde(flatten)]
     pub sending: MessageSending,
+    /// Whether none of the person's messages at hand when it was sent read the
+    /// same, so that one the conversation shows later is this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distinct: bool,
     /// The earlier times it was sent, oldest first. Each may have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<MessageSending>,
