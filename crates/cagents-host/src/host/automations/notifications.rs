@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) const RETRY: Duration = Duration::from_secs(5);
-const RECEIPT_POLL: Duration = Duration::from_millis(250);
+pub(super) const RECEIPT_POLL: Duration = Duration::from_millis(250);
 
 enum Receipt {
     Waiting(mpsc::Receiver<Result<(), String>>),

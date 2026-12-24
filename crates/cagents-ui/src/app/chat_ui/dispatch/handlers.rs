@@ -404,7 +404,6 @@ impl Cagents {
                 runtime.set_agent_addresses(handle.agent_addresses());
                 let limited = runtime.usage_limit.is_some();
                 let session = runtime.session.clone();
-                let hydrated = runtime.is_hydrated_live();
                 let snapshot = handle.snapshot();
                 // Pane names use the same bounded observation cache as
                 // channel names, including secondary conversations. Only
@@ -415,11 +414,6 @@ impl Cagents {
                     self.publish_observed_channel_name(target, name, source);
                 }
                 self.decision_inbox.clear_disconnected(session.id);
-                self.decision_inbox.note_requests_observed(
-                    session.id,
-                    &snapshot.requests,
-                    hydrated,
-                );
                 self.observe_agent_status_for_card(target.card, Some(activity), background);
                 self.sync_decision_inbox_for(target.card, session.id);
                 self.sidebar_state.set_card_limited(target.card, limited);
@@ -558,11 +552,8 @@ impl Cagents {
                 runtime.error = Some(error);
                 runtime.side_question_lost();
                 let session = runtime.session.clone();
-                self.decision_inbox.note_disconnected(
-                    target.card,
-                    session.id,
-                    pending_before_disconnect,
-                );
+                self.decision_inbox
+                    .note_disconnected(session.id, pending_before_disconnect);
                 self.commit_chat_session(target.card, session);
                 self.observe_agent_activity_for_card(target.card, None);
                 self.sync_decision_inbox_summary();
@@ -884,7 +875,8 @@ impl Cagents {
                 return if close {
                     self.begin_chat_close(target.card)
                 } else {
-                    report
+                    // Its turn may have ended meanwhile.
+                    Task::batch([report, self.dispatch_queued(target)])
                 };
             }
         };
@@ -897,6 +889,11 @@ impl Cagents {
         {
             self.status = Some(TransientNotice::error(Raised::Asked, reason));
             return Task::none();
+        }
+        // The terminal has the next turn. What waited here for it is kept in
+        // the composer, and never goes by itself beside the terminal.
+        if !runtime.followups_sending() {
+            runtime.return_followups();
         }
         let Some(snapshot) = runtime.handle().map(|handle| handle.snapshot()) else {
             return Task::none();

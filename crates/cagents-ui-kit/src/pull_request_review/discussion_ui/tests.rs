@@ -683,6 +683,59 @@ fn failed_or_conflicted_cache_write_keeps_the_local_draft_and_restart_fence() {
     assert!(said(&state).is_empty());
 }
 
+/// A draft that couldn't be saved holds the review and says so only while
+/// there is one: discarded, it takes its reason and any refusal along, even
+/// when its removal can't be saved either.
+#[test]
+fn discarding_an_unsaved_draft_takes_its_notice_along() {
+    use super::super::Action as ReviewAction;
+    let mut state = ready();
+    let directory = tempfile::tempdir().unwrap();
+    state.cache = Some(Arc::new(cache::JsonStore::new(
+        directory.path().join("cache"),
+    )));
+    let failed = |state: &mut State| {
+        drop(state.update(ReviewAction::CacheSaved {
+            generation: state.generation,
+            order: state.cache_order,
+            draft_version: None,
+            result: Err("No space left on device".into()),
+        }));
+    };
+    let said = |state: &State| {
+        super::super::tests::element_texts(state.notice(false))
+            .into_iter()
+            .filter(|text| text.contains("review draft"))
+            .count()
+    };
+    drop(state.update(ReviewAction::Discussion(Action::Begin(anchor()))));
+    failed(&mut state);
+    drop(state.update(ReviewAction::Open(target(2))));
+    assert!(state.refused(2).is_some());
+    assert_eq!(said(&state), 1);
+
+    let order = state.cache_order;
+    drop(state.update(ReviewAction::Discussion(Action::Cancel)));
+    assert_eq!(state.refused(2), None);
+    assert_eq!(said(&state), 0);
+    assert!(state.cache_order > order, "its removal is saved");
+    assert!(state.restart_blocker().is_some(), "and waited for");
+
+    drop(state.update(ReviewAction::Open(target(2))));
+    assert!(state.refused(2).is_some());
+    failed(&mut state);
+    assert_eq!(state.refused(2), None);
+    assert_eq!(said(&state), 0);
+    assert_eq!(state.restart_blocker(), None);
+    assert!(state.drafts_need_save(), "the next save tries again");
+
+    // A new draft is held again until it is saved.
+    drop(state.update(ReviewAction::Discussion(Action::Begin(anchor()))));
+    failed(&mut state);
+    assert_eq!(said(&state), 1);
+    assert!(state.restart_blocker().is_some());
+}
+
 #[test]
 fn local_draft_roundtrip_keeps_text_anchor_and_original_head() {
     let mut state = ready();

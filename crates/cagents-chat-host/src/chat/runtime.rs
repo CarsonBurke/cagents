@@ -52,8 +52,9 @@ mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
 use projection::{
-    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, record_turn_outcome,
-    recover_history_error, recover_login_error, stop_snapshot_steps, stop_snapshot_subagents,
+    MAX_SUBAGENT_HISTORY_BYTES, Retired, apply_projected_event, end_confirmed_turn,
+    record_turn_outcome, recover_history_error, recover_login_error, stop_snapshot_steps,
+    stop_snapshot_subagents,
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
@@ -580,8 +581,9 @@ pub enum Update {
         generation: u64,
         schedule: super::Schedule,
     },
-    /// The commands the provider runs in the background changed; see
-    /// [`super::Snapshot::background_commands`]. For the daemon alone, which
+    /// The commands the provider runs in the background changed, or what
+    /// ended there; see [`super::Snapshot::background_commands`] and
+    /// [`super::Snapshot::background_ends`]. For the daemon alone, which
     /// reads a retained helper's from its resident metadata.
     #[serde(skip)]
     BackgroundCommands(Vec<String>),
@@ -1165,6 +1167,8 @@ struct Actor {
     published_schedule: super::Schedule,
     /// The commands last published with [`Update::BackgroundCommands`].
     published_commands: Vec<String>,
+    /// The ends last published with them.
+    published_ends: Vec<crate::agent::background::End>,
     published_error: Option<String>,
     last_present: Instant,
     first_frame: bool,

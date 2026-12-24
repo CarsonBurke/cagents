@@ -430,3 +430,28 @@ fn asking_an_agent_quotes_the_selected_lines() {
     assert!(quote.contains("\n    let new = 2;\n"), "{quote}");
     assert_eq!(pane.runtime.diff_text_menu(pane.card).len(), 9);
 }
+
+/// A comparison replaced under a double-click's drag moves the word it began
+/// on, and the drag goes on from there.
+#[test]
+fn a_drag_goes_on_from_its_word_when_the_comparison_is_replaced() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let word = pane.at(UNIFIED, 1, 5.0);
+    for _ in 0..2 {
+        pane.press(word);
+    }
+    assert_eq!(pane.copied().as_deref(), Some("let"));
+
+    let model = build_diff(BEFORE, &format!("// first\n{AFTER}"));
+    pane.runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(super::super::tests::staged_text_diff(model)),
+    );
+    pane.frame();
+    let next = pane.at(UNIFIED, 2, 9.0);
+    pane.move_to(next);
+    assert_eq!(pane.copied().as_deref(), Some("let old"));
+    let above = pane.at(UNIFIED, 1, 0.5);
+    pane.move_to(above);
+    assert_eq!(pane.copied().as_deref(), Some("fn main() {\n    let"));
+}

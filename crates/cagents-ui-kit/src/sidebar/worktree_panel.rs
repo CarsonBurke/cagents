@@ -3226,6 +3226,14 @@ fn group_commands_scoped<'a>(
         return Vec::new();
     }
     let suffix = format!("{}.{:?}", key.worktree_id, group.area);
+    // With every file clicked there is nothing left for a command to do,
+    // though Git may have finished and only the panel has yet to read it.
+    let idle = |command| {
+        !group
+            .rows()
+            .iter()
+            .any(|row| takes_group_command(source, group.area, command, row))
+    };
     let mut commands = Vec::with_capacity(2);
     if group.area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -3237,7 +3245,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Unstage,
                 },
-                modal_open || !source.accepts_index_changes(),
+                modal_open || !source.accepts_index_changes() || idle(ChangeGroupCommand::Unstage),
             ),
             key: None,
             id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
@@ -3252,7 +3260,7 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Stage,
                 },
-                modal_open || !source.accepts_index_changes(),
+                modal_open || !source.accepts_index_changes() || idle(ChangeGroupCommand::Stage),
             ),
             key: None,
             id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
@@ -3268,13 +3276,29 @@ fn group_commands_scoped<'a>(
                     area: group.area,
                     command: ChangeGroupCommand::Discard,
                 },
-                modal_open || source.busy(),
+                modal_open || source.busy() || idle(ChangeGroupCommand::Discard),
             ),
             key: None,
             id: scope.id(&chrome.discard_all_id, "panel.group.discard", &suffix),
         });
     }
     commands
+}
+
+/// Whether a command on the whole group in `area` includes `row`.
+///
+/// Git would refuse to stage or unstage some of those already clicked a
+/// second time, and the rest with them. A discard would lose the work the
+/// person had just asked to stage, or what they unstaged and can't see in
+/// this group yet.
+fn takes_group_command(
+    source: &SourceControlModel,
+    area: ChangeArea,
+    command: ChangeGroupCommand,
+    row: &ChangeRow,
+) -> bool {
+    let clicked = |area| source.pending_index_change(area, &row.entry.path).is_some();
+    !clicked(area) && !(command == ChangeGroupCommand::Discard && clicked(ChangeArea::Staged))
 }
 
 /// Resolve against the current fenced model, rather than cloning every path
@@ -3297,17 +3321,11 @@ pub fn resolve_group_command(
     if group.is_empty() {
         return None;
     }
-    // Git would refuse to stage or unstage some of those already clicked a
-    // second time, and the rest with them. A discard would lose the work
-    // the person had just asked to stage, or what they unstaged and can't
-    // see in this group yet.
-    let discards = *command == ChangeGroupCommand::Discard;
     let unclicked = || {
-        let clicked =
-            |area, row: &ChangeRow| source.pending_index_change(area, &row.entry.path).is_some();
-        let rows = group.rows().iter();
-        let selection: Vec<_> = rows
-            .filter(|row| !clicked(*area, row) && !(discards && clicked(ChangeArea::Staged, row)))
+        let selection: Vec<_> = group
+            .rows()
+            .iter()
+            .filter(|row| takes_group_command(source, *area, *command, row))
             .map(ChangeRow::selection)
             .collect();
         (!selection.is_empty()).then_some(selection)

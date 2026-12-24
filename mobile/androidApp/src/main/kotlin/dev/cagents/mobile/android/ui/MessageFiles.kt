@@ -51,18 +51,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Opens the phone's files, to add those chosen to [watch]'s message with
+ * Opens the phone's files, to add those chosen to [attached] with
  * room for [photoLimit] photos; [tell] says why it can't. It lives with the
  * screen, as [rememberPhotoSources] does.
  */
 @Composable
-internal fun rememberFilePicker(watch: ConversationWatch, photoLimit: Int, tell: (String) -> Unit): () -> Unit {
+internal fun rememberFilePicker(attached: Attachments, photoLimit: Int, tell: (String) -> Unit): () -> Unit {
     val context = LocalContext.current
     val latestLimit by rememberUpdatedState(photoLimit)
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        watch.attachFiles(context, uris, latestLimit)
+        attached.addFiles(context, uris, latestLimit)
     }
-    return remember(watch) {
+    return remember(attached) {
         {
             runCatching { picker.launch(arrayOf("*/*")) }.onFailure { tell("This phone has no app to choose files with.") }
         }

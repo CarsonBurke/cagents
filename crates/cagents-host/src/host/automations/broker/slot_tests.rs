@@ -20,6 +20,25 @@ fn slot_backoff_doubles_from_two_seconds_to_a_minute() {
     );
 }
 
+/// A scheduler for `host` that the test wakes by hand.
+pub(super) fn by_hand(host: &SharedHost, root: &std::path::Path) -> Handle {
+    Handle(Arc::new(Inner {
+        host: Arc::downgrade(host),
+        registry: agent_execution::registry(host).unwrap(),
+        root: root.join("prechecks"),
+        wake: Wake::default(),
+        workers: Mutex::default(),
+        launching: Mutex::default(),
+        cleanup: Mutex::new(None),
+        attention: Mutex::default(),
+        notifications: Mutex::default(),
+        sign_in_notices: Mutex::default(),
+        slots: Mutex::default(),
+        unsent: Mutex::default(),
+        unretired: Mutex::default(),
+    }))
+}
+
 /// A host whose only agent slot is held by someone else's accepted run, and
 /// a scheduler for it that the test wakes by hand.
 struct SlotFixture {
@@ -41,19 +60,7 @@ impl SlotFixture {
         };
         let (host, request, path) = fixture();
         let registry = agent_execution::registry(&host).unwrap();
-        let handle = Handle(Arc::new(Inner {
-            host: Arc::downgrade(&host),
-            registry: registry.clone(),
-            root: path.parent().unwrap().join("prechecks"),
-            wake: Wake::default(),
-            workers: Mutex::default(),
-            launching: Mutex::default(),
-            cleanup: Mutex::new(None),
-            attention: Mutex::default(),
-            notifications: Mutex::default(),
-            slots: Mutex::default(),
-            unretired: Mutex::default(),
-        }));
+        let handle = by_hand(&host, path.parent().unwrap());
         registry
             .lock()
             .unwrap()
@@ -104,6 +111,7 @@ impl SlotFixture {
     }
 
     fn claim(&self, automation: &crate::automations::Automation, now: u64) -> Claimed {
+        let route = self.handle.route(&self.host, automation.id);
         self.handle
             .claim_manual(
                 automation.id,
@@ -111,6 +119,7 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                &route,
                 now,
             )
             .unwrap()
@@ -121,7 +130,7 @@ impl SlotFixture {
     fn waiting(&self, name: &str, now: u64) -> (crate::automations::Automation, Firing) {
         let automation = self.create(name);
         let firing = self.claim(&automation, now).firing;
-        assert!(firing.awaits_agent_slot(), "{firing:?}");
+        assert!(firing.awaits_start(), "{firing:?}");
         (automation, firing)
     }
 

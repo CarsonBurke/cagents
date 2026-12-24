@@ -2305,6 +2305,51 @@ fn a_stopped_turn_holds_its_queue_until_the_reader_starts_it() {
     assert_eq!(prompt_texts(next), ["one", "three"]);
 }
 
+/// The reader's next message lets what a Stop held go, also when they write
+/// it before the turn has stopped. Until then the queue says it doesn't wait
+/// for them, and a second Stop takes that back.
+#[test]
+fn a_message_written_while_a_turn_stops_sends_the_queue_after_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    for stopped_again in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let request = prompt(&mut acp, "hold");
+        acp.command(send("before", PromptMode::Queue)).unwrap();
+        acp.command(Command::Interrupt).unwrap();
+        let step = acp.command(send("since", PromptMode::Queue)).unwrap();
+        assert!(step.writes.is_empty());
+        assert_eq!(holds(&step), Some(false));
+        if stopped_again {
+            let step = acp.command(Command::Interrupt).unwrap();
+            assert!(step.writes.is_empty());
+            assert_eq!(holds(&step), Some(true));
+        }
+        let step = acp
+            .receive(reply(&request, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        assert_eq!(finished(&step), Some(Kind::Cancelled));
+        assert_eq!(acp.queued_turn_pending(), !stopped_again);
+        if stopped_again {
+            assert_eq!(statuses(&step), [(false, chat::TURN_INTERRUPTED)]);
+            continue;
+        }
+        assert_eq!(holds(&step), Some(true), "the next stop holds again");
+        let step = stage_queued_turn(&mut acp);
+        let next = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        assert_eq!(prompt_texts(next), ["before", "since"]);
+    }
+}
+
 #[test]
 fn removing_what_a_stop_held_empties_the_queue_in_the_command_step() {
     let mut acp = adapter(&[], None);
@@ -2855,6 +2900,144 @@ fn a_stop_returns_an_unread_steer_to_the_queue() {
         user_texts(&next),
         ["Also say BANANA.", "Quote my messages."]
     );
+}
+
+/// While a turn is being stopped, a steer the agent has yet to read waits
+/// like the rest: it can be taken back, and otherwise goes ahead of what is
+/// written since.
+#[test]
+fn an_unread_steer_can_be_taken_back_while_its_turn_stops() {
+    for taken_back in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Run the tests.");
+        let steered = steer(&mut acp, "Only the unit tests.");
+        let id = queue_listing(&steered).unwrap()[0].0.to_owned();
+        let steered = only_write(&steered).clone();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        let stopping = acp.command(Command::Interrupt).unwrap();
+        assert_eq!(
+            queue_timing(&stopping),
+            Some(vec![(
+                "Only the unit tests.",
+                chat::QueueDelivery::NextTurn
+            )])
+        );
+        if taken_back {
+            let step = acp
+                .command(Command::RemoveQueued { id: id.clone() })
+                .unwrap();
+            assert!(
+                step.events
+                    .contains(&Event::QueueRemoval(chat::QueueRemoval {
+                        id: id.clone(),
+                        removed: true,
+                    }))
+            );
+            assert_eq!(queue_listing(&step), Some(Vec::new()));
+        }
+        acp.command(send("Stop there.", PromptMode::Queue)).unwrap();
+        acp.receive(reply(&steered, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        let step = stage_queued_turn(&mut acp);
+        let next = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "session/prompt")
+            .unwrap();
+        if taken_back {
+            assert_eq!(prompt_texts(next), ["Stop there."]);
+        } else {
+            assert_eq!(prompt_texts(next), ["Only the unit tests.", "Stop there."]);
+        }
+    }
+}
+
+/// A steer whose own prompt the agent answers as finished, in spite of the
+/// stop, is with the agent: what was written since goes without it.
+#[test]
+fn a_steer_the_agent_finished_is_not_sent_again_with_what_was_written_since() {
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let first = prompt(&mut acp, "Run the tests.");
+    let steered = steer(&mut acp, "Only the unit tests.");
+    let steered = only_write(&steered).clone();
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    acp.command(Command::Interrupt).unwrap();
+    acp.command(send("Stop there.", PromptMode::Queue)).unwrap();
+    let ended = acp
+        .receive(reply(&steered, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert_eq!(user_texts(&ended), ["Only the unit tests."]);
+    let step = stage_queued_turn(&mut acp);
+    let next = step
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt_texts(next), ["Stop there."]);
+}
+
+/// A stopped turn leaves the queue to the reader however it then ends.
+#[test]
+fn a_stop_holds_the_queue_whatever_the_turn_answers() {
+    for finishes in [true, false] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let request = prompt(&mut acp, "hold");
+        acp.command(send("one", PromptMode::Queue)).unwrap();
+        acp.command(Command::Interrupt).unwrap();
+        let ended = acp
+            .receive(if finishes {
+                reply(&request, json!({"stopReason": "end_turn"}))
+            } else {
+                refusal(&request, -32603, "Could not finish")
+            })
+            .unwrap();
+        assert!(finished(&ended).is_some());
+        assert!(!acp.queued_turn_pending(), "finishes: {finishes}");
+        assert_eq!(queue_texts(&acp), ["one"]);
+    }
+}
+
+/// A sign-in or allowance refusal that arrives after the reader has written
+/// holds the queue again, and says so before the turn has stopped. A message
+/// written after it goes, as one sent between turns would.
+#[test]
+fn a_refusal_while_a_turn_stops_holds_what_was_written_before_it() {
+    let holds = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::Capabilities(capabilities) => Some(capabilities.queue_holds),
+            _ => None,
+        })
+    };
+    for written_since in [false, true] {
+        let mut acp = adapter(&[], None);
+        ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steered = steer(&mut acp, "More work");
+        acp.command(Command::Interrupt).unwrap();
+        let step = acp.command(send("one", PromptMode::Queue)).unwrap();
+        assert_eq!(holds(&step), Some(false));
+        let step = acp
+            .receive(refusal(
+                only_write(&steered),
+                rpc::AUTH_REQUIRED,
+                "Authentication required",
+            ))
+            .unwrap();
+        assert_eq!(finished(&step), None);
+        assert_eq!(holds(&step), Some(true));
+        if written_since {
+            let step = acp.command(send("two", PromptMode::Queue)).unwrap();
+            assert_eq!(holds(&step), Some(false));
+        }
+        acp.receive(reply(&first, json!({"stopReason": "cancelled"})))
+            .unwrap();
+        assert_eq!(acp.queued_turn_pending(), written_since);
+    }
 }
 
 /// A steer the agent has is not the reader's to take back or move ahead.
@@ -9099,6 +9282,64 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     );
     assert_eq!(follows(&switched, true), (false, Some("default".into())));
     assert_eq!(follows(&switched, false), (true, None));
+}
+
+/// The process a permission mode needs starts what was queued behind the turn
+/// the change waited on, but not what a stop left to the reader, who may have
+/// chosen the mode that approves everything.
+#[test]
+fn a_restart_for_a_mode_leaves_a_held_queue_to_the_reader() {
+    for stop in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let launch = antigravity_launch(home.path(), &["--mode", "default"]);
+        let records = antigravity_records(data.path(), home.path());
+        let startup =
+            antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+        let (_, mut acp) =
+            prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+        let session = ready(&mut acp);
+        let running = prompt(&mut acp, "Keep going");
+        acp.command(send("Then clean up", PromptMode::Queue))
+            .unwrap();
+        acp.command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+        if stop {
+            acp.command(Command::Interrupt).unwrap();
+        }
+        let reason = if stop { "cancelled" } else { "end_turn" };
+        acp.receive(reply(&running, json!({"stopReason": reason})))
+            .unwrap();
+        let restart = acp.take_restart().unwrap().unwrap();
+        let initialize = only_write(&restart.initial).clone();
+        let mut fresh = restart.adapter;
+        let opening = fresh.receive(reply(&initialize, agy_initialize())).unwrap();
+        let load = only_write(&opening).clone();
+        let mut opened = agy_new();
+        opened["sessionId"] = json!(session);
+        let mut step = fresh.receive(reply(&load, opened)).unwrap();
+        let mut events = std::mem::take(&mut step.events);
+        while let Some(setting) = step.writes.first().cloned() {
+            step = fresh
+                .receive(reply(
+                    &setting,
+                    json!({"configOptions": agy_new()["configOptions"]}),
+                ))
+                .unwrap();
+            events.extend(std::mem::take(&mut step.events));
+        }
+        assert!(events.contains(&Event::Ready(true)), "{events:?}");
+        assert_eq!(fresh.queued_turn_pending(), !stop);
+        let kept: Vec<_> = fresh
+            .recovery_queue()
+            .unwrap()
+            .into_iter()
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(kept, ["Then clean up"]);
+    }
 }
 
 #[test]

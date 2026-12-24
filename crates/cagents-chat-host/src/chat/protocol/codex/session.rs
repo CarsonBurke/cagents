@@ -85,6 +85,7 @@ impl Codex {
         if !self.turn_boundary.confirm_start(id) {
             return false;
         }
+        self.reports_taken(step);
         TurnBoundary::Started.publish(&mut step.events);
         TurnBoundary::StartConfirmed.publish(&mut step.events);
         true
@@ -1795,7 +1796,11 @@ impl Codex {
                 }
             }
             if turn["status"] == "interrupted" {
-                items.push(stopped_marker(turn_id));
+                let mut marker = stopped_marker(turn_id);
+                if self.stopped_by_updates.contains(turn_id) {
+                    chat::explain_stop(&mut marker, chat::STOPPED_BY_UPDATE_NOTICE);
+                }
+                items.push(marker);
             }
         }
         if !earlier {

@@ -938,7 +938,7 @@ impl FiringState {
     }
 
     /// How the state reads to a person. A firing's own
-    /// [`Firing::state_label`] also tells a wait for an agent slot apart.
+    /// [`Firing::state_label`] also says what it waits for.
     pub fn label(self) -> &'static str {
         match self {
             Self::Prechecking => "Checking",
@@ -1010,23 +1010,66 @@ pub struct Firing {
 
 /// What a firing reads as while it waits for an agent slot.
 pub const AWAITING_AGENT_SLOT: &str = "Waiting for an agent slot";
+/// What a firing reads as while its account has no usage left, is signed out,
+/// or its provider has no capacity for its model. Its diagnostic opens with
+/// the same words, and goes on with which account and until when.
+pub const AWAITING_USAGE: &str = "Waiting for usage";
+pub const AWAITING_SIGN_IN: &str = "Waiting for a sign-in";
+pub const AWAITING_CAPACITY: &str = "Waiting for the model";
+/// What a firing reads as while its run could not start, with nothing sent
+/// yet, and is tried again. Its diagnostic goes on with why.
+pub const AWAITING_RETRY: &str = "Trying again";
 
 impl Firing {
-    /// Whether this firing waits for an agent slot: refused a run for the
-    /// agent concurrency limit, it keeps its automation, accepted with no run,
-    /// until one frees.
-    pub fn awaits_agent_slot(&self) -> bool {
+    /// Whether this firing waits to start: refused a run for the agent
+    /// concurrency limit, or for want of a usable account, it keeps its
+    /// automation, accepted with no run, until it can have one.
+    pub fn awaits_start(&self) -> bool {
         self.state == FiringState::Accepted && self.run.is_none()
     }
 
-    /// How this firing's state reads to a person: a wait for an agent slot
-    /// says so, rather than reading as queued to start.
-    pub fn state_label(&self) -> &'static str {
-        if self.awaits_agent_slot() {
-            AWAITING_AGENT_SLOT
-        } else {
-            self.state.label()
+    /// Why this firing waits, where it does for something other than its turn:
+    /// to start, or to go on after its account or model stopped it.
+    pub fn waits_for(&self) -> Option<&'static str> {
+        if self.state != FiringState::Accepted {
+            return None;
         }
+        self.waits_for_account()
+            .or_else(|| self.says(AWAITING_RETRY).then_some(AWAITING_RETRY))
+            .or_else(|| {
+                (self.awaits_start() || self.says(AWAITING_AGENT_SLOT))
+                    .then_some(AWAITING_AGENT_SLOT)
+            })
+    }
+
+    /// As [`waits_for`](Self::waits_for), for a wait that ends with its
+    /// account or model rather than with a free slot.
+    pub fn waits_for_account(&self) -> Option<&'static str> {
+        [AWAITING_USAGE, AWAITING_SIGN_IN, AWAITING_CAPACITY]
+            .into_iter()
+            .find(|label| self.state == FiringState::Accepted && self.says(label))
+    }
+
+    /// Why its run could not start, where it is tried again.
+    pub fn retry_cause(&self) -> Option<&str> {
+        self.diagnostic
+            .as_deref()?
+            .strip_prefix(AWAITING_RETRY)?
+            .strip_prefix(": ")
+    }
+
+    /// Whether its diagnostic opens with `label`.
+    fn says(&self, label: &str) -> bool {
+        self.diagnostic
+            .as_deref()
+            .and_then(|diagnostic| diagnostic.strip_prefix(label))
+            .is_some_and(|rest| rest.starts_with(':'))
+    }
+
+    /// How this firing's state reads to a person: one that waits says what
+    /// for, rather than reading as queued to start.
+    pub fn state_label(&self) -> &'static str {
+        self.waits_for().unwrap_or_else(|| self.state.label())
     }
 }
 

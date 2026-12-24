@@ -240,6 +240,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
+        stopped_by_update: false,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame(content),
@@ -6793,6 +6794,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
+        stopped_by_update: false,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
@@ -6803,6 +6805,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
+        stopped_by_update: false,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
@@ -11898,6 +11901,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
+        stopped_by_update: false,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame.clone(),
@@ -17712,6 +17716,82 @@ fn a_confirmed_stop_survives_reopening_without_a_provider_record() {
     assert_eq!(last.id, "done:stopped");
     assert!(chat::is_stopped_notice(&last.content));
     assert_eq!(earlier[earlier.len() - 2].id, "toolu_stop");
+}
+
+/// Claude Code records an update's interruption as it does the person's own.
+#[test]
+fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
+    const STOP: &str = "[Request interrupted by user]";
+    let prompt = |uuid: &str| json!({"type":"user","uuid":uuid,"message":{"role":"user","content":"Check the logs"}});
+    let answer = json!({"type":"assistant","uuid":"answer","message":{"id":"msg_answer","role":"assistant",
+        "content":[{"type":"text","text":"Checking"}]}});
+    let stops = |frames: &[Value], receipts: Vec<StopReceipt>| {
+        let mut transcript = tempfile::NamedTempFile::new().unwrap();
+        for frame in frames {
+            writeln!(transcript, "{frame}").unwrap();
+        }
+        let mut history = History::index_through(
+            transcript.reopen().unwrap(),
+            "4a6def45-da52-4c57-a1bc-1932312dab8e",
+            4096,
+            16,
+            receipts,
+            &HashSet::from(["update".to_owned()]),
+            None,
+        )
+        .unwrap();
+        let step = Claude::default()
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
+        last_items(&step.events)
+            .into_iter()
+            .filter_map(|item| match item.content {
+                ItemContent::Delivery { summary, .. } => Some((item.id, summary)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let shown = |id: &str, summary: &str| (id.to_owned(), summary.to_owned());
+
+    // The person's stops before and after it stay theirs.
+    let mut frames = vec![
+        prompt("before"),
+        stop_record_frame("theirs", STOP),
+        prompt("updated"),
+        answer.clone(),
+        stop_record_frame("update", STOP),
+        prompt("after"),
+        stop_record_frame("theirs-later", STOP),
+    ];
+    assert_eq!(
+        stops(&frames, Vec::new()),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_NOTICE),
+        ]
+    );
+
+    // Nothing says when a stop only cagents recorded was made.
+    let receipt = StopReceipt {
+        id: "saved:stopped".into(),
+        anchors: vec!["answer".into()],
+    };
+    assert_eq!(
+        stops(&[prompt("updated"), answer], vec![receipt]),
+        [shown("saved:stopped", chat::STOPPED_NOTICE)]
+    );
+
+    // So does their stop of work that ran later without a prompt, where the
+    // update left no record of its own.
+    frames.drain(4..6);
+    assert_eq!(
+        stops(&frames, Vec::new()),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_NOTICE),
+        ]
+    );
 }
 
 #[test]

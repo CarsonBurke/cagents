@@ -9,8 +9,8 @@ use super::super::{
 };
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, channel_open, decode, encode, is_live_agent, pin_agent_directory_in,
-    read_agent, require_checkout, require_placement, saved_conversation,
+    advance_agent_run_in, channel_open, decode, encode, is_live_agent, limits,
+    pin_agent_directory_in, read_agent, require_checkout, require_placement, saved_conversation,
 };
 use crate::{
     agent_execution::{
@@ -19,15 +19,23 @@ use crate::{
         Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
+    chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+/// What the daemon settled for a request before it is accepted.
 #[derive(Default)]
-struct Selection<'a> {
-    spec: Option<&'a Spec>,
-    directory: Option<DirectoryIdentity>,
+pub(in crate::host) struct Selection<'a> {
+    /// How a new agent launches, with its account chosen.
+    pub(in crate::host) spec: Option<&'a Spec>,
+    /// The working directory the caller opened and checked for a new agent.
+    /// It is recorded with the agent, so no start can find the agent accepted
+    /// without the directory it was accepted in.
+    pub(in crate::host) directory: Option<DirectoryIdentity>,
+    /// What the prompt carries; see [`Registry::agent_request_attachments`].
+    pub(in crate::host) attachments: &'a [chat::Attachment],
 }
 
 impl Registry {
@@ -39,18 +47,14 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        self.submit_agent_with_spec(origin, request, None, None, None, now_ms)
+        self.submit_agent_with_spec(origin, request, Selection::default(), None, now_ms)
     }
 
-    /// `directory` identifies the working directory the caller opened and
-    /// checked for a new agent. It is recorded with the agent, so no start
-    /// can find the agent accepted without the directory it was accepted in.
-    pub(crate) fn submit_agent_with_spec(
+    pub(in crate::host) fn submit_agent_with_spec(
         &mut self,
         origin: &Origin,
         request: &Submit,
-        selected: Option<&Spec>,
-        directory: Option<DirectoryIdentity>,
+        selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
@@ -63,10 +67,7 @@ impl Registry {
             &tx,
             origin,
             request,
-            Selection {
-                spec: selected,
-                directory,
-            },
+            selection,
             acknowledge_interrupted,
             now_ms,
             limits,
@@ -116,6 +117,7 @@ impl Registry {
         let selection = Selection {
             spec: selected,
             directory,
+            attachments: &[],
         };
         let mut execution = execution.clone();
         // The caller's command key lives in command_run_receipts. An older
@@ -386,6 +388,29 @@ impl Registry {
              VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', 1, ?6)",
             params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(request)?, encode(&run)?],
         ).map_err(|error| error.to_string())?;
+        if !selection.attachments.is_empty() {
+            tx.execute(
+                "UPDATE agent_runs SET request = json_set(request, '$.attachments', json(?2))
+                 WHERE id = ?1",
+                params![run.id.to_string(), encode(&selection.attachments)?],
+            )
+            .map_err(|error| error.to_string())?;
+        } else if let Some(first) = request
+            .idempotency_key
+            .strip_prefix(super::RESUMED_SIGN_IN_KEY)
+        {
+            // The agent's first prompt again, with what it carried.
+            tx.execute(
+                "UPDATE agent_runs SET request = json_set(request, '$.attachments',
+                     json((SELECT json_extract(f.request, '$.attachments') FROM agent_runs f
+                      WHERE f.id = ?2 AND f.agent = agent_runs.agent)))
+                 WHERE id = ?1 AND EXISTS(SELECT 1 FROM agent_runs f
+                     WHERE f.id = ?2 AND f.agent = agent_runs.agent
+                       AND json_extract(f.request, '$.attachments') IS NOT NULL)",
+                params![run.id.to_string(), first],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if let Some(interrupted) = acknowledge_interrupted {
             tx.execute(
                 "INSERT INTO agent_run_continuations(interrupted, continuation) VALUES (?1, ?2)",
@@ -502,7 +527,8 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
 /// caller's to wait on or close. A run holds
 /// one while it is its agent's head and unfinished, or while its interruption
 /// is unacknowledged and its agent is open. Runs queued behind a head wait
-/// for it and hold nothing.
+/// for it and hold nothing, and neither does an automation's run that waits
+/// for its account, which may take days.
 fn concurrency_refusal(
     db: &Connection,
     origin_json: &str,
@@ -515,11 +541,13 @@ fn concurrency_refusal(
              WHERE (r.state IN ('accepted', 'running', 'waiting')
                     AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                    AND NOT ({held} AND json_extract(a.origin, '$.Automation') IS NOT NULL)
                     AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
                         AND {UNACKNOWLEDGED_INTERRUPTION}))
                 OR ({UNACKNOWLEDGED_INTERRUPTION}
                     AND EXISTS(SELECT 1 FROM live_agents WHERE id=r.agent))
-             ORDER BY r.rowid"
+             ORDER BY r.rowid",
+            held = limits::HELD,
         ))
         .map_err(|error| error.to_string())?;
     let rows = query

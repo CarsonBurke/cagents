@@ -109,6 +109,26 @@ fn a_chat_that_left_a_command_running_is_not_said_to_work() {
     assert_eq!(app.keeps_going(card), Some(Keeps::LeftRunning));
 }
 
+/// A chat whose messages still wait to be sent keeps them when its tab
+/// closes. Ending it asks nothing for them, as reopening it brings them back.
+#[test]
+fn a_chat_with_messages_waiting_keeps_going_without_its_tab() {
+    let mut app = context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("waiting"));
+    in_channels(&mut app, &[card], &[]);
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("the card holds a chat");
+    };
+    runtime.hold_followup("next task".into());
+    app.sidebar_state.clear_agent_activity(card);
+
+    assert_eq!(app.keeps_going(card), Some(Keeps::Queued));
+    drop(app.update(Message::EndCard(card)));
+    assert!(app.dialogs.chat_close_confirm.is_none());
+    assert!(!is_open(&app, card));
+    assert_eq!(app.durable.kept_chat_drafts[&card].text, "next task");
+}
+
 /// A chat that is done and seen closes as it always did.
 #[test]
 fn closing_a_finished_chat_ends_it() {

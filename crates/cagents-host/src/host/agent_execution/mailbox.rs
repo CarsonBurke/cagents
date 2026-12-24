@@ -52,6 +52,7 @@ use crate::{
     host::{
         chat::Availability,
         model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
+        unfinished::Who,
     },
     model::{MessageId, RunId, TerminalId},
 };
@@ -514,8 +515,8 @@ impl AgentDelivery {
     }
 }
 
-/// The person interrupted `chat`: whatever cagents itself wrote to it that no
-/// provider has is never said.
+/// The person interrupted or closed `chat`: whatever cagents itself wrote to it
+/// that no provider has is never said.
 pub(super) fn interrupted(host: &SharedHost, chat: TerminalId) {
     let Some(registry) = host.services().execution_registry() else {
         return;
@@ -543,6 +544,9 @@ fn withdraw_own(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .withdraw_cagents_messages(recipient, super::WITHDRAWN, super::now())?;
+    if let Some(work) = host.services().work() {
+        work.news_unsaid(&withdrawn.unsaid);
+    }
     if withdrawn.runs > 0 {
         super::announce(host, registry);
     }
@@ -554,8 +558,8 @@ fn withdraw_own(
 }
 
 /// Whether `message`, about to be handed to `session` of `recipient`, is
-/// cagents' own and stays unsaid, since the person stopped that conversation.
-/// Any other message may set it to work again, and what cagents wrote does not
+/// cagents' own and stays unsaid, since the person stopped that conversation or
+/// it has read meanwhile all the message tells. Any other message may set it to work again, and what cagents wrote does not
 /// follow it there. Where nothing tells who was stopped, cagents says nothing.
 fn stays_unsaid(
     host: &SharedHost,
@@ -570,7 +574,7 @@ fn stays_unsaid(
         session,
     );
     let withdrawn = match halted {
-        Ok(Some(false)) => return Ok(false),
+        Ok(Some(false)) => return already_read(host, registry, message, recipient, session),
         Ok(_) => withdraw_own(host, registry, recipient),
         Err(error) => Err(error),
     };
@@ -582,6 +586,34 @@ fn stays_unsaid(
             Ok(false)
         }
     }
+}
+
+/// Whether `message` tells `recipient` only what it has read itself since. It
+/// then counts as read.
+fn already_read(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    message: &Message,
+    recipient: Lineage,
+    session: TerminalId,
+) -> Result<bool, String> {
+    if !message.from.is_cagents()
+        || !host
+            .services()
+            .work()
+            .is_some_and(|work| work.news_is_read(message.id))
+    {
+        return Ok(false);
+    }
+    let receipt = Receipt {
+        ids: vec![message.id],
+    };
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .acknowledge_messages(Some(recipient), Some(session), &receipt, super::now())
+        .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Whether the run `request` asks for, about to reach the provider of
@@ -1031,6 +1063,7 @@ fn leave_as(
     }: Sender,
     outgoing: Outgoing,
 ) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
+    let stops = crate::host::unfinished::stops(host);
     // Read first, as the listing takes the registry lock itself.
     let listing = directory::list(
         host,
@@ -1045,7 +1078,7 @@ fn leave_as(
     let now = super::now();
     // The linked computers that take their sessions' mail now.
     let relayed_peers = host.peers().relayed_peers();
-    let (message, reach, recipient) = {
+    let (message, reach, recipient, wrote) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
@@ -1140,8 +1173,15 @@ fn leave_as(
         } else {
             registry.post_message(&message)?;
         }
-        (message, reach, recipient)
+        let wrote = match to {
+            Some(to) => writes(&registry, &origin, &message.from, to)?,
+            None => None,
+        };
+        (message, reach, recipient, wrote)
     };
+    if let Some((chat, who)) = wrote {
+        crate::host::unfinished::wrote(host, chat, who, stops);
+    }
     let members = message.to.lineage.map_or_else(Vec::new, |lineage| {
         listing
             .members()
@@ -1157,6 +1197,33 @@ fn leave_as(
         },
         members,
     ))
+}
+
+/// The session of `to` whose Stop a message `from` a caller of `origin` can
+/// lift, and as whom: the person, or the agent that started the one it is for.
+fn writes(
+    registry: &crate::host::model::Registry,
+    origin: &Origin,
+    from: &Party,
+    to: Lineage,
+) -> Result<Option<(TerminalId, Who)>, String> {
+    let agent = registry.agent_of_lineage(to)?;
+    let who = match from.lineage {
+        None if *origin == Origin::User && from.device.is_none() => Who::Person,
+        Some(parent)
+            if agent
+                .as_ref()
+                .is_some_and(|agent| agent.origin == Origin::Child { parent }) =>
+        {
+            Who::Owner
+        }
+        _ => return Ok(None),
+    };
+    let newest = registry.lineage_succession(to)?.first().copied();
+    let bound = agent
+        .and_then(|agent| agent.session)
+        .map(|session| session.id());
+    Ok(Some((bound.or(newest).unwrap_or(to.0), who)))
 }
 
 /// The session of `lineage` a message reaches, as the listing reports it: a
@@ -1611,7 +1678,7 @@ impl Handle {
         self.wake();
     }
 
-    pub(super) fn continuations(&self) -> &super::continuation::Continuations {
+    pub(in crate::host) fn continuations(&self) -> &super::continuation::Continuations {
         &self.0.continuations
     }
 
@@ -2668,7 +2735,6 @@ impl Handle {
                 recipient,
                 now,
                 chat.handle.accepts_mailbox_evidence(),
-                entry != chat::runtime::CourierEntry::Steer && chat.handle.accepts_cagents_frames(),
             )?;
             &together
         };
@@ -2720,14 +2786,14 @@ impl Handle {
     /// carries: every one deliverable to its recipient, oldest first, up to
     /// the size of one prompt. An agent cagents hosts takes messages as runs,
     /// one each, so one that takes this one as a message takes it alone.
-    /// Those cagents itself sent wait unless `takes_cagents`.
+    /// Those cagents itself sent go in a prompt of their own, which shows as
+    /// cagents' and not as anyone else's.
     fn together(
         &self,
         message: &Message,
         recipient: crate::agent_execution::Lineage,
         now: u64,
         accepts_evidence: bool,
-        takes_cagents: bool,
     ) -> Result<Vec<Message>, String> {
         let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let takes_runs = match registry.lineage_agent(recipient)? {
@@ -2739,7 +2805,7 @@ impl Handle {
         }
         let mut waiting = registry.deliverable_to(recipient, now)?;
         drop(registry);
-        waiting.retain(|waiting| takes_cagents || !waiting.from.is_cagents());
+        waiting.retain(|waiting| waiting.from.is_cagents() == message.from.is_cagents());
         if !waiting.iter().any(|waiting| waiting.id == message.id) {
             waiting.insert(0, message.clone());
         }

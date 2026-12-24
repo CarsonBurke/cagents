@@ -89,6 +89,7 @@ pub(in crate::app) fn prepare_texts(
     let side = |text: String| DiffSide::Text {
         bytes: text.len() as u64,
         text,
+        executable: false,
     };
     prepare(
         &DiffContent::Comparison {
@@ -119,7 +120,7 @@ impl Prepared {
         width: f32,
         theme: crate::settings::SyntaxTheme,
         sides: patch_view::Sides,
-        on_event: impl Fn(patch_view::Event) -> Message,
+        on_event: impl Fn(patch_view::Event) -> Message + 'a,
     ) -> Element<'a, Message> {
         match self {
             Self::Same => design::body("Both sides hold the same text.").into(),
@@ -139,6 +140,8 @@ impl Prepared {
                         wrap: false,
                         theme,
                         sides,
+                        asks: false,
+                        place: patch_view::Place::default(),
                     },
                     on_event,
                 )
@@ -167,6 +170,7 @@ mod tests {
         DiffSide::Text {
             text: text.into(),
             bytes: text.len() as u64,
+            executable: false,
         }
     }
 
