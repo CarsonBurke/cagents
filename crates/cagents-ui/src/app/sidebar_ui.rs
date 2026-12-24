@@ -701,12 +701,11 @@ impl Cagents {
                         )
                     })
                     .unwrap_or_default();
-                self.dialogs.pull_request_generation =
-                    self.dialogs.pull_request_generation.wrapping_add(1);
-                self.dialogs.pull_request = Some(PullRequestDialog {
+                self.open_pull_request_dialog(PullRequestDialog {
                     project_id,
                     repository,
                     worktree,
+                    branch: head.clone(),
                     base,
                     head,
                     title: String::new(),
@@ -714,9 +713,8 @@ impl Cagents {
                     draft: false,
                     retry_confirmation: None,
                     candidate: None,
-                });
-                iced::widget::operation::focus(pull_request_dialog_focus_id())
-                    .map(cosmic::Action::App)
+                    edited: false,
+                })
             }
             SidebarAction::NewChannel { project_id } => {
                 self.handle_channel_ui(channel_ui::Action::Create(project_id))
