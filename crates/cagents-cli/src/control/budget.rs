@@ -189,8 +189,8 @@ pub(super) fn hint<S: AsRef<str>>(steps: &[(S, &str)], width: usize) -> String {
 }
 
 /// `line`, broken onto lines of at most `width` columns, at a space where it
-/// has one. Each after the first is indented, so text that runs past the
-/// width can't pass for a line of its own.
+/// has one, which stays at the end of its line. Each after the first is
+/// indented, so text that runs past the width can't pass for a line of its own.
 pub(super) fn folded(line: &str, width: usize) -> String {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     const INDENT: &str = "  ";
@@ -204,7 +204,7 @@ pub(super) fn folded(line: &str, width: usize) -> String {
                 Some(space) if space > INDENT.len() => row.split_off(space + 1),
                 _ => String::new(),
             };
-            folded.push_str(row.trim_end());
+            folded.push_str(&row);
             folded.push('\n');
             row = format!("{INDENT}{rest}");
             columns = row.width();
@@ -273,16 +273,11 @@ mod tests {
         assert_eq!(folded("Name: short", 20), "Name: short");
         assert_eq!(
             folded("Name: one two three four", 14),
-            "Name: one two\n  three four"
+            "Name: one two \n  three four"
         );
         assert_eq!(folded("  abcdefgh", 6), "  abcd\n  efgh");
         let padded = folded(&format!("  a{}Account: b", " ".repeat(50)), 20);
-        assert!(
-            padded
-                .lines()
-                .skip(1)
-                .all(|line| { line.is_empty() || line.starts_with("  ") })
-        );
+        assert!(padded.lines().skip(1).all(|line| line.starts_with("  ")));
         assert!(padded.ends_with("  Account: b"), "{padded}");
     }
 

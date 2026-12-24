@@ -96,7 +96,8 @@ pub(super) fn list(context: &ServiceRequestContext) -> Result<CommandOutput, App
 /// An agent may read a request of its own; the daemon refuses it any other.
 pub(super) fn show(id: Uuid, context: &ServiceRequestContext) -> Result<CommandOutput, AppError> {
     let by_agent = human_output() && context.hosted_agent();
-    show_from(id, by_agent, &mut Connection::open(context)?)
+    let width = super::super::budget::line_width();
+    show_from(id, by_agent, width, &mut Connection::open(context)?)
 }
 
 pub(super) fn resolve(
@@ -140,7 +141,10 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
                     proposal.id.to_string(),
                     proposal.revision.to_string(),
                     one_line(&proposal.name, &written_out),
-                    super::super::format::project_location(&proposal.repository),
+                    exact(
+                        &super::super::format::project_location(&proposal.repository),
+                        &written_out,
+                    ),
                 ]
             })
             .collect(),
@@ -167,6 +171,7 @@ fn list_from(daemon: &mut impl Daemon) -> Result<CommandOutput, AppError> {
 fn show_from(
     id: Uuid,
     by_agent: bool,
+    width: usize,
     daemon: &mut impl Daemon,
 ) -> Result<CommandOutput, AppError> {
     let Response::Proposal(proposal) = daemon
@@ -195,7 +200,7 @@ fn show_from(
         &View {
             by_agent,
             now_ms: now_ms(),
-            width: super::super::budget::line_width(),
+            width,
         },
     );
     Ok(CommandOutput {
@@ -306,14 +311,19 @@ fn decided(proposal: &Proposal, message: String) -> AppError {
     }
 }
 
-/// `text` an agent wrote, as one line that can't redraw the terminal or push
-/// its end out of sight. Sets `written_out` where it held what doesn't show.
-fn one_line(text: &str, written_out: &Cell<bool>) -> String {
+/// `text` an agent wrote, as one line that can't redraw the terminal, its
+/// spaces kept as a path needs. Sets `written_out` where it held what doesn't
+/// show.
+fn exact(text: &str, written_out: &Cell<bool>) -> String {
     let shown = reveal_line(text);
     written_out.set(written_out.get() || shown.is_some());
-    shown
-        .as_deref()
-        .unwrap_or(text)
+    shown.unwrap_or_else(|| text.to_owned())
+}
+
+/// [`exact`] with each run of spaces as one, so padding can't push the end of
+/// a name out of sight.
+fn one_line(text: &str, written_out: &Cell<bool>) -> String {
+    exact(text, written_out)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -333,12 +343,13 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
     let definition = &proposal.definition;
     let agent = &definition.agent;
     let written_out = Cell::new(false);
-    let fact = |label: &str, value: &str| {
+    let path = |label: &str, value: &str| {
         super::super::budget::folded(
-            &format!("{label}: {}", one_line(value, &written_out)),
+            &format!("{label}: {}", exact(value, &written_out)),
             view.width,
         )
     };
+    let fact = |label: &str, value: &str| path(label, &one_line(value, &written_out));
     let state = match proposal.state {
         ProposalState::Pending if view.by_agent => "Waiting for the user's answer".to_owned(),
         ProposalState::Pending => "Waiting for your answer".into(),
@@ -354,7 +365,7 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             format!("Worktree {}", super::super::format::location(path, None))
         }
         Some(Placement::Channel(id)) => match &proposal.channel_title {
-            Some(title) => format!("Channel {title}"),
+            Some(title) => format!("Channel {}", one_line(title, &written_out)),
             None => format!("Channel {id}"),
         },
         None => "A new channel named after it".into(),
@@ -398,15 +409,15 @@ fn proposal_human(proposal: &Proposal, asker: &str, account: &str, view: &View) 
             agent.reasoning_effort.as_deref().unwrap_or(default),
         ),
         fact("Permissions", &permissions),
-        fact(
+        path(
             "Project",
             &super::super::format::project_location(&agent.target.repository),
         ),
-        fact(
+        path(
             "Directory",
             &super::super::format::location(&agent.target.directory, None),
         ),
-        fact("Shown in", &place),
+        path("Shown in", &place),
     ];
     let mut quote = |heading: String, text: &str| {
         lines.push(heading);

@@ -122,6 +122,7 @@ fn a_request_shows_everything_approving_it_would_allow() {
     let output = show_from(
         id,
         false,
+        120,
         &mut stub(|request| {
             assert_eq!(request, Request::Proposal { id });
             Ok(Response::Proposal(Box::new(proposal.clone())))
@@ -294,6 +295,33 @@ fn padded_text_cannot_pass_for_a_fact() {
             .any(|line| line.starts_with("  ") && line.trim() == "Permissions: Ask"),
         "{human}"
     );
+}
+
+#[test]
+fn a_path_keeps_every_space_even_where_it_wraps() {
+    let mut proposal = proposal(ProposalState::Pending);
+    let target = &mut proposal.definition.agent.target;
+    target.repository = "/work/a  b/.git".into();
+    target.directory = "/work/a  b/docs".into();
+    target.placement = Some(Placement::Worktree {
+        repository: "/work/a  b/.git".into(),
+        path: "/work/c   d".into(),
+    });
+    let human = proposal_human(&proposal, "You", "Auto", &view(false, 120));
+    for line in [
+        "Project: /work/a  b",
+        "Directory: /work/a  b/docs",
+        "Shown in: Worktree /work/c   d",
+    ] {
+        assert!(human.lines().any(|shown| shown == line), "{line}: {human}");
+    }
+    let directory = format!("/work/{}  end", "a   b ".repeat(20));
+    proposal.definition.agent.target.directory = directory.clone().into();
+    let human = proposal_human(&proposal, "You", "Auto", &view(false, 60));
+    let (_, wrapped) = human.split_once("Directory: ").unwrap();
+    let (wrapped, _) = wrapped.split_once("\nShown in: ").unwrap();
+    assert!(wrapped.contains('\n'), "{human}");
+    assert_eq!(wrapped.replace("\n  ", ""), directory);
 }
 
 #[test]
