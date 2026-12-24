@@ -2262,6 +2262,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 iced::advanced::text::Difference::Bounds => paragraph.resize(shape.bounds),
                 iced::advanced::text::Difference::Shape => {
                     state.paragraph.take();
+                    state.stop_lines.take();
                 }
             }
         }
@@ -2404,7 +2405,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         }
         match event {
             // A press moves the keyboard to what it lands on.
-            Event::Mouse(mouse::Event::ButtonPressed(_)) if state.focused_link.is_some() => {
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
+                if state.focused_link.is_some() =>
+            {
                 state.focused_link = None;
                 shell.request_redraw();
             }
