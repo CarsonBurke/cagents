@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, items::ItemRef, steward::Mode},
+    candidates::{Candidate, steward::Mode},
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, tooltip},
     model::TerminalId,
@@ -691,7 +691,7 @@ impl<'a> View<'a> {
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
         if let Some((queue, item)) = steward.zip(entry.item) {
             button = context_menu_lazy(button, move || {
-                let choices = steward_ui::choices(queue, &ItemRef::of(item));
+                let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
             });
         }

@@ -2658,6 +2658,30 @@ fn a_row_says_where_its_work_is_in_the_steward_queue() {
     assert!(!row_name(&state).contains("steward"));
 }
 
+#[test]
+fn a_menu_opened_on_one_of_several_selected_rows_marks_them_all() {
+    let items = [
+        branch("atlas", "a", "First", 1),
+        branch("atlas", "b", "Second", 2),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    let queue = steward::Queue::default();
+    let marked = |state: &State, selected| {
+        let choices = state.steward_choices(&queue, &items[0], selected);
+        let Some(steward_ui::Command::Ask(steward::Request::Mark { items, .. })) =
+            choices[0].command.clone()
+        else {
+            panic!("the first marks");
+        };
+        items
+    };
+    let all: Vec<_> = items.iter().map(ItemRef::of).collect();
+    assert_eq!(marked(&state, false), all[..1]);
+    state.update(Action::SelectAll);
+    assert_eq!(marked(&state, true), all);
+    assert_eq!(marked(&state, false), all[..1], "one outside the selection");
+}
+
 /// The selected rows are marked together, in the list's order, and stay
 /// selected.
 #[test]

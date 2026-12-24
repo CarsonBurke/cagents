@@ -681,6 +681,23 @@ impl State {
             })
     }
 
+    /// What the menu of `item`'s row offers for the steward queue: opened on
+    /// one of several selected, it is about them all.
+    fn steward_choices(
+        &self,
+        queue: &steward::Queue,
+        item: &crate::work::Item,
+        selected: bool,
+    ) -> Vec<steward_ui::Choice> {
+        if selected {
+            let all: Vec<_> = self.stewardable().map(ItemRef::of).collect();
+            if all.len() > 1 {
+                return steward_ui::choices_for_all(&all);
+            }
+        }
+        steward_ui::choices(queue, &ItemRef::of(item))
+    }
+
     /// What keeps the agents on `row` from finishing, by their chats: those in
     /// its worktree, and the one that filed it unless it has gone on to other
     /// work, as the board no longer lists it once it exits. Nothing while an
