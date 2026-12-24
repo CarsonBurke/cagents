@@ -1597,8 +1597,8 @@ restarts are decided afterwards. Each decision appears in the session's
 transcript, such as "Approved by Permission reviewer: …", and under
 **Decisions** on the automation's page, where selecting one opens its session. A
 waiting prompt says whether an automation is deciding it, will decide it, will
-try it again or has left it for you, and offers **Turn off for this session**,
-which holds for the sessions that resume it; the session's permissions menu has
+try it again or has left it for you, and offers **Turn off for this chat**,
+which holds for the chats that resume it; the chat's permissions menu has
 the same switch. Only you can change these settings; an agent's request is
 refused.
 
@@ -1972,12 +1972,12 @@ appear once they connect.
 ### Resume from the command line
 
 Without a window, as on a headless machine after a reboot, resume them from the
-CLI. `cagents resume` on its own lists the stopped sessions that can be
-resumed, with the reason each one stopped, such as a provider whose sign-in
+CLI. `cagents resume` on its own lists the stopped chats that can be
+resumed, with the reason each one stopped, such as an agent whose sign-in
 needs attention, and how many more only their panes in the app can reopen. It
-resumes nothing. Then resume sessions by session, lineage or agent ID, or a
+resumes nothing. Then resume chats by session, lineage or agent ID, or a
 prefix of at least four characters, as `cagents send` takes them, or every
-stopped session in a scope:
+stopped chat in a scope:
 
 ```sh
 cagents resume                      # list what can be resumed
