@@ -394,7 +394,7 @@ impl<Message> Widget<Message, Theme, Renderer> for TwoLines<'_, Message> {
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         if tree.state.downcast_ref::<State>().two {
-            super::paragraph_node(layout.bounds(), &self.content, self.id.clone())
+            super::paragraph_node(layout, &self.content, self.id.clone())
         } else {
             self.single
                 .as_widget()

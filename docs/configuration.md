@@ -182,6 +182,9 @@ quick_chat = ["Ctrl+Shift+A"]
 go_back = ["Alt+Left"]
 go_forward = ["Alt+Right"]
 go_to_line = ["Ctrl+G"]
+search_files = ["Ctrl+Alt+F"]
+review_next_pull_request = ["Alt+PageDown"]
+review_previous_pull_request = ["Alt+PageUp"]
 
 [notifications]
 enabled = true
@@ -607,9 +610,11 @@ them back as version 3 the next time it saves.
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
-  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
-  existing binding is kept and the new action stays unbound (`[]`) until you
-  give it a free chord.
+  `go_to_line` (Ctrl+G), `search_files` (Ctrl+Alt+F),
+  `review_next_pull_request` (Alt+PageDown), and
+  `review_previous_pull_request` (Alt+PageUp). If another action already uses
+  that chord, the existing binding is kept and the new action stays unbound
+  (`[]`) until you give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty
   list. A conflicting binding that you set yourself is still an error.
 
