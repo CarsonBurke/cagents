@@ -2566,7 +2566,9 @@ impl StateStore {
     /// the content that could not be decoded, which a later build that can
     /// decode it restores. The window never held the card, so a snapshot that
     /// leaves it out has not closed it, and the save path does not tombstone
-    /// it. Where it sits in the workspace is not kept: the window's channels
+    /// it. What was written in such a chat and not sent stays stored with it,
+    /// and is in the state returned for a pane that shows the chat again.
+    /// Where it sits in the workspace is not kept: the window's channels
     /// no longer list it. A copy of the card offered later, such as the pane a
     /// shared view still holds, replaces the record as an ordinary write
     /// against the generation reported in [`RestoredWorkspace::unrestored`].
@@ -2711,21 +2713,23 @@ impl StateStore {
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
         let open_chats = open_chat_sessions(&state.cards);
+        let shown_or_unrestored =
+            |id: &CardId| open_chats.contains_key(id) || unrestored.contains_key(id);
         state.chat_draft_deliveries.retain(|id, delivery| {
-            open_chats
+            open_chats.get(id).map_or_else(
+                || unrestored.contains_key(id),
+                |session| delivery.matches_session(session),
+            ) && state
+                .chat_drafts
                 .get(id)
-                .is_some_and(|session| delivery.matches_session(session))
-                && state
-                    .chat_drafts
-                    .get(id)
-                    .is_some_and(|text| delivery.matches_draft(text))
+                .is_some_and(|text| delivery.matches_draft(text))
                 && state
                     .chat_draft_attachments
                     .get(id)
                     .is_none_or(Vec::is_empty)
         });
         state.chat_drafts_sending.retain(|id, _| {
-            open_chats.contains_key(id)
+            shown_or_unrestored(id)
                 && (state.chat_drafts.contains_key(id)
                     || state.chat_draft_attachments.contains_key(id))
         });
@@ -2735,27 +2739,29 @@ impl StateStore {
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
         state
             .chat_update_held
-            .retain(|id, held| open_chats.contains_key(id) && !held.is_empty());
+            .retain(|id, held| shown_or_unrestored(id) && !held.is_empty());
         state
             .chat_unconfirmed
-            .retain(|id, messages| open_chats.contains_key(id) && !messages.is_empty());
+            .retain(|id, messages| shown_or_unrestored(id) && !messages.is_empty());
         state.chat_waiting_messages.retain(|id, queue| {
-            let Some(source) = open_chats.get(id) else {
+            let source = open_chats.get(id);
+            if source.is_none() && !unrestored.contains_key(id) {
                 return false;
-            };
+            }
             queue.restored = queue
                 .restored
                 .take()
-                .filter(|receipt| receipt.source == source.id);
+                .filter(|receipt| source.is_none_or(|source| receipt.source == source.id));
             !queue.is_empty()
         });
         // A choice applies only to the draft it was made in. A replacement
         // committed before the snapshot that would have dropped the choice
         // does not inherit it.
         state.chat_draft_models.retain(|id, model| {
-            open_chats
-                .get(id)
-                .is_some_and(|session| model.applies_to(session))
+            open_chats.get(id).map_or_else(
+                || unrestored.contains_key(id),
+                |session| model.applies_to(session),
+            )
         });
         for (origin, draft) in &mut state.kept_chat_drafts {
             if draft

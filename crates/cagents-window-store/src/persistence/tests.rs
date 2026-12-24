@@ -9517,6 +9517,195 @@ fn a_projected_copy_replaces_an_undecodable_chat_card() {
     assert_eq!(card.kind, lost.kind);
 }
 
+/// Stores a window with a chat of each kind of unsent work beside a terminal,
+/// then makes the chat's card one this build cannot decode. Returns the
+/// window, that card and its readable content.
+fn window_with_undecodable_chat(
+    path: &std::path::Path,
+) -> (WorkspaceState, CardState, rusqlite::types::Value) {
+    use crate::model::{HeldFor, HeldPromptAnchor, UpdateHeldPrompt};
+
+    let (mut workspace, mut chat) = agent_workspace(crate::agent::Provider::Codex);
+    chat.terminal = None;
+    let anchor = HeldPromptAnchor::new(&chat, Some("u-1".into()));
+    assert!(anchor.is_some());
+    let mut lost = workspace.cards[0].clone();
+    lost.id = CardId::new();
+    lost.title = "conversation".into();
+    lost.kind = CardKind::Chat(chat);
+    workspace.cards.push(lost.clone());
+    let prompt = |text: &str, held_for| UpdateHeldPrompt {
+        text: text.into(),
+        anchor: anchor.clone(),
+        held_for,
+        unsent: true,
+        ..Default::default()
+    };
+    workspace.chat_drafts.insert(lost.id, "typed since".into());
+    workspace.chat_draft_attachments.insert(
+        lost.id,
+        vec![crate::chat::Attachment::file("/project/notes.txt")],
+    );
+    workspace.chat_update_held.insert(
+        lost.id,
+        vec![
+            prompt("goes next", HeldFor::Turn),
+            prompt("for the reader", HeldFor::Reader),
+        ],
+    );
+    workspace.chat_unconfirmed.insert(
+        lost.id,
+        vec![crate::model::UnconfirmedMessage {
+            text: "run the migration".into(),
+            attachments: Vec::new(),
+            mode: crate::chat::PromptMode::Send,
+            sending: crate::model::MessageSending {
+                key: crate::chat::DeliveryKey::new_v4(),
+                service: None,
+            },
+            earlier: Vec::new(),
+        }],
+    );
+    workspace.chat_waiting_messages.insert(
+        lost.id,
+        crate::model::SavedQueue {
+            messages: vec![crate::chat::QueuedMessage::new(
+                "waiting".into(),
+                "Run the tests next".into(),
+            )],
+            ..Default::default()
+        },
+    );
+    let store = StateStore::open(path, boot("chat-boot")).unwrap();
+    SaveLane::default().save(&store, &workspace).unwrap();
+    store.shutdown().unwrap();
+    let connection = Connection::open(path).unwrap();
+    let readable = connection
+        .query_row(
+            "SELECT content_json FROM cards WHERE card_id = ?1",
+            [lost.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE cards SET content_json = '{\"from\":\"a newer build\"}'
+             WHERE card_id = ?1",
+            [lost.id.to_string()],
+        )
+        .unwrap();
+    (workspace, lost, readable)
+}
+
+/// A chat this build cannot decode is not one its reader emptied. What was
+/// written in it and not sent is there for a pane that shows it again, and
+/// for the build that can decode it, whatever this window saves meanwhile.
+#[test]
+fn an_undecodable_chat_keeps_what_was_written_and_not_sent() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let (workspace, lost, readable) = window_with_undecodable_chat(&path);
+    let unsent = |state: &WorkspaceState| {
+        (
+            state.chat_drafts.get(&lost.id).cloned(),
+            state.chat_draft_attachments.get(&lost.id).cloned(),
+            state.chat_update_held.get(&lost.id).cloned(),
+            state.chat_unconfirmed.get(&lost.id).cloned(),
+            state.chat_waiting_messages.get(&lost.id).cloned(),
+        )
+    };
+
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(restored.unrestored.contains_key(&lost.id));
+    assert_eq!(unsent(&restored.state), unsent(&workspace));
+
+    // The window saves what its own panes hold, twice.
+    let mut lane = SaveLane {
+        workspace: restored.state.generation,
+        cards: restored
+            .state
+            .cards
+            .iter()
+            .map(|card| (card.id, card.generation))
+            .chain(restored.unrestored.clone())
+            .collect(),
+    };
+    let survivor = workspace.cards[0].id;
+    let mut shown = restored.state;
+    shown.chat_drafts.clear();
+    shown.chat_draft_attachments.clear();
+    shown.chat_update_held.clear();
+    shown.chat_unconfirmed.clear();
+    shown.chat_waiting_messages.clear();
+    for draft in ["another pane", "another pane, later"] {
+        shown.chat_drafts.insert(survivor, draft.into());
+        lane.save(&store, &shown).unwrap();
+    }
+    store.shutdown().unwrap();
+    drop(store);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE cards SET content_json = ?2 WHERE card_id = ?1",
+            params![lost.id.to_string(), readable],
+        )
+        .unwrap();
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(restored.warnings.is_empty(), "{:?}", restored.warnings);
+    assert_eq!(unsent(&restored.state), unsent(&workspace));
+    assert_eq!(
+        restored.state.chat_drafts[&survivor], "another pane, later",
+        "the window's own panes are saved as they are"
+    );
+}
+
+/// Once a pane shows the chat again, what the window holds for it is all
+/// there is: a message sent from there must not come back from storage.
+#[test]
+fn a_chat_shown_again_keeps_only_what_its_pane_holds() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("state.sqlite3");
+    let (workspace, lost, _) = window_with_undecodable_chat(&path);
+    let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+    let restored = store
+        .load_workspace_restored(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    let mut lane = SaveLane {
+        workspace: restored.state.generation,
+        cards: restored
+            .state
+            .cards
+            .iter()
+            .map(|card| (card.id, card.generation))
+            .chain(restored.unrestored.clone())
+            .collect(),
+    };
+    let mut projected = restored.state;
+    projected.cards.push(lost.clone());
+    projected.chat_update_held.remove(&lost.id);
+    projected.chat_unconfirmed.remove(&lost.id);
+    projected.chat_waiting_messages.remove(&lost.id);
+    projected.chat_drafts.insert(lost.id, "typed again".into());
+    let commit = lane.save(&store, &projected).unwrap();
+    assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+
+    let saved = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    assert_eq!(saved.chat_drafts[&lost.id], "typed again");
+    assert!(!saved.chat_update_held.contains_key(&lost.id));
+    assert!(!saved.chat_unconfirmed.contains_key(&lost.id));
+    assert!(!saved.chat_waiting_messages.contains_key(&lost.id));
+}
+
 #[test]
 fn an_unreadable_chat_handoff_requires_the_exact_source_and_preserves_transcript_offsets() {
     let directory = tempdir().unwrap();
