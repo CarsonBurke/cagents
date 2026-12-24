@@ -519,6 +519,46 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             ),
         ),
         (
+            "session.start_attached",
+            request(
+                96,
+                Call::StartAttached(AttachedStart {
+                    channel: "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44".into(),
+                    provider: "claude".into(),
+                    permission_mode: Some("acceptEdits".into()),
+                    model: None,
+                    reasoning: None,
+                    account: None,
+                    prompt: "Why does the build fail?".into(),
+                    idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e96".into(),
+                    images: vec![ImageUpload {
+                        name: "screen.png".into(),
+                        png_base64: "c2NyZWVu".into(),
+                    }],
+                    files: vec!["5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10".into()],
+                }),
+            ),
+        ),
+        (
+            "welcome start attachments",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::AttachFiles,
+                    Feature::StartAttachments,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
             "welcome attach files",
             server(ServerLine::Welcome(Welcome {
                 api: 1,

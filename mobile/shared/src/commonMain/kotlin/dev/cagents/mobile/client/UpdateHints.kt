@@ -18,6 +18,9 @@ fun photoHint(computer: String): String = "Update cagents on ${named(computer)} 
 /** For attaching a file. */
 fun fileHint(computer: String): String = "Update cagents on ${named(computer)} to send files."
 
+/** Where a new chat would take photos and files, but [computer]'s cagents takes them only in one that has started. */
+fun startAttachmentsHint(computer: String): String = "Update cagents on ${named(computer)} to start a chat with photos or files."
+
 /** Where the changes and pull requests in progress would be listed. */
 fun workHint(computer: String): String = "Update cagents on ${named(computer)} to read changes and pull requests here."
 

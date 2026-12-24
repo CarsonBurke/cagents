@@ -247,6 +247,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun aComputerSaysWhetherANewChatTakesFiles() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start attachments")).welcome.supports(Feature.StartAttachments))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome history")).welcome.supports(Feature.StartAttachments))
+    }
+
+    @Test
     fun accountsSayWhatEachHasLeftAndLimitedSessionsWhenTheyGoOn() {
         val welcome = assertIs<ServerLine.WelcomeLine>(server("welcome usage")).welcome
         assertTrue(welcome.supports(Feature.Usage) && welcome.supports(Feature.LimitWaits))
@@ -875,6 +881,11 @@ class RecordedMessagesTest {
                 "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", Surface.Chat, "codex", null,
                 "Fix the invoice totals.", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e95",
                 model = "gpt-5.5-mini", account = "codex/6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a46",
+            ),
+            "session.start_attached" to Call.StartAttached(
+                "6a0d4c2e-9b1f-4e57-8c3a-7d2e1f0b9a44", "claude", "acceptEdits",
+                "Why does the build fail?", "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e96",
+                listOf(ImageAttachment("screen.png", "c2NyZWVu")), listOf("5b1c7d52-3f0e-4c1a-9a55-0d6f4b7f2f10"),
             ),
             "work.watch" to Call.WatchWork,
             "work.unwatch" to Call.UnwatchWork,

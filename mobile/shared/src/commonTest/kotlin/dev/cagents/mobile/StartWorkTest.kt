@@ -6,6 +6,7 @@ import dev.cagents.mobile.client.CheckoutChoice
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
 import dev.cagents.mobile.client.ModelPick
+import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RemoteController
 import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
@@ -31,6 +32,7 @@ import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PermissionMode
 import dev.cagents.mobile.protocol.StartAccount
@@ -52,6 +54,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
 private const val PROJECT = "/home/person/shop/.git"
@@ -391,6 +394,185 @@ class StartWorkTest {
         assertEquals(channel.param("channel"), last.param("channel"))
         connection.send("""{"type":"ok","id":${last.id},"agent":"a1"}""")
         again.await().getOrThrow()
+    }
+
+    private class Log(override val name: String, private val bytes: ByteArray) : OutgoingFile {
+        override val id = "id of $name"
+        override val size get() = bytes.size.toLong()
+        override val sha256 = "0".repeat(64)
+        override suspend fun read(offset: Long, count: Int) = bytes.copyOfRange(offset.toInt(), offset.toInt() + count)
+    }
+
+    private val serves = arrayOf("start_work", "attach_files", "resume_uploads", "start_attachments")
+    private val screenshot = ImageAttachment("screen.png", "c2NyZWVu")
+    private val log = Log("build.log", ByteArray(10))
+    private val withFiles = StartRequest(
+        StartPlace.NewChannel(PROJECT, "", Checkout.Main), Surface.Chat, "claude", null, "Why does it fail?",
+        images = listOf(screenshot), files = listOf(log),
+    )
+
+    private suspend fun FakeConnection.takesTheLog(held: Int = 0) {
+        val resume = expect("file.resume")
+        assertEquals(log.id, resume.param("upload"))
+        send("""{"type":"ok","id":${resume.id},"received":$held}""")
+        if (held < log.size) ok(expect("file.stage"))
+    }
+
+    private suspend fun FakeConnection.makesTheChannel() {
+        val channel = expect("channel.create")
+        send("""{"type":"ok","id":${channel.id},"channel":"${channel.param("channel")}"}""")
+    }
+
+    @Test
+    fun filesGoBeforeAnythingIsMadeAndWithTheAgent() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val told = mutableListOf<Float?>()
+        starter.onFiles = { told += it }
+        val start = async { starter.start(withFiles) }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val session = connection.expect("session.start_attached")
+        assertEquals("Why does it fail?", session.param("prompt"))
+        val params = session["params"] as JsonObject
+        assertEquals(listOf(log.id), params["files"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(1, params["images"]!!.jsonArray.size)
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().agent)
+        assertEquals(listOf(0f, 1f, null), told)
+        assertTrue(starter.memory.sent("Why does it fail?", listOf(screenshot), listOf(log)))
+        assertFalse(starter.memory.sent("Why does it fail?"))
+        assertEquals(0, controller.uploads.value)
+    }
+
+    @Test
+    fun photosAloneNeedNoUpload() = runTest {
+        val (controller, connection) = connected(*serves)
+        val start = async { WorkStarter(controller, newId).start(withFiles.copy(place = StartPlace.InChannel("c1"), files = emptyList())) }
+        val session = connection.expect("session.start_attached")
+        assertNull((session["params"] as JsonObject)["files"])
+        connection.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        start.await()
+    }
+
+    @Test
+    fun aStartWhoseAnswerWasLostIsAskedAboutBeforeItsFilesGoAgain() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        var start = async { runCatching { starter.start(withFiles) } }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val first = connection.expect("session.start_attached")
+        connection.error(first, "outcome_unknown", "The computer may or may not have started it")
+        assertTrue((start.await().exceptionOrNull() as StartFailed).uncertain)
+        connection.ok(connection.expect("file.discard"))
+        assertTrue(starter.memory.lacksPrompt("Why does it fail?"))
+        assertFalse(starter.memory.lacksPrompt("Why does it fail?", listOf(screenshot), listOf(log)))
+
+        // Another life of the app, which has only what was kept.
+        val kept = StartMemory.decode(starter.memory.encode())!!
+        start = async { runCatching { WorkStarter(controller, newId, kept).start(withFiles) } }
+        val again = connection.expect("session.start_attached")
+        assertEquals(first["params"], again["params"])
+        // None was started, and what it left is gone: the files go again, then the same start.
+        connection.error(again, "not_found", "The files are no longer there")
+        connection.takesTheLog()
+        val last = connection.expect("session.start_attached")
+        assertEquals(first["params"], last["params"])
+        connection.send("""{"type":"ok","id":${last.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().getOrThrow().agent)
+    }
+
+    @Test
+    fun stoppingWhileFilesGoMakesNothingAndFixesNothing() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { starter.start(withFiles) }
+        connection.expect("file.resume")
+        start.cancel()
+        assertEquals("file.discard", connection.nextRequest().op)
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+        assertEquals(0, controller.uploads.value)
+    }
+
+    @Test
+    fun aRefusedFileMakesNothing() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(withFiles) } }
+        connection.error(connection.expect("file.resume"), "unavailable", "The computer's disk is full.")
+        val failed = start.await().exceptionOrNull() as StartFailed
+        assertEquals(StartStep.Files, failed.step)
+        assertEquals("Couldn't send the files. The computer's disk is full.", failed.describe("desk"))
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun aFileGoneFromThePhoneFreesTheStart() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val gone = object : OutgoingFile by log {
+            override suspend fun read(offset: Long, count: Int): ByteArray = error("build.log is no longer on this phone.")
+        }
+        val start = async { runCatching { starter.start(withFiles.copy(files = listOf(gone))) } }
+        val resume = connection.expect("file.resume")
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        assertEquals("build.log is no longer on this phone.", start.await().exceptionOrNull()?.message)
+        assertFalse(starter.memory.placeFixed)
+        assertFalse(starter.memory.agentFixed)
+    }
+
+    @Test
+    fun filesCarryOnOverTheNextConnectionBeforeTheAgentStarts() = runTest {
+        val (controller, connection) = connected(*serves)
+        val start = async { WorkStarter(controller, newId).start(withFiles.copy(place = StartPlace.InChannel("c1"))) }
+        val resume = connection.expect("file.resume")
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        connection.expect("file.stage")
+        connection.hangUp()
+        val next = bridge.acceptWelcomed(*serves)
+        next.takesTheLog(held = 10)
+        val session = next.expect("session.start_attached")
+        next.send("""{"type":"ok","id":${session.id},"agent":"a1"}""")
+        assertEquals("a1", start.await().agent)
+    }
+
+    @Test
+    fun filesLostWhileTheChannelWasMadeGoOnceMore() = runTest {
+        val (controller, connection) = connected(*serves)
+        val starter = WorkStarter(controller, newId)
+        val start = async { runCatching { starter.start(withFiles) } }
+        connection.takesTheLog()
+        connection.makesTheChannel()
+        val first = connection.expect("session.start_attached")
+        connection.error(first, "not_found", "The files are no longer there")
+        // Not dropped in between, which could take away what goes now.
+        val resume = connection.nextRequest()
+        assertEquals("file.resume", resume.op)
+        connection.send("""{"type":"ok","id":${resume.id},"received":0}""")
+        connection.ok(connection.expect("file.stage"))
+        // The channel is there already, and the agent is the same one.
+        val again = connection.expect("session.start_attached")
+        assertEquals(first["params"], again["params"])
+        // Not again and again: this may be about something else.
+        connection.error(again, "not_found", "The channel is no longer there")
+        connection.ok(connection.expect("file.discard"))
+        val failed = start.await().exceptionOrNull() as StartFailed
+        assertEquals(StartStep.Agent, failed.step)
+        assertFalse(failed.uncertain)
+    }
+
+    @Test
+    fun onlyAChatTakesPhotosAndFilesWithOrWithoutWords() {
+        val options = WorkOptions(listOf(StartProvider("claude", surfaces = listOf(Surface.Chat, Surface.Terminal))))
+        fun request(kind: Surface, text: String, images: List<ImageAttachment> = listOf(screenshot)) =
+            StartChoices(kind = kind).resolve(options).request(PROJECT, "c1", "", "", text, images, listOf(log))
+        assertEquals("Fix it.", request(Surface.Chat, "Fix it.")?.prompt)
+        assertEquals("screen.png, build.log", request(Surface.Chat, "  ")?.prompt)
+        assertNull(request(Surface.Terminal, "Fix it."))
+        assertNull(request(Surface.Chat, "a".repeat(64 * 1024 + 1)))
     }
 
     @Test

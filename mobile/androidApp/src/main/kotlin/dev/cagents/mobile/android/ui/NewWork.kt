@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.AlertDialog
@@ -38,6 +39,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
@@ -88,6 +90,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.data.Draft
 import dev.cagents.mobile.android.data.DraftKeeper
+import dev.cagents.mobile.android.data.Drafts
 import dev.cagents.mobile.android.data.KeptStart
 import dev.cagents.mobile.android.data.StartsUnderWay
 import dev.cagents.mobile.client.ChannelPlace
@@ -116,7 +119,9 @@ import dev.cagents.mobile.client.offersCheckouts
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.client.startAttachmentsHint
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.Session
@@ -271,6 +276,8 @@ internal data class StartProgress(
     val error: String? = null,
     val memory: StartMemory = StartMemory(),
     val started: Started? = null,
+    /** How much of the first message's files the computer has, from 0 to 1, while they go ahead of it. */
+    val filesSent: Float? = null,
 )
 
 /**
@@ -282,6 +289,7 @@ internal class NewWorkRun(
     val sheet: String,
     /** Keeps the first message until it is sent, as a conversation's draft is kept. */
     private val keeper: DraftKeeper,
+    drafts: Drafts,
     private val scope: CoroutineScope,
     private val starter: WorkStarter,
     /** Why the last start failed, as it was kept while the app was ended. */
@@ -298,6 +306,10 @@ internal class NewWorkRun(
     /** The first message being written. */
     var input by mutableStateOf(TextFieldValue())
     val prompt: String get() = input.text
+
+    /** The photos and files going with it. */
+    val attached = Attachments(drafts, scope, restored = { restored })
+    private val draft: Draft get() = Draft(prompt, attached.images, files = attached.files)
 
     /** Whether the message kept before has been read back. Until then the field waits, so nothing typed is lost to it. */
     var restored by mutableStateOf(false)
@@ -332,29 +344,37 @@ internal class NewWorkRun(
             _progress.update { it.copy(memory = memory) }
             keep(memory, null)
         }
+        starter.onFiles = { sent -> _progress.update { it.copy(filesSent = sent) } }
     }
 
     private val drafting = scope.launch {
         val kept = keeper.restore()
         if (_progress.value.started != null) return@launch sent()
-        if (finished?.sent(kept.text) == true) sent() else input = TextFieldValue(kept.text, TextRange(kept.text.length))
+        if (finished?.sent(kept.text, kept.images, kept.files.map(drafts::outgoing)) == true) {
+            sent()
+        } else {
+            input = TextFieldValue(kept.text, TextRange(kept.text.length))
+            attached.restore(kept)
+        }
         restored = true
-        snapshotFlow { Draft(prompt) }.collect(keeper::edited)
+        snapshotFlow { draft }.collect(keeper::edited)
     }
 
     /** Writes the message now rather than once typing pauses, unless it has been sent. */
     fun keepDraft() {
-        if (restored && _progress.value.started == null) keeper.keep(Draft(prompt))
+        if (restored && _progress.value.started == null) keeper.keep(draft)
     }
 
     /**
-     * Takes [text], written for a chat on another computer, after any message
-     * already kept here. False, leaving it where it was, when this message is
-     * already on its way or may have been sent.
+     * Takes [text], and [with] it photos and files, meant for a chat
+     * elsewhere, after any message already kept here. False, leaving it all
+     * where it was, when this message is already on its way or may have been
+     * sent, or can't take that much.
      */
-    suspend fun take(text: String): Boolean {
+    suspend fun take(text: String, with: Attachments? = null): Boolean {
         snapshotFlow { restored || _progress.value.started != null }.first { it }
         if (_progress.value.run { busy || started != null || memory.agentFixed }) return false
+        if (with != null && !attached.takeFrom(with)) return false
         val all = listOf(prompt.trimEnd(), text).filter(String::isNotBlank).joinToString("\n\n")
         input = TextFieldValue(all, TextRange(all.length))
         keepDraft()
@@ -364,17 +384,26 @@ internal class NewWorkRun(
     /** What was written went on to another computer's chat: it is no draft here any more. */
     fun handedOver() {
         input = TextFieldValue()
+        attached.clear()
         keepDraft()
     }
 
     /** The message went with the agent it started: it is no draft any more. */
     private fun sent() = keeper.keep(Draft())
 
+    private var starting: Job? = null
+
+    /** Stops the start while its files are still on their way, before anything is made; the message stays. */
+    fun stopFiles() {
+        if (_progress.value.filesSent != null) starting?.cancel()
+    }
+
     /** Starts [request], once at a time; [label] names what starts while it does. */
     fun start(request: StartRequest, label: String) {
         if (_progress.value.busy || _progress.value.started != null) return
         _progress.update { it.copy(busy = true, error = null) }
-        scope.launch {
+        attached.dismissError()
+        starting = scope.launch {
             try {
                 val started = starter.start(request)
                 onStarted(started, label)
@@ -382,12 +411,12 @@ internal class NewWorkRun(
                 sent()
             } catch (e: StartFailed) {
                 // Refused now, an agent asked for before may still have started.
-                val stillUnsure = !e.uncertain && e.step == StartStep.Agent && starter.memory.agentFixed
+                val stillUnsure = !e.uncertain && starter.memory.agentFixed
                 failed(if (stillUnsure) "${describe(e)} $EARLIER_MAY_HAVE_STARTED" else describe(e))
                 // Refused for what the sheet showed, such as a default set since it opened.
                 if (!e.uncertain && e.step == StartStep.Agent) options.reload()
             } catch (e: CancellationException) {
-                _progress.update { it.copy(busy = false, memory = starter.memory) }
+                _progress.update { it.copy(busy = false, memory = starter.memory, filesSent = null) }
                 throw e
             } catch (e: Exception) {
                 failed(e.message ?: "That didn't work.")
@@ -408,6 +437,14 @@ internal class NewWorkRun(
         scope.launch {
             starter.startOver()
             _progress.value = StartProgress(memory = starter.memory)
+        }
+    }
+
+    /** Does [then] once no photo or file is still being read into the message. */
+    fun onceRead(then: () -> Unit) {
+        scope.launch {
+            snapshotFlow { attached.reading }.first { !it }
+            then()
         }
     }
 
@@ -434,7 +471,10 @@ internal class NewWorkRuns(
      */
     private val make: (NewWorkTarget, KeptStart?, finished: StartMemory?, keep: suspend (StartMemory, String?) -> Unit) -> NewWorkRun,
 ) {
-    private class Held(val run: NewWorkRun, val draft: String, val sheets: MutableSet<String>)
+    private class Held(val run: NewWorkRun, val draft: String, val sheets: MutableSet<String>) {
+        /** No sheet shows it any more: it goes once what was added to its message has been read. */
+        var leaving = false
+    }
 
     private val held = mutableListOf<Held>()
 
@@ -455,10 +495,12 @@ internal class NewWorkRuns(
             }
         // The rest go once nothing of theirs is only in memory.
         held.filter { it !== shown && it.run.progress.value.run { !busy && started == null } }.forEach {
-            held -= it
-            it.run.close()
+            letGo(it)
         }
-        if (shown != null) return shown.run
+        if (shown != null) {
+            shown.leaving = false
+            return shown.run
+        }
         val own = starts.read(sheet)
         val left = if (own == null) starts.takeOver(draft, sheet, held.mapTo(mutableSetOf()) { it.run.sheet }) else null
         // One that went through is among the chats already; there is only its message to let go.
@@ -473,9 +515,23 @@ internal class NewWorkRuns(
     fun close(sheet: String) {
         starts.forget(sheet)
         val closed = held.firstOrNull { sheet in it.sheets } ?: return
-        held -= closed
         closed.sheets.forEach(starts::forget)
-        closed.run.close()
+        letGo(closed)
+    }
+
+    /**
+     * Closes [gone]'s run, once the photos and files being read into its
+     * message are in the draft it keeps: a camera's photo is nowhere else.
+     * A sheet opened on that message meanwhile takes the run over.
+     */
+    private fun letGo(gone: Held) {
+        if (!gone.run.attached.reading) {
+            held -= gone
+            gone.run.close()
+        } else if (!gone.leaving) {
+            gone.leaving = true
+            gone.run.onceRead { if (gone.leaving && gone in held) letGo(gone) }
+        }
     }
 }
 
@@ -526,7 +582,7 @@ internal val ChoicesSaver: Saver<StartChoices, Any> = listSaver(
 )
 
 /** A choice of the sheet's whose list is open in its place. */
-internal enum class Picking { Computer, Project, Checkout, Agent, Account, Model, Effort, Permissions }
+internal enum class Picking { Attach, Computer, Project, Checkout, Agent, Account, Model, Effort, Permissions }
 
 /** A field of the sheet's that shows only once it is asked for. */
 private enum class Revealed { Branch, Name }
@@ -659,10 +715,20 @@ internal fun NewWorkSheet(
     val channelFixed = progress.memory.madeChannel != null
     val placeFixed = busy || progress.memory.placeFixed
     val agentFixed = busy || progress.memory.agentFixed
-    val request = { project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt) } }
+    val attached = run.attached
+    val request = {
+        project?.let { resolved?.request(it, target.channel, shownTitle, shownBranch, run.prompt, attached.images, attached.outgoing) }
+    }
+    val startsWithFiles = !remote.lacks(Feature.StartAttachments)
+    // They live with the sheet rather than its list, so their answer outlasts it.
+    val photos = rememberPhotoSources(attached, MAX_UPLOAD_IMAGES, attached::say)
+    val chooseFiles = rememberFilePicker(attached, MAX_UPLOAD_IMAGES, attached::say)
     // Ended mid-start before the message could be kept, a retry needs it again.
-    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt)
-    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) && request() != null
+    val lacksPrompt = run.restored && progress.memory.lacksPrompt(prompt, attached.images, attached.outgoing)
+    // The message is fixed only once the agent may have been asked for with it.
+    val writable = !busy && (!progress.memory.agentUnsure || lacksPrompt)
+    val canStart = live && !busy && started == null && optionsState.answers(project, worktree) &&
+        !attached.reading && (attached.isEmpty || startsWithFiles) && request() != null
     val focus = LocalFocusManager.current
     val scroll = rememberScrollState()
     val field = remember { FocusRequester() }
@@ -703,6 +769,7 @@ internal fun NewWorkSheet(
         // Added after the sheet's own, this is asked first, so Back out of a list goes to the sheet.
         BackHandler(enabled = run.picking != null) { run.picking = null }
         val open = run.picking?.takeIf { when (it) {
+                Picking.Attach -> writable
                 Picking.Computer -> computers.isNotEmpty() && !placeFixed && !agentFixed
                 Picking.Project, Picking.Checkout -> !placeFixed
                 else -> !agentFixed
@@ -710,6 +777,16 @@ internal fun NewWorkSheet(
         LaunchedEffect(open) { run.picking = open }
         if (open == Picking.Computer) {
             ComputerPicker(computers, target.computer, onComputer, onBack = { run.picking = null }, content)
+            return@ModalBottomSheet
+        }
+        if (open == Picking.Attach) {
+            Column(content.verticalScroll(rememberScrollState())) {
+                PageTitle("Add to the message") { run.picking = null }
+                AddActions(
+                    attached, MAX_UPLOAD_IMAGES, files = true, enabled = true, photos,
+                    chooseFiles = chooseFiles, onChosen = { run.picking = null },
+                )
+            }
             return@ModalBottomSheet
         }
         if (open == Picking.Project) {
@@ -860,18 +937,46 @@ internal fun NewWorkSheet(
                     TextButton(onClick = start, enabled = canStart) { Text("Try again") }
                 }
             }
-            DictationStatus(dictating)
             val starting = busy || started != null
-            val promptProblem = promptProblem(prompt)
-            Row(Modifier.padding(start = 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+            val promptProblem = promptProblem(prompt, attached = !attached.isEmpty)
+            val terminal = kind == SessionSurface.Terminal
+            Column(Modifier.padding(horizontal = 12.dp)) {
+                if (attached.images.isNotEmpty() || attached.preparing > 0) {
+                    PhotoStrip(attached.images, attached.preparing, removable = writable, onRemove = attached::remove)
+                }
+                if (attached.files.isNotEmpty() || attached.preparingFiles > 0) {
+                    FileStrip(attached.files, attached.preparingFiles, removable = writable, onRemove = attached::remove)
+                }
+            }
+            when {
+                attached.isEmpty -> Unit
+                terminal -> Hint("Photos and files go with a chat. Choose Chat, or remove them to start.")
+                !startsWithFiles -> Hint(startAttachmentsHint(where))
+            }
+            progress.filesSent?.let { SendingFiles(it, onCancel = run::stopFiles) }
+            attached.error?.let { Note(it, error = true, onDismiss = attached::dismissError) }
+            DictationStatus(dictating)
+            // A terminal agent's first message is typed for it, so it is words alone.
+            val adds = !terminal
+            Row(Modifier.padding(start = if (adds) 4.dp else 12.dp, end = 8.dp, top = 4.dp), verticalAlignment = Alignment.Bottom) {
+                if (adds) {
+                    IconButton(
+                        onClick = { if (startsWithFiles) pick(Picking.Attach) else attached.say(startAttachmentsHint(where)) },
+                        enabled = writable && run.restored,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Add, if (startsWithFiles) "Add photos or files" else "Add photos or files, needs a newer cagents on $where",
+                            tint = LocalContentColor.current.let { if (startsWithFiles) it else it.copy(alpha = 0.6f * it.alpha) },
+                        )
+                    }
+                }
                 MessageField(
                     value = run.input,
                     onValueChange = { run.input = it },
                     placeholder = "What should it do?",
                     dictating = dictating,
                     readOnly = !run.restored,
-                    // Fixed only once the agent may have been asked for with it.
-                    enabled = !busy && (!progress.memory.agentUnsure || lacksPrompt),
+                    enabled = writable,
                     isError = promptProblem != null,
                     minLines = 2,
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -1173,7 +1278,7 @@ internal fun StartPicker(
     val provider = shown.provider
     when (picking) {
         // Listed by the sheet itself, before the computer has said what can start there.
-        Picking.Computer, Picking.Project -> Unit
+        Picking.Attach, Picking.Computer, Picking.Project -> Unit
         Picking.Checkout -> {
             val checkouts = listOf(CheckoutChoice.Main) + listOfNotNull(CheckoutChoice.New.takeIf { options.canCreateWorktrees }) +
                 options.worktrees.distinct().map(CheckoutChoice::Worktree)

@@ -109,6 +109,9 @@ enum class Feature(override val wire: String) : WireEnum {
     /** Going on with a file whose connection dropped from what the computer has of it, with [Call.ResumeFile]. */
     ResumeUploads("resume_uploads"),
 
+    /** Photos and files with a new chat's first message, with [Call.StartAttached]. */
+    StartAttachments("start_attachments"),
+
     /** Finding out what became of a message whose answer was lost, by the key it went under; see [Call.MessageOutcome]. */
     MessageKeys("message_keys"),
 
