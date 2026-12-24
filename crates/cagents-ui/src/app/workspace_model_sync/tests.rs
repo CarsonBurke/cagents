@@ -5443,6 +5443,38 @@ fn answering_a_background_run_leaves_it_and_typing_claims_it() {
     assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
 }
 
+/// Closing the tab of a run that waits is not ending its chat: the row stays.
+#[test]
+fn closing_a_waiting_background_runs_tab_keeps_its_row() {
+    let (mut app, _, pane, destination) = mounted_automation_chat();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+        panic!("expected the automation chat to attach");
+    };
+    let handle = runtime.handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.busy = true;
+    handle.publish_snapshot_for_test(snapshot);
+    let published = intercept_publishes(&mut app);
+
+    drop(app.update(Message::CloseCard(pane.id)));
+
+    assert!(app.workspace.shown().all(|shown| shown != pane.id));
+    assert!(
+        app.card_state(pane.id)
+            .is_some_and(|card| card.existence.is_open())
+    );
+    assert!(
+        app.durable
+            .channels
+            .iter()
+            .any(|channel| { channel.id == destination && channel.cards.contains(&pane.id) })
+    );
+    assert!(drain(&published).iter().all(|edit| !matches!(
+        edit,
+        ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+    )));
+}
+
 #[test]
 fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
     use crate::workspace_model::views::{Scope, View};
