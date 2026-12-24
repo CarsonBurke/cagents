@@ -357,6 +357,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome pictures",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -447,6 +448,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome multiple images",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.3".into(),
                 host: Some("desktop".into()),
@@ -493,6 +495,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome message keys",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -554,6 +557,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome resume uploads",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -610,6 +614,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome start attachments",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -629,6 +634,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome attach files",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -822,6 +828,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
@@ -836,6 +843,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome conversation details",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.1.3".into(),
                 host: Some("desktop".into()),
@@ -850,6 +858,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome features",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.1.4".into(),
                 host: Some("desktop".into()),
@@ -864,6 +873,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome sidebar",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.1.5".into(),
                 host: Some("desktop".into()),
@@ -878,6 +888,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome request summaries",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.9".into(),
                 host: Some("desktop".into()),
@@ -896,6 +907,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome decision features",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.1.5".into(),
                 host: Some("desktop".into()),
@@ -975,6 +987,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome composer features",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.0".into(),
                 host: Some("desktop".into()),
@@ -1624,6 +1637,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome answer unwatched features",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.0".into(),
                 host: Some("desktop".into()),
@@ -1734,6 +1748,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome push wake",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.1".into(),
                 host: Some("desktop".into()),
@@ -1751,6 +1766,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome start work",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.2".into(),
                 host: Some("desktop".into()),
@@ -1955,6 +1971,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome start work withheld",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.2".into(),
                 host: Some("desktop".into()),
@@ -2025,6 +2042,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome start choices",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
@@ -2195,6 +2213,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome step titles",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.19".into(),
                 host: Some("desktop".into()),
@@ -2320,6 +2339,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome terminal history",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
@@ -2381,6 +2401,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome work",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.20".into(),
                 host: Some("desktop".into()),
@@ -2731,6 +2752,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome publish withheld",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.4".into(),
                 host: Some("desktop".into()),
@@ -2949,6 +2971,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome merge withheld",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.5".into(),
                 host: Some("desktop".into()),
@@ -2963,6 +2986,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome merge",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.3.5".into(),
                 host: Some("desktop".into()),
@@ -3066,6 +3090,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome history",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.21".into(),
                 host: Some("desktop".into()),
@@ -3181,6 +3206,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome usage",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.2.21".into(),
                 host: Some("desktop".into()),
@@ -3300,6 +3326,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome account default",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
@@ -3318,12 +3345,34 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "welcome with its clock",
             server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
                 api: 1,
                 server_version: "0.4.0".into(),
                 host: Some("desktop".into()),
                 conversation_details: true,
                 service: None,
                 now: Some(1_700_000_000_000),
+                features: vec![Feature::ConversationDetails],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "welcome with introduced computers",
+            server(ServerLine::Welcome(Welcome {
+                computers: vec![IntroducedComputer {
+                    name: "laptop".into(),
+                    user: "person".into(),
+                    port: 22,
+                    host_key: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    hosts: vec!["laptop.example.ts.net".into(), "192.0.2.7".into()],
+                }],
+                api: 1,
+                server_version: "0.4.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
                 features: vec![Feature::ConversationDetails],
                 push: None,
                 withheld: Vec::new(),
@@ -3516,6 +3565,18 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 }],
                 projects: None,
             })),
+        ),
+        (
+            "event computers",
+            event(Event::Computers {
+                computers: vec![IntroducedComputer {
+                    name: "laptop".into(),
+                    user: "person".into(),
+                    port: 22,
+                    host_key: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    hosts: vec!["laptop.example.ts.net".into(), "192.0.2.7".into()],
+                }],
+            }),
         ),
         (
             "event closing",

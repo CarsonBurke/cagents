@@ -118,6 +118,21 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun aComputerAddedMeanwhileShowsWithoutConnectingAgain() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.await { it.connection == ConnectionState.Connected && it.computers.isEmpty() }
+        val key = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s"
+        connection.send(
+            """{"type":"event","event":"computers","data":{"computers":[""" +
+                """{"name":"laptop","user":"sam","port":22,"host_key":"$key","hosts":["laptop.example"]}]}}""",
+        )
+        assertEquals("laptop", controller.await { it.computers.isNotEmpty() }.computers.single().name)
+        assertEquals(ConnectionState.Connected, controller.state.value.connection)
+    }
+
+    @Test
     fun suspendsOverviewWatchesWhileTheAppIsInTheBackground() = runTest {
         val controller = controller()
         controller.start()
