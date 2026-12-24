@@ -569,11 +569,12 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
     )
     .unwrap();
     assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
+    let asking = session_of(&host, other.agent.id).id;
     let agent = registry(&host)
         .unwrap()
         .lock()
         .unwrap()
-        .retained_agent_authority(session_of(&host, other.agent.id).id)
+        .retained_agent_authority(asking)
         .unwrap();
     assert!(lost(&agent).is_empty());
     let origin = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
