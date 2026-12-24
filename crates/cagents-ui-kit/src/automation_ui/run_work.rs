@@ -13,6 +13,8 @@ pub struct RunWork {
     pub items: Vec<WorkItem>,
     /// Why some of it may be missing, when it may be.
     pub note: Option<String>,
+    /// The chat could not be read, which `note` says.
+    pub unknown: bool,
 }
 
 /// One pull request or worktree the chat worked on.
@@ -54,18 +56,21 @@ impl State {
     /// from a daemon that can't: that is not the same as none.
     pub(super) fn run_work<'a>(&'a self, run: &RunDetail) -> Option<Element<'a, Action>> {
         let work = self.run_work.as_ref()?;
-        if work.items.is_empty() {
-            return None;
-        }
-        // A chat that goes on from run to run has the work of all of them.
+        // Its chat may have gone on after the run, with other runs or with
+        // the person.
         let heading = match run.definition.session_mode {
-            SessionMode::Fresh => "What it worked on",
+            SessionMode::Fresh => "What its chat worked on",
             SessionMode::Reuse => "What its chat worked on, over all its runs",
         };
         let mut list = widget::column::with_capacity(work.items.len() + 2)
             .push(crate::design::caption(heading));
         for item in &work.items {
             list = list.push(work_row(item));
+        }
+        if work.items.is_empty() && !work.unknown {
+            list = list.push(crate::design::caption(
+                "No pull requests or edited worktrees found",
+            ));
         }
         if let Some(note) = &work.note {
             list = list.push(crate::design::caption(note.as_str()));
@@ -119,7 +124,14 @@ mod tests {
         let says = |state: &State, part: &str| Outline::of(state, 900.0, 700.0).says(part);
         assert!(!says(&state, "worked on"), "nothing was read yet");
         state.set_run_work(Some(RunWork::default()));
-        assert!(!says(&state, "worked on"));
+        assert!(says(&state, "No pull requests or edited worktrees found"));
+        state.set_run_work(Some(RunWork {
+            note: Some("This chat's transcript could not be found.".into()),
+            unknown: true,
+            ..Default::default()
+        }));
+        assert!(!says(&state, "No pull requests"));
+        assert!(says(&state, "transcript could not be found"));
         state.set_run_work(Some(RunWork {
             items: vec![
                 WorkItem::PullRequest {
@@ -130,12 +142,14 @@ mod tests {
                 },
                 WorkItem::Worktree {
                     branch: "labels".into(),
-                    facts: "Edited files here · 2 uncommitted changes · /work/labels".into(),
+                    facts: "Edited files here · 2 uncommitted changes there now · /work/labels"
+                        .into(),
                 },
             ],
-            note: None,
+            ..Default::default()
         }));
-        for part in ["What it worked on", "Opened #12 · Open", "labels"] {
+        assert!(!says(&state, "No pull requests"));
+        for part in ["What its chat worked on", "Opened #12 · Open", "labels"] {
             assert!(says(&state, part), "{part}");
         }
         assert!(

@@ -1803,8 +1803,10 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
             vec![worktree("/first", Some(1)), unscanned, clean],
         ),
     );
-    let work = state.run_work().unwrap();
-    assert_eq!(work.note, None);
+    let work = state.changed_run_work().unwrap().unwrap();
+    assert_eq!(work, state.run_work().unwrap());
+    assert_eq!(state.changed_run_work(), None, "nothing changed since");
+    assert_eq!((&work.note, work.unknown), (&None, false));
     let said: Vec<_> = work
         .items
         .iter()
@@ -1835,14 +1837,14 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
             (
                 "clean",
                 None,
-                "Edited files here · Nothing uncommitted · /clean",
+                "Edited files here · Nothing uncommitted there now · /clean",
             ),
         ]
     );
 
     // A read too old to vouch for them drops the state and its checks.
     state.hold_pull_requests(crate::ui_controls::OPEN_HOLDS_FOR_MS + 1);
-    let work = state.run_work().unwrap();
+    let work = state.changed_run_work().unwrap().unwrap();
     let WorkItem::PullRequest { state, facts, .. } = &work.items[0] else {
         panic!("the pull request comes first");
     };

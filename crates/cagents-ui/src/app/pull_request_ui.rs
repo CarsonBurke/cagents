@@ -943,7 +943,9 @@ impl Cagents {
         if let Some(chat) = self.viewed_run_chat() {
             let run = &mut self.pull_request_inspector.run;
             run.retarget(Some(chat));
-            self.automation_ui.set_run_work(run.run_work());
+            if let Some(work) = run.changed_run_work() {
+                self.automation_ui.set_run_work(work);
+            }
         } else if self.automation_ui.run_chat().is_none() {
             self.pull_request_inspector.run.retarget(None);
             self.automation_ui.set_run_work(None);

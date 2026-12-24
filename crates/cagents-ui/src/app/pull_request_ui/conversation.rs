@@ -160,7 +160,12 @@ pub struct State {
     /// `None` before computed or after `self.list` changes; `Some(None)` when
     /// no listed pull request can still lapse.
     lapses_at: Option<Option<u64>>,
+    /// The list, and when it next lapses, that [`State::changed_run_work`]
+    /// last answered for.
+    run_work_of: Option<RunWorkOf>,
 }
+
+type RunWorkOf = (Option<Arc<ConversationPullRequests>>, Option<Option<u64>>);
 
 /// What one Work row is known by: its pull request, its worktree, or both
 /// once the worktree is found to head the pull request.
@@ -604,7 +609,26 @@ impl State {
         Some(crate::automation_ui::RunWork {
             items,
             note: coverage_note(&list.transcript),
+            unknown: matches!(list.transcript, TranscriptCoverage::Unavailable { .. }),
         })
+    }
+
+    /// [`State::run_work`], when the list or what its reads vouch for changed
+    /// since this last returned it.
+    pub(super) fn changed_run_work(&mut self) -> Option<Option<crate::automation_ui::RunWork>> {
+        let same = self.run_work_of.as_ref().is_some_and(|(list, lapses_at)| {
+            *lapses_at == self.lapses_at
+                && match (list, &self.list) {
+                    (Some(shown), Some(list)) => Arc::ptr_eq(shown, list),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        if same {
+            return None;
+        }
+        self.run_work_of = Some((self.list.clone(), self.lapses_at));
+        Some(self.run_work())
     }
 
     /// How many rows the Work section lists: every pull request the
@@ -684,13 +708,17 @@ fn run_work_item(
             })
         }
         Work::Worktree(worktree) => {
-            let left = uncommitted(worktree).unwrap_or_else(|| {
-                match worktree.changed_paths {
-                    Some(_) => "Nothing uncommitted",
-                    None => "Changes not read yet",
-                }
-                .to_owned()
-            });
+            // What is there now may be another's since.
+            let left = uncommitted(worktree).map_or_else(
+                || {
+                    match worktree.changed_paths {
+                        Some(_) => "Nothing uncommitted there now",
+                        None => "Changes not read yet",
+                    }
+                    .to_owned()
+                },
+                |left| format!("{left} there now"),
+            );
             Some(WorkItem::Worktree {
                 branch: worktree_branch(worktree),
                 facts: format!(
