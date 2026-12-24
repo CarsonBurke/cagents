@@ -123,6 +123,8 @@ pub(super) enum ScopeChoice {
 pub(super) struct ScopeRow {
     pub(super) choice: ScopeChoice,
     pub(super) label: String,
+    /// A project's own picture, where it has one.
+    pub(super) avatar: Option<widget::image::Handle>,
     pub(super) detail: Option<String>,
     pub(super) selected: bool,
     /// A project that can't be read takes no new chat.
@@ -134,8 +136,11 @@ pub(super) struct ScopeRow {
 pub(super) struct NewChatScope {
     /// `None` until one is chosen, where the project it was for isn't here.
     pub(super) project: Option<String>,
-    /// `None` where only the project can change, among those already open.
+    /// `None` where there is nothing to choose: over the window, and while
+    /// this computer is the only one.
     pub(super) device: Option<String>,
+    /// Whether the choices also offer a folder or a device not listed yet.
+    pub(super) adds: bool,
     pub(super) local: bool,
     /// The open choice's rows; empty while neither is open.
     pub(super) rows: Vec<ScopeRow>,
@@ -243,7 +248,9 @@ impl Cagents {
         let in_box = self.quick_chat.card(runtime.target.card).is_some();
         Some(NewChatScope {
             project,
-            device: (!in_box).then(|| device_ui::device_label(device).to_owned()),
+            device: (!in_box && self.device_ui.devices.len() > 1)
+                .then(|| device_ui::device_label(device).to_owned()),
+            adds: !in_box,
             local: device == "local",
             rows: runtime
                 .scope_picker
@@ -269,6 +276,7 @@ impl Cagents {
                         ScopeRow {
                             choice: ScopeChoice::Project(project.id),
                             label: project.name.clone(),
+                            avatar: project.avatar.clone(),
                             detail: Some(if available {
                                 crate::ui_controls::display_path(&checkout).into_owned()
                             } else {
@@ -287,6 +295,7 @@ impl Cagents {
                 .map(|name| ScopeRow {
                     choice: ScopeChoice::Device(name.clone()),
                     label: device_ui::device_label(name).to_owned(),
+                    avatar: None,
                     detail: self.device_ui.host(name).map(str::to_owned),
                     selected: name == current_device(),
                     available: true,

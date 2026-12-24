@@ -116,6 +116,12 @@ fn a_new_chat_names_its_project_and_device_until_it_starts() {
     let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
     assert_eq!(scope.project.as_deref(), Some("acme-api"));
     assert!(scope.local);
+    // This computer is the only one, so there is nothing to choose.
+    assert_eq!(scope.device, None);
+    assert!(scope.adds);
+    app.device_ui.devices.push("build".into());
+    let scope = app.new_chat_scope(chat_runtime(&app, card)).unwrap();
+    assert_eq!(scope.device.as_deref(), Some("This computer"));
 
     // Its first message, which waits here for the daemon to take the
     // channel, settles both.

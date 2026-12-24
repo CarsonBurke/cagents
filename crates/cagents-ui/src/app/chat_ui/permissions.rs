@@ -332,16 +332,20 @@ impl Runtime {
             content.push(design::caption("Review retry adds the exact action to your draft. Send it to authorize a retry. Deny rules and hard safety blocks still apply.").into());
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
-            content.push(
-                widget::container(design::popover_section_label("What the agent may do"))
-                    .padding(iced::Padding {
-                        top: space::XXS,
-                        right: design::POPOVER_ROW_INSET_X,
-                        bottom: 0.0,
-                        left: design::POPOVER_ROW_INSET_X,
-                    })
-                    .into(),
-            );
+            // Sets the modes apart from the requests and blocks above them.
+            // Alone, they are what the popover's own title names.
+            if blocked_count > 0 {
+                content.push(
+                    widget::container(design::popover_section_label("What the agent may do"))
+                        .padding(iced::Padding {
+                            top: space::XXS,
+                            right: design::POPOVER_ROW_INSET_X,
+                            bottom: 0.0,
+                            left: design::POPOVER_ROW_INSET_X,
+                        })
+                        .into(),
+                );
+            }
             let waits_for_turn = self.permission_change_waits_for_turn();
             if waits_for_turn {
                 content.push(

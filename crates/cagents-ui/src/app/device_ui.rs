@@ -3720,10 +3720,10 @@ impl Cagents {
             widget::container(design::heading("Devices"))
                 .padding(Padding::from([space::XXS, design::list::INSET]))
                 .into(),
-            // How loaded the one this window works on is. A narrow window's
-            // status bar has room only for a figure that is high.
-            self.device_load_figures(),
         ];
+        // How loaded the one this window works on is, where a narrow
+        // window's status bar has room only for a figure that is high.
+        rows.extend(self.device_load_figures());
         if !enabled {
             rows.push(
                 widget::container(

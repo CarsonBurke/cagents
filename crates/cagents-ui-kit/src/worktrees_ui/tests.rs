@@ -199,7 +199,8 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
 
 /// #5703: a Git project's key is its common Git directory. Its heading
 /// names the folder a person opened, and a bare repository, which has no
-/// checkout, keeps its own path. The project menu's Copy path item names
+/// checkout, keeps its own path. Either is said once: not in the heading
+/// while the folder has a row of its own. The project menu's Copy path item names
 /// the same [`SidebarProject::folder`]; this renders only the heading.
 #[test]
 fn a_project_is_shown_by_its_folder_not_its_git_directory() {
@@ -207,17 +208,17 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
 
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     // Git lists a bare repository itself as its first worktree.
-    for (key, first, folder) in [
-        ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
-        ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
+    for (key, folder, listed) in [
+        ("/src/acme-api/.git", "/src/acme-api", false),
+        ("/src/acme-api/.git", "/src/acme-api", true),
+        ("/src/mirror.git", "/src/mirror.git", false),
+        ("/src/mirror.git", "/src/mirror.git", true),
     ] {
-        let mut entity = project(
-            "acme-api",
-            vec![
-                worktree(first, "main", 0),
-                worktree("/src/acme-api-fix", "fix", 0),
-            ],
-        );
+        let mut worktrees = vec![worktree("/src/acme-api-fix", "fix", 0)];
+        if listed {
+            worktrees.insert(0, worktree(folder, "main", 0));
+        }
+        let mut entity = project("acme-api", worktrees);
         entity.repository = key.into();
         assert_eq!(entity.folder(), std::path::Path::new(folder));
         let projects = [entity];
@@ -256,8 +257,9 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             .flatten()
             .map(str::to_owned)
             .collect();
-        assert!(
+        assert_eq!(
             text.iter().any(|text| text.contains(folder)),
+            !listed,
             "{key}: {text:?}"
         );
         if key.ends_with("/.git") {

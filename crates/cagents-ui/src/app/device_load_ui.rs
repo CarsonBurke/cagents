@@ -297,16 +297,22 @@ impl Cagents {
     /// chooser it describes. The figures are quiet until one is high, and
     /// in a narrower window only that one is shown.
     pub(super) fn device_load_status(&self) -> Element<'_, Message> {
-        self.device_load(if self.window_geometry.width < ALL_GAUGES_WIDTH {
-            Figures::High
-        } else {
+        self.device_load(if self.status_bar_shows_load() {
             Figures::All
+        } else {
+            Figures::High
         })
     }
 
-    /// Every figure of the device's load, for the device popup.
-    pub(super) fn device_load_figures(&self) -> Element<'_, Message> {
-        self.device_load(Figures::Plain)
+    /// Whether the status bar has room for every figure, high or not.
+    fn status_bar_shows_load(&self) -> bool {
+        self.window_geometry.width >= ALL_GAUGES_WIDTH
+    }
+
+    /// Every figure of the device's load, for the device popup of a window
+    /// whose status bar doesn't already show them right beneath it.
+    pub(super) fn device_load_figures(&self) -> Option<Element<'_, Message>> {
+        (!self.status_bar_shows_load()).then(|| self.device_load(Figures::Plain))
     }
 
     fn device_load(&self, figures: Figures) -> Element<'_, Message> {
