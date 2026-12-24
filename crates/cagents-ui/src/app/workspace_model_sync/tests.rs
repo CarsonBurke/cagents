@@ -963,11 +963,15 @@ fn a_change_a_full_disk_refused_is_kept_and_asked_again() {
     }
     assert!(matches!(
         received.try_recv().unwrap(),
-        ModelUpdate::NotSavedYet(why) if why == crate::terminal_ipc::DISK_FULL
+        ModelUpdate::DiskFull(true)
     ));
     assert!(matches!(
         received.try_recv().unwrap(),
         ModelUpdate::Committed { .. }
+    ));
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        ModelUpdate::DiskFull(false)
     ));
     assert!(received.is_empty());
 }
@@ -11904,6 +11908,31 @@ fn a_window_offers_the_order_it_arranged_once_and_only_while_none_is_shared() {
             .any(|edit| matches!(edit, ModelEdit::SeedProjectOrder { .. }))
     );
     assert_eq!(sidebar_names(&app), ["gamma", "alpha", "beta"]);
+}
+
+/// While the disk is full the status bar and a new terminal's pane say so, and
+/// both stop once a change is saved.
+#[test]
+fn a_full_disk_is_said_until_a_change_is_saved() {
+    let (mut app, ..) = app_with_projects(&["alpha"]);
+    let terminal = CardId::new();
+    Arc::make_mut(&mut app.durable)
+        .pending_terminal_creations
+        .insert(terminal);
+    assert!(!app.waits_for_disk_space(terminal));
+    drop(app.apply_workspace_model_update(ModelUpdate::DiskFull(true)));
+    let notice = app.status.clone().expect("the status bar says it");
+    assert!(
+        notice.message.starts_with("The disk is full."),
+        "{}",
+        notice.message
+    );
+    assert!(app.notice_stands(NoticeKey::DiskFull));
+    assert!(app.waits_for_disk_space(terminal));
+    assert!(!app.waits_for_disk_space(CardId::new()));
+    drop(app.apply_workspace_model_update(ModelUpdate::DiskFull(false)));
+    assert!(!app.notice_stands(NoticeKey::DiskFull));
+    assert!(!app.waits_for_disk_space(terminal));
 }
 
 /// Review of #4450: a move made over an arranged order must survive any

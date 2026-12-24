@@ -67,8 +67,12 @@ env[b"LD_PRELOAD"] = library.encode()
 for attempt in range(8):
     if found := daemon():
         os.kill(found[0], signal.SIGKILL if attempt else signal.SIGTERM)
-        while os.path.exists(f"/proc/{found[0]}"):
+        for _ in range(6000):
+            if not os.path.exists(f"/proc/{found[0]}"):
+                break
             time.sleep(.005)
+        else:
+            sys.exit("the session's daemon didn't stop")
     ours = subprocess.Popen([exe], env=env, cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
                             stdout=open(log, "a"), stderr=subprocess.STDOUT)
     time.sleep(2)

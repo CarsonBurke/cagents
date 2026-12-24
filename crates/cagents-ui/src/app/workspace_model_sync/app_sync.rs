@@ -1420,14 +1420,25 @@ impl Cagents {
                 }
                 Task::none()
             }
-            ModelUpdate::NotSavedYet(error) => {
-                self.status = Some(
-                    TransientNotice::warning(
-                        Raised::Asked,
-                        "Your last change isn't saved yet. It is kept, and saved once there is room.",
-                    )
-                    .with_workspace_error(error),
-                );
+            ModelUpdate::DiskFull(full) => {
+                self.shared_views.disk_full = full;
+                if full {
+                    let disk = match crate::device::selected() {
+                        Some(device) => format!("The disk on {} is full.", device.name),
+                        None => "The disk is full.".to_owned(),
+                    };
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            format!(
+                                "{disk} Changes are kept while this window is open, and saved once there is space."
+                            ),
+                        )
+                        .with_key(NoticeKey::DiskFull),
+                    );
+                } else {
+                    self.resolve_notice(NoticeKey::DiskFull);
+                }
                 Task::none()
             }
             ModelUpdate::NavigationFailed(error) => {

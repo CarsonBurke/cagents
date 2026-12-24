@@ -171,6 +171,8 @@ pub(super) struct ModelRequest {
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
     may_have_been_sent: bool,
+    /// The registry's disk had no room for it, and the window knows.
+    waits_for_space: bool,
     peer_presentation_retry: bool,
     /// This `CreateChannel` asks which channel takes panes the window holds
     /// outside any channel. The daemon applies it only when it has none.
@@ -191,6 +193,7 @@ impl From<ModelEdit> for ModelRequest {
             placement_close: None,
             close_committed_at: None,
             may_have_been_sent: false,
+            waits_for_space: false,
             peer_presentation_retry: false,
             strip_channel: false,
             #[cfg(feature = "development")]
@@ -415,9 +418,9 @@ pub enum ModelUpdate {
         changes: EdgeChanges,
     },
     NavigationFailed(String),
-    /// The registry's disk has no room for a change of this window's. It is
-    /// kept and asked again; the daemon's words say why.
-    NotSavedYet(String),
+    /// Whether this window's next change waits for room on the registry's
+    /// disk. It and those behind it are kept, and asked again.
+    DiskFull(bool),
     /// The registry answered, or refused, one of this window's project moves.
     /// It arrives after the receipt, or before the model read that restores the
     /// registry's order after a refusal.
@@ -1507,6 +1510,21 @@ fn publish_with_client(
     publish_with_mirror(updates, requests, pending, client, &mut Mirror::default())
 }
 
+/// Tells the window that a change stopped waiting for room on the disk, once
+/// it is settled in whichever way.
+struct SpaceWait<'a> {
+    updates: &'a async_channel::Sender<ModelUpdate>,
+    ends: bool,
+}
+
+impl Drop for SpaceWait<'_> {
+    fn drop(&mut self) {
+        if self.ends {
+            let _ = self.updates.send_blocking(ModelUpdate::DiskFull(false));
+        }
+    }
+}
+
 /// Sends edits until the connection fails, or ends it to withdraw a Device
 /// project open, which returns `Ok`.
 fn publish_with_mirror(
@@ -1528,6 +1546,10 @@ fn publish_with_mirror(
                     .unwrap_or_else(std::time::SystemTime::now);
                 (request, first)
             }
+        };
+        let mut wait = SpaceWait {
+            updates,
+            ends: request.waits_for_space,
         };
         if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
             tracing::warn!("a pane change waited too long for the daemon and was not resent");
@@ -1598,6 +1620,7 @@ fn publish_with_mirror(
                 "the publisher's connection does not match this project selection"
             };
             *pending = Some((request, first));
+            wait.ends = false;
             return Err(reason.into());
         }
         #[cfg(feature = "development")]
@@ -1644,6 +1667,11 @@ fn publish_with_mirror(
                 }
             }
             Err(error) => {
+                let disk_full = matches!(
+                    &error,
+                    ControlError::Remote { message, .. }
+                        if crate::terminal_ipc::says_disk_is_full(message)
+                );
                 // A refusal is final: the registry rejected the edit itself, so
                 // resending it to a fresh connection would be refused
                 // identically and retrying would never stop.
@@ -1653,7 +1681,10 @@ fn publish_with_mirror(
                         retryable: false,
                         ..
                     }
-                ) {
+                ) || (disk_full && publication.device_project_pick.is_some())
+                {
+                    // The dialog that opens a device's project waits for
+                    // this answer, and says it.
                     *pending = None;
                     if matches!(
                         &request,
@@ -1811,12 +1842,12 @@ fn publish_with_mirror(
                     *pending = None;
                     return Ok(());
                 }
-                // Said once for a change, however often it is asked again.
-                if !publication.may_have_been_sent
-                    && let ControlError::Remote { message, .. } = &error
-                    && crate::terminal_ipc::says_disk_is_full(message)
-                {
-                    let _ = updates.send_blocking(ModelUpdate::NotSavedYet(message.clone()));
+                wait.ends = false;
+                if disk_full && !publication.waits_for_space {
+                    let _ = updates.send_blocking(ModelUpdate::DiskFull(true));
+                    if let Some((unsent, _)) = pending {
+                        unsent.waits_for_space = true;
+                    }
                 }
                 return Err(error.to_string());
             }

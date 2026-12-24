@@ -238,8 +238,8 @@ pub fn is_notice(message: &str) -> bool {
 /// Whether `message` answers one send and leaves the conversation as it
 /// was: a [`DeliveryOutcome`] that does, an [`account_switch_refused`]
 /// report, or the daemon's word that it had no room to store the message
-/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether the reader's or an automatic one,
-/// replaces it.
+/// ([`DISK_FULL`](crate::terminal_ipc::DISK_FULL)). The next attempt, whether
+/// the reader's or an automatic one, replaces it.
 pub fn answers_one_send(message: &str) -> bool {
     DeliveryOutcome::parse(message).is_some_and(|outcome| outcome.notice)
         || account_switch_refusal_reason(message).is_some()

@@ -342,7 +342,7 @@ fn apply_device_update(copy: &mut RegistryCopy, update: ModelUpdate) -> bool {
         | ModelUpdate::RetirementFailed { .. }
         | ModelUpdate::TitleDeferred(_)
         | ModelUpdate::NavigationFailed(_)
-        | ModelUpdate::NotSavedYet(_)
+        | ModelUpdate::DiskFull(_)
         | ModelUpdate::SeedRefused { .. } => false,
     }
 }
