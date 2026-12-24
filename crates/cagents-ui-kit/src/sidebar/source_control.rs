@@ -690,6 +690,34 @@ impl SourceControlModel {
         self.conflict_count() == 0 && (self.staged_count > 0 || self.concludes_operation())
     }
 
+    /// Everything a commit could take while nothing is staged: the unstaged
+    /// and untracked files, which "Commit all" stages and commits. Empty once
+    /// anything is staged, since that is then the choice of what to commit,
+    /// during an operation, whose steps are resolved file by file, and when
+    /// untracked files weren't read, so none is left out unsaid.
+    pub fn commit_all_selection(&self) -> Vec<PathSelection> {
+        if !self.commits_all() {
+            return Vec::new();
+        }
+        self.commit_all_rows().map(ChangeRow::selection).collect()
+    }
+
+    /// Whether [`Self::commit_all_selection`] has anything.
+    pub fn commits_all(&self) -> bool {
+        self.operation.is_none()
+            && self.staged_count == 0
+            && self.conflict_count() == 0
+            && !self.totals.untracked_omitted
+            && self.commit_all_rows().next().is_some()
+    }
+
+    fn commit_all_rows(&self) -> impl Iterator<Item = &ChangeRow> {
+        [ChangeArea::Unstaged, ChangeArea::Untracked]
+            .into_iter()
+            .filter_map(|area| self.group(area))
+            .flat_map(|group| &group.rows)
+    }
+
     /// Whether a commit with nothing staged concludes the operation's
     /// current step, which only a merge allows: Git calls such a cherry-pick
     /// or revert empty and refuses it, and [`Self::can_skip`] offers to drop

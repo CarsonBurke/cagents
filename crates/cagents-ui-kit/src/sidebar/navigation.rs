@@ -76,13 +76,15 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
-        let empty =
-            project.worktrees.is_empty() && project.channels.is_empty() && project.panes.is_empty();
-        Some(if project.kind == ProjectKind::Folder && empty {
-            Self::OpenFolder
-        } else {
-            Self::Fold
-        })
+        // The heading stands for the project's own checkout, so with nothing
+        // else under it there is nothing to fold.
+        let empty = project.channels.is_empty()
+            && project.panes.is_empty()
+            && project
+                .worktrees
+                .iter()
+                .all(|worktree| project.is_primary_worktree(&worktree.path));
+        Some(if empty { Self::OpenFolder } else { Self::Fold })
     }
 
     fn action(self, project: &SidebarProject) -> SidebarAction {

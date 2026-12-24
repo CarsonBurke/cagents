@@ -3912,6 +3912,8 @@ fn changes_footer<'a>(
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
     let continues_without_commit = continuing && source.staged_count == 0;
+    // With nothing chosen, the commit takes everything the view lists.
+    let commits_all = !amending && source.commits_all();
     let can_commit = !modal_open
         && !source.busy()
         && (continues_without_commit || !draft.subject.trim().is_empty())
@@ -3920,12 +3922,17 @@ fn changes_footer<'a>(
         } else if amending {
             source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
-            source.has_commit_content()
+            source.has_commit_content() || commits_all
         });
     let commit_action = if continuing {
         SidebarAction::ContinueOperation {
             key: key.clone(),
             kind: OperationKind::Rebase,
+        }
+    } else if commits_all {
+        SidebarAction::CommitAll {
+            key: key.clone(),
+            message: message.to_owned(),
         }
     } else {
         SidebarAction::Commit {
@@ -4043,6 +4050,8 @@ fn changes_footer<'a>(
         "Continue rebase"
     } else if amending {
         "Amend commit"
+    } else if commits_all {
+        "Commit all"
     } else {
         "Commit"
     };
@@ -4066,6 +4075,8 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Nothing to commit; skip this revert",
             _ => "Nothing to commit; skip this cherry-pick",
         }
+    } else if commits_all {
+        "Nothing is staged; commit every changed file"
     } else if !source.has_commit_content() && !amending {
         "Stage changes to commit"
     } else if !amending
@@ -4100,6 +4111,7 @@ fn changes_footer<'a>(
             "Commit"
         })
         .instead("Amend commit", amending)
+        .instead("Commit all", commits_all)
         .icon(Icon::Commit)
         .name(commit_label)
         .description(format!("Shortcut: {commit_chord}"))

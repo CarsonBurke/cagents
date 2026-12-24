@@ -354,13 +354,14 @@ impl WorktreeDialog {
             .map_err(|error| WorktreeInputError::from_resolution(&error.into(), &self.draft))
     }
 
-    /// The branch a Linear issue URL stands for, shown before it is created.
+    /// The branch the input stands for where that isn't what was typed, as
+    /// for a Linear issue URL or a name with spaces, shown before it is
+    /// created.
     fn branch_preview(&self) -> Option<String> {
-        let branch = self.draft.branch.trim();
-        if !branch.contains("://") {
-            return None;
-        }
-        crate::repository::worktree_branch_input(branch).ok()
+        let typed = self.draft.branch.trim();
+        crate::repository::worktree_branch_input(typed)
+            .ok()
+            .filter(|branch| branch != typed)
     }
 
     /// What the request would create, where the branches here say. A pull
@@ -2112,6 +2113,10 @@ mod tests {
         );
         dialog.edit(WorktreeField::Branch, "feature/one".into());
         assert_eq!(dialog.branch_preview(), None);
+        // Git refuses spaces, so a name typed as words is joined, and shown.
+        dialog.edit(WorktreeField::Branch, " my first  try ".into());
+        assert_eq!(dialog.validate().map_err(|error| error.message), Ok(()));
+        assert_eq!(dialog.branch_preview().as_deref(), Some("my-first-try"));
     }
 
     /// A local `main` two commits behind `origin/main` says so as the base

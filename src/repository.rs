@@ -2448,13 +2448,14 @@ pub struct WorktreeInput {
     pub operation_id: OperationId,
 }
 
-/// The branch a worktree request names: the input itself, or the branch a
-/// Linear issue URL implies. Pure, so a form can check it as the user types;
+/// The branch a worktree request names: the input itself, with hyphens for
+/// the spaces Git refuses, or the branch a Linear issue URL implies. Pure, so a form can check it as the user types;
 /// what the repository already holds is settled by `resolve_worktree_request`.
 pub fn worktree_branch_input(input: &str) -> Result<String, ValidationError> {
     let input = input.trim();
     if !input.contains("://") {
-        return ValidatedBranchName::parse(input).map(String::from);
+        let name = input.split_whitespace().collect::<Vec<_>>().join("-");
+        return ValidatedBranchName::parse(&name).map(String::from);
     }
     let url = url::Url::parse(input)
         .map_err(|_| ValidationError::InvalidBranch("Enter a branch or Linear issue URL".into()))?;

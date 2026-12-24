@@ -4427,6 +4427,12 @@ pub enum SidebarAction {
         message: String,
         amend: bool,
     },
+    /// Stages everything [`SourceControlModel::commit_all_selection`] lists
+    /// when this is handled, then commits it.
+    CommitAll {
+        key: ActiveWorktreeKey,
+        message: String,
+    },
     Push {
         key: ActiveWorktreeKey,
         branch: ValidatedBranchName,

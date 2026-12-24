@@ -30,7 +30,6 @@ pub struct Dialog {
 
     /// Sets the starting directory of the dialog.
     #[setters(into, strip_option)]
-    #[allow(dead_code)] // TODO: ashpd does not expose this yet
     directory: Option<PathBuf>,
 
     /// Set starting file name of the dialog.
@@ -155,6 +154,8 @@ mod portal {
             .choices(dialog.choices)
             .filters(dialog.filters)
             .current_filter(dialog.current_filter)
+            .current_folder(dialog.directory)
+            .map_err(Error::Open)?
             .send()
             .await
             .map_err(cancel_or(Error::Open))

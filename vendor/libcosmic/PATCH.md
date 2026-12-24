@@ -213,6 +213,13 @@ response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
 
+# The open dialog starts in the directory it is given
+
+`open::Dialog::directory` reached only the `rfd` backend; the portal's request
+now carries it as `current_folder`, which ashpd 0.13 exposes. Without it GTK's
+chooser opens on "Recent", which is empty for someone new and never lists
+folders.
+
 # A dismissed file dialog is a cancel
 
 The portal answers a file dialog with response code 1 when the person presses

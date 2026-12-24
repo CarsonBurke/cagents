@@ -994,6 +994,43 @@ impl Cagents {
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }
+            SidebarAction::CommitAll { key, message } => {
+                let selection = self
+                    .source_control_model(&key)
+                    .map(SourceControlModel::commit_all_selection)
+                    .unwrap_or_default();
+                if selection.is_empty() {
+                    return ControlFlow::Break(Task::none());
+                }
+                let commit_revision =
+                    self.sidebar_state.submitted_commit_revision(&key, &message, false);
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Commit, commit_revision) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let worktree = key.canonical_path.clone();
+                let stage = RepositoryRequest::Stage(StageRequest {
+                    worktree: worktree.clone(),
+                    selection,
+                });
+                let commit = RepositoryRequest::Commit {
+                    request: CommitRequest { worktree, message },
+                    amend: false,
+                    amends: None,
+                };
+                let cancellation = self.mutation_cancellation(&key, operation);
+                self.mutation_task(key, operation, MutationOperation::Commit, stage, move |reply| {
+                    let staged = reply.and_then(RepositoryReply::into_mutation);
+                    // Anything short of staging it all isn't what was asked
+                    // for, so it is reported and nothing is committed.
+                    if !matches!(staged, Ok(MutationOutcome::Applied { .. })) {
+                        return (mutation_report(MutationOperation::Stage, staged), false);
+                    }
+                    commit_report(
+                        cagents_source_control::answer_repository(commit, &cancellation)
+                            .and_then(RepositoryReply::into_commit),
+                    )
+                })
+            }
             SidebarAction::Push {
                 key,
                 branch,

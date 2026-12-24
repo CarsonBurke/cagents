@@ -1034,7 +1034,7 @@ impl Cagents {
 
     /// What stops the mutation `operation` runs, as [`Self::cancel_mutation`]
     /// and a closing window do.
-    fn mutation_cancellation(
+    pub(super) fn mutation_cancellation(
         &self,
         key: &ActiveWorktreeKey,
         operation: uuid::Uuid,

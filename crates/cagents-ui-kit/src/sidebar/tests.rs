@@ -14954,6 +14954,26 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
     }
 }
 
+/// Clicking a repository just added, with only its own checkout, opens it:
+/// folding nothing left the next message going to the project before it.
+#[test]
+fn a_repository_with_nothing_under_its_heading_opens() {
+    let mut entry = project();
+    entry.worktrees.truncate(1);
+    entry.worktrees[0].path = entry.folder().to_owned();
+    entry.channels.clear();
+    entry.panes.clear();
+    let opens = |entry: &SidebarProject| {
+        navigation::Activation::project_heading(entry)
+            .unwrap()
+            .opens_workspace()
+    };
+    assert!(opens(&entry));
+    // Another worktree is a row to fold.
+    entry.worktrees.push(worktree(3, "fix-sidebar", true));
+    assert!(!opens(&entry));
+}
+
 #[test]
 fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
@@ -18076,6 +18096,34 @@ fn a_clean_worktree_opens_on_its_branch_once() {
     state.settle_changes_tab(&dirty);
     assert_eq!(state.changes_tab(), ChangesTab::Branch);
 
+    // Unless the view it opened on turns out to be empty: a new worktree's
+    // branch has no commits when its agent makes the first edits.
+    let compared = |paths: &[&str]| {
+        let mut source = dirty.clone();
+        source.branch_changes =
+            BranchChanges::Ready(Arc::new(BranchChangesModel::new(BranchComparison {
+                base_ref: ref_name("refs/heads/trunk"),
+                base_oid: oid_of(0x22),
+                head: oid_of(0x11),
+                merge_base: oid_of(0x22),
+                entries: paths
+                    .iter()
+                    .map(|path| crate::repository::DiffEntry {
+                        path: repo_path(path),
+                        old_path: None,
+                        kind: ChangeKind::Modified,
+                        added_lines: Some(1),
+                        removed_lines: Some(0),
+                    })
+                    .collect(),
+            })));
+        source
+    };
+    state.settle_changes_tab(&compared(&["src/lib.rs"]));
+    assert_eq!(state.changes_tab(), ChangesTab::Branch);
+    state.settle_changes_tab(&compared(&[]));
+    assert_eq!(state.changes_tab(), ChangesTab::Changes);
+
     // Another worktree picks again; a read of a worktree not bound picks
     // nothing.
     assert!(state.sync_active_worktree(&model, &focus_on(&fix_key())));
@@ -18589,6 +18637,65 @@ fn committing_is_offered_only_by_the_working_tree_view() {
             "{tab:?} offered Commit: {commits}"
         );
     }
+}
+
+/// Someone who has never staged anything can still commit: with nothing
+/// staged the button takes every listed file, and once something is staged,
+/// that choice.
+#[test]
+fn commit_takes_everything_while_nothing_is_staged() {
+    let renderer = headless_renderer();
+    let presses = |snapshot: &RepositorySnapshot| {
+        let model = panel_model()
+            .with_source_control(Some(SourceControlModel::ready(main_key(), snapshot)));
+        let mut state = panel_state(&model);
+        state.changes_tab = ChangesTab::Changes;
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: main_key(),
+            message: "a message".into(),
+        });
+        frame_enter_presses(&renderer, git_panel(&model, &state, 380.0, false))
+            .into_iter()
+            .filter(|action| {
+                matches!(
+                    action,
+                    SidebarAction::Commit { .. } | SidebarAction::CommitAll { .. }
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut changed = snapshot();
+    changed
+        .status
+        .entries
+        .retain(|entry| entry.area != ChangeArea::Conflict);
+    changed.status.dirty.conflicted = 0;
+    assert!(
+        presses(&changed)
+            .iter()
+            .all(|action| matches!(action, SidebarAction::Commit { .. }))
+    );
+
+    changed
+        .status
+        .entries
+        .retain(|entry| entry.area != ChangeArea::Staged);
+    changed.status.dirty.staged = 0;
+    let all = presses(&changed);
+    assert!(!all.is_empty());
+    assert!(
+        all.iter()
+            .all(|action| matches!(action, SidebarAction::CommitAll { message, .. } if message == "a message"))
+    );
+    let source = SourceControlModel::ready(main_key(), &changed);
+    assert_eq!(
+        source.commit_all_selection().len(),
+        changed.status.entries.len()
+    );
+
+    // Files that weren't read can't be promised.
+    changed.status.untracked_omitted = true;
+    assert!(presses(&changed).is_empty());
 }
 
 /// Every change group discloses the same way. `Unstaged` used to be the
