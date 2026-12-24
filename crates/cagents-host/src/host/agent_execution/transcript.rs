@@ -21,7 +21,7 @@ use crate::{
         self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
     },
-    model::TerminalId,
+    model::{RunId, TerminalId},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -137,6 +137,24 @@ pub(super) fn turn(
     key: &str,
 ) -> Result<Option<ResultSummary>, String> {
     source(host, chat.id, false, Some(&chat.launch))?.turn(key)
+}
+
+/// Which of `runs` have their prompt in `chat`'s conversation, as its provider
+/// saved it. Only Codex saves which runs one that went into a turn was for.
+pub(super) fn holding(
+    host: &SharedHost,
+    chat: &chat::Session,
+    mut runs: Vec<RunId>,
+) -> Result<Vec<RunId>, String> {
+    if chat.launch.provider != Provider::Codex {
+        return Ok(Vec::new());
+    }
+    let source = source(host, chat.id, false, Some(&chat.launch))?;
+    let saved = Rollout::open(&source.path()?)?
+        .message_ids()
+        .map_err(|error| error.to_string())?;
+    runs.retain(|run| saved.contains(&run.to_string()));
+    Ok(runs)
 }
 
 /// `items`, oldest first, as the reply they make: what the agent said without
@@ -1470,12 +1488,18 @@ mod tests {
             &saved_message("b", "Half."),
             &note,
             &saved_message("c", "More."),
+            TURN,
+            &asked("third,fourth"),
+            &saved_message("d", "Both."),
         ]
         .concat();
         std::fs::write(path, saved).unwrap();
         let turn = |key: &str| source.turn(key).unwrap().map(|turn| turn.text);
         assert_eq!(turn("codex:second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("codex:never-saved"), None);
+        // Several that went in together are each found by their own.
+        assert_eq!(turn("codex:third").as_deref(), Some("Both."));
+        assert_eq!(turn("codex:fourth").as_deref(), Some("Both."));
         // As an older version named it.
         assert_eq!(turn("codex-request:cagents-3"), None);
     }

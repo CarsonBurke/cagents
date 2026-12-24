@@ -10323,6 +10323,49 @@ fn messages_for_an_agent_at_work_go_into_its_turn_together() {
     drop(courier);
 }
 
+/// An automation's run answers what it was started with. A message waits for
+/// its turn to end, though its provider takes messages during one.
+#[test]
+fn a_message_stays_out_of_the_turn_of_an_automations_run() {
+    use crate::agent_execution::mailbox::State as Delivery;
+    if isolated("a_message_stays_out_of_the_turn_of_an_automations_run").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("takes-steers"), "").unwrap();
+    request.prompt = "HOLD_FOR_STEER".into();
+    let automation = automation_fixture(&host, &request);
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let store = registry(&host).unwrap();
+    let agent = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the agent's chat");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    eventually(
+        || handle.courier_entry() == Some(chat::runtime::CourierEntry::Steer),
+        "the turn never took messages",
+    );
+    let handed = deliver(&host, agent.id.to_string(), "QUEUE_ORDER_2");
+    let courier = mailbox::Courier::start(&host).unwrap();
+    courier.wake_and_wait_for_scan();
+    let message = store
+        .lock()
+        .unwrap()
+        .message(handed.delivery.sent.message.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(message.state, Delivery::Pending);
+    assert!(!root.join("steered").exists());
+    drop(courier);
+}
+
 /// A turn that ends before its provider takes the prompt leaves it to start
 /// the next one, once.
 #[test]

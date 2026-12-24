@@ -364,7 +364,7 @@ fn a_held_courier_message_keeps_a_turn_that_made_way_at_work() {
                 attachments: Vec::new(),
                 mode: PromptMode::Steer,
             },
-            None,
+            &[],
         )
         .unwrap();
     let courier = string(&courier.writes[0], "uuid").to_owned();

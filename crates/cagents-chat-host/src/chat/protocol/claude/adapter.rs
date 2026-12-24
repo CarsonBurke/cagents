@@ -889,7 +889,7 @@ impl Adapter for Claude {
     fn courier_steer(
         &mut self,
         command: Command,
-        run: Option<crate::model::RunId>,
+        runs: &[crate::model::RunId],
     ) -> Result<Step, String> {
         let Command::Prompt {
             text,
@@ -905,7 +905,7 @@ impl Adapter for Claude {
         let id = uuid::Uuid::new_v4();
         let step = self.submit_prompt(text, attachments, PromptMode::Steer, true, Some(id))?;
         if let Some(submission) = self.submissions.get_mut(&id.to_string()) {
-            submission.run = run.map(|run| SteeredRun {
+            submission.run = runs.first().map(|&run| SteeredRun {
                 run,
                 into: self.execution,
             });

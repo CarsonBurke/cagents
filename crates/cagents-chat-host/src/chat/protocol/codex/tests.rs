@@ -3008,6 +3008,7 @@ fn adapter() -> Codex {
         ready: true,
         attached: true,
         direct_input: true,
+        courier_steering: None,
         courier_steer: None,
         courier_refused_turn: None,
         cursor: None,
@@ -9960,8 +9961,16 @@ fn changing_model_never_sends_control_to_a_running_turn() {
     );
 }
 
+/// Codex added the message a steer carried to the turn `active`.
+fn steer_added(sent: &Step) -> Value {
+    json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"active","item":{
+        "type":"userMessage","id":"added","clientId":sent.writes[0]["params"]["clientUserMessageId"],
+        "content":sent.writes[0]["params"]["input"],
+    }}})
+}
+
 #[test]
-fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
+fn a_courier_steer_is_delivered_once_codex_adds_it_to_the_turn_and_refused_quietly_otherwise() {
     let steer = |adapter: &mut Codex| {
         adapter
             .courier_steer(
@@ -9970,7 +9979,7 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
                     attachments: vec![],
                     mode: PromptMode::Steer,
                 },
-                None,
+                &[],
             )
             .unwrap()
     };
@@ -9983,11 +9992,13 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
     assert!(adapter.courier_steers());
     let sent = steer(&mut adapter);
     assert_eq!(sent.writes[0]["method"], "turn/steer");
+    let message = &sent.writes[0]["params"]["clientUserMessageId"];
+    assert!(message.is_string());
     assert_eq!(
         sent.writes[0]["params"],
-        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"from a peer"}]})
+        json!({"threadId":"thread-exact","expectedTurnId":"active","clientUserMessageId":message,"input":[{"type":"text","text":"from a peer"}]})
     );
-    // Undecided until Codex answers, and one at a time.
+    // Undecided until Codex adds it, and one at a time.
     assert!(adapter.courier_steer_pending());
     assert!(!adapter.courier_steers());
     assert_eq!(adapter.take_courier_steer(), None);
@@ -10000,12 +10011,23 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .iter()
             .any(|event| matches!(event, Event::Error { .. }))
     );
+    // Codex only holds it so far. Another message is not this one.
+    assert!(adapter.courier_steer_pending());
+    assert!(adapter.courier_steer_unrun_at_close());
+    let mut other = steer_added(&sent);
+    other["params"]["item"]["clientId"] = Value::Null;
+    adapter.receive(other).unwrap();
+    assert_eq!(adapter.take_courier_steer(), None);
+    adapter.receive(steer_added(&sent)).unwrap();
+    assert!(!adapter.courier_steer_unrun_at_close());
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(adapter.take_courier_steer(), None);
     assert!(adapter.courier_steers());
 
-    // A turn that answers no run answers the one it took in.
+    // A turn that answers no run answers the first of those it took in, and
+    // the message names each.
     let run = crate::model::RunId::new();
+    let second = crate::model::RunId::new();
     let sent = adapter
         .courier_steer(
             Command::Prompt {
@@ -10013,17 +10035,28 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
                 attachments: vec![],
                 mode: PromptMode::Steer,
             },
-            Some(run),
+            &[run, second],
         )
         .unwrap();
-    let taken = adapter
+    assert_eq!(
+        sent.writes[0]["params"]["clientUserMessageId"],
+        format!("{run},{second}")
+    );
+    let held = adapter
         .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"active"}}))
         .unwrap();
-    assert!(matches!(
-        taken.events.as_slice(),
-        [Event::Execution { run: started, event: crate::agent_execution::ProviderEvent::Started { .. } }, ..]
-            if *started == run
-    ));
+    assert!(
+        !held
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Execution { .. }))
+    );
+    let taken = adapter.receive(steer_added(&sent)).unwrap();
+    assert!(taken.events.iter().any(|event| matches!(
+        event,
+        Event::Execution { run: started, event: crate::agent_execution::ProviderEvent::Started { key } }
+            if *started == run && *key == format!("codex:{run}")
+    )));
     assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
     assert_eq!(
         adapter.execution.take().map(|execution| execution.run),
@@ -10070,14 +10103,14 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
                     attachments: vec![],
                     mode: PromptMode::Steer,
                 },
-                None
+                &[]
             )
             .is_err()
     );
     adapter.turn_boundary.confirm_start("next");
     assert!(adapter.courier_steers());
     // Nor is anything but a steering prompt sent as one.
-    assert!(adapter.courier_steer(Command::Interrupt, None).is_err());
+    assert!(adapter.courier_steer(Command::Interrupt, &[]).is_err());
     // The person's own steer keeps its error in the conversation.
     let person = adapter
         .command(Command::Prompt {
@@ -10096,6 +10129,63 @@ fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwis
             .any(|event| matches!(event, Event::Error { .. }))
     );
     assert_eq!(adapter.take_courier_steer(), None);
+}
+
+/// Codex drops what it holds for a turn that is stopped, and names what it adds
+/// before any other end. Either can come before its answer to the steer.
+#[test]
+fn a_steer_codex_never_added_to_its_turn_goes_back_to_the_courier() {
+    for (status, answered_first) in [
+        ("interrupted", true),
+        ("interrupted", false),
+        ("completed", true),
+    ] {
+        let mut adapter = adapter();
+        adapter.observe_scalar_busy(true);
+        adapter.turn_boundary.confirm_start("active");
+        let run = crate::model::RunId::new();
+        let sent = adapter
+            .courier_steer(
+                Command::Prompt {
+                    text: "from a peer".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Steer,
+                },
+                &[run],
+            )
+            .unwrap();
+        let answer = json!({"id":sent.writes[0]["id"],"result":{"turnId":"active"}});
+        let ended = json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"active","status":status,"items":[]}}});
+        let frames = if answered_first {
+            [answer, ended]
+        } else {
+            [ended, answer]
+        };
+        for frame in frames {
+            let step = adapter.receive(frame).unwrap();
+            assert!(
+                !step
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Execution { .. } | Event::Error { .. })),
+                "{status}"
+            );
+        }
+        assert!(!adapter.courier_steer_pending());
+        assert!(
+            matches!(
+                adapter.take_courier_steer(),
+                Some(Err(crate::chat::runtime::Rejection::Refused(_)))
+            ),
+            "{status}"
+        );
+        // Codex's late answer says nothing more, and the next turn takes it.
+        assert_eq!(adapter.take_courier_steer(), None);
+        adapter.observe_scalar_busy(true);
+        adapter.turn_boundary.confirm_start("next");
+        assert!(adapter.courier_steers());
+    }
 }
 
 #[test]

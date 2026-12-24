@@ -292,11 +292,41 @@ fn prompts_lost_with_their_provider_wait_for_the_turn_to_go_on() {
     let mut busy = Busy::steered();
     busy.registry.interrupt_unproven_agent_runs(9).unwrap();
     let head = busy.head.run.id;
-    assert!(busy.registry.agent_run_is_held(head).unwrap());
+    assert!(busy.registry.agent_run_was_cut_off(head).unwrap());
     busy.assert_waiting();
     for run in busy.waiting() {
         assert_eq!(busy.registry.run_ahead_of(run).unwrap(), Some(head));
     }
+}
+
+/// The conversation can have some of them, which the provider took in with no
+/// daemon there to hear it. Those go on with the turn and only the rest are
+/// sent.
+#[test]
+fn prompts_the_conversation_has_go_on_with_the_turn_that_was_cut_off() {
+    let mut busy = Busy::steered();
+    busy.registry.interrupt_unproven_agent_runs(9).unwrap();
+    let head = busy.head.run.id;
+    let [prompt, message] = busy.waiting();
+    assert!(busy.registry.keep_taken(head, &[prompt], 10).unwrap());
+    assert!(!busy.registry.keep_taken(head, &[prompt], 10).unwrap());
+    assert_eq!(busy.run(prompt).taken_into(), Some(head));
+    assert_eq!(busy.registry.run_ahead_of(message).unwrap(), Some(head));
+    // What a daemon that is lost now leaves is the same.
+    busy.registry.interrupt_unproven_agent_runs(11).unwrap();
+    assert_eq!(busy.run(prompt).taken_into(), Some(head));
+    assert!(busy.registry.agent_run_is_queued(message).unwrap());
+    let provider_key = "goes on".into();
+    let next = busy.registry.queued_agent_runs().unwrap();
+    assert_eq!(next[0].run.id, head);
+    assert!(busy.registry.claim_agent_dispatch(&next[0], 12).unwrap());
+    busy.report(head, Update::Started { provider_key }, 13);
+    busy.finish(State::Succeeded, answer());
+    assert_eq!(busy.run(prompt).state, State::Succeeded);
+    assert_eq!(
+        busy.registry.queued_agent_runs().unwrap()[0].run.id,
+        message
+    );
 }
 
 /// Where the turn doesn't go on, nobody can say whether the provider had them.

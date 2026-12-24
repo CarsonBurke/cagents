@@ -733,6 +733,7 @@ fn create_inner(
             ready: false,
             attached: false,
             direct_input: false,
+            courier_steering: None,
             courier_steer: None,
             courier_refused_turn: None,
             cursor: None,
@@ -931,13 +932,10 @@ enum Pending {
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
-    /// The courier's steer of the turn, whose answer says whether Codex took
-    /// it into that turn.
-    CourierSteer {
-        turn: String,
-        /// See [`Adapter::courier_steer`].
-        run: Option<crate::model::RunId>,
-    },
+    /// The courier's steer with this [`CourierSteer::message`]. Codex answers
+    /// whether it holds it for the turn, which can end before its model reads
+    /// it.
+    CourierSteer(String),
     SideQuestion {
         id: String,
         turn: String,
@@ -1164,6 +1162,16 @@ impl IdleRetirement {
 }
 
 #[derive(Default)]
+/// A message the courier steered into `turn`, which Codex holds until its model
+/// is asked next. Codex then adds it to the turn and says so, naming it
+/// `message`. A turn that is stopped first drops what it holds.
+struct CourierSteer {
+    message: String,
+    turn: String,
+    /// The first of the runs it carries, if any.
+    run: Option<crate::model::RunId>,
+}
+
 struct Codex {
     idle_retirement: IdleRetirement,
     /// The thread's permission mode, as [`permission_mode`] names it.
@@ -1272,7 +1280,9 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
+    /// The courier's steer whose message has yet to go into its turn.
+    courier_steering: Option<CourierSteer>,
+    /// What became of the courier's last steer, until the actor takes it.
     courier_steer: Option<Result<(), String>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it

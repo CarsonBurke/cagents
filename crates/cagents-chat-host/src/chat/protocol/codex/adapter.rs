@@ -187,8 +187,7 @@ impl Adapter for Codex {
 
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
-        // ahead of the message. Once it answers `turn/steer`, it records
-        // what it took into that turn even if the turn then ends.
+        // ahead of the message.
         let Some(turn) = self.confirmed_turn() else {
             return false;
         };
@@ -203,7 +202,7 @@ impl Adapter for Codex {
     fn courier_steer(
         &mut self,
         command: Command,
-        run: Option<crate::model::RunId>,
+        runs: &[crate::model::RunId],
     ) -> Result<Step, String> {
         let Command::Prompt {
             text,
@@ -221,20 +220,46 @@ impl Adapter for Codex {
             .ok_or("There is no known active Codex turn to steer")?
             .to_owned();
         let input = self.input(text, attachments)?;
+        // Codex saves this with the message, so a daemon that starts later
+        // can still tell whether the runs it names went into the turn.
+        let message = if runs.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            runs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(rollout::BETWEEN_MESSAGES)
+        };
         let mut step = Step::default();
         self.call(
             &mut step,
             "turn/steer",
-            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
-            Pending::CourierSteer { turn, run },
+            json!({
+                "threadId":self.thread,
+                "expectedTurnId":turn,
+                "clientUserMessageId":message,
+                "input":input,
+            }),
+            Pending::CourierSteer(message.clone()),
         )?;
+        self.courier_steering = Some(CourierSteer {
+            message,
+            turn,
+            run: runs.first().copied(),
+        });
         Ok(step)
     }
 
+    /// Until Codex adds the message to the turn, which it does once the step
+    /// under way is over, or the turn ends without it.
     fn courier_steer_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+        self.courier_steering.is_some()
+    }
+
+    /// Codex says that it added the message as it does, and holds it only in
+    /// memory before.
+    fn courier_steer_unrun_at_close(&self) -> bool {
+        self.courier_steer_pending()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {

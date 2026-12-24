@@ -166,13 +166,20 @@ impl Codex {
             if let Some(error) = frame.get("error") {
                 // The courier delivers it after the turn instead; the
                 // conversation has nothing to show for it.
-                if let Pending::CourierSteer { turn, .. } = pending {
+                if let Pending::CourierSteer(message) = pending {
+                    // The turn can have ended without it before Codex said so.
+                    let Some(steer) = self
+                        .courier_steering
+                        .take_if(|steer| steer.message == message)
+                    else {
+                        return Ok(step);
+                    };
                     // Codex refuses a steer for the rest of a turn it cannot
                     // be steered in (a review, a compaction, another output
                     // schema), so that turn is not asked again. An app-server
                     // overloaded for the moment asks to be retried.
                     if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
-                        self.courier_refused_turn = Some(turn);
+                        self.courier_refused_turn = Some(steer.turn);
                     }
                     self.courier_steer = Some(Err(error["message"]
                         .as_str()
@@ -1259,27 +1266,8 @@ impl Codex {
                         self.thread_state(&result["thread"], true, false, &mut step)?;
                     }
                 }
-                Pending::CourierSteer { turn, run } => {
-                    // A turn that answers no run answers this one from here
-                    // on. One that ended before this said nothing of it.
-                    if let Some(run) = run
-                        && self.execution.is_none()
-                        && self.confirmed_turn() == Some(turn.as_str())
-                    {
-                        RunActivity::Started {
-                            key: format!("codex-steer:{}", string(&frame, "id")?),
-                        }
-                        .publish(run, &mut step.events);
-                        self.execution = Some(Execution {
-                            run,
-                            request: String::new(),
-                            turn: Some(turn),
-                            early: BTreeMap::new(),
-                        });
-                    }
-                    self.courier_steer = Some(Ok(()));
-                }
-                Pending::Steer => {}
+                // Codex only holds the courier's message so far.
+                Pending::CourierSteer(_) | Pending::Steer => {}
             }
             if let Some(request) = prompt {
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Settled {
@@ -1538,6 +1526,7 @@ impl Codex {
                         step.suppress_current_notification = true;
                         return Ok(step);
                     }
+                    self.courier_turn_over(|turn| turn != turn_id);
                     self.compaction_starting = false;
                     if thread.is_some()
                         && !self.compaction_attribution_lost
@@ -1707,6 +1696,7 @@ impl Codex {
                     self.model_events(&mut step);
                 }
                 for value in array(turn, "items")? {
+                    self.courier_message_added(value, &mut step);
                     self.note_file_change(turn_id, value, &mut step);
                     let mut windows = BTreeMap::new();
                     let parsed = if self.repeats_spawn(turn_id, value) {
@@ -1777,6 +1767,7 @@ impl Codex {
                     }
                 }
                 if method == "turn/completed" {
+                    self.courier_turn_over(|turn| turn == turn_id);
                     self.finish_execution(turn, &mut step, false)?;
                     if current {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
@@ -1805,6 +1796,7 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                self.courier_message_added(&params["item"], &mut step);
                 if thread.is_some() && !step.suppress_current_notification {
                     self.turn_went_on(&params["item"], done, &mut step);
                 }

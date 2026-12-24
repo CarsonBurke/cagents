@@ -1198,6 +1198,9 @@ fn start_with_interrupt(
     match provider(host, &registry, &agent, interrupt)? {
         Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
+            if cut_off {
+                keep_taken_in(host, &registry, &agent, id);
+            }
             // One queued before the limit was reached is refused as one sent
             // now is. What carries on a stopped turn finds out for itself, and
             // so does an automation's, which its scheduler follows.
@@ -1218,6 +1221,9 @@ fn start_with_interrupt(
             Err(fail("its conversation's process has stopped".into()))
         }
         Some(Provider::Gone(source)) => {
+            if cut_off {
+                keep_taken_in(host, &registry, &agent, id);
+            }
             // A process this daemon never had left no settings with it.
             let unseen = !host
                 .lock()
@@ -2398,24 +2404,62 @@ fn count_cut_turn(host: &SharedHost, registry: &SharedRegistry, run: RunId, chat
         let Some(key) = uncounted else {
             return Ok(());
         };
-        // An agent's record keeps the descriptor it launched, which may not
-        // name the conversation; the pane that shows it does.
-        let pane = match chat.launch.session_id {
-            Some(_) => None,
-            None => locked().chat_pane_descriptor(chat.id)?,
-        };
-        let chat = pane
-            .as_ref()
-            .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
-            .unwrap_or(chat);
+        let chat = saved_chat(registry, chat)?;
         // Read outside the registry: a long conversation takes a while.
-        if let Some(turn) = transcript::turn(host, chat, &key)? {
+        if let Some(turn) = transcript::turn(host, &chat, &key)? {
             locked().count_cut_turn(run, &key, turn)?;
         }
         Ok::<_, String>(())
     })();
     if let Err(error) = counted {
         tracing::warn!(%run, %error, "cannot read what a run did before it was cut off");
+    }
+}
+
+/// `chat` with the ID its provider saves the conversation under. An agent's
+/// record keeps the descriptor it launched, which may not name it; the pane
+/// that shows it does.
+fn saved_chat(registry: &SharedRegistry, chat: &chat::Session) -> Result<chat::Session, String> {
+    let pane = match chat.launch.session_id {
+        Some(_) => None,
+        None => registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_pane_descriptor(chat.id)?,
+    };
+    Ok(pane
+        .filter(|pane| crate::agent_execution::same_chat_process(pane, chat))
+        .unwrap_or_else(|| chat.clone()))
+}
+
+/// Keeps the prompts with `run` that its turn had taken in when it was cut
+/// off. Codex takes one in once the step under way is over, which the daemon
+/// that gave it the prompt may not have lived to hear: it waits again then,
+/// and would be sent twice.
+fn keep_taken_in(host: &SharedHost, registry: &SharedRegistry, agent: &Agent, run: RunId) {
+    let locked = || registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(HostedSession::Chat(chat)) = &agent.session else {
+        return;
+    };
+    let kept = (|| {
+        let waiting: Vec<RunId> = locked()
+            .unfinished_agent_runs(agent.id)?
+            .iter()
+            .filter(|waiting| waiting.id != run && waiting.provider_key.is_none())
+            .map(|waiting| waiting.id)
+            .collect();
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        let taken = transcript::holding(host, &saved_chat(registry, chat)?, waiting)?;
+        locked().keep_taken(run, &taken, now())
+    })();
+    match kept {
+        Ok(true) => announce(host, registry),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%run, %error, "cannot read which prompts a turn that was cut off had");
+        }
     }
 }
 

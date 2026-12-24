@@ -33,6 +33,25 @@ use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
 
+/// Between the IDs of messages that went to Codex as one, in the ID it saves
+/// with that.
+pub(super) const BETWEEN_MESSAGES: &str = ",";
+
+/// The IDs their senders gave the messages that went into `record`, where that
+/// is a user's.
+fn message_ids(record: &[u8]) -> Option<Vec<String>> {
+    // Most records are long and none of these.
+    if !std::str::from_utf8(record).ok()?.contains("\"client_id\"") {
+        return None;
+    }
+    let record: Value = serde_json::from_slice(record).ok()?;
+    let item = &record["payload"]["item"];
+    if record["payload"]["type"] != "item_completed" || item["type"] != "UserMessage" {
+        return None;
+    }
+    let ids = item["client_id"].as_str()?.split(BETWEEN_MESSAGES);
+    Some(ids.map(str::to_owned).collect())
+}
 /// Rollouts are append-only JSON lines; a conversation this large is refused
 /// rather than read into memory.
 const MAX_ROLLOUT: u64 = 256 * 1024 * 1024;
@@ -106,7 +125,8 @@ impl Rollout {
     }
 
     /// What came after the message its sender gave the ID `message`
-    /// (`clientUserMessageId`), oldest first, or `None` if it isn't there.
+    /// (`clientUserMessageId`), alone or with others that went in one, oldest
+    /// first, or `None` if it isn't there.
     pub fn after_message(&self, message: &str) -> std::io::Result<Option<Vec<Item>>> {
         let length = self.metadata.len();
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, length));
@@ -119,19 +139,25 @@ impl Rollout {
                 break;
             }
             end += bytes as u64;
-            if std::str::from_utf8(&record).is_ok_and(|record| record.contains(message))
-                && serde_json::from_slice::<Value>(&record).is_ok_and(|record| {
-                    let item = &record["payload"]["item"];
-                    record["payload"]["type"] == "item_completed"
-                        && item["type"] == "UserMessage"
-                        && item["client_id"] == message
-                })
-            {
+            if message_ids(&record).is_some_and(|ids| ids.iter().any(|id| id == message)) {
                 let rest = self.span(end, length.saturating_sub(end));
                 return Ok(Some(parse_from(rest, line, &self.stopped_by_updates)));
             }
         }
         Ok(None)
+    }
+
+    /// The IDs their senders gave the messages it has; see
+    /// [`Self::after_message`].
+    pub fn message_ids(&self) -> std::io::Result<HashSet<String>> {
+        let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
+        let mut record = Vec::new();
+        let mut found = HashSet::new();
+        while reader.read_until(b'\n', &mut record)? > 0 {
+            found.extend(message_ids(&record).into_iter().flatten());
+            record.clear();
+        }
+        Ok(found)
     }
 
     /// Index whole turns and physical line numbers. Cold cursor reads also

@@ -2734,6 +2734,7 @@ impl Handle {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         waits: Waits,
     ) -> Result<Delivered, String> {
+        let answers_automation = self.registry().answers_automation(recipient)?;
         let Some((chat, entry)) = chats
             .iter()
             .filter(|chat| {
@@ -2747,6 +2748,10 @@ impl Handle {
             // held one; that turn is theirs to start, after which the
             // messages go.
             .filter(|(chat, entry)| !(chat.held && *entry == chat::runtime::CourierEntry::Steer))
+            // Nor does an automation's run take in what it wasn't started with.
+            .filter(|(_, entry)| {
+                !(answers_automation && *entry == chat::runtime::CourierEntry::Steer)
+            })
             // What cagents itself says waits for the turn to end, and for a
             // conversation that shows it as cagents' and not the person's.
             .filter(|(chat, entry)| {

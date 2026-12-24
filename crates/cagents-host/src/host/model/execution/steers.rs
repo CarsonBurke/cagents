@@ -16,7 +16,7 @@ use super::{
     write_run,
 };
 use crate::{
-    agent_execution::{Agent, Origin, ResultSummary, Run, State, Submit, TAKEN_INTO},
+    agent_execution::{Agent, Lineage, Origin, ResultSummary, Run, State, Submit, TAKEN_INTO},
     model::{AgentId, RunId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -222,7 +222,9 @@ pub(super) fn release_in(db: &Connection, run: RunId) -> Result<bool, ExecutionE
 /// One the provider answered needs nothing but the run whose turn has it. One
 /// it had not answered went with its process where the run ahead of it goes on
 /// in another: that daemon takes the old process for gone, and a provider that
-/// takes a prompt says so at once, so it goes again rather than be lost.
+/// takes a prompt says so at once, so it goes again rather than be lost. One
+/// that went into the turn while no daemon was there to hear it is
+/// [kept](Registry::keep_taken) with that run before it goes on.
 pub(super) fn settle_left(
     tx: &Transaction<'_>,
     run: &Run,
@@ -255,7 +257,14 @@ fn goes_on_ahead(db: &Connection, run: &Run) -> Result<bool, ExecutionError> {
     let ahead = ahead
         .parse()
         .map_err(|_| ExecutionError::from("Invalid stored run ID"))?;
-    waits_to_go_on(db, ahead)
+    is_to_go_on(db, ahead)
+}
+
+/// Whether `run`, which its provider was at work on, waits to go on: past an
+/// update or a usage limit, or in another process than the one it was cut off
+/// with.
+fn is_to_go_on(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(waits_to_go_on(db, run)? || run_is_unsent(db, run)? && limits::stopped(db, run)?.is_some())
 }
 
 impl Registry {
@@ -277,6 +286,17 @@ impl Registry {
             })
             .map_err(|error| error.to_string())?;
         records.iter().map(|record| decode(record)).collect()
+    }
+
+    /// Whether the agent of `lineage` is in the turn of an automation's run.
+    pub(in crate::host) fn answers_automation(&self, lineage: Lineage) -> Result<bool, String> {
+        let Some(agent) = self.lineage_agent(lineage)? else {
+            return Ok(false);
+        };
+        if !matches!(agent.origin, Origin::Automation { .. }) {
+            return Ok(false);
+        }
+        Ok(!self.unfinished_agent_runs(agent.id)?.is_empty())
     }
 
     /// The prompts of `agent` that can go into the turn under way, oldest
@@ -396,6 +416,44 @@ impl Registry {
             return Ok(false);
         }
         release_in(&self.db, run.id).map_err(Into::into)
+    }
+
+    /// Has `into`, which waits to go on from where it was cut off, answer
+    /// `runs` too: its conversation has their prompts. Whether any still
+    /// waited to be sent.
+    pub(in crate::host) fn keep_taken(
+        &mut self,
+        into: RunId,
+        runs: &[RunId],
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !is_to_go_on(&tx, into)? {
+            return Ok(false);
+        }
+        let agent = read_agent_run(&tx, into)?.agent;
+        let mut kept = false;
+        for run in runs {
+            let mut run = read_agent_run(&tx, *run)?;
+            if run.agent != agent || run.id == into || !run_is_unsent(&tx, run.id)? {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO agent_dispatches(run, claimed_at) VALUES (?1, ?2)",
+                params![run.id.to_string(), now_ms],
+            )
+            .map_err(|error| error.to_string())?;
+            run.provider_key = Some(crate::agent_execution::taken_into_key(into));
+            run.started_ms = Some(now_ms);
+            run.state = State::Running;
+            write_run(&tx, run)?;
+            kept = true;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(kept)
     }
 
     /// Keeps `runs` to be looked at again: they were handed over, and whoever

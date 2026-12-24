@@ -1846,7 +1846,7 @@ fn steer(acp: &mut Acp, text: &str) -> Step {
 
 /// Steers the courier's `text`, its prompt written in full.
 fn courier_steer(acp: &mut Acp, text: &str) -> Step {
-    let step = acp.courier_steer(courier(text), None).unwrap();
+    let step = acp.courier_steer(courier(text), &[]).unwrap();
     written(acp, step)
 }
 
@@ -3577,7 +3577,7 @@ fn a_turn_answers_the_run_it_took_in_once_the_agent_reads_its_prompt() {
     let session = ready(&mut acp);
     let first = prompt(&mut acp, "Run the tests.");
     let step = acp
-        .courier_steer(courier("From the lead."), Some(run))
+        .courier_steer(courier("From the lead."), &[run])
         .unwrap();
     let step = written(&mut acp, step);
     let steered = only_write(&step).clone();

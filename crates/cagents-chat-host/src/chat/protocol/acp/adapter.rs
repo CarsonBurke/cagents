@@ -818,7 +818,7 @@ impl Adapter for Acp {
     fn courier_steer(
         &mut self,
         command: Command,
-        run: Option<crate::model::RunId>,
+        runs: &[crate::model::RunId],
     ) -> Result<Step, String> {
         let Command::Prompt {
             text,
@@ -835,7 +835,7 @@ impl Adapter for Acp {
         let prompt = self.prompt(&text, &attachments)?;
         let message = self.message(text, attachments, prompt.blocks, prompt.items);
         let mut step = Step::default();
-        self.steer(vec![message], true, run, &mut step);
+        self.steer(vec![message], true, runs.first().copied(), &mut step);
         Ok(step)
     }
 

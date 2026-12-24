@@ -91,6 +91,52 @@ impl Codex {
         true
     }
 
+    /// Codex added `item` to the turn under way. Where it is the message the
+    /// courier steered, the model now has it, and a turn that answers no run
+    /// answers the message's from here on.
+    pub(super) fn courier_message_added(&mut self, item: &Value, step: &mut Step) {
+        if item["type"] != "userMessage" {
+            return;
+        }
+        let Some(steer) = self
+            .courier_steering
+            .take_if(|steer| item["clientId"] == *steer.message)
+        else {
+            return;
+        };
+        if let Some(run) = steer.run
+            && self.execution.is_none()
+            && self.confirmed_turn() == Some(steer.turn.as_str())
+        {
+            RunActivity::Started {
+                key: format!("codex:{run}"),
+            }
+            .publish(run, &mut step.events);
+            self.execution = Some(Execution {
+                run,
+                request: String::new(),
+                turn: Some(steer.turn),
+                early: BTreeMap::new(),
+            });
+        }
+        self.courier_steer = Some(Ok(()));
+    }
+
+    /// The turns that `over` picks have ended. Codex adds what it holds to a
+    /// turn that ends by itself and drops it with one that is stopped, so a
+    /// message it hasn't added by now never reached the model.
+    pub(super) fn courier_turn_over(&mut self, over: impl FnOnce(&str) -> bool) {
+        if self
+            .courier_steering
+            .take_if(|steer| over(&steer.turn))
+            .is_some()
+        {
+            self.courier_steer = Some(Err(
+                "The turn ended before Codex's model read the message".into()
+            ));
+        }
+    }
+
     /// The diff state of `turn`, kept for the few turns still running.
     pub(super) fn turn_diff(&mut self, turn: &str) -> &mut TurnDiff {
         if !self.turn_diffs.contains_key(turn) && self.turn_diffs.len() >= 16 {
@@ -1956,6 +2002,7 @@ impl Codex {
         // managed outcomes may still settle independently at their ACK.
         self.notification_revision = self.notification_revision.wrapping_add(1);
         self.turn_boundary.retire();
+        self.courier_turn_over(|_| true);
         self.history_turn = None;
         if self.held_stop == HeldStop::Waiting {
             self.held_stop = HeldStop::Dropped;

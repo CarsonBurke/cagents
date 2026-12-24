@@ -1508,10 +1508,10 @@ impl Actor {
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
-                let run = steered_runs
+                let runs = steered_runs
                     .as_ref()
-                    .and_then(|steered: &SteeredRuns| steered.runs.first().copied());
-                self.adapter.courier_steer(command, run)
+                    .map_or(&[][..], |steered: &SteeredRuns| steered.runs.as_slice());
+                self.adapter.courier_steer(command, runs)
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),

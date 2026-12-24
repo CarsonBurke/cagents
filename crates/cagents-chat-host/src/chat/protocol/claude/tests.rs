@@ -3344,7 +3344,7 @@ fn a_steered_run_is_answered_by_the_turn_that_takes_its_prompt() {
             attachments: Vec::new(),
             mode: PromptMode::Steer,
         };
-        let sent = adapter.courier_steer(command, Some(run)).unwrap();
+        let sent = adapter.courier_steer(command, &[run]).unwrap();
         sent.writes[0]["uuid"].clone()
     };
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
@@ -3413,7 +3413,7 @@ fn a_stop_first_takes_back_a_steered_run_the_turn_has_not_taken() {
         mode: PromptMode::Steer,
     };
     let sent = adapter
-        .courier_steer(command, Some(crate::model::RunId::new()))
+        .courier_steer(command, &[crate::model::RunId::new()])
         .unwrap();
     let id = sent.writes[0]["uuid"].clone();
     let stop = adapter.command(Command::Interrupt).unwrap();
@@ -3451,11 +3451,11 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     // Claude Code must confirm the person's turn before the courier can steer.
     assert!(!adapter.courier_steers());
-    assert!(adapter.courier_steer(steer("early"), None).is_err());
+    assert!(adapter.courier_steer(steer("early"), &[]).is_err());
     confirm_courier_turn(&mut adapter);
 
     let sent = adapter
-        .courier_steer(steer("[Message from Release notes]"), None)
+        .courier_steer(steer("[Message from Release notes]"), &[])
         .unwrap();
     assert_eq!(sent.writes[0]["priority"], "next");
     assert!(
@@ -3510,7 +3510,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     // turn rather than steer that turn again, and steers the next.
     for state in ["refused", "discarded", "cancelled"] {
         next_turn(&mut adapter);
-        let sent = adapter.courier_steer(steer(state), None).unwrap();
+        let sent = adapter.courier_steer(steer(state), &[]).unwrap();
         let dropped = adapter
             .receive(lifecycle(&sent.writes[0]["uuid"], state))
             .unwrap();
@@ -3528,7 +3528,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
     // A /clear refuses one it has not taken.
-    adapter.courier_steer(steer("cleared"), None).unwrap();
+    adapter.courier_steer(steer("cleared"), &[]).unwrap();
     adapter
         .receive(json!({"type":"conversation_reset"}))
         .unwrap();
@@ -3544,7 +3544,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     adapter.execution = Some(crate::model::RunId::new());
     assert!(adapter.courier_steers());
     adapter.execution = None;
-    assert!(adapter.courier_steer(Command::SendQueuedNow, None).is_err());
+    assert!(adapter.courier_steer(Command::SendQueuedNow, &[]).is_err());
     // The person's own steer still joins their queue.
     adapter
         .send_prompt("mine".into(), Vec::new(), PromptMode::Steer)
@@ -3574,7 +3574,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     // conversation is not free for a run or a compaction. Closing need not
     // wait for that turn, though.
     let mut adapter = running();
-    let id = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+    let id = adapter.courier_steer(steer(), &[]).unwrap().writes[0]["uuid"].clone();
     adapter.receive(lifecycle(&id, "queued")).unwrap();
     assert!(!adapter.busy_only_for_courier());
     adapter
@@ -3588,7 +3588,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
     // A turn Claude Code starts of its own while it holds the message is one
     // a close stops.
     let mut own_turn = running();
-    let held = own_turn.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+    let held = own_turn.courier_steer(steer(), &[]).unwrap().writes[0]["uuid"].clone();
     own_turn.receive(lifecycle(&held, "queued")).unwrap();
     own_turn
         .receive(json!({"type":"result","is_error":false}))
@@ -3634,7 +3634,7 @@ fn a_turn_that_ends_before_taking_a_courier_message_stays_busy_until_it_starts()
 
     // One Claude Code refuses after the turn ended frees it again.
     let mut adapter = running();
-    let id = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+    let id = adapter.courier_steer(steer(), &[]).unwrap().writes[0]["uuid"].clone();
     adapter
         .receive(json!({"type":"result","is_error":false}))
         .unwrap();
@@ -3674,11 +3674,14 @@ fn a_held_courier_message_keeps_the_conversation_busy_past_its_last_decision() {
     };
     confirm_courier_turn(&mut adapter);
     let id = adapter
-        .courier_steer(Command::Prompt {
-            text: "[Message from Release notes]".into(),
-            attachments: Vec::new(),
-            mode: PromptMode::Steer,
-        })
+        .courier_steer(
+            Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            },
+            &[],
+        )
         .unwrap()
         .writes[0]["uuid"]
         .clone();
@@ -3731,11 +3734,14 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
     };
     confirm_courier_turn(&mut adapter);
     let id = adapter
-        .courier_steer(Command::Prompt {
-            text: "[Message from Release notes]".into(),
-            attachments: Vec::new(),
-            mode: PromptMode::Steer,
-        })
+        .courier_steer(
+            Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            },
+            &[],
+        )
         .unwrap()
         .writes[0]["uuid"]
         .clone();
@@ -3854,11 +3860,14 @@ fn a_stop_between_turns_never_stops_the_next_one() {
     };
     confirm_courier_turn(&mut adapter);
     let id = adapter
-        .courier_steer(Command::Prompt {
-            text: "[Message from Release notes]".into(),
-            attachments: Vec::new(),
-            mode: PromptMode::Steer,
-        })
+        .courier_steer(
+            Command::Prompt {
+                text: "[Message from Release notes]".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            },
+            &[],
+        )
         .unwrap()
         .writes[0]["uuid"]
         .clone();
@@ -3925,11 +3934,14 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
         };
         confirm_courier_turn(&mut adapter);
         let id = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Release notes]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Release notes]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap()
             .writes[0]["uuid"]
             .clone();
@@ -3971,11 +3983,14 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
             ))
             .unwrap();
         let delivery = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Release notes]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Release notes]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap();
         let courier = &delivery.writes[0]["uuid"];
         let lifecycle =
@@ -4010,11 +4025,14 @@ fn a_stop_between_turns_does_not_stop_the_held_courier_turn() {
         assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
 
         let second = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Test results]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Test results]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap();
         adapter
             .receive(json!({"type":"command_lifecycle","state":"queued",
@@ -4060,11 +4078,14 @@ fn a_stop_reply_can_settle_a_held_message_after_a_new_stream_starts() {
         };
         adapter.receive(start("first")).unwrap();
         let peer = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Release notes]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Release notes]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap();
         adapter
             .receive(json!({"type":"command_lifecycle","state":"queued",
@@ -4138,11 +4159,14 @@ fn a_late_stop_reply_cannot_settle_the_next_turns_peer_message() {
         |id: &Value, state| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let steer = |adapter: &mut Claude, text: &str| {
         let peer = adapter
-            .courier_steer(Command::Prompt {
-                text: text.into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap()
             .writes[0]["uuid"]
             .clone();
@@ -4258,11 +4282,14 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
         };
         confirm_courier_turn(&mut adapter);
         let id = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Release notes]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Release notes]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap()
             .writes[0]["uuid"]
             .clone();
@@ -4411,7 +4438,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
             ..Default::default()
         };
         confirm_courier_turn(&mut adapter);
-        let first = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+        let first = adapter.courier_steer(steer(), &[]).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&first, "queued")).unwrap();
         let stop = adapter.command(Command::Interrupt).unwrap();
         adapter
@@ -4428,7 +4455,7 @@ fn a_courier_message_let_go_at_a_stop_does_not_answer_for_the_next() {
         adapter.interruption = None;
         adapter.advance_attention_generation();
         confirm_courier_turn(&mut adapter);
-        let second = adapter.courier_steer(steer()).unwrap().writes[0]["uuid"].clone();
+        let second = adapter.courier_steer(steer(), &[]).unwrap().writes[0]["uuid"].clone();
         adapter.receive(lifecycle(&second, "queued")).unwrap();
         match later {
             "reset" => {
@@ -4468,11 +4495,14 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
         };
         confirm_courier_turn(&mut adapter);
         let id = adapter
-            .courier_steer(Command::Prompt {
-                text: "[Message from Release notes]".into(),
-                attachments: Vec::new(),
-                mode: PromptMode::Steer,
-            })
+            .courier_steer(
+                Command::Prompt {
+                    text: "[Message from Release notes]".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Steer,
+                },
+                &[],
+            )
             .unwrap()
             .writes[0]["uuid"]
             .clone();
@@ -13174,7 +13204,7 @@ fn a_previous_result_or_stop_cannot_retire_the_next_turns_courier_message() {
             ))
             .unwrap();
         let queued = adapter
-            .courier_steer(prompt("[Message from Review]", PromptMode::Steer))
+            .courier_steer(prompt("[Message from Review]", PromptMode::Steer), &[])
             .unwrap();
         let lifecycle = |state| {
             json!({"type":"command_lifecycle","state":state,
@@ -13297,11 +13327,14 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
         ))
         .unwrap();
     let courier = adapter
-        .courier_steer(Command::Prompt {
-            text: "A message for the next turn".into(),
-            attachments: Vec::new(),
-            mode: PromptMode::Steer,
-        })
+        .courier_steer(
+            Command::Prompt {
+                text: "A message for the next turn".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Steer,
+            },
+            &[],
+        )
         .unwrap();
     let id = &courier.writes[0]["uuid"];
     adapter

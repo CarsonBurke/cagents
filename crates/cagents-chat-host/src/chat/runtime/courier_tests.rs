@@ -265,7 +265,7 @@ impl Adapter for GatedAdapter {
     fn courier_steer(
         &mut self,
         command: Command,
-        _run: Option<crate::model::RunId>,
+        _runs: &[crate::model::RunId],
     ) -> Result<Step, String> {
         let Some(_) = self.defers_steer else {
             return self.command(command);

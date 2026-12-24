@@ -100,7 +100,7 @@ pub const ENDED: &str = "Ended: ";
 /// How the daemon ends reporting that an interrupting follow-up stopped
 /// nothing, or can't tell whether it did. Its run is accepted, so there is
 /// nothing to retry.
-pub const WAITS_NEXT: &str = "waits, unsent, and goes ahead of the other waiting prompts once the agent's current work ends; don't send it again";
+pub const WAITS_NEXT: &str = "waits, unsent, ahead of the other waiting prompts, and goes into the agent's current work where that takes it, or else once that ends; don't send it again";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
