@@ -122,6 +122,30 @@ fn a_move_that_did_not_begin_says_so_unless_it_was_cancelled() {
     }
 }
 
+/// A chat between two processes has no composer to say it at. It waits for
+/// one, rather than being said of whichever chat is in front.
+#[test]
+fn how_a_move_ended_waits_for_its_own_chat() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "");
+    keep_account(&mut app, target);
+    let (other, label) = others(&app).remove(0);
+    drop(app.handle_chat_ui(Action::ContinueOn(target, other)));
+    let session = chat_runtime(&app, card).session.clone();
+    app.cards.insert(card, CardRuntime::Loading);
+    let reply = ChatContinueOnReply::Withdrawn { moved: true };
+    drop(app.handle_chat_ui(Action::ContinuedOn(card, Ok(reply))));
+    assert!(app.status.is_none());
+
+    app.await_shared_chat_admission(card, session);
+    app.settle_composer_notes();
+    let moved = format!("This chat is on {label} now. It wasn't asked to go on.");
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some(moved.as_str())
+    );
+}
+
 /// A chat that did move says so where it doesn't have the message to go on
 /// with.
 #[test]

@@ -542,17 +542,20 @@ impl Cagents {
         self.keep_refused(card, refused, note, true);
     }
 
-    /// Says how the move of `card`'s chat ended. The process it went to, or
-    /// came back in, may open its pane only later, or another may replace it
-    /// again, so the note is kept for that pane too.
+    /// Says how the move of `card`'s chat ended, in that chat only. The
+    /// process it went to, or came back in, may open its pane only later, or
+    /// another may replace it again, so the note is kept for that pane too.
     fn say_of_move(&mut self, card: CardId, note: String) {
-        self.say_in_chat(card, note.clone());
-        if self
+        if !self
             .card_state(card)
             .is_some_and(|state| state.existence.is_open())
         {
-            self.chat_ui.move_notes.insert(card, MoveNote::new(note));
+            return;
         }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.note_attempt(note.clone());
+        }
+        self.chat_ui.move_notes.insert(card, MoveNote::new(note));
     }
 
     /// Forgets each note the pane's reader has since put away, or answered by
