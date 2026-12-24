@@ -1313,7 +1313,8 @@ fn a_branch_started_from_the_default_branch_is_compared_with_it() {
         ("one", "main"),
         ("two", "origin/main"),
         ("three", ""),
-        ("topic", "origin/topic"),
+        // The remote has it, so it takes no base.
+        ("topic", ""),
     ] {
         let mut input = fixture.input(branch);
         input.base = base.into();

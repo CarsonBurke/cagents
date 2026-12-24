@@ -559,6 +559,7 @@ mod dispatch;
 mod draft_start;
 mod lifecycle;
 mod runtime;
+mod unsent_answers;
 pub use action::{Action, AnswerContext, AnswerSubmission, CapacityRouteOutcome};
 
 /// Why the daemon does not host a pane's conversation yet; see
@@ -1148,6 +1149,9 @@ pub(super) struct State {
     /// How such a move ended, for as long as the chat may still get another
     /// process because of it, whose pane then says so again.
     move_notes: HashMap<CardId, continue_on::MoveNote>,
+    /// The chats whose person had the stopped turn finished, until it goes on.
+    /// Kept by card, as the chat may get another process and pane first.
+    start_first: HashMap<CardId, limit_wait::StartFirst>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1254,6 +1258,8 @@ pub(super) struct State {
     /// Automatically opened placeholders, discarded when their scope is left
     /// until the reader puts work into them or starts their conversation.
     default_chats: HashSet<CardId>,
+    /// Answers a window saved, for chats that haven't opened yet.
+    pub(super) unsent_answers: Vec<crate::model::UnsentAnswer>,
     parked: HashMap<CardId, Box<Runtime>>,
     /// The cards whose saved conversation cannot be resumed by trying again.
     ///
@@ -1330,6 +1336,7 @@ impl Default for State {
             continuing_on: HashMap::new(),
             kept_messages: HashMap::new(),
             move_notes: HashMap::new(),
+            start_first: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
@@ -1366,6 +1373,7 @@ impl Default for State {
             draft_deliveries: HashMap::new(),
             started_elsewhere: HashSet::new(),
             default_chats: HashSet::new(),
+            unsent_answers: Vec::new(),
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
@@ -1463,6 +1471,7 @@ impl State {
             restorable_accounts,
             kept_messages,
             move_notes,
+            start_first,
             choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
@@ -1515,6 +1524,7 @@ impl State {
             awaiting_folder: _,
             copied_images: _,
             dictation: _,
+            unsent_answers: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -1543,6 +1553,7 @@ impl State {
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);
+        start_first.remove(&card);
         choosing_continue.remove(&card);
     }
 
@@ -4651,6 +4662,8 @@ pub(super) struct Runtime {
     /// Coordination card parts shown in full, as `{item id}#{part}`.
     unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
+    /// Answers a window saved, whose question hasn't come back.
+    saved_answers: Vec<crate::model::UnsentAnswer>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.

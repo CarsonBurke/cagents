@@ -1,4 +1,5 @@
 use super::*;
+use crate::sidebar::GitHubOffer;
 
 const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -184,6 +185,10 @@ fn an_older_device_says_to_update_it() {
         "{status}"
     );
     assert!(!device.project().github_ready);
+    assert_eq!(
+        device.project().github_offer(),
+        GitHubOffer::Refused("Update cagents to open pull requests from here.")
+    );
     assert_eq!(device.badge(&device.linked.clone()), None);
     assert!(
         !device
@@ -214,21 +219,23 @@ fn an_older_device_says_to_update_it() {
         .for_each(|project| project.reloading = true);
     device.load(3);
     assert!(device.reading(), "asked again");
+    device.read(ready(Vec::new()));
+    assert_eq!(device.project().github_offer(), GitHubOffer::Ready);
 }
 
 /// Any other failure is GitHub's, shown as a local window shows it.
 #[test]
 fn a_device_read_failure_is_shown_as_github_unavailable() {
     let mut device = Device::new();
-    device.read(Err("gh: connection refused".into()));
-    assert!(!device.project().github_ready);
+    device.read(Err(
+        "gh: dial tcp 192.0.2.1:443: connect: connection refused".into(),
+    ));
+    let reason = "Could not connect to GitHub. Check your connection and try again.";
     assert_eq!(
-        device.project().github_status,
-        GitHubAvailability::Failed {
-            detail: String::new()
-        }
-        .label()
+        device.project().github_offer(),
+        GitHubOffer::Refused(reason)
     );
+    assert_eq!(device.project().github_status, reason);
     drop(device.app.open_device_github(device.project_id));
     let shown = device
         .app

@@ -57,7 +57,8 @@ pub trait Paragraph: Sized + Default {
     fn min_bounds(&self) -> Size;
 
     /// Tests whether the provided point is within the boundaries of the
-    /// [`Paragraph`], returning information about the nearest character.
+    /// [`Paragraph`], returning information about the nearest character, by
+    /// its byte in the whole text.
     fn hit_test(&self, point: Point) -> Option<Hit>;
 
     /// Tests whether the provided point is within the boundaries of a
