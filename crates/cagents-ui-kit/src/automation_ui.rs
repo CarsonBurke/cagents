@@ -3329,7 +3329,7 @@ impl State {
                     }
                 }
                 Ok(Response::Automation(automation)) => {
-                    let (id, enabled) = (automation.id, automation.enabled);
+                    let id = automation.id;
                     if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
                         self.forget_lifecycle();
                     }
@@ -3345,10 +3345,6 @@ impl State {
                     self.selected = Some(*automation);
                     if matches!(pending, Pending::Show { .. }) {
                         self.opened = Some(id);
-                    }
-                    // It was reviewed, which is what a saved one asks for.
-                    if matches!(pending, Pending::Mutate) && enabled {
-                        self.notice = None;
                     }
                     if matches!(pending, Pending::Save) {
                         self.draft = None;
