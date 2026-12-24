@@ -4297,6 +4297,11 @@ impl HostState {
             || self.startup_custody_contains(id)
     }
 
+    /// Whether a window shows the terminal `id`.
+    pub(super) fn terminal_is_shown(&self, id: TerminalId) -> bool {
+        self.presentation.has_subscribers(id)
+    }
+
     /// Stops the chats waiting for a terminal that has since ended from
     /// waiting on.
     pub(super) fn settle_returning_chats(&mut self) {

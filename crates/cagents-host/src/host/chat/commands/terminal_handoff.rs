@@ -44,12 +44,82 @@ impl Drop for Pending<'_> {
     }
 }
 
+/// Closes a replacement nobody was handed, with proof that it stopped, and
+/// forgets it. Only this worker: a reused terminal ID cannot authorize removing
+/// its replacement.
+fn retire(
+    host: &SharedHost,
+    session: &crate::model::TerminalSession,
+    worker: &crate::terminal::TerminalHandle,
+) -> Result<(), String> {
+    let proof = host.proof().clone();
+    if worker.holder_identity().is_some() {
+        worker.close_with_receipt(session, &proof)?;
+    } else {
+        worker.shutdown().map_err(|error| error.to_string())?;
+    }
+    let orphan = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.terminals.get(&session.id).is_some_and(|current| {
+            current.handle.same_worker(worker)
+                && matches_paired_terminal(&current.session, session, state.proof())
+        }) {
+            state.retire_terminal(session.id)
+        } else {
+            None
+        }
+    };
+    drop(orphan);
+    Ok(())
+}
+
+/// Clears away the terminal an earlier switch of this chat left running, as
+/// another beside it would write the same conversation. No pane shows it, so
+/// nobody could close it themselves.
+fn retire_earlier(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<(), ProtocolError> {
+    let (session, worker) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() || state.chat_handoffs.contains_key(&chat_id) {
+            return Ok(());
+        }
+        state.settle_returning_chats();
+        let Some(terminal) = attached(&state, client, chat_id)?.returning_to() else {
+            return Ok(());
+        };
+        if state.terminal_is_shown(terminal) {
+            return Err(unavailable(
+                "The terminal from an earlier switch is open in another pane. Continue there, or close it and switch again.",
+            ));
+        }
+        let Some(record) = state.terminals.get(&terminal) else {
+            return Err(unavailable(
+                "The terminal from an earlier switch is still starting or stopping. Try again in a moment.",
+            ));
+        };
+        (record.session.clone(), record.handle.clone())
+    };
+    retire(host, &session, &worker).map_err(|error| {
+        unavailable(format!(
+            "The terminal from an earlier switch didn't stop, so the chat wasn't switched again: {error}"
+        ))
+    })?;
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .settle_returning_chats();
+    Ok(())
+}
+
 pub(super) fn return_terminal(
     host: &SharedHost,
     client: ClientId,
     chat_id: TerminalId,
 ) -> Result<ServerResponse, ProtocolError> {
     crate::host::account_lifecycle::ensure_idle(host)?;
+    retire_earlier(host, client, chat_id)?;
     let (owners, closing) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
@@ -69,12 +139,10 @@ pub(super) fn return_terminal(
                 "Too many unacknowledged terminal handoffs; save existing replacements before converting another chat",
             ));
         }
-        // Another beside it would write the same conversation.
-        state.settle_returning_chats();
         let record = attached(&state, client, chat_id)?;
         if record.returning_to().is_some() {
             return Err(unavailable(
-                "The terminal from an earlier switch still runs this conversation. Close that terminal, then switch again.",
+                "The terminal from an earlier switch is still starting or stopping. Try again in a moment.",
             ));
         }
         if state
@@ -387,42 +455,12 @@ pub(super) fn return_terminal(
             }
         }
         Err(error) => {
-            // Retire only the worker returned by this spawn. A reused
-            // terminal ID cannot authorize removing its replacement.
-            let proof = host.proof().clone();
-            if replacement_worker.holder_identity().is_some() {
-                replacement_worker
-                    .close_with_receipt(&descriptor.session, &proof)
-                    .map_err(|cleanup| {
-                        unavailable(format!(
-                            "{} Replacement cleanup is unconfirmed: {cleanup}",
-                            error.message
-                        ))
-                    })?;
-            } else {
-                replacement_worker.shutdown().map_err(|cleanup| {
-                    unavailable(format!(
-                        "{} Replacement cleanup is unconfirmed: {cleanup}",
-                        error.message
-                    ))
-                })?;
-            }
-            let orphan = {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if state.terminals.get(&terminal_id).is_some_and(|current| {
-                    current.handle.same_worker(&replacement_worker)
-                        && matches_paired_terminal(
-                            &current.session,
-                            &descriptor.session,
-                            state.proof(),
-                        )
-                }) {
-                    state.retire_terminal(terminal_id)
-                } else {
-                    None
-                }
-            };
-            drop(orphan);
+            retire(host, &descriptor.session, &replacement_worker).map_err(|cleanup| {
+                unavailable(format!(
+                    "{} Replacement cleanup is unconfirmed: {cleanup}",
+                    error.message
+                ))
+            })?;
             return Err(error);
         }
     }
