@@ -212,6 +212,11 @@ impl RepositoryFile {
     /// belongs to the range that produced the file list, and the card's list
     /// comes from the working tree, so nothing is invented here.
     fn previous_path(&self, basis: &DiffBasis) -> Option<PathBuf> {
+        self.old_path(basis).map(|old| old.path().to_owned())
+    }
+
+    /// [`Self::previous_path`], with whether it was renamed or copied.
+    fn old_path(&self, basis: &DiffBasis) -> Option<&OldPath> {
         match basis {
             DiffBasis::HeadToIndex => self.staged_old_path.as_ref(),
             DiffBasis::IndexToWorktree => self.unstaged_old_path.as_ref(),
@@ -220,7 +225,6 @@ impl RepositoryFile {
             | DiffBasis::PullRequest { .. }
             | DiffBasis::PullRequestSince { .. } => None,
         }
-        .map(|old| old.path().to_owned())
     }
 }
 
@@ -3220,6 +3224,11 @@ enum BufferEdits {
 
 pub struct RepositoryRuntime {
     pub descriptor: RepositoryView,
+    /// The file whose comparison the host last opened here from a chat, and
+    /// that chat. It says nothing about any other file shown here.
+    pub opened_from: Option<(PathBuf, CardId)>,
+    /// Selected lines on their way to a chat, until the host knows which.
+    pub asking_about: Vec<String>,
     /// The file and Changes group the host last opened a working diff of
     /// here from. Once the file leaves that group, as staging it does, its
     /// review still steps through the group it was in.

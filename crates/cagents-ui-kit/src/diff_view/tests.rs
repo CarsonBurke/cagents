@@ -1473,6 +1473,116 @@ fn line_ending_only_changes_have_distinct_visible_rows() {
     );
 }
 
+/// A line's new text doesn't hide that the file lost its final newline.
+#[test]
+fn a_final_newline_that_came_or_went_shows_on_a_changed_line() {
+    let texts = |model: &DiffModel| -> Vec<String> {
+        model
+            .inline_rows
+            .iter()
+            .map(|row| model.inline_text(row).to_owned())
+            .collect()
+    };
+    for (before, after, shown) in [
+        ("a\n", "b", vec!["a", "b [no newline]"]),
+        ("a", "b\n", vec!["a [no newline]", "b"]),
+        ("a\n", "a\nb", vec!["a", "b [no newline]"]),
+        ("a\nb", "a\n", vec!["a", "b [no newline]"]),
+        // Neither file has one, or one file has no lines.
+        ("a", "b", vec!["a", "b"]),
+        ("", "b", vec!["b"]),
+        ("a", "", vec!["a"]),
+    ] {
+        assert_eq!(
+            texts(&build_diff(before, after)),
+            shown,
+            "{before:?} -> {after:?}"
+        );
+    }
+    let split = build_diff("a\n", "a\nb");
+    let added = split.split_rows.last().unwrap();
+    assert_eq!(split.split_new_text(added), Some("b [no newline]"));
+}
+
+/// A file whose every line ending changed says so on all its lines. One that
+/// mixes endings says so only where a line's text stayed.
+#[test]
+fn a_converted_file_shows_its_endings_on_changed_lines() {
+    let added = |before, after| {
+        let model = build_diff(before, after);
+        added_lines(&model)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(added("a\r\nb\r\n", "a\nc\n"), ["a [LF]", "c [LF]"]);
+    assert_eq!(added("a\n", "b\r\n"), ["b [CRLF]"]);
+    assert_eq!(added("a\r\nb\nc\r\n", "a\r\nb\nd\n"), ["d"]);
+    // Ignoring whitespace ignores this too.
+    let unspaced = build_unspaced("a\r\nb\r\n", "a\nc\n");
+    assert_eq!(added_lines(&unspaced), ["c"]);
+}
+
+/// What separates paragraphs for the shaper is drawn, measured and wrapped as
+/// a space within the row's one line, and moves no byte after it.
+#[test]
+fn a_separator_inside_a_line_stays_on_its_row() {
+    let palette = DiffPalette::new(&cosmic::Theme::dark());
+    let mut measurer = LineMeasurer::default();
+    let mut shaper = WorkerShaper::new();
+    let mut lines = |text: &str| {
+        shaper.shape_spans(text, &[(0..text.len(), MONO)], MONO);
+        shaper.buffer.lines.len()
+    };
+    for (text, drawn) in [
+        ("é 10%\rdone", "é 10% done"),
+        ("10%\r\u{1b}[Kdone", "10% \u{1b}[Kdone"),
+        ("10%\rdone", "10% done"),
+        ("a\u{1c}b\u{1d}c\u{1e}d", "a b c d"),
+        ("a\u{85}b", "a\u{a0}b"),
+        ("a\u{2029}b", "a\u{2007}b"),
+    ] {
+        let spans = styled_line_spans::<()>(
+            text,
+            &[],
+            &[],
+            DiffRowKind::Addition,
+            &palette,
+            Some(MONO.family),
+        );
+        let shown: String = spans.iter().map(|span| span.text.as_ref()).collect();
+        assert_eq!(shown, drawn);
+        assert_eq!(shown.len(), text.len(), "{text:?}");
+        assert_eq!(lines(&shown), 1, "{text:?}");
+        let (measured, expected) = (
+            measurer.width(text, &[], MONO),
+            measurer.width(drawn, &[], MONO),
+        );
+        assert!(
+            measured == expected || (measured - expected).abs() < 0.02,
+            "{text:?}: {measured} is not {expected}"
+        );
+    }
+    assert_eq!(lines("é 10%\rdone"), 2, "what the row would lose");
+
+    let wrapped = |line: &str| {
+        let model = build_diff("", &format!("{line}\n"));
+        wrapped_rows(
+            &model,
+            DiffMode::Inline,
+            MONO,
+            DIFF_FONT_SIZE,
+            80.0,
+            false,
+            &CancellationToken::new(),
+        )
+        .expect("not cancelled")
+    };
+    let rows = wrapped("é several\rwords\u{2029}to wrap");
+    assert!(!rows.is_empty());
+    assert_eq!(rows, wrapped("é several words\u{2007}to wrap"));
+}
+
 #[test]
 fn pure_insertion_and_deletion_align_split_gutters() {
     let model = build_diff("a\nb\n", "b\nc\n");
