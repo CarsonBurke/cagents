@@ -12312,7 +12312,7 @@ fn up_reaches_the_queue_from_an_empty_draft_and_alt_up_from_anywhere() {
     assert!(!queue_key(&unfocused, true));
 }
 
-/// Ctrl+Up takes every waiting message back, with or without a draft;
+/// Ctrl+Up, Cmd+Up on macOS, takes every waiting message back, with or without a draft;
 /// with Shift it stays the editor's selection, and other arrows and
 /// modifiers keep what they do.
 #[test]
@@ -12320,13 +12320,13 @@ fn ctrl_up_takes_back_the_whole_queue() {
     use keyboard::Modifiers;
     use keyboard::key::Named;
     for (named, modifiers, expected) in [
-        (Named::ArrowUp, Modifiers::CTRL, true),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT, false),
-        (Named::ArrowUp, Modifiers::CTRL | Modifiers::ALT, false),
+        (Named::ArrowUp, Modifiers::COMMAND, true),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::SHIFT, false),
+        (Named::ArrowUp, Modifiers::COMMAND | Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::CTRL | Modifiers::LOGO, false),
         (Named::ArrowUp, Modifiers::ALT, false),
         (Named::ArrowUp, Modifiers::empty(), false),
-        (Named::ArrowDown, Modifiers::CTRL, false),
+        (Named::ArrowDown, Modifiers::COMMAND, false),
     ] {
         assert_eq!(
             queue_all_key(&key(named, modifiers)),
@@ -12334,7 +12334,7 @@ fn ctrl_up_takes_back_the_whole_queue() {
             "{named:?} {modifiers:?}"
         );
     }
-    let mut unfocused = key(Named::ArrowUp, Modifiers::CTRL);
+    let mut unfocused = key(Named::ArrowUp, Modifiers::COMMAND);
     unfocused.status = text_editor::Status::Active;
     assert!(!queue_all_key(&unfocused));
 }

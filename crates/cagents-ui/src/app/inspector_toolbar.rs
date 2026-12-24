@@ -166,7 +166,13 @@ impl Cagents {
                         .sidebar_model
                         .external_editors
                         .iter()
-                        .map(|editor| (editor.id.clone(), editor.name.clone(), editor_icon(editor)))
+                        .map(|editor| {
+                            (
+                                editor.id.clone(),
+                                editor.name.clone(),
+                                crate::external_editor::icon(editor),
+                            )
+                        })
                         .collect();
                     let first = editors.first().filter(|_| !remote);
                     Entry {
@@ -261,14 +267,6 @@ impl widget::menu::Action for EditorChoice<'_> {
             card: self.0,
             editor: self.1.to_owned(),
         })
-    }
-}
-
-fn editor_icon(editor: &sidebar::SidebarEditor) -> widget::icon::Handle {
-    if Path::new(&editor.icon).is_absolute() {
-        widget::icon::from_path(PathBuf::from(&editor.icon))
-    } else {
-        widget::icon::from_name(editor.icon.as_str()).handle()
     }
 }
 
