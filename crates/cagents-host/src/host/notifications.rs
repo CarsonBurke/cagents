@@ -133,6 +133,18 @@ fn saved_request_key(id: Uuid) -> String {
     format!("{SAVED_REQUEST_PREFIX}{id}")
 }
 
+/// Whether the unread notice of `unread` stays when `later` arrives for the same
+/// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
+/// request, which its agent finishing leaves undecided. The person was told of
+/// the request once, and isn't told again at the end of each turn.
+fn outlasts(unread: &Event, later: &Event) -> bool {
+    matches!(later.target, Target::Session(_))
+        && (unread.evidence.kind.outlasts(later.evidence.kind)
+            || unread.evidence.kind == Kind::Waiting
+                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && later.evidence.kind == Kind::Succeeded)
+}
+
 fn terminal_wait_prefix(boot: &BootId, process: AgentProcessIdentity) -> String {
     format!(
         "{TERMINAL_WAIT_PREFIX}{boot}:{}:{}:",
@@ -277,7 +289,7 @@ impl Pending {
     /// This batch's work with `newer`, a later batch, applied after it, as if
     /// both had been queued as one: a later retirement withdraws an earlier
     /// event for its session, and a later event replaces an earlier one, unless
-    /// the earlier one [outlasts](Kind::outlasts) it.
+    /// the earlier one [`outlasts`] it.
     fn followed_by(mut self, newer: Pending) -> Pending {
         for target in newer.retired {
             let key = target.storage_key();
@@ -329,10 +341,8 @@ impl Pending {
             .events
             .iter()
             .find(|(queued, _)| queued.storage_key() == key)
-            .map(|(_, queued)| queued.evidence.kind);
-        if matches!(target, Target::Session(_))
-            && queued.is_some_and(|queued| queued.outlasts(event.evidence.kind))
-        {
+            .map(|(_, queued)| queued);
+        if queued.is_some_and(|queued| outlasts(queued, &event)) {
             return;
         }
         let replaces_existing = queued.is_some();
@@ -945,7 +955,11 @@ pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
             },
         );
         // The broker names the conversation.
-        event.content = Some(asks_for(&asks, String::new()));
+        event.content = Some(crate::notifications::Content {
+            conversation: String::new(),
+            preview: crate::notifications::presentation::plain_preview(&asks),
+            request: Some(crate::notifications::RequestType::Approval),
+        });
         notifications.record(event);
     }
 }
@@ -972,14 +986,6 @@ pub(super) fn settle_saved_request(
     }
 }
 
-fn asks_for(asks: &str, conversation: String) -> crate::notifications::Content {
-    crate::notifications::Content {
-        conversation,
-        preview: crate::notifications::presentation::plain_preview(asks),
-        request: Some(crate::notifications::RequestType::Approval),
-    }
-}
-
 fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, String)> {
     super::agent_execution::registry(host)
         .and_then(|registry| {
@@ -992,26 +998,6 @@ fn undecided_request(host: &SharedHost, session: TerminalId) -> Option<(Uuid, St
             tracing::warn!(%session, %error, "cannot read what a notified session asked for");
             None
         })
-}
-
-/// A turn that ended well with a request of its conversation undecided left
-/// the person something to answer: that, not a response to read, is what its
-/// one notice tells of. Each such turn is told of anew.
-fn tell_of_undecided(
-    event: &mut Event,
-    undecided: impl FnOnce(TerminalId) -> Option<(Uuid, String)>,
-) {
-    if event.evidence.kind == Kind::Succeeded
-        && let Target::Session(session) = event.target
-        && let Some((id, asks)) = undecided(session)
-    {
-        event.evidence = crate::notifications::Evidence {
-            key: format!("{}:{}", saved_request_key(id), event.evidence.key),
-            kind: Kind::Waiting,
-        };
-        let conversation = event.content.take().map(|content| content.conversation);
-        event.content = Some(asks_for(&asks, conversation.unwrap_or_default()));
-    }
 }
 
 /// Capture the exact predecessor set and committed notice boundary at
@@ -2789,11 +2775,9 @@ async fn run(
             }
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             // Someone who turned off what waits for them still hears that the
-            // agent finished.
-            if policy.waiting
-                && let Some(host) = host.upgrade()
-            {
-                tell_of_undecided(&mut event, |session| undecided_request(&host, session));
+            // agent finished, which an unread request would keep from them.
+            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+                continue;
             }
             name_conversation(&host, &mut event);
             let focused = presence.values().any(|window| {
