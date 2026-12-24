@@ -652,6 +652,7 @@ data class StartChoices(
      */
     fun withModel(row: ModelRow, shown: ResolvedStart): StartChoices = copy(
         provider = provider?.let { shown.provider?.id },
+        permissionMode = permissionMode?.takeIf { it.mode == null || it.mode == shown.permissionMode?.id },
         account = account?.takeIf { it == shown.account?.id },
         model = ModelPick(row.id, shown.reasoning?.takeIf { it in row.reasoning }),
     )
@@ -675,6 +676,8 @@ data class StartChoices(
         val picked = permissionMode?.takeIf { pick -> pick.mode == null || modes.any { it.id == pick.mode } }
         val modeId = if (picked != null) picked.mode else offer.defaultPermissionMode
         val mode = modes.firstOrNull { it.id == modeId }
+        // The provider's default by its name in a list, chosen where there is none.
+        val model = model?.let { if (it.model == DEFAULT_ALIAS && offer.models.none { listed -> listed.id == DEFAULT_ALIAS }) it.copy(model = null) else it }
         // Another account may not have the model chosen, or not at that
         // effort. The one the computer remembers is there to choose even
         // while its list isn't known.
@@ -687,7 +690,7 @@ data class StartChoices(
         // or that what they chose here is gone, as once the computer has read its models again.
         val agentGone = provider != null && agent != null && agent.id != provider
         val gone = listOfNotNull(
-            "model".takeIf { model != null && model.model != DEFAULT_ALIAS && chosenModel?.model != model.model && offer.modelReplaced == null },
+            "model".takeIf { model != null && chosenModel?.model != model.model && (chosenModel != null || offer.modelReplaced == null) },
             "permissions".takeIf { permissionMode != null && picked == null && offer.permissionModeReplaced == null },
             "account".takeIf { this.account != null && account?.id != this.account },
         )
