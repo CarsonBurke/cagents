@@ -547,10 +547,10 @@ impl Whole {
         self.want = Some(self.current.map_or(Want::First, |_| next));
     }
     /// Goes to the next newer or older row of the list, whose last line is
-    /// after the oldest match.
+    /// after the oldest match, and either way where there is no other.
     pub(super) fn step_in_list(&mut self, forward: bool) {
         self.step(forward);
-        self.into_steps = !forward;
+        self.into_steps = !forward || self.listed.is_empty();
     }
     /// Lists the rest where the reader went on to the list's last line.
     /// Whether nothing older than their match came of it.

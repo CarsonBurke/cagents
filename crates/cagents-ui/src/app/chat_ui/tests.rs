@@ -5146,6 +5146,47 @@ fn enter_takes_a_match_and_goes_on_through_them_without_the_list() {
     assert_eq!(count(&app), "2 of 3");
 }
 
+/// A pane too short for the list has no line that offers what only commands
+/// and their output hold, and each key that goes on goes there.
+#[test]
+fn matches_in_output_are_reached_in_a_pane_with_no_room_for_the_list() {
+    use chat::find::{Author, Match};
+    for press in [
+        Action::FindEnter as fn(Target) -> Action,
+        |target| Action::FindArrow(target, false),
+        |target| Action::FindArrow(target, true),
+        |target| Action::FindNext(target, true),
+    ] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(app.open_find(target));
+        search_needles(&mut app, target);
+        let runtime = chat_runtime(&app, card);
+        let no_room = find_navigation::whole::Fits {
+            rows: 0,
+            last_line: false,
+        };
+        runtime.find_navigation.whole.fit(no_room);
+        let found = |index: u64, author| Match {
+            item: format!("old-{index}"),
+            index,
+            author: Some(author),
+            ..Match::default()
+        };
+        let matches = vec![found(90, Author::Output), found(80, Author::Step)];
+        drop(found_by_the_daemon(&mut app, target, matches));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find_count(), "No messages");
+        assert_eq!(runtime.find_list(), None);
+        drop(app.handle_chat_ui(press(target)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.find_count(), "1 of 2");
+        assert!(runtime.commands.repeats(&Command::Seek { index: 90 }));
+        drop(app.handle_chat_ui(Action::FindEnter(target)));
+        assert_eq!(chat_runtime(&app, card).find_count(), "2 of 2");
+    }
+}
+
 #[test]
 fn escape_goes_back_with_the_list_of_matches_open_or_closed() {
     for taken in [false, true] {

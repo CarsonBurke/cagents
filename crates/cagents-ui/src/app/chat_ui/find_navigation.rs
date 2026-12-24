@@ -642,7 +642,10 @@ impl Cagents {
             return Task::none();
         };
         runtime.refresh_find();
-        if runtime.find_list_open() {
+        // Where no list offers matches in commands and output, going on is
+        // the only way to them.
+        let whole = &runtime.find_navigation.whole;
+        if runtime.find_list_open() || !whole.has_room() || whole.len() == 0 {
             runtime.find_navigation.whole.step_in_list(forward);
         } else {
             runtime.find_navigation.whole.step(forward);
