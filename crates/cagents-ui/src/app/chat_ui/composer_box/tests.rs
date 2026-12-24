@@ -415,6 +415,30 @@ fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
 }
 
 #[test]
+fn a_picture_opened_in_the_box_closes_with_it() {
+    let (mut app, ..) = in_a_chat();
+    drop(app.open_quick_chat());
+    settle_clipboard(&mut app, None);
+    let target = shown(&app).target;
+    attach(&mut app, target.card, vec![staged_picture()]);
+    let runtime = chat_runtime_mut(&mut app, target.card);
+    runtime.show_image(images::Gallery::attachment(
+        None,
+        staged_picture(),
+        iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
+    ));
+    // Another is still being read when the box closes.
+    runtime.opening_attachment = Some((uuid::Uuid::from_u128(7), staged_picture()));
+
+    drop(app.close_quick_chat());
+    drop(app.open_quick_chat());
+    let runtime = shown(&app);
+    assert!(runtime.image_viewer.is_none());
+    assert!(runtime.opening_attachment.is_none());
+    assert_eq!(runtime.attachments, [staged_picture()]);
+}
+
+#[test]
 fn a_command_sent_from_the_box_stays_first() {
     let storage = tempfile::tempdir().unwrap();
     let (mut app, ..) = in_a_chat();

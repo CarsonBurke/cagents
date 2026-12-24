@@ -341,6 +341,11 @@ impl Cagents {
             self.dictation_stop(target, session, None);
         }
         self.quick_chat.shown = false;
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+            // A picture opened to look at closes with the box, so neither
+            // the next opening nor the chat it starts is covered by it.
+            runtime.dismiss_image_viewer();
+        }
         if let Some(runtime) = self.cards.get_mut(&target.card) {
             let _ = runtime.set_visible(false);
         }
