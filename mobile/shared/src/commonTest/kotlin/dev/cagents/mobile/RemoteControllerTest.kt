@@ -42,6 +42,7 @@ import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TestTimeSource
 
 private const val S = "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10"
 
@@ -829,22 +830,54 @@ class RemoteControllerTest {
         connection.send(listed("r1"))
         connection.loadHello(controller)
         val asking = """{"type":"event","event":"conversation","data":{"session":"$S","reset":false,"state":{"busy":true,"ready":true,""" +
-            """"requests":[{"id":"r1","kind":"approval","title":"Bash"}]},"items":[],"appends":[]}}"""
+            """"requests":[{"id":"r1","kind":"approval","title":"Bash"},{"id":"r2","kind":"approval","title":"Bash"}]},"items":[],"appends":[]}}"""
         connection.send(asking)
         fun RemoteState.asks() = conversations[S]?.state?.requests?.map { it.id }
-        controller.await { it.asks() == listOf("r1") }
+        controller.await { it.asks() == listOf("r1", "r2") }
 
         controller.close(S)
+        // The first answered on the computer meanwhile, then the other.
+        connection.send(listed("r2"))
+        controller.await { it.sessions?.single()?.request?.id == "r2" }
         controller.open(S)
-        assertEquals(listOf("r1"), controller.state.value.asks())
+        assertEquals(listOf("r2"), controller.state.value.asks())
 
         controller.close(S)
-        // Answered on the computer meanwhile.
         connection.send(listed(null))
         controller.await { it.sessions?.single()?.request == null }
         controller.open(S)
         assertEquals(emptyList(), controller.state.value.asks())
         assertTrue(controller.state.value.conversations.getValue(S).loaded)
+    }
+
+    @Test
+    fun theAgeOfAConversationLeftCountsWhileThePhoneSleeps() = runTest {
+        val awake = testScheduler.timeSource
+        val ages = TestTimeSource()
+        val controller = RemoteController(backgroundScope, bridge, ControllerConfig(pingInterval = 10.hours), Random(1), awake, ages = ages)
+        controller.start()
+        bridge.acceptWelcomed().loadHello(controller)
+        controller.close(S)
+        ages += 2.hours
+        controller.open(S)
+        assertEquals(2.hours, controller.state.value.conversations.getValue(S).staleSince!!.elapsedNow())
+    }
+
+    @Test
+    fun onlyTheConversationsLeftLastAreKept() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        val sessions = (1..9).map { "s$it" }
+        for (session in sessions) {
+            controller.open(session)
+            connection.ok(connection.expect("conversation.watch"))
+            connection.send(conversation(reset = true, order = """["a"]""", items = "[${text("a", "Hello")}]").replace(S, session))
+            controller.await { it.conversations[session]?.loaded == true }
+            controller.close(session)
+        }
+        sessions.forEach(controller::open)
+        assertEquals(sessions.drop(1), sessions.filter { controller.state.value.conversations.getValue(it).loaded })
     }
 
     @Test
@@ -854,8 +887,6 @@ class RemoteControllerTest {
         val connection = bridge.acceptWelcomed()
         connection.loadHello(controller)
         controller.close(S)
-        // Those never loaded have nothing to keep.
-        repeat(20) { controller.open("other-$it"); controller.close("other-$it") }
         controller.open(S)
         assertTrue(controller.state.value.conversations.getValue(S).loaded)
         controller.close(S)

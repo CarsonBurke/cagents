@@ -238,6 +238,11 @@ class RemoteController(
     private val timeSource: TimeSource = TimeSource.Monotonic,
     /** The phone's own clock, in Unix milliseconds. */
     private val phoneClock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    /**
+     * What the ages people are told count by, such as [RemoteState.lastHeard]:
+     * it goes on while the phone sleeps, when [timeSource] may stop.
+     */
+    private val ages: TimeSource = timeSource,
 ) : StartRemote {
     private val _state = MutableStateFlow(RemoteState())
     val state: StateFlow<RemoteState> = _state.asStateFlow()
@@ -508,17 +513,17 @@ class RemoteController(
      */
     private fun leaving(state: RemoteState, held: Conversation): Map<String, Conversation> {
         if (!held.loaded || held.ended != null) return state.left
-        val kept = held.markedStale(lastCurrent(state)).copy(readCheckpoint = null)
+        val kept = held.markedStale(lastCurrent()).copy(readCheckpoint = null)
         val left = state.left + (held.session to kept)
         return if (left.size > KEPT_CONVERSATIONS) left - left.keys.first() else left
     }
 
     /**
-     * This without its requests unless [request], which the list names, is
-     * one of them: the list is newer, and they were answered since.
+     * This without its requests but [request], the one the list names: the
+     * list is newer, and any other may have been answered since.
      */
     private fun Conversation.askingOnly(request: String?) =
-        if (state.requests.any { it.id == request }) this else copy(state = state.copy(requests = emptyList()))
+        copy(state = state.copy(requests = state.requests.filter { it.id == request }))
 
     /** Asks for an ended conversation again. */
     fun rewatch(session: String) {
@@ -1042,7 +1047,7 @@ class RemoteController(
                     "Is it awake, and is this phone on its network or on Tailscale?",
             )
         }
-        val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource)
+        val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource, ages)
         var queue: Channel<Sync>? = null
         try {
             val welcome = withTimeoutOrNull(config.handshakeTimeout) { bridge.handshake() }
@@ -1414,7 +1419,7 @@ class RemoteController(
     /** What [bridge] shows has stopped being current, while the connection itself goes on. */
     private fun outOfDate(bridge: BridgeSession) = _state.update { state ->
         // Current until now, when it stops hearing.
-        if (bridge.isClosed || !state.caughtUp) state else state.copy(caughtUp = false, lastHeard = state.lastHeard ?: timeSource.markNow())
+        if (bridge.isClosed || !state.caughtUp) state else state.copy(caughtUp = false, lastHeard = state.lastHeard ?: ages.markNow())
     }
 
     /** What [bridge] shows is current, as long as it is still the connection. */
@@ -1425,11 +1430,11 @@ class RemoteController(
 
     /** When what is shown dates from as [bridge] stops being live: now's last word, or an earlier one already out of date. */
     private fun lastHeardAfter(state: RemoteState, bridge: BridgeSession): TimeMark =
-        if (state.live) bridge.lastHeard else state.lastHeard ?: bridge.lastHeard
+        if (state.live) bridge.heardAt else state.lastHeard ?: bridge.heardAt
 
     private fun markStale(session: String) = _state.update { state ->
         val held = state.conversations[session] ?: return@update state
-        val marked = held.markedStale(lastCurrent(state))
+        val marked = held.markedStale(lastCurrent())
         if (marked === held) state else state.copy(conversations = state.conversations + (session to marked))
     }
 
@@ -1439,8 +1444,8 @@ class RemoteController(
      */
     private fun Conversation.markedStale(since: TimeMark) = if (stale || ended != null) this else copy(staleSince = since)
 
-    /** When a conversation of [state] that isn't stale was last current, as it stops being followed. */
-    private fun lastCurrent(state: RemoteState): TimeMark = state.lastHeard ?: timeSource.markNow()
+    /** When a conversation that isn't stale was last current, as it stops being followed. */
+    private fun lastCurrent(): TimeMark = current?.heardAt ?: ages.markNow()
 
     private fun markEnded(session: String, message: String) {
         _state.update { state ->
