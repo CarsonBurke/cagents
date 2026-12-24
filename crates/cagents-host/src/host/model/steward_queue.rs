@@ -385,7 +385,7 @@ enum Standing {
 impl Standing {
     /// `said` is how the last of what the run's agent said reads on a line.
     fn of(automation: &Automation, firing: &Firing, said: Option<String>) -> Self {
-        let note = firing.diagnostic.clone();
+        let note = firing.note().map(str::to_owned);
         let finished_ms = firing.finished_ms.unwrap_or(automation.updated_ms);
         let ended = |state, note| Self::Ended {
             state,

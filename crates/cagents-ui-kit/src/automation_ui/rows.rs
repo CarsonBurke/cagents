@@ -363,8 +363,7 @@ fn run_outcome(firing: &Firing) -> Option<String> {
     // of what came of it. What was cut short as its chat closed does, and that
     // its subagents are still at work says why nothing is known yet.
     let why = firing
-        .diagnostic
-        .as_deref()
+        .note()
         .filter(|why| {
             firing.state != FiringState::Succeeded
                 || firing.awaits_subagents()

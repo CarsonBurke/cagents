@@ -2323,9 +2323,9 @@ fn a_skipped_run_says_why_in_history_and_on_its_page() {
 }
 
 /// A run cut off leaves its automation paused, which its own page says however
-/// it was opened.
+/// it was opened, and one that finished says what keeps it.
 #[test]
-fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
+fn a_run_that_holds_its_automation_says_why() {
     let closing = "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.";
     let paused = "Its automation is paused, because its agent may still be at work. End its agent, then enable the automation again.";
     let mut detail = diagnostic_run(None, None);
@@ -2345,6 +2345,14 @@ fn an_interrupted_run_that_holds_its_automation_says_it_is_paused() {
     // The person's own chat now, it doesn't stop the automation.
     detail.chat_detached = true;
     assert!(!says(&detail, paused) && says(&detail, closing));
+
+    // What its subagents keep it from is said once, and only while they do.
+    let at_work = crate::automations::SUBAGENTS_AT_WORK;
+    detail.firing.state = crate::automations::FiringState::Succeeded;
+    detail.firing.diagnostic = Some(at_work.into());
+    assert!(says(&detail, at_work) && !says(&detail, closing));
+    detail.firing.release_pending = false;
+    assert!(!says(&detail, at_work) && !says(&detail, closing));
 }
 
 #[test]
@@ -7709,9 +7717,13 @@ fn a_finished_run_says_what_came_of_it() {
     at_work.id = Uuid::new_v4();
     at_work.release_pending = true;
     at_work.diagnostic = Some(crate::automations::SUBAGENTS_AT_WORK.into());
+    // Let go of by a release that doesn't know the sentence.
+    let mut let_go = at_work.clone();
+    let_go.id = Uuid::new_v4();
+    let_go.release_pending = false;
     let mut state = State {
         section: Section::RunHistory,
-        history: vec![finished, failed, running, cut_short, at_work].into(),
+        history: vec![finished, failed, running, cut_short, at_work, let_go].into(),
         history_status: HistoryStatus::Loaded,
         ..Default::default()
     };
@@ -7731,6 +7743,7 @@ fn a_finished_run_says_what_came_of_it() {
                     .to_owned()
             ),
             Some(crate::automations::SUBAGENTS_AT_WORK.to_owned()),
+            Some("Labelled 4 issues and closed 1 duplicate.".to_owned()),
         ]
     );
     let named = buttons(&state, 900.0);

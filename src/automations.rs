@@ -1451,6 +1451,20 @@ impl Firing {
                 .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
     }
 
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
+    }
+
     /// Why this firing waits, where it does for something other than its turn:
     /// to start, or to go on after its account or model stopped it.
     pub fn waits_for(&self) -> Option<&'static str> {

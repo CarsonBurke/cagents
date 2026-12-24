@@ -341,18 +341,19 @@ fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_m
                     .filter(|_| !run.awaited_answer())
                     .map_or("", |skip| skip.why().trim_end_matches('.'))
                     .to_owned();
-                if let Some(diagnostic) = &run.diagnostic {
+                if let Some(note) = run.note() {
                     if !detail.is_empty() {
                         detail.push_str(": ");
                     }
-                    detail.push_str(diagnostic);
+                    detail.push_str(note);
                 }
                 if detail.is_empty()
                     && let Some(said) = &run.said
                 {
                     detail.push_str(said);
                 }
-                if run.release_pending {
+                // One whose subagents are at work says so.
+                if run.release_pending && !run.awaits_subagents() {
                     if !detail.is_empty() {
                         detail.push_str("; ");
                     }
@@ -402,14 +403,14 @@ fn detail_human(
     // One skipped for a run that asked something says so in its diagnostic.
     let skip = firing.skip.as_ref().filter(|_| !firing.awaited_answer());
     lines.extend(skip.map(|skip| skip.why().to_owned()));
-    lines.extend(firing.diagnostic.clone());
+    lines.extend(firing.note().map(str::to_owned));
     if let Some(result) = result {
         // Until its subagents are done, its diagnostic says so instead.
         if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
         }
         if let Some(diagnostic) = &result.diagnostic
-            && firing.diagnostic.as_ref() != Some(diagnostic)
+            && firing.note() != Some(diagnostic.as_str())
         {
             lines.push(diagnostic.clone());
         }
@@ -951,6 +952,28 @@ mod tests {
             ),
             human,
         );
+        let mut at_work = page.firings[0].clone();
+        at_work.state = FiringState::Succeeded;
+        at_work.skip = None;
+        at_work.said = Some("Started two agents.".into());
+        at_work.diagnostic = Some(cagents::automations::SUBAGENTS_AT_WORK.into());
+        let history = |firing: &Firing| {
+            let firings = vec![firing.clone()];
+            let page = HistoryPage {
+                firings,
+                next: None,
+            };
+            history_human(&page, "cagents automation history", 120_000)
+        };
+        let human = history(&at_work);
+        assert!(
+            human.trim_end().ends_with("may have more to say."),
+            "{human}"
+        );
+        // Let go of by a release that doesn't know the sentence.
+        at_work.release_pending = false;
+        let human = history(&at_work);
+        assert!(human.trim_end().ends_with("Started two agents."), "{human}");
         for (count, last, now, expected) in [
             (
                 1,
