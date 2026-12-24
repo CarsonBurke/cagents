@@ -332,7 +332,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
 }
 
 /// As when a system update takes a time zone away: that automation is paused
-/// and says why, and one due after it still starts.
+/// and says why, and one due after it still has its turn.
 #[test]
 fn a_schedule_that_no_longer_resolves_pauses_only_its_own_automation() {
     let (_directory, host, handle, broken) = manual_precheck_fixture();
