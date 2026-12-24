@@ -3106,7 +3106,10 @@ impl Cagents {
                             due = commands_due(target);
                         }
                         if pending.page == Some(view::Page::Latest)
-                            && runtime.deferred_page == Some(HistoryNavigation::Latest)
+                            && matches!(
+                                runtime.deferred_page,
+                                Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+                            )
                         {
                             runtime.deferred_page = None;
                         }

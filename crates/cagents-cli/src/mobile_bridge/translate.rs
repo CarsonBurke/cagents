@@ -275,18 +275,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
             })
             .collect(),
-        plan: snapshot
-            .plan
-            .iter()
-            .map(|step| api::PlanStep {
-                text: step.text.clone(),
-                status: match step.status {
-                    chat::PlanState::Pending => api::PlanStatus::Pending,
-                    chat::PlanState::Active => api::PlanStatus::Active,
-                    chat::PlanState::Done => api::PlanStatus::Done,
-                },
-            })
-            .collect(),
+        plan: plan(snapshot),
         subagents: snapshot
             .subagents
             .iter()
@@ -311,6 +300,26 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
         finished: finished(snapshot, TurnOutcome::of(snapshot)),
     }
+}
+
+/// The plan while the desktop pins it, and nothing once that puts it away.
+fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
+    // One whose turn isn't known counts as the running turn's.
+    if snapshot.pinned_plan(snapshot.turn_generation).is_none() {
+        return Vec::new();
+    }
+    snapshot
+        .plan
+        .iter()
+        .map(|step| api::PlanStep {
+            text: step.text.clone(),
+            status: match step.status {
+                chat::PlanState::Pending => api::PlanStatus::Pending,
+                chat::PlanState::Active => api::PlanStatus::Active,
+                chat::PlanState::Done => api::PlanStatus::Done,
+            },
+        })
+        .collect()
 }
 
 /// A conversation's failure as the phone says it. A phone can't sign in to an

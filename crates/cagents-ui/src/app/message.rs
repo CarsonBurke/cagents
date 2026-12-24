@@ -717,6 +717,8 @@ pub enum Message {
     },
     ToggleWorktreeSetupSkip,
     TrustWorktreeSetup,
+    /// Opens the worktree that has the dialog's branch already.
+    OpenExistingWorktree(PathBuf),
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,
@@ -860,6 +862,15 @@ pub enum Message {
         focused: Option<CardId>,
         quote: String,
         target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
+    /// The same for `quote`, lines of a comparison in `worktree` shown on
+    /// `card`: whose work that worktree's branch is.
+    DiffLinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        worktree: PathBuf,
         workers: Vec<TerminalId>,
     },
     NativeWindowAction(cosmic::app::Action),

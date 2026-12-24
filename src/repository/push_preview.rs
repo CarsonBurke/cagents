@@ -128,7 +128,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 
     /// Every value of `key`, in the order Git reads them.
-    fn config_values(
+    pub(super) fn config_values(
         &self,
         worktree: &Path,
         key: &str,
@@ -273,7 +273,7 @@ fn same_place(one: &OsStr, other: &OsStr) -> bool {
 /// person sign in. `GIT_TERMINAL_PROMPT` keeps Git from the terminal, but
 /// neither it nor SSH from a window, which nobody at the computer expects of
 /// a phone's look.
-fn asking_nobody(command: CommandSpec) -> CommandSpec {
+pub(super) fn asking_nobody(command: CommandSpec) -> CommandSpec {
     // Git keeps the count of its settings in the environment beside them.
     let settings = command
         .environment
