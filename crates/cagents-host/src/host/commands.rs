@@ -306,7 +306,8 @@ pub(super) fn prepare(
         && definition.accepts == Accepts::PullRequest
         && let Some(branch) = context
             .as_ref()
-            .and_then(|context| context.branch.as_deref())
+            .filter(|context| context.own_branch)
+            .and_then(|context| context.text.branch.as_deref())
     {
         target.follow_branch(branch);
     }
@@ -317,7 +318,7 @@ pub(super) fn prepare(
             target.repository.as_ref(),
             &launch.directory,
             request.input.as_deref(),
-            context.as_ref(),
+            context.as_ref().map(|context| &context.text),
         )
         .map_err(RunError::InvalidRequest)?;
     if request.agent.is_none() && request.account.is_none() {

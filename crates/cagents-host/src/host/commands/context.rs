@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::{
-    commands::{RunError, RunRequest, Subject, UntrustedContext},
+    commands::{RunError, RunRequest, Subject, SubjectContext},
     github::{GitHubService, remote_repository_key},
     github_identity::GitHubRepoKey,
     model::ProjectKind,
@@ -147,19 +147,27 @@ fn open_project<'a>(
     })
 }
 
-/// The linked worktree of `project` that holds `selector`.
+/// The linked worktree of `project` that holds `selector`, from inside a
+/// submodule or clone nested in it too.
 fn linked_worktree(selector: &Path, project: &ModelProject) -> Option<PathBuf> {
     if project.kind != ProjectKind::Git || selector == project.repository {
         return None;
     }
-    let placed = crate::project_location::place_among(selector, std::slice::from_ref(project));
-    if placed.project.as_deref() != Some(&project.repository) {
-        return None;
+    let mut selector = selector.to_path_buf();
+    loop {
+        let placed = crate::project_location::place_among(&selector, std::slice::from_ref(project));
+        if placed.project.as_deref() != Some(&project.repository) {
+            return None;
+        }
+        let checkout = placed.worktree?;
+        // Refuses the checkout of a clone or submodule nested in the project.
+        if let Ok(Some(linked)) =
+            crate::workspace_model::canonical_checkout(&project.repository, &checkout)
+        {
+            return Some(linked);
+        }
+        selector = checkout.parent()?.to_path_buf();
     }
-    // Refuses the checkout of a clone or submodule nested in the project.
-    crate::workspace_model::canonical_checkout(&project.repository, &placed.worktree?)
-        .ok()
-        .flatten()
 }
 
 impl Target {
@@ -171,7 +179,7 @@ impl Target {
 
     /// Works in the linked worktree that has the pull request's `branch`, if
     /// one does, whichever checkout the caller is in. The main checkout is
-    /// left out: a fork's branch often shares the name of the one it is on.
+    /// left out, where runs go when nothing says otherwise.
     pub(super) fn follow_branch(&mut self, branch: &str) {
         let project = &self.project.repository;
         let found = crate::workspace_model::linked_worktrees(project)
@@ -314,7 +322,7 @@ fn canonical(mut repository: GitHubRepoKey) -> GitHubRepoKey {
     repository
 }
 
-pub(super) fn fetch(subject: &Subject) -> Result<UntrustedContext, RunError> {
+pub(super) fn fetch(subject: &Subject) -> Result<SubjectContext, RunError> {
     GitHubService::system("gh")
         .command_context(subject, &CancellationToken::new())
         .map_err(|error| RunError::ContextUnavailable(error.reported_detail()))
@@ -663,7 +671,14 @@ mod tests {
         };
         let inside = checkouts.linked.join("inside");
         std::fs::create_dir(&inside).unwrap();
-        for directory in [&checkouts.linked, &inside] {
+        let nested = checkouts.linked.join("nested");
+        let made = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&nested)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for directory in [&checkouts.linked, &inside, &nested] {
             let target = from(directory, None);
             assert_eq!(target.project.repository, checkouts.repository);
             assert_eq!(target.place(), checkouts.linked);

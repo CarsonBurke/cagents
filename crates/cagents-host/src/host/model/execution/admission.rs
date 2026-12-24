@@ -335,10 +335,10 @@ impl Registry {
                         );
                     }
                 }
-                if let Some(name) = &request.name {
-                    if name_in_use(tx, &origin_json, name)? {
-                        return Err(format!("You already have an open agent named {name}").into());
-                    }
+                if let Some(name) = &request.name
+                    && name_in_use(tx, &origin_json, name)?
+                {
+                    return Err(format!("You already have an open agent named {name}").into());
                 }
                 let repository = repository_key(&spec.target.repository)?;
                 let exists: bool = tx
