@@ -304,8 +304,8 @@ impl InputTrace {
     }
 
     /// Where the keyboard was when `event`, the latest press a shortcut may be
-    /// on, arrived, before the press moved it. It is looked up only when no
-    /// overlay took the press; that, and any other event, is
+    /// on, arrived, before the press moved it. An overlay that is no marked
+    /// part of the window and took the press, and any other event, is
     /// [`KeyboardPlace::Pane`].
     ///
     /// The application may read this once a few more keys have arrived. What
@@ -594,10 +594,16 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for ObservedOverlay<'_,
         self.content
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
+        if !shortcut {
+            return;
+        }
+        let nested = self.trace.0.get().in_overlay;
+        let place = nested.or((find.place != KeyboardPlace::Pane).then_some(find.place));
         if shell.is_event_captured() {
-            self.trace.set_in_overlay(None);
-        } else if shortcut && find.place != KeyboardPlace::Pane {
-            self.trace.set_in_overlay(Some(find.place));
+            // The content beneath never gets it.
+            self.trace.set_keyboard(place.unwrap_or_default());
+        } else {
+            self.trace.set_in_overlay(place);
         }
     }
 
@@ -783,8 +789,9 @@ mod tests {
         let press = pressed("f", keyboard::Modifiers::CTRL);
         let event = Event::Keyboard(press.clone());
         let mut send = |focused: bool| {
-            // As the runtime does: the overlay first, then the content.
-            {
+            // As the runtime does: the overlay first, then the content
+            // unless that took it.
+            let taken = {
                 let mut overlay = window
                     .as_widget_mut()
                     .overlay(
@@ -797,6 +804,8 @@ mod tests {
                     .expect("the popover is open");
                 let overlay = overlay.as_overlay_mut();
                 let node = overlay.layout(&renderer, viewport.size());
+                let mut messages = Vec::new();
+                let mut shell = Shell::new(&mut messages);
                 let mut target = focus::<()>(if focused { id.clone() } else { Id::unique() });
                 overlay.operate(Layout::new(&node), &renderer, &mut target);
                 overlay.update(
@@ -805,8 +814,13 @@ mod tests {
                     mouse::Cursor::Unavailable,
                     &renderer,
                     &mut clipboard::Null,
-                    &mut Shell::new(&mut Vec::new()),
+                    &mut shell,
                 );
+                shell.is_event_captured()
+            };
+            assert_eq!(taken, focused, "a field takes every key it is given");
+            if taken {
+                return trace.keyboard(&press);
             }
             window.as_widget_mut().update(
                 &mut tree,
