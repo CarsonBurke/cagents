@@ -47,7 +47,8 @@ impl Cagents {
     }
 
     /// Puts `ask` in the first chat of `workers` that is open in this window
-    /// and can take a message, or else in a new one, unless the page has gone
+    /// and can take a message, or else in one that works on the pull request's
+    /// branch, or else in a new one, unless the page has gone
     /// on to something else since. The page keeps it if the person went to
     /// another pane meanwhile. Nothing is sent.
     pub(in crate::app) fn put_in_agents_chat(
@@ -72,20 +73,39 @@ impl Cagents {
             .repository
             .pull_request_url(target.pull_request.number);
         let message = format!("{about}\n\n{text}");
-        let chat = workers.iter().find_map(|worker| {
+        let open = |card: &CardState| match &card.kind {
+            CardKind::Chat(session)
+                if card.existence.is_open() && self.takes_messages(card.id) =>
+            {
+                Some((card.id, session.clone()))
+            }
+            _ => None,
+        };
+        let named = workers.iter().find_map(|worker| {
             self.durable
                 .cards
                 .iter()
-                .find_map(|state| match &state.kind {
-                    CardKind::Chat(session)
-                        if session.id == *worker
-                            && state.existence.is_open()
-                            && self.takes_messages(state.id) =>
-                    {
-                        Some((state.id, session.clone()))
-                    }
-                    _ => None,
+                .filter_map(open)
+                .find(|(_, session)| session.id == *worker)
+        });
+        // One it has no record of may have the branch checked out.
+        let chat = named.or_else(|| {
+            let now = crate::sidebar::now_ms();
+            self.durable
+                .cards
+                .iter()
+                .filter_map(open)
+                .filter_map(|chat| {
+                    let relation = self.pull_request_memory.works_on(
+                        chat.1.id,
+                        &target.repository,
+                        target.pull_request.number,
+                        now,
+                    )?;
+                    Some((relation, chat))
                 })
+                .min_by_key(|(relation, _)| *relation)
+                .map(|(_, chat)| chat)
         });
         let (handed, shown) = match chat {
             Some((chat, session)) => {

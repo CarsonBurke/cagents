@@ -340,6 +340,28 @@ impl Memory {
         })
     }
 
+    /// How `conversation` works on the pull request, when it wrote its changes
+    /// or has its branch checked out.
+    pub(in crate::app) fn works_on(
+        &self,
+        conversation: TerminalId,
+        repository: &GitHubRepoKey,
+        number: u64,
+        now: u64,
+    ) -> Option<crate::work::Relation> {
+        use crate::work::Relation;
+        let list = &self.list(conversation, now)?.list;
+        let row = list
+            .pull_requests
+            .iter()
+            .find(|row| row.number == number && row.repository == *repository)?;
+        if row.relation.holds() {
+            Some(row.relation)
+        } else {
+            row.current_branch.then_some(Relation::CheckedOut)
+        }
+    }
+
     /// Remembers what an inspector just listed for `conversation`, and says
     /// whether that changed anything worth saving. A row GitHub couldn't be
     /// read for this time keeps what was remembered of it.
@@ -1222,6 +1244,25 @@ mod tests {
         assert!(memory.remember(conversation, &list(3, vec![mentioned, opened])));
         let on = memory.worked_on(conversation, 4).unwrap();
         assert_eq!((on.number, on.state), (8, None));
+    }
+
+    #[test]
+    fn a_conversation_works_on_what_it_wrote_or_has_checked_out() {
+        let mut memory = Memory::default();
+        let conversation = TerminalId::new();
+        let mut named = row(7, "https://github.com/owner/repo/pull/7");
+        let mut pushed = row(8, "https://github.com/owner/repo/pull/8");
+        pushed.relation = Relation::Pushed;
+        let repository = named.repository.clone();
+        assert!(memory.remember(conversation, &list(1, vec![named.clone(), pushed.clone()])));
+        let on = |memory: &Memory, number| memory.works_on(conversation, &repository, number, 2);
+        assert_eq!(on(&memory, 7), None);
+        assert_eq!(on(&memory, 8), Some(Relation::Pushed));
+        assert_eq!(on(&memory, 9), None);
+
+        named.current_branch = true;
+        assert!(memory.remember(conversation, &list(2, vec![named, pushed])));
+        assert_eq!(on(&memory, 7), Some(Relation::CheckedOut));
     }
 
     #[test]

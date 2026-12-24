@@ -316,7 +316,8 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
         Action::Open(url)
     }
 
-    /// A picture as large as there is room for, which opens where it is from.
+    /// A picture as large as there is room for, beneath its name, which opens
+    /// where it is from.
     fn image(
         &self,
         settings: Settings,
@@ -346,8 +347,8 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
             .name(name.to_owned())
             .on_press(Action::Open(url.clone()));
         widget::column::with_capacity(2)
-            .push(picture)
             .push_maybe((!said.is_empty()).then(|| design::caption(said)))
+            .push(picture)
             .spacing(space::XS)
             .into()
     }
