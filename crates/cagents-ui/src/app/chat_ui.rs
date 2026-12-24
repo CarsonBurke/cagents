@@ -4462,6 +4462,9 @@ pub(super) struct Runtime {
     /// The launches [`Self::turns`] folds a report into, by their IDs, each
     /// with its own index and its report's.
     reports: HashMap<String, (usize, usize)>,
+    /// Steps in the reader's view whose results wait for them to move on, by
+    /// their items' IDs: see [`Self::hold_results_in_view`].
+    held_results: Revised<HashMap<String, Vec<Option<usize>>>>,
     selected_subagent: Option<String>,
     scroll_aliases: std::cell::RefCell<Option<view::ScrollAliases>>,
     transcript_memo: std::cell::RefCell<view::TranscriptMemo>,
