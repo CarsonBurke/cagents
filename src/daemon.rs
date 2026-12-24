@@ -1007,6 +1007,7 @@ fn read_lock_metadata<T: serde::de::DeserializeOwned>(
 /// The process that serves as the daemon, as the lock it holds open records
 /// it, without asking it anything. An updated daemon adopted the lock from the
 /// one before, which the kernel still names as its owner.
+#[cfg(feature = "ui")]
 pub(crate) fn serving_pid(paths: &RuntimePaths) -> Result<u32, PlatformError> {
     #[derive(Deserialize)]
     struct Metadata {
