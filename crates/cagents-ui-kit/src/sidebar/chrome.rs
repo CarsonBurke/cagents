@@ -806,8 +806,13 @@ pub(super) fn filtered_projects<'a>(
                         || !channels.is_empty()
                         || !cards.is_empty()
                 }
+                // One that cannot be read needs attention itself, whatever
+                // its rows do.
                 SidebarFilter::Attention => {
-                    !channels.is_empty() || !cards.is_empty() || offers_request
+                    !channels.is_empty()
+                        || !cards.is_empty()
+                        || offers_request
+                        || (project_matches && project.read_failure().is_some())
                 }
             };
             (visible || !project.operations.is_empty()).then_some(FilteredProject {
