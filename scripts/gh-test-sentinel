@@ -9,11 +9,12 @@ and no lanes once every lane passes again. This prints what it says as JSON:
 
   {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
    "red_lanes": ["host"]}, "fetched_at": ..., "error": null, "retry_at": ...,
-   "github": {"issue": 9098, "snapshot": {...}, ...}}
+   "github": {"issue": 9098, "snapshot": {...}, ...}, "github_compile": {...}}
 
 `github` says the same of the issue the sentinel keeps on GitHub's own Rust run
-of main, whose lanes fw16 doesn't test again. `red_lanes` comes from the body, whatever the issue's state, which anyone can
-change. `issue` is null when the repository has no sentinel issue. Like
+of main, whose lanes fw16 doesn't test again, and `github_compile` of the one on
+its run that only compiles them. `red_lanes` comes from the body, whatever the
+issue's state, which anyone can change. `issue` is null when the repository has no sentinel issue. Like
 scripts/gh-pr-status, every local caller shares the issue's one GitHub read per
 two minutes and honors the host's REST cooldown; a failed read keeps the
 previous snapshot and names the error. The issue's number is found once by a

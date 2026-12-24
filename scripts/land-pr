@@ -22,7 +22,7 @@ force-push. With --expect-head, land only that reviewed commit and leave the
 branch untouched. A PR that would put back whole files or individual hunks from main's recent
 history, or delete a file main recently added, is refused unless
 --allow-restore says the revert is intended. While main's test sentinel
-reports a lane failing, on fw16 or in GitHub's own run, a PR that changes what
+reports a lane failing, on fw16 or in GitHub's own runs, a PR that changes what
 that lane builds is refused unless it says it repairs that issue ("Repairs #N") or
 --allow-red-main says it cannot make that lane worse. Only the sentinel's own
 pass closes a main sentinel's issue: "Fixes #N" for one becomes "Repairs #N" in
