@@ -350,6 +350,63 @@ fn an_escape_repeat_neither_drops_a_selection_nor_reaches_the_program() {
     assert_eq!(keys(&terminal.peer), []);
 }
 
+/// The pane keeps counting its "Select all" requests while its widget is taken
+/// down and mounted again, as by switching worktrees. Coming back selects
+/// nothing, so the next Escape is the program's.
+#[test]
+fn a_remounted_terminal_does_not_repeat_an_earlier_select_all() {
+    use keyboard::key::{Code, Named};
+    let escape = || {
+        down(
+            keyboard::Key::Named(Named::Escape),
+            Code::Escape,
+            keyboard::Modifiers::empty(),
+            false,
+        )
+    };
+    let mut terminal = Mounted::new();
+    let mut live = (*terminal.widget.handle.frame()).clone();
+    live.columns = 80;
+    live.scroll.total = 100;
+    live.scroll.len = 20;
+    live.scroll.offset = 80;
+    let live = Arc::new(live);
+    // A terminal hidden for a while comes back without its screen at first.
+    let hibernated = Arc::new(RenderSnapshot::detached(1));
+
+    for first in [live.clone(), hibernated] {
+        terminal.widget.select_all_request = 1;
+        terminal.widget.snapshot_override = Some(first);
+        terminal.tree = Tree::new(&terminal.widget as &dyn Widget<(), Theme, Renderer>);
+        terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        terminal.widget.snapshot_override = Some(live.clone());
+        terminal.peer.fence();
+        terminal.send(escape());
+        assert_eq!(
+            keys(&terminal.peer),
+            [(KeyAction::Press, TerminalKey::Escape)]
+        );
+
+        terminal.widget.select_all_request = 2;
+        terminal.send(Event::Window(
+            window::Event::RedrawRequested(Instant::now()),
+        ));
+        let selection = terminal.state().selection.expect("asked for while shown");
+        assert_eq!(
+            selection.span(),
+            (
+                SelectionCell { row: 0, column: 0 },
+                SelectionCell {
+                    row: 99,
+                    column: 79
+                }
+            )
+        );
+    }
+}
+
 #[test]
 fn command_errors_name_the_gesture_and_suppress_self_retrying_backpressure() {
     use cagents::model::TerminalId;

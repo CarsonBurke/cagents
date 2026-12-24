@@ -2691,7 +2691,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     }
 
     fn state(&self) -> tree::State {
-        let mut state = WidgetState::default();
+        // Requests made before this mount were met then, or named a selection
+        // that went with the last mount.
+        let mut state = WidgetState {
+            select_all_request: self.select_all_request,
+            selection_reset: self.selection_reset,
+            ..WidgetState::default()
+        };
         if self.on_review.is_some() {
             self.reconcile_review(&mut state);
         }
