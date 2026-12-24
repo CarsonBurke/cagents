@@ -130,8 +130,10 @@ impl Cagents {
                 Page::Scoped
             } else if self.sidebar_model.has_project_rows() {
                 Page::Choose
-            } else if self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
-                && !self.start_ui.projects_read
+            } else if (self.sidebar_model.data_state == sidebar::SidebarDataState::Loading
+                && !self.start_ui.projects_read)
+                // A device's projects come with its first answer.
+                || (crate::device::is_remote() && self.shared_registry_connecting())
             {
                 Page::Loading
             } else if crate::device::is_remote() {
@@ -421,11 +423,24 @@ impl Cagents {
     }
 
     fn first_content(&self) -> Vec<Element<'_, Message>> {
+        // Saving can also stop later, in a window whose layout was read.
+        let unread = self.session.is_none()
+            && self
+                .save_health
+                .as_ref()
+                .is_some_and(SaveHealthState::writer_is_unavailable);
         let mut content = vec![
-            introduction(
-                "Put coding agents to work on your projects",
-                "Run Claude Code, Codex and others side by side, and review what they change.",
-            ),
+            if unread {
+                introduction(
+                    "This window’s saved layout couldn’t be opened",
+                    "Your chats are still on this computer. Restart cagents to try again. You can open a project folder now, but this window won’t remember it.",
+                )
+            } else {
+                introduction(
+                    "Put coding agents to work on your projects",
+                    "Run Claude Code, Codex and others side by side, and review what they change.",
+                )
+            },
             section(
                 "1. Open a project folder",
                 Some("Agents read and edit the files in it. A Git repository works best."),
