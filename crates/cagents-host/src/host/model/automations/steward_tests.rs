@@ -387,6 +387,14 @@ mod steward {
             "a run about to start on it as it was finds it gone"
         );
         assert_eq!(queue.waiting(), ["a", "b", "c"], "it keeps its place");
+        let merging = queue.registry.waiting_for_steward().unwrap().remove(1);
+        queue.mark(&["b"], Mode::Soft);
+        assert!(
+            queue.claim(&merging).is_err(),
+            "it is no longer to be merged"
+        );
+        assert_eq!(queue.entry("b").state, State::Queued);
+        queue.mark(&["b"], Mode::Merge);
         assert_eq!(queue.entry("b").mode, Mode::Merge);
 
         let id = |queue: &Queue, name: &str| queue.entry(name).id;

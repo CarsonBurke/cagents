@@ -1668,11 +1668,13 @@ Each merge starts an automation once, and only a merge from after you turned it
 on counts, so turning one on doesn't start it on worktrees that merged before.
 A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, cagents reads pull requests less often, so a run
-may start up to about ten minutes after the merge. A run that fails to launch,
-for example because its account was removed, still counts as the merge's run:
-its history shows the failure. Like one that answers prompts, it can't be run by hand, and only you can
-set one up. One that covers every project runs in an open project and reaches
-other projects' worktrees by their paths.
+may start up to about ten minutes after the merge. When it stops by itself, for
+example because its account was removed or a run was cut off, it catches up once
+you enable it again: with the merges since then, and with the one it stopped at
+if nothing had been sent for it. Pause it yourself and it doesn't. Like one that
+answers prompts, it can't be run by hand, and only you can set one up. One that
+covers every project runs in an open project and reaches other projects'
+worktrees by their paths.
 
 ### Automations that work through the steward queue
 

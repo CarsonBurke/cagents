@@ -549,6 +549,33 @@ fn a_merge_that_makes_the_prompt_too_long_pauses_with_a_notice() {
     assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 900_004);
 }
 
+/// Its run was accepted and could not be launched, with nothing sent.
+#[test]
+fn a_merge_whose_launch_stopped_its_automation_starts_it_once_it_is_on_again() {
+    let (mut registry, _directory, target) = fixture();
+    let automation = registry
+        .create_automation(on_merges(target.clone()), 100, identity())
+        .unwrap();
+    registry
+        .set_event_automation_enabled(automation.id, automation.revision, true, true, 500)
+        .unwrap();
+    let merged = merge(&target.repository, 7);
+    let first = claim(&mut registry, automation.id, &merged, 1_000).unwrap();
+    let run = first.run.expect("it was accepted");
+    registry
+        .fail_automation_start(first.id, "Its folder is gone".into(), 1_001, true)
+        .unwrap();
+    let stopped = registry.automation(automation.id).unwrap();
+    assert!(!stopped.enabled);
+    registry
+        .set_event_automation_enabled(automation.id, stopped.revision, true, true, 900_000)
+        .unwrap();
+    assert_eq!(registry.merge_listeners().unwrap()[0].armed_ms, 500);
+    let again = claim(&mut registry, automation.id, &merged, 900_001).unwrap();
+    assert_eq!(again.state, crate::automations::FiringState::Accepted);
+    assert_ne!(again.run.expect("a run of its own"), run);
+}
+
 /// Merges it was stopped for before it came to listen for others aren't owed.
 #[test]
 fn a_stopped_automation_given_another_trigger_listens_from_when_it_is_on_again() {

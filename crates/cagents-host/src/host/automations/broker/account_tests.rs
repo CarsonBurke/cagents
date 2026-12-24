@@ -483,7 +483,7 @@ fn a_waiting_run_advises_only_what_its_automation_offers() {
     assert!(scheduled.ends_with("then press Run now."), "{scheduled}");
     let steward = says(When::StewardQueue { scope, at_once: 1 });
     assert!(
-        steward.ends_with("press Enable, then queue the work again."),
+        steward.contains("press Pause, choose Auto") && steward.ends_with("press Enable."),
         "{steward}"
     );
     let merged = says(When::PullRequestMerged { scope });

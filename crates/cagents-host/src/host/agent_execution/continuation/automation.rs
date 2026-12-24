@@ -302,8 +302,10 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
             When::Schedule(_) => {
                 " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now."
             }
+            // Cancelled, it would only make room for the next item to wait.
+            // Paused, the automation gives its items back to the queue.
             When::StewardQueue { .. } => {
-                " To use an account with room now, press Cancel run, choose Auto as the automation's account, press Enable, then queue the work again."
+                " To use an account with room now, press Pause, choose Auto as the automation's account, then press Enable."
             }
             When::PullRequestMerged { .. } | When::PermissionPrompt { .. } => "",
         });
