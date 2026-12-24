@@ -1361,7 +1361,7 @@ fn channel_move_keeps_current_descriptor_and_independent_user_edits() {
             app.notices.recent().any(|entry| entry
                 .notice
                 .message
-                .contains("incoming session update could not be verified")),
+                .contains("an update to it couldn't be checked")),
             "{replacement}"
         );
         let mut retried = Vec::new();
@@ -1506,7 +1506,7 @@ fn channel_move_refuses_stale_start_and_scope_fields_without_a_kind_delta() {
         entry
             .notice
             .message
-            .contains("incoming session update could not be verified")
+            .contains("an update to it couldn't be checked")
     }));
     let unexpected = rx.try_recv();
     assert!(
@@ -1587,7 +1587,7 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
             entry
                 .notice
                 .message
-                .contains("incoming session update could not be verified")
+                .contains("an update to it couldn't be checked")
         }));
     }
 }

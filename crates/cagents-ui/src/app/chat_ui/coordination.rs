@@ -3908,8 +3908,7 @@ impl Runtime {
                 transcript_surface,
             ),
             (Text::File(path), _) => design::caption(format!("The contents of {path}")).into(),
-            _ => design::caption("Read from standard input, which the transcript does not show")
-                .into(),
+            _ => design::caption("Read from standard input, which the chat doesn't show").into(),
         })
     }
 
