@@ -3269,6 +3269,7 @@ impl Runtime {
             && self.queued.is_none()
             && (self.is_draft()
                 || self.sends_by_reconnecting()
+                || self.sends_by_resuming_saved()
                 || (!self.disconnected
                     && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
@@ -3392,6 +3393,11 @@ impl Runtime {
             let snapshot = self.snapshot.clone();
             self.prepare_transcript_cache(&snapshot);
         }
+    }
+
+    /// Whether a turn runs, as the provider last said.
+    pub(in crate::app) fn turn_runs(&self) -> bool {
+        self.snapshot.busy
     }
 
     /// What to say of the agent while its account has no usage left.

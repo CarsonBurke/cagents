@@ -22,6 +22,9 @@ const ACCOUNT_MODELS_TIMEOUT: Duration = Duration::from_secs(60);
 /// The daemon answers this from what it already knows.
 const SENT_BACK_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longer than the daemon waits for a paused conversation's provider to start.
+const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
@@ -220,6 +223,26 @@ impl ControlClient {
         // It may wait for another move, reopen a paused conversation, and
         // then takes as long as a provider does to start.
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
+    }
+
+    /// Finds a conversation the daemon hosts, also one whose provider it let
+    /// go while idle, and resumes that one first where `resume` says so; see
+    /// [`crate::terminal_ipc::named::HostedChat`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn hosted_chat(
+        &mut self,
+        chat: crate::model::TerminalId,
+        resume: bool,
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        let timeout = if resume {
+            RESUME_CHAT_TIMEOUT
+        } else {
+            super::io_timeout()
+        };
+        self.request_named_until(
+            crate::terminal_ipc::named::HostedChat { chat, resume },
+            Instant::now() + timeout,
+        )
     }
 
     /// Changes the model, reasoning effort or fast mode of an agent the

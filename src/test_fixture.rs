@@ -24,6 +24,26 @@ pub fn tempdir() -> io::Result<tempfile::TempDir> {
     tempdir_with_prefix("cagents-test-")
 }
 
+/// The directory of a test that runs its body in a child process. A failed
+/// test keeps it, as it holds the child's output; a passed one removes it.
+pub struct KeptOnFailure(Option<tempfile::TempDir>);
+
+impl KeptOnFailure {
+    pub fn new(directory: tempfile::TempDir) -> Self {
+        Self(Some(directory))
+    }
+}
+
+impl Drop for KeptOnFailure {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Some(directory) = self.0.take()
+        {
+            eprintln!("kept the failed test's {}", directory.keep().display());
+        }
+    }
+}
+
 pub(crate) fn tempdir_with_prefix(prefix: &str) -> io::Result<tempfile::TempDir> {
     try_tempdir_in(&std::env::temp_dir(), prefix)
 }

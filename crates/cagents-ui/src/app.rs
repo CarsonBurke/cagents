@@ -1155,11 +1155,7 @@ impl Cagents {
         };
         WorkspaceCard::new(
             card.id,
-            if matches!(card.kind, CardKind::Browser(_)) {
-                browser_host::TITLE.to_owned()
-            } else {
-                card.title.clone()
-            },
+            browser_host::presentation_title(&card.kind, &card.title),
             width,
         )
         .unwrap_or_else(|_| WorkspaceCard {

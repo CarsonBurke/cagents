@@ -138,6 +138,7 @@ fn states(title: &str) -> Vec<(&'static str, SidebarChannel, &'static str)> {
                 row.unfinished = Some(Unfinished {
                     settles: true,
                     words: Some("Stopped early".into()),
+                    limit: None,
                     described: "Stopped early".into(),
                     counted: AttentionSummary::default(),
                 });

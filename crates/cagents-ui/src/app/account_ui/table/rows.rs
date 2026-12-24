@@ -1167,7 +1167,11 @@ pub(super) fn pool_summary<'a>(
         );
     }
     let mut words: Vec<String> = Vec::new();
-    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
+    // Where there is no chart, its place says that the history has yet to
+    // fill in, so the pace isn't said to wait for it as well.
+    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone())
+        && (forecast.chart.is_some() || forecast.pace.is_some())
+    {
         words.push(pace);
     }
     if pool.unmeasured > 0 {
@@ -1487,7 +1491,7 @@ pub(super) fn menu<'a>(
             crate::ui_controls::popover_item(
                 Icon::Terminal,
                 "Sign in again",
-                "Run the provider's login in a terminal",
+                "Opens a terminal to sign in from",
                 action(Action::SignIn(id.clone())),
             )
             .into(),

@@ -693,6 +693,14 @@ struct AccountRecovery {
     submit: Option<AutomaticSend>,
 }
 
+impl AccountRecovery {
+    /// Whether `shown` is the conversation that this move to `replacement`
+    /// opened. The daemon saves an agent's pane with it before it replies.
+    fn opened(&self, replacement: &chat::Session, shown: &chat::Session) -> bool {
+        shown.id == replacement.id && chat::is_account_recovery(&self.source, shown)
+    }
+}
+
 /// Give higher-priority backups a brief chance once any backup is confirmed.
 const ROUTING_PRIORITY_GRACE: Duration = Duration::from_millis(350);
 
@@ -4225,24 +4233,6 @@ pub(super) enum IdleResumeAction {
     PermissionMode { mode: String, remember: bool },
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
-}
-
-fn command_wakes_parked_chat(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Prompt { .. }
-            | Command::Slash { .. }
-            | Command::Compact
-            | Command::Branch { .. }
-            | Command::ListBranches
-            | Command::SetModel { .. }
-            | Command::SetFastMode { .. }
-            | Command::SetPermissionMode { .. }
-            | Command::RefreshPermissions
-            | Command::UpdatePermissionSettings { .. }
-            | Command::DismissPermissionDenial { .. }
-            | Command::SetInterruptMode { .. }
-    )
 }
 
 /// The open model picker. Each opening starts afresh: the query typed last

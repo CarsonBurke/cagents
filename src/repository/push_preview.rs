@@ -204,7 +204,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 [
                     "log",
                     "--format=",
-                    "--no-show-signature",
+                    git_read::NO_SIGNATURES,
                     // A merge changes what it has from neither side.
                     "-c",
                     "--raw",

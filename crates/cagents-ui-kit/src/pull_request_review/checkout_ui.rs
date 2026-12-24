@@ -242,7 +242,7 @@ impl State {
 
     /// The question the existing-checkout offer asks, until it is answered:
     /// once accepted, it reports the reconciliation and its outcome instead.
-    fn existing_checkout_question(&self) -> Option<Question> {
+    pub(super) fn existing_checkout_question(&self) -> Option<Question> {
         (self.existing_checkout.plan.is_some() && !self.existing_checkout.accepted)
             .then_some(Question::UseExistingCheckout)
     }

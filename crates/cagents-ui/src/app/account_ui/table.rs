@@ -597,9 +597,8 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
                 .height(design::rhythm::TITLE_TO_DESCRIPTION)
                 .into(),
         );
-        header.push(
-            design::description("Showing or hiding providers applies to this computer.").into(),
-        );
+        header
+            .push(design::description("Showing or hiding agents applies to this computer.").into());
     }
     if let Some(controls) = below {
         header.push(iced::widget::Space::new().height(space::M).into());
@@ -791,7 +790,8 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             }))
             .into(),
         );
-        if device.is_none() || !missing(Provider::Codex) {
+        // A device always signs in with a code, which the item above does.
+        if device.is_none() {
             items.push(
                 crate::ui_controls::popover_item(
                     crate::ui_controls::provider_icon(Provider::Codex),
@@ -924,10 +924,10 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
     widget::container(
         widget::column::with_children(vec![
             design::heading(title).into(),
-            design::caption("Choose the provider's home directory. Its login and session history stay where they are; removing this link will leave its files untouched.")
+            design::caption(format!("Choose the folder {name} keeps its chats and settings in. They stay where they are, and removing the account from cagents leaves them there."))
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-            crate::ui_controls::field::text("Absolute path to the provider home", path)
+            crate::ui_controls::field::text("Full path to the folder", path)
                 .secure(state.address_display.path(path) != path)
                 .id(link_id())
                 .on_input(|value| Message::AccountUi(Action::LinkInput(value)))

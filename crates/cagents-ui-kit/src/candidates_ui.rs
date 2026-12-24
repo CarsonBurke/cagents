@@ -1562,8 +1562,8 @@ impl State {
                     page::Action::Sent(id, result) => {
                         self.settle_unsent(id, result).into_iter().collect()
                     }
-                    page::Action::StewardFailed(error) => vec![Effect::Notice {
-                        text: "The steward queue couldn’t be changed.".to_owned(),
+                    page::Action::StewardFailed { what, error } => vec![Effect::Notice {
+                        text: what.to_owned(),
                         details: Some(design::failure_cause(&error).to_owned()),
                         warning: true,
                     }],
@@ -2244,8 +2244,9 @@ impl State {
                     Some(opener) => {
                         Some(Action::Page(page::Action::Dismiss(widget::Id::new(opener))))
                     }
-                    None if !page.busy_with_input() => Some(Action::Back),
-                    None => None,
+                    // Then the comment being written on a line, which is kept.
+                    None if page.comment_open() => Some(Action::Page(page::Action::CloseDraft)),
+                    None => Some(Action::Back),
                 },
                 Key::Character("c") => Some(Action::Page(page::Action::FocusComposer)),
                 _ => None,

@@ -1207,9 +1207,11 @@ pub(super) fn publish_installed_terminal(
     let writer = writer.ok();
     #[cfg(not(test))]
     let writer = Some(writer?);
+    // Dropped after the host's guard below, so what it commits is synced once
+    // neither is locked.
     let mut registry = writer
-        .as_ref()
-        .map(|w| w.lock().unwrap_or_else(|p| p.into_inner()));
+        .as_deref()
+        .map(super::super::model::Registry::lock_syncing_late);
     #[cfg(target_os = "macos")]
     let reads_selected_source = shared
         .lock()

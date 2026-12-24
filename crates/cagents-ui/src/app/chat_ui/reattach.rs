@@ -951,7 +951,8 @@ const FAILED_NEXT: &str = "Each one says why in its pane.";
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        answer_start, chat_runtime, fixture_handle, live_chat, live_chat_for_provider,
+        answer_start, chat_runtime, chat_runtime_mut, fixture_handle, live_chat,
+        live_chat_for_provider, visible_text,
     };
     use super::*;
     use crate::daemon_health::State as Health;
@@ -1379,6 +1380,7 @@ mod tests {
             Message::DaemonHealth(Health::Unresponsive {
                 since: std::time::SystemTime::now(),
                 timeout: Duration::from_secs(5),
+                disk: false,
             })
         };
         drop(app.update(unresponsive()));
@@ -1411,6 +1413,12 @@ mod tests {
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        assert!(runtime.says_reconnecting());
+        // Once an attempt the reader asked for failed, its card stands there
+        // and says only that, so the next attempt has to say it is under way.
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.connect = crate::app::chat_ui::saved_view::Connect::Failed;
+        assert!(!runtime.says_reconnecting());
     }
 
     /// The device came back without its daemon, as after a restart or an
@@ -1646,6 +1654,7 @@ mod tests {
         let slow = Health::Unresponsive {
             since: std::time::SystemTime::now(),
             timeout: Duration::from_secs(5),
+            disk: false,
         };
         // Answering late and catching up gives nothing a new set.
         drop(app.update(health(&[(device, slow.clone()), (other, away())])));
@@ -2063,6 +2072,7 @@ mod tests {
         drop(app.update(Message::DaemonHealth(Health::Unresponsive {
             since: std::time::SystemTime::now(),
             timeout: Duration::from_secs(5),
+            disk: false,
         })));
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         assert!(app.chat_ui.reattach.gave_up(card));
@@ -2473,6 +2483,7 @@ mod tests {
         for card in [back, still_lost] {
             assert!(attempt(&app, card).is_some());
             returning(&app, card);
+            assert_says_once(&app, card, "Reconnecting to this chat.");
         }
 
         reconnect(&mut app, back);
@@ -2484,6 +2495,17 @@ mod tests {
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
         );
+        let target = runtime.target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        assert!(attempt(&app, still_lost).is_some());
+        assert_says_once(&app, still_lost, "Reconnecting;");
+    }
+
+    /// The pane says `line` of its attempt, and not that it is connecting too.
+    fn assert_says_once(app: &Cagents, card: CardId, line: &str) {
+        let said = visible_text(app, card).join("\n");
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+        assert!(!said.contains("Connecting to this chat"), "{said}");
     }
 
     /// A chat's own attempt can find the device unreachable before the
