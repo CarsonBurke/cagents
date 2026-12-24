@@ -597,6 +597,15 @@ fn open(question: Question) -> Opened {
                 kind: crate::repository::OperationKind::Merge,
             })
         }
+        Question::DeleteStash => confirm_git_command(|key| SidebarAction::RequestDropStash {
+            key,
+            stash: crate::repository::Stash {
+                oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+                branch: None,
+                message: "notes.md".into(),
+                unix_seconds: 0,
+            },
+        }),
         Question::StageConflictMarkers => {
             confirm_git_command(|key| SidebarAction::RequestStageConflictMarkers {
                 key,

@@ -1885,7 +1885,7 @@ fn disk_notice<'a>(
             .filter(|error| !document.error_from_document_watch && *error != SAVE_CONFLICT);
         // Autosave is only worth mentioning to someone who has it on.
         let (heading, detail) = match (version.origin, runtime.auto_save) {
-            (DiskVersionOrigin::Recovered, _) if document.superseded.is_some() => (
+            (DiskVersionOrigin::Recovered, _) if document.older_than_file().is_some() => (
                 if document.error.as_deref() == Some(SAVE_CONFLICT) {
                     "Not saved: choose which version to keep"
                 } else {
@@ -1902,12 +1902,12 @@ fn disk_notice<'a>(
                 "The editor closed before these edits were saved. Keep mine leaves them for your next save; Reload takes the file on disk, and you can undo it.",
             ),
             (DiskVersionOrigin::Undone, true) => (
-                "Undid a change from disk",
-                "Your text no longer matches the file on disk, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
+                "Older than the file on disk",
+                "The file has changed since this text was written, and autosave is paused until you choose. Reload takes the file on disk; Keep mine saves this text over it.",
             ),
             (DiskVersionOrigin::Undone, false) => (
-                "Undid a change from disk",
-                "Your text no longer matches the file on disk. Reload takes the file on disk; Keep mine lets your next save replace it.",
+                "Older than the file on disk",
+                "The file has changed since this text was written. Reload takes the file on disk; Keep mine lets your next save replace it.",
             ),
             (DiskVersionOrigin::Changed, true) => (
                 "Changed on disk",

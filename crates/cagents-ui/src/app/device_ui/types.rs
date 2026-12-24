@@ -156,6 +156,11 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ConfirmStageConflictMarkers { .. }
         | SidebarAction::RequestAbortOperation { .. }
         | SidebarAction::ConfirmAbortOperation { .. }
+        | SidebarAction::StashesRead { .. }
+        | SidebarAction::Stash { .. }
+        | SidebarAction::RestoreStash { .. }
+        | SidebarAction::RequestDropStash { .. }
+        | SidebarAction::ConfirmDropStash { .. }
         | SidebarAction::ContinueOperation { .. }
         | SidebarAction::SkipOperation { .. }
         | SidebarAction::UndoDiscard { .. }

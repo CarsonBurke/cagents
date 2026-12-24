@@ -121,6 +121,11 @@ impl TerminalSurface {
         self.handle.take_input_resumed()
     }
 
+    /// See [`HostedTerminalHandle::take_typing_lost`].
+    pub fn take_typing_lost(&self) -> bool {
+        self.handle.take_typing_lost()
+    }
+
     pub fn acknowledge_updates(&self) -> Result<(), TerminalSendError> {
         self.handle.acknowledge_updates()
     }

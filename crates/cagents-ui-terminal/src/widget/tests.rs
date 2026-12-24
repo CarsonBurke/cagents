@@ -3040,3 +3040,65 @@ fn top_inset_clears_first_row_and_scrollbar_while_preserving_columns() {
     let bar = TerminalScrollbar::new(bar_bounds, scroll).unwrap();
     assert!(bar.track.y >= bounds.y + inset);
 }
+
+/// Editors mark errors with a wavy underline and hints with a dotted one: each
+/// shape is drawn as itself, and carries on from one cell into the next.
+#[test]
+fn each_underline_shape_is_drawn_as_itself() {
+    for (width, scale) in [
+        (8, 1.0),
+        (10, 1.25),
+        (17, 2.0),
+        (24, 1.0),
+        (5, 1.0),
+        (3, 1.0),
+        (1, 1.0),
+    ] {
+        let marks = |shape| underline_marks(shape, width, scale);
+        for shape in [Underline::None, Underline::Single, Underline::Double] {
+            assert!(marks(shape).is_empty(), "{shape:?} is an unbroken line");
+        }
+        for shape in [Underline::Curly, Underline::Dotted, Underline::Dashed] {
+            for mark in marks(shape) {
+                assert!(mark.x + mark.width <= width, "{shape:?}: {mark:?}");
+                assert!(mark.height <= mark.up, "{shape:?}: {mark:?}");
+            }
+        }
+        // Dots stay apart, within a cell and between two.
+        let dots = marks(Underline::Dotted);
+        let next_cell = dots[0].x + width;
+        for (index, dot) in dots.iter().enumerate() {
+            let next = dots.get(index + 1).map_or(next_cell, |next| next.x);
+            assert!(width < 2 || dot.x + dot.width < next, "{width}: {dots:?}");
+        }
+        // A wave has no gap, within a cell or between two.
+        let wave = marks(Underline::Curly);
+        let mut end = 0;
+        for mark in &wave {
+            assert_eq!(mark.x, end);
+            end += mark.width;
+        }
+        assert_eq!(end, width);
+        let heights = wave.iter().map(|mark| mark.up).collect::<Vec<_>>();
+        assert!(
+            heights
+                .iter()
+                .zip(heights.iter().cycle().skip(1))
+                .all(|(here, next)| here.abs_diff(*next) <= 1),
+            "{heights:?}"
+        );
+    }
+    let covered = |shape| {
+        underline_marks(shape, 8, 1.0)
+            .iter()
+            .map(|mark| mark.width)
+            .sum::<u32>()
+    };
+    assert_eq!(covered(Underline::Curly), 8);
+    assert!(covered(Underline::Dotted) < 8);
+    assert!(covered(Underline::Dashed) < 8);
+    assert_ne!(
+        underline_marks(Underline::Dotted, 8, 1.0),
+        underline_marks(Underline::Dashed, 8, 1.0)
+    );
+}

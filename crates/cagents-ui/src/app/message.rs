@@ -520,6 +520,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.
@@ -841,6 +845,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),

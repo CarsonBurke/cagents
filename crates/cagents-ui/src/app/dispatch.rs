@@ -1293,6 +1293,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -2213,6 +2214,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
@@ -3466,6 +3468,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3476,7 +3479,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3485,6 +3493,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.secondary_source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3495,7 +3504,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,

@@ -418,6 +418,13 @@ discard back, choose **Undo** in the panel before you close the window. A file t
 has changed since is left alone. Unstage a staged file with its **−** before you
 discard it.
 
+To put every change aside for later, new files too, choose **Stash changes** at the
+top of the panel. Ignored files stay. **Stashes**, below the changes, lists what was
+put aside, by you or by an agent, in any worktree of the repository. **Restore**
+brings one back into the worktree you are in and takes it off the list. If you have
+changes to the same files, commit or stash those first. If it conflicts with what
+was committed since, it stays on the list until you delete it.
+
 To read each change before staging it, click a file. Above its diff are where it
 is in the list, arrows to the files before and after it, and **Stage file**, or
 `Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
@@ -2595,7 +2602,10 @@ For an unchanged **Same login** row, its menu offers **Archive duplicate**.
 This hides the extra account from choices without signing out or deleting its
 credentials, history, or files. Saved chats keep their original home;
 global and project defaults move to the retained login (preferably the provider's
-own login). To restore an archived account, link its existing home again.
+own login). Archived accounts are listed under **Archived** at the end of the
+pane, folded until you open it, each with its last known login and its home.
+**Restore** lists one again with its saved conversations. `cagents account list --archived` lists
+them too.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
 The account picker compares weekly allowances consistently; the status bar
 shows whichever limit will stop the account first.

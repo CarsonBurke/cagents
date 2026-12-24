@@ -4804,6 +4804,19 @@ pub(super) fn linked_runtime_for_test(turns: usize) -> Runtime {
     frame_cost::live_runtime(&frame_cost::measurements::linked_transcript(turns)).0
 }
 
+/// A live chat for `session`, hidden and with nothing parsed, on a transcript
+/// of `turns` exchanges, the last still being answered if `busy`, and the
+/// connection that publishes to it.
+#[cfg(all(test, feature = "measurements"))]
+pub(super) fn long_runtime_for_test(
+    target: Target,
+    session: chat::Session,
+    turns: usize,
+    busy: bool,
+) -> (Runtime, Arc<ClientHandle>) {
+    frame_cost::runtime_on(target, session, &frame_cost::transcript(turns), busy, false)
+}
+
 #[cfg(test)]
 pub(super) mod tests;
 

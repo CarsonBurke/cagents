@@ -34,8 +34,8 @@ use crate::{
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
-        SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        SnapshotDigest, Stash, StatusSnapshot, TrackingState, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -883,6 +883,59 @@ pub struct SidebarProject {
     /// every pull request it shows. See [`Self::hold_pull_requests`].
     pull_request_holds: crate::ui_controls::Holds,
     chrome: ProjectChrome,
+}
+
+impl SidebarProject {
+    /// Whether the project list draws both alike. `checkout_status` is
+    /// whether it shows what state checkouts are in.
+    fn draws_as(&self, other: &Self, checkout_status: bool) -> bool {
+        let Self {
+            id,
+            repository_id,
+            name,
+            repository,
+            kind,
+            navigation_order,
+            worktrees,
+            device_primary,
+            channels,
+            panes,
+            github_ready,
+            operations,
+            avatar,
+            unreachable,
+            awaiting,
+            reloading,
+            chrome,
+            // Listed by the pull request views, never by a row here.
+            pull_requests: _,
+            github_status: _,
+            cached_display: _,
+            pull_requests_revision: _,
+            pull_request_holds: _,
+        } = self;
+        *id == other.id
+            && *repository_id == other.repository_id
+            && *name == other.name
+            && *repository == other.repository
+            && *kind == other.kind
+            && *navigation_order == other.navigation_order
+            && *device_primary == other.device_primary
+            && *github_ready == other.github_ready
+            && *reloading == other.reloading
+            && *unreachable == other.unreachable
+            && *awaiting == other.awaiting
+            && *avatar == other.avatar
+            && *operations == other.operations
+            && *channels == other.channels
+            && *panes == other.panes
+            && *chrome == other.chrome
+            && worktrees.len() == other.worktrees.len()
+            && worktrees
+                .iter()
+                .zip(&other.worktrees)
+                .all(|(one, other)| one.draws_as(other, checkout_status))
+    }
 }
 
 /// What a project row says in place of the contents it cannot list.
@@ -1931,6 +1984,70 @@ pub struct SidebarWorktree {
 }
 
 impl SidebarWorktree {
+    /// See [`SidebarProject::draws_as`]. Without `status`, only what places,
+    /// finds and names a pane by its checkout counts.
+    fn draws_as(&self, other: &Self, status: bool) -> bool {
+        let Self {
+            id,
+            path,
+            branch,
+            detached,
+            locked,
+            dirty,
+            untracked_omitted,
+            ahead,
+            behind,
+            created_at_unix_ms,
+            checkout_birth_time,
+            deletion,
+            chrome,
+            // Drawn through `chrome.pull_request`.
+            head_repository: _,
+            pull_request_state: _,
+            archived_pull_request: _,
+        } = self;
+        let WorktreeChrome {
+            label,
+            folded_pr_title,
+            accessible_name,
+            tooltip,
+            dirty_badge,
+            pull_request,
+            // Derived from the fields compared here.
+            folded_label: _,
+            folded_branch: _,
+            folded_path: _,
+            open_id: _,
+            delete_id: _,
+            delete_name: _,
+            paneless_accessible_name: _,
+        } = chrome;
+        *id == other.id
+            && *path == other.path
+            && *branch == other.branch
+            && *detached == other.detached
+            && *created_at_unix_ms == other.created_at_unix_ms
+            && *checkout_birth_time == other.checkout_birth_time
+            && *deletion == other.deletion
+            && *label == other.chrome.label
+            && *folded_pr_title == other.chrome.folded_pr_title
+            && (!status
+                || *locked == other.locked
+                    && *dirty == other.dirty
+                    && *untracked_omitted == other.untracked_omitted
+                    && *ahead == other.ahead
+                    && *behind == other.behind
+                    && *accessible_name == other.chrome.accessible_name
+                    && *tooltip == other.chrome.tooltip
+                    && *dirty_badge == other.chrome.dirty_badge
+                    && match (pull_request, &other.chrome.pull_request) {
+                        (Some(one), Some(other)) => one.draws_as(other),
+                        (one, other) => one.is_none() && other.is_none(),
+                    })
+    }
+}
+
+impl SidebarWorktree {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: WorktreeId,
@@ -2416,6 +2533,50 @@ pub struct PullRequestSize {
 }
 
 impl SidebarPullRequest {
+    /// Whether a worktree row draws both alike. When each was read is not
+    /// drawn; that a read has lapsed is, through the holds.
+    fn draws_as(&self, other: &Self) -> bool {
+        let Self {
+            number,
+            title,
+            url,
+            draft,
+            checks,
+            state,
+            needs_review,
+            review_requested_again,
+            holds,
+            checks_holds,
+            review_holds,
+            head_ref: _,
+            head_repository: _,
+            author: _,
+            head_oid: _,
+            reader: _,
+            read_at: _,
+            confirmed_at: _,
+            base_ref: _,
+            updated_at_unix_ms: _,
+            review: _,
+            merges_cleanly: _,
+            size: _,
+            lapsed_text: _,
+        } = self;
+        *number == other.number
+            && *title == other.title
+            && *url == other.url
+            && *draft == other.draft
+            && *checks == other.checks
+            && *state == other.state
+            && *needs_review == other.needs_review
+            && *review_requested_again == other.review_requested_again
+            && *holds == other.holds
+            && *checks_holds == other.checks_holds
+            && *review_holds == other.review_holds
+    }
+}
+
+impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
         let read_at = read.map(|read| read.at_unix_ms);
@@ -2835,14 +2996,17 @@ pub enum PanelSection {
     Staged,
     Unstaged,
     Untracked,
+    /// What was put aside, which every worktree of the repository shares.
+    Stashes,
 }
 
 impl PanelSection {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Conflicts,
         Self::Staged,
         Self::Unstaged,
         Self::Untracked,
+        Self::Stashes,
     ];
 
     fn title(self) -> &'static str {
@@ -2851,6 +3015,7 @@ impl PanelSection {
             Self::Staged => "Staged",
             Self::Unstaged => "Unstaged",
             Self::Untracked => "Untracked",
+            Self::Stashes => "Stashes",
         }
     }
 
@@ -2864,8 +3029,9 @@ impl PanelSection {
     }
 
     /// Show all nonignored working changes immediately, including new files.
+    /// Stashes are no change of this worktree, so they wait to be asked for.
     fn expanded_by_default(self) -> bool {
-        true
+        self != Self::Stashes
     }
 }
 
@@ -2943,6 +3109,12 @@ pub enum MutationKind {
     Continue,
     /// Dropping a cherry-pick, revert or rebase step with nothing to commit.
     Skip,
+    /// Putting every change aside.
+    Stash,
+    /// Taking a stash back.
+    RestoreStash,
+    /// Deleting a stash.
+    DropStash,
 }
 
 impl MutationKind {
@@ -2959,6 +3131,9 @@ impl MutationKind {
             Self::Abort => "Aborting…",
             Self::Continue => "Continuing…",
             Self::Skip => "Skipping…",
+            Self::Stash => "Stashing…",
+            Self::RestoreStash => "Restoring…",
+            Self::DropStash => "Deleting…",
         }
     }
 }
@@ -2975,15 +3150,25 @@ impl MutationKind {
     /// minutes on its remote, and an open file it changes is read again when
     /// that happens.
     pub fn rewrites_files(self) -> bool {
-        matches!(self, Self::Discard | Self::RestoreDiscarded)
+        matches!(
+            self,
+            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+        )
     }
 
-    /// Whether it runs the repository's hooks or waits on a remote, so that
-    /// it has no time limit and can be cancelled instead.
+    /// Whether it runs the repository's hooks or filters, or waits on a
+    /// remote, so that it has no time limit and can be cancelled instead.
     pub fn runs_long(self) -> bool {
         matches!(
             self,
-            Self::Commit | Self::Push | Self::Fetch | Self::Pull | Self::Continue | Self::Skip
+            Self::Commit
+                | Self::Push
+                | Self::Fetch
+                | Self::Pull
+                | Self::Continue
+                | Self::Skip
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 }
@@ -3033,12 +3218,19 @@ pub enum GitConfirmation {
         key: ActiveWorktreeKey,
         kind: OperationKind,
     },
+    /// Deleting a stash and the changes in it.
+    DropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
 }
 
 impl GitConfirmation {
     pub fn key(&self) -> &ActiveWorktreeKey {
         match self {
-            Self::StageConflictMarkers { key, .. } | Self::AbortOperation { key, .. } => key,
+            Self::StageConflictMarkers { key, .. }
+            | Self::AbortOperation { key, .. }
+            | Self::DropStash { key, .. } => key,
         }
     }
 
@@ -3047,6 +3239,7 @@ impl GitConfirmation {
         match self {
             Self::StageConflictMarkers { .. } => crate::question::Question::StageConflictMarkers,
             Self::AbortOperation { .. } => crate::question::Question::AbortGitOperation,
+            Self::DropStash { .. } => crate::question::Question::DeleteStash,
         }
     }
 
@@ -3068,6 +3261,10 @@ impl GitConfirmation {
             Self::AbortOperation { key, kind } => SidebarAction::ConfirmAbortOperation {
                 key: key.clone(),
                 kind: *kind,
+            },
+            Self::DropStash { key, stash } => SidebarAction::ConfirmDropStash {
+                key: key.clone(),
+                stash: stash.oid.clone(),
             },
         }
     }
@@ -3650,11 +3847,6 @@ impl NavigationListState {
         !self.query.trim().is_empty()
     }
 
-    /// Whether the pointer holds the list still.
-    fn list_held(&self) -> bool {
-        self.list_hold.is_held()
-    }
-
     /// Whether the held list kept `row` in its Working section.
     fn held_in_progress(&self, row: SelectionRow) -> bool {
         self.list_hold
@@ -3989,6 +4181,9 @@ pub struct SidebarState {
     usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
+    /// Whether the pointer is over the list, as the list last heard. Outside
+    /// `nav`, so its coming and going alone draws no row again.
+    list_hovered: bool,
     /// Keeps the strip's parts and height frozen while the pointer rests on
     /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
@@ -4075,6 +4270,9 @@ pub struct SidebarState {
     /// Each worktree's discards that can be undone, latest last. Kept for the
     /// window's life, so moving between worktrees does not lose the offer.
     discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
+    /// What each worktree's stash held when it was last read. A worktree
+    /// without an entry offers no stashing: its device may not know how.
+    stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
     git_confirmation: Option<GitConfirmation>,
     panel_selection: Option<PanelSelection>,
 }
@@ -4452,6 +4650,30 @@ pub enum SidebarAction {
     },
     /// Dismisses whichever [`GitConfirmation`] is showing.
     CancelGitConfirmation,
+    /// What a read of the repository's stash found; `None` when it failed, as
+    /// it does on a device whose cagents doesn't know how.
+    StashesRead {
+        key: ActiveWorktreeKey,
+        stashes: Option<Vec<Stash>>,
+    },
+    /// Puts every change of the worktree aside.
+    Stash {
+        key: ActiveWorktreeKey,
+    },
+    /// Takes a stash back into the worktree and off the list.
+    RestoreStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
+    /// Raises the confirmation for deleting a stash.
+    RequestDropStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
+    ConfirmDropStash {
+        key: ActiveWorktreeKey,
+        stash: Oid,
+    },
     /// Resumes the rebase, cherry-pick or revert sequence in progress. A
     /// rebase step commits with the panel's commit draft as its message.
     ContinueOperation {
@@ -4578,7 +4800,10 @@ impl SidebarAction {
     /// taken whatever dialog or menu is open: the pointer's coming and going,
     /// which must not leave a hold behind, and a message read for a draft.
     pub fn is_report(&self) -> bool {
-        matches!(self, Self::ListHover(_) | Self::AmendedMessageRead { .. })
+        matches!(
+            self,
+            Self::ListHover(_) | Self::AmendedMessageRead { .. } | Self::StashesRead { .. }
+        )
     }
 
     /// Whether this action answers one of the sidebar's own confirmation
@@ -4594,6 +4819,7 @@ impl SidebarAction {
                 | Self::CancelDiscard
                 | Self::ConfirmStageConflictMarkers { .. }
                 | Self::ConfirmAbortOperation { .. }
+                | Self::ConfirmDropStash { .. }
                 | Self::CancelGitConfirmation
         )
     }
