@@ -7,8 +7,8 @@ use super::{
 use crate::chat::{
     Item, ItemContent,
     find::{
-        Earlier, Found, MATCH_LIMIT, Match, Pattern, Place, QUERY_LIMIT, Reading, Request, Start,
-        Stream, captions, holds,
+        Earlier, Found, MATCH_LIMIT, Match, Place, QUERY_LIMIT, Query, Reading, Request, Seen,
+        Start, Stream, captions,
     },
 };
 use rusqlite::{Connection, OptionalExtension};
@@ -91,8 +91,8 @@ impl Budget {
     }
 }
 
-/// A byte of one of an item's fields.
-type Inside = (u8, u64);
+/// A byte of one of an item's fields, and the terms found before it.
+type Inside = (u8, u64, Seen);
 
 /// What looking through one item came to. Each says where in it to go on once
 /// the item has grown, or once there is a new budget.
@@ -108,14 +108,19 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
     if request.query.is_empty() || request.query.len() > QUERY_LIMIT {
         return Err("Find needs a query of at most 4 KiB".into());
     }
-    let pattern = Pattern::prepare(&request.query, &|| true).ok_or("Find was cancelled")?;
+    let query = if request.words {
+        Query::prepare(&request.query, &|| true)
+    } else {
+        Query::phrase(&request.query, &|| true)
+    }
+    .ok_or("Find was cancelled")?;
     let directory = Path::new(&request.directory);
     let home = request.home.as_deref().map(Path::new);
     let (from, newer) = match request.from {
         Start::Newest => (
             Place {
                 item: i64::MAX,
-                inside: None,
+                ..Place::default()
             },
             false,
         ),
@@ -123,7 +128,7 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         Start::After(place) => (place, true),
     };
     // A place inside an item goes on in it; any other is between items.
-    let within = from.inside;
+    let within = from.inside.map(|(field, byte)| (field, byte, from.seen));
     let start: u64 = db.query_row(
         if newer != within.is_some() {
             "SELECT COUNT(*) FROM items WHERE ordinal<=?1"
@@ -172,6 +177,7 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         since: None,
         done: false,
         earlier: Earlier::None,
+        words: request.words,
     };
     loop {
         let Some(row) = rows.next()? else {
@@ -203,13 +209,23 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                 .get_ref(0)?
                 .as_str()
                 .map_err(|error| error.to_string())?;
-            let captioned = captions(&item.content, directory, home)
-                .iter()
-                .any(|text| holds(text, Reading::Written, &pattern, &|| true) == Some(true));
-            let outcome = if captioned {
+            let mut captioned = 0;
+            for text in captions(&item.content, directory, home) {
+                captioned |= look(&query, &text, Reading::Written, captioned);
+            }
+            let outcome = if captioned == query.everything() {
                 Outcome::Holds(None, None)
             } else {
-                in_bodies(db, id, &item, lengths, resumed, &pattern, &mut budget)?
+                in_bodies(
+                    db,
+                    id,
+                    &item,
+                    lengths,
+                    resumed,
+                    captioned,
+                    &query,
+                    &mut budget,
+                )?
             };
             match outcome {
                 Outcome::Absent(at) => grows = at,
@@ -221,10 +237,11 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
                         hidden,
                     });
                 }
-                Outcome::Unfinished(at) => {
+                Outcome::Unfinished((field, byte, seen)) => {
                     found.next = Place {
                         item: ordinal,
-                        inside: Some(at),
+                        inside: Some((field, byte)),
+                        seen,
                     };
                     return Ok(found);
                 }
@@ -233,127 +250,188 @@ fn find(db: &Connection, request: &Request, mut budget: Budget) -> Result<Found,
         found.end = if newer { index + 1 } else { index };
         found.next = Place {
             item: ordinal,
-            inside: None,
+            ..Place::default()
         };
         if newer || found.newest.is_none() {
-            found.newest = Some(Place {
-                item: if grows.is_some() {
-                    ordinal
-                } else {
-                    ordinal - 1
+            found.newest = Some(match grows {
+                Some((field, byte, seen)) => Place {
+                    item: ordinal,
+                    inside: Some((field, byte)),
+                    seen,
                 },
-                inside: grows,
+                None => Place {
+                    item: ordinal - 1,
+                    ..Place::default()
+                },
             });
         }
     }
 }
 
-/// Looks through an item's bodies, from `resumed` on where that is given.
+/// The query's terms in `text`, beside those already `seen`.
+fn look(query: &Query, text: &str, reading: Reading, seen: Seen) -> Seen {
+    query
+        .look(text, reading, seen, &|| true)
+        .unwrap_or_default()
+}
+
+/// Where one of the query's terms is in a field.
+struct Spot {
+    term: Seen,
+    field: usize,
+    at: std::ops::Range<usize>,
+}
+
+/// Looks through an item's bodies for what its captions don't hold, from
+/// `resumed` on where that is given.
 fn in_bodies(
     db: &Connection,
     id: &str,
     item: &Item,
     lengths: [usize; 2],
     resumed: Option<Inside>,
-    pattern: &Pattern,
+    captioned: Seen,
+    query: &Query,
     budget: &mut Budget,
 ) -> Result<Outcome, StoreError> {
-    // A step's long output is one row that shows its first and last lines.
-    let excerpted = matches!(
-        item.content,
-        ItemContent::Tool { .. } | ItemContent::Command { .. }
-    );
+    let everything = query.everything();
+    // Text that came to be shorter was replaced, and what it held with it.
+    let resumed = resumed.filter(|(field, byte, _)| {
+        lengths
+            .get(usize::from(*field))
+            .is_some_and(|length| *byte < *length as u64)
+    });
+    let before = resumed.map_or(0, |(_, _, seen)| seen & everything);
+    let mut seen = captioned | before;
     let mut grows = None;
-    let mut hidden = None;
+    let mut spots = Vec::new();
     for (field, reading) in crate::chat::find::bodies(item).into_iter().enumerate() {
         let length = lengths[field];
         let Some(reading) = reading.filter(|_| length > 0) else {
             continue;
         };
         let start = match resumed {
-            Some((at, _)) if field < usize::from(at) => continue,
-            // Text that came to be shorter was replaced.
-            Some((at, byte)) if field == usize::from(at) && byte < length as u64 => byte as usize,
+            Some((at, ..)) if field < usize::from(at) => continue,
+            Some((at, byte, _)) if field == usize::from(at) => byte as usize,
             _ => 0,
         };
-        let tail = length.saturating_sub(EXCERPT_TAIL_BYTES);
-        let shows = |from, to| -> Result<bool, StoreError> {
-            let bytes = read_field(db, id, field as i64, from, to)?;
-            Ok(Stream::new(pattern, from).feed(&bytes).is_some())
-        };
-        // With text found in a part left out, only what the step shows is
-        // still worth looking in.
-        if hidden.is_some() {
-            budget.take(length.min(EXCERPT_BYTES));
-            if shows(0, length.min(EXCERPT_HEAD_BYTES))? || shows(tail, length)? {
-                return Ok(Outcome::Holds(grows, None));
-            }
-            continue;
-        }
         let whole = match reading {
             Reading::Written => 0,
             Reading::Prose => PROSE_BYTES,
             Reading::Input | Reading::Output => EXCERPT_BYTES,
         };
         if length <= whole {
-            grows = Some((field as u8, 0));
+            grows = Some((field as u8, 0, seen));
             let text =
                 String::from_utf8_lossy(&read_field(db, id, field as i64, 0, length)?).into_owned();
             budget.take(length);
-            if holds(&text, reading, pattern, &|| true) == Some(true) {
-                return Ok(Outcome::Holds(grows, None));
+            seen |= look(query, &text, reading, seen);
+        } else {
+            let known = seen;
+            let paused = written(
+                db, id, field, start, length, query, &mut seen, &mut spots, budget,
+            )?;
+            if let Some(byte) = paused {
+                return Ok(Outcome::Unfinished((field as u8, byte, seen)));
             }
-            continue;
+            grows = Some(match spots.last() {
+                // Found again from the last of them once the item has grown.
+                Some(Spot { term, at, .. }) if seen == everything && known != seen => {
+                    (field as u8, at.start as u64, seen & !term)
+                }
+                _ => {
+                    let back = length.saturating_sub(query.reach()).max(start);
+                    (field as u8, back as u64, seen)
+                }
+            });
         }
-        let at = match written(db, id, field, start, length, pattern, budget)? {
-            Written::Holds(at) => at,
-            Written::Absent => {
-                let back = length.saturating_sub(pattern.reach()).max(start);
-                grows = Some((field as u8, back as u64));
-                continue;
-            }
-            Written::Unfinished(byte) => {
-                return Ok(Outcome::Unfinished((field as u8, byte)));
-            }
-        };
-        grows = Some((field as u8, at.start as u64));
-        // The first one may be left out of what is shown while the last lines
-        // show another.
-        if !excerpted
-            || length <= EXCERPT_BYTES
-            || at.end <= EXCERPT_HEAD_BYTES
-            || at.start >= tail
-            || shows(tail, length)?
-        {
-            return Ok(Outcome::Holds(grows, None));
+        if seen == everything {
+            break;
         }
-        hidden = Some(quote(db, id, field, at, length)?);
     }
-    Ok(match hidden {
-        Some(quote) => Outcome::Holds(grows, Some(quote)),
-        None => Outcome::Absent(grows),
-    })
+    if seen != everything {
+        return Ok(Outcome::Absent(grows));
+    }
+    // A step's long output is one row that shows its first and last lines.
+    let excerpted = matches!(
+        item.content,
+        ItemContent::Tool { .. } | ItemContent::Command { .. }
+    );
+    let left_out = |spot: &Spot| {
+        let length = lengths[spot.field];
+        length > EXCERPT_BYTES
+            && spot.at.end > EXCERPT_HEAD_BYTES
+            && spot.at.start < length - EXCERPT_TAIL_BYTES
+    };
+    if !excerpted || (before == 0 && !spots.iter().any(left_out)) {
+        return Ok(Outcome::Holds(grows, None));
+    }
+    // The first of a word may be left out of what is shown while the last
+    // lines show another.
+    let shown = shown(db, id, item, lengths, captioned, query, budget)?;
+    let quoted = spots
+        .iter()
+        .find(|spot| shown & spot.term == 0)
+        .or(spots.last())
+        .filter(|_| shown != everything);
+    Ok(Outcome::Holds(
+        grows,
+        quoted
+            .map(|spot| quote(db, id, spot.field, spot.at.clone(), lengths[spot.field]))
+            .transpose()?,
+    ))
 }
 
-/// What reading a field a chunk at a time came to.
-enum Written {
-    Absent,
-    Holds(std::ops::Range<usize>),
-    /// The budget ran out, and the field goes on at this byte.
-    Unfinished(u64),
+/// The terms that a step shows, beside those it is `captioned` with.
+fn shown(
+    db: &Connection,
+    id: &str,
+    item: &Item,
+    lengths: [usize; 2],
+    captioned: Seen,
+    query: &Query,
+    budget: &mut Budget,
+) -> Result<Seen, StoreError> {
+    let mut shown = captioned;
+    for (field, reading) in crate::chat::find::bodies(item).into_iter().enumerate() {
+        let length = lengths[field];
+        let Some(reading) = reading.filter(|_| length > 0) else {
+            continue;
+        };
+        budget.take(length.min(EXCERPT_BYTES));
+        let mut read = |from, to, reading| -> Result<(), StoreError> {
+            let bytes = read_field(db, id, field as i64, from, to)?;
+            shown |= look(query, &String::from_utf8_lossy(&bytes), reading, shown);
+            Ok(())
+        };
+        if length <= EXCERPT_BYTES {
+            read(0, length, reading)?;
+        } else {
+            read(0, EXCERPT_HEAD_BYTES, Reading::Written)?;
+            read(length - EXCERPT_TAIL_BYTES, length, Reading::Written)?;
+        }
+    }
+    Ok(shown)
 }
 
-/// The first match in a field from byte `start` on.
+/// Looks in a field from byte `start` on for the terms not `seen` yet, and
+/// notes where the first of each is. The byte the field goes on at where the
+/// budget ran out.
 fn written(
     db: &Connection,
     id: &str,
     field: usize,
     start: usize,
     length: usize,
-    pattern: &Pattern,
+    query: &Query,
+    seen: &mut Seen,
+    spots: &mut Vec<Spot>,
     budget: &mut Budget,
-) -> Result<Written, StoreError> {
-    let mut stream = Stream::new(pattern, start);
+) -> Result<Option<u64>, StoreError> {
+    let mut streams: Vec<_> = query
+        .missing(*seen)
+        .map(|(term, pattern)| (term, Stream::new(pattern, start)))
+        .collect();
     let mut at = start;
     while at < length {
         let end = (at + PART_BYTES).min(length);
@@ -363,18 +441,30 @@ fn written(
         }
         at += bytes.len();
         budget.take(bytes.len());
-        if let Some(found) = stream.feed(&bytes) {
-            return Ok(Written::Holds(found));
+        streams.retain_mut(|(term, stream)| {
+            let Some(found) = stream.feed(&bytes) else {
+                return true;
+            };
+            *seen |= *term;
+            spots.push(Spot {
+                term: *term,
+                field,
+                at: found,
+            });
+            false
+        });
+        if streams.is_empty() {
+            break;
         }
         if at < length && budget.spent() {
             // Text that spans the pause is matched from its start again.
-            let back = at.saturating_sub(pattern.reach()).max(start);
+            let back = at.saturating_sub(query.reach()).max(start);
             if back > start {
-                return Ok(Written::Unfinished(back as u64));
+                return Ok(Some(back as u64));
             }
         }
     }
-    Ok(Written::Absent)
+    Ok(None)
 }
 
 /// The words around `at`, on one line.
@@ -446,6 +536,7 @@ mod tests {
             home: None,
             retry: false,
             known: None,
+            words: crate::chat::find::terms(query).len() > 1,
         }
     }
     fn within(store: &Store, query: &str, from: Start, bytes: usize) -> Found {
@@ -597,7 +688,7 @@ mod tests {
         let (mut from, mut answers) = (
             Start::After(Place {
                 item: i64::MIN,
-                inside: None,
+                ..Place::default()
             }),
             0,
         );
@@ -649,6 +740,74 @@ mod tests {
         assert_eq!(ids(&again), [("log", 1)]);
         assert!(again.matches[0].hidden.is_some(), "more lines came after");
         assert_eq!(again.newest, found.newest);
+    }
+
+    #[test]
+    fn several_words_are_found_wherever_an_item_holds_them() {
+        let line = "a line\n".repeat(30_000);
+        let store = store(
+            vec![
+                text("order", "The memory of the\n**linker**"),
+                text("one", "only the linker"),
+                // One word names the tool, and the other is deep in what it
+                // printed.
+                Item {
+                    content: ItemContent::Tool {
+                        name: "linker".into(),
+                        input: String::new(),
+                        output: format!("{line}memory\n{line}"),
+                        status: ToolStatus::Succeeded,
+                    },
+                    ..text("named", "")
+                },
+                // Far enough apart that more than one answer looks for them,
+                // and only the first is in the lines shown.
+                tool("apart", &format!("linker\n{line}{line}memory\n{line}")),
+            ],
+            false,
+        );
+        let whole = within(&store, "linker memory", Start::Newest, ANSWER_BYTES);
+        assert!(whole.words && whole.done);
+        assert_eq!(ids(&whole), [("apart", 3), ("named", 2), ("order", 0)]);
+        for found in &whole.matches[..2] {
+            let hidden = found.hidden.as_deref().unwrap();
+            assert!(hidden.contains("memory"), "the word not shown: {hidden}");
+        }
+
+        let (mut from, mut matches, mut kept) = (Start::Newest, Vec::new(), false);
+        loop {
+            let found = within(&store, "linker memory", from, 1);
+            matches.extend(found.matches);
+            if found.done {
+                break;
+            }
+            kept |= found.next.inside.is_some() && found.next.seen != 0;
+            from = Start::Before(found.next);
+        }
+        assert!(kept, "a pause keeps the words found before it");
+        assert_eq!(matches, whole.matches);
+
+        // A passage, in quotes or from a window that asks for one, stands as
+        // it is written.
+        let quoted = within(&store, r#""the linker""#, Start::Newest, ANSWER_BYTES);
+        assert_eq!(quoted.matches.len(), 0, "the quotes are part of it");
+        let asked = store
+            .reader()
+            .find(&Request {
+                query: r#""the linker" memory"#.into(),
+                words: true,
+                ..request("", Start::Newest)
+            })
+            .unwrap();
+        assert_eq!(ids(&asked), [("order", 0)]);
+        let phrase = store
+            .reader()
+            .find(&Request {
+                words: false,
+                ..request("linker memory", Start::Newest)
+            })
+            .unwrap();
+        assert!(phrase.matches.is_empty() && !phrase.words);
     }
 
     #[test]

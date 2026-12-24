@@ -4,7 +4,10 @@ use crate::chat::find::Match;
 const EPOCH: u64 = 7;
 
 fn place(item: i64) -> Place {
-    Place { item, inside: None }
+    Place {
+        item,
+        ..Place::default()
+    }
 }
 fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
     Found {
@@ -17,6 +20,7 @@ fn answer(start: u64, end: u64, at: &[u64], done: bool) -> Found {
         since: None,
         done,
         earlier: Earlier::None,
+        words: false,
     }
 }
 fn found(at: u64) -> Match {

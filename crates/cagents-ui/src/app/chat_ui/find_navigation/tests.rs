@@ -17,8 +17,10 @@ fn a_tool_input_is_found_as_its_detail_reads() {
         started_at: None,
     };
     let found = |query: &str| {
-        let pattern = find::Pattern::prepare(query, &|| true).unwrap();
-        chat::find::item_holds(&tool, std::path::Path::new("/"), None, &pattern, &|| true).unwrap()
+        let query = find::Query::phrase(query, &|| true).unwrap();
+        let seen =
+            chat::find::look_in_item(&tool, std::path::Path::new("/"), None, &query, &|| true);
+        seen.unwrap() == query.everything()
     };
     assert!(found(r#"67218a1b "lead"#));
     assert!(!found(r#"\"lead"#));

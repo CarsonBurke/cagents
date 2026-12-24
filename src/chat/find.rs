@@ -14,6 +14,9 @@ use unicode_casefold::UnicodeCaseFold;
 pub const QUERY_LIMIT: usize = 4096;
 /// The most matches one answer lists.
 pub const MATCH_LIMIT: usize = 512;
+/// The most words that are looked for one by one. More of them are a passage,
+/// which is looked for as it is written.
+pub const WORD_LIMIT: usize = 16;
 
 /// Asks for the messages and steps of a conversation that hold `query`. One
 /// answer covers a bounded part of the conversation, and the daemon keeps
@@ -36,6 +39,10 @@ pub struct Request {
     /// messages the window has not heard of, which moves every place.
     #[serde(default)]
     pub known: Option<String>,
+    /// Whether `query` is several words to look for wherever each stands, as
+    /// [`terms`] reads them, rather than one text to find as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words: bool,
 }
 
 /// Leaves out the query, which a log must not hold.
@@ -62,12 +69,15 @@ pub enum Start {
 
 /// A place between the items of a conversation, or inside a long output.
 /// It holds while items are added at either end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub item: i64,
     /// The field and byte a search of a long output has come to.
     #[serde(default)]
     pub inside: Option<(u8, u64)>,
+    /// Which of several words the item was found to hold before that byte.
+    #[serde(default, skip_serializing_if = "nothing_seen")]
+    pub seen: Seen,
 }
 
 /// An item that holds the text.
@@ -121,6 +131,10 @@ pub struct Found {
     pub done: bool,
     /// What comes before the oldest item searched.
     pub earlier: Earlier,
+    /// Whether this looked for the query's words one by one. A daemon that
+    /// predates [`Request::words`] looked for the whole of it as one text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub words: bool,
 }
 
 /// The messages before those the daemon has a copy of.
@@ -210,6 +224,224 @@ impl Pattern {
     pub fn bytes(&self) -> usize {
         self.needle.capacity() * std::mem::size_of::<char>()
             + self.prefix.capacity() * std::mem::size_of::<usize>()
+    }
+}
+/// The texts `query` asks for, all of which a message or step must hold, in
+/// any order: each of its words, and each passage in double quotes as it is
+/// written. One that is blank or runs on past [`WORD_LIMIT`] words is one
+/// text.
+pub fn terms(query: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut rest = query.trim_start();
+    while !rest.is_empty() {
+        let (term, after) = match rest.strip_prefix('"') {
+            // A passage still being typed goes on to the end.
+            Some(quoted) => quoted.split_once('"').unwrap_or((quoted, "")),
+            None => rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len())),
+        };
+        if !term.is_empty() && !terms.contains(&term) {
+            terms.push(term);
+        }
+        if terms.len() > WORD_LIMIT {
+            return vec![query];
+        }
+        rest = after.trim_start();
+    }
+    if terms.is_empty() {
+        terms.push(query);
+    }
+    terms
+}
+
+/// Which of a query's terms have been found, with a bit for each.
+pub type Seen = u32;
+fn nothing_seen(seen: &Seen) -> bool {
+    *seen == 0
+}
+
+/// Everything a search looks for: an item is a match once it holds each term
+/// somewhere, in any of its texts.
+pub struct Query {
+    terms: Vec<Pattern>,
+}
+impl Query {
+    /// The words of `query`; see [`terms`].
+    pub fn prepare(query: &str, current: &impl Fn() -> bool) -> Option<Self> {
+        Self::of(terms(query), current)
+    }
+    /// `query` as one text, as it is.
+    pub fn phrase(query: &str, current: &impl Fn() -> bool) -> Option<Self> {
+        Self::of(vec![query], current)
+    }
+    fn of(terms: Vec<&str>, current: &impl Fn() -> bool) -> Option<Self> {
+        let terms = terms
+            .into_iter()
+            .map(|term| Pattern::prepare(term, current))
+            .collect::<Option<_>>()?;
+        Some(Self { terms })
+    }
+    pub fn bytes(&self) -> usize {
+        self.terms.iter().map(Pattern::bytes).sum()
+    }
+    /// How far a match of any term can reach back; see [`Pattern::reach`].
+    pub fn reach(&self) -> usize {
+        self.terms
+            .iter()
+            .map(Pattern::reach)
+            .max()
+            .unwrap_or_default()
+    }
+    /// What an item that holds every term has.
+    pub fn everything(&self) -> Seen {
+        self.terms
+            .iter()
+            .enumerate()
+            .fold(0, |seen, (index, _)| seen | 1 << index)
+    }
+    /// The terms that are not among `seen`.
+    pub fn missing(&self, seen: Seen) -> impl Iterator<Item = (Seen, &Pattern)> {
+        self.terms
+            .iter()
+            .enumerate()
+            .map(|(index, term)| (1 << index, term))
+            .filter(move |(term, _)| seen & term == 0)
+    }
+    /// The terms `text` holds, read as `reading` says, beside those already
+    /// `seen`, which are not looked for. `None` when it is no longer wanted.
+    pub fn look(
+        &self,
+        text: &str,
+        reading: Reading,
+        seen: Seen,
+        current: &impl Fn() -> bool,
+    ) -> Option<Seen> {
+        let written = |text: &str| {
+            let mut found = 0;
+            for (term, pattern) in self.missing(seen) {
+                if matched_pattern_checked(text, pattern, 0, current)?.truncated {
+                    found |= term;
+                }
+            }
+            Some(found)
+        };
+        match reading {
+            Reading::Written => written(text),
+            Reading::Prose => {
+                let found = written(text)?;
+                Some(found | self.look_in_prose(text, seen | found, current)?)
+            }
+            Reading::Input => match super::readable::readable(text) {
+                Some(readable) => written(&readable.text),
+                None => written(text),
+            },
+            Reading::Output => match super::readable::result(text) {
+                Some(readable) => written(&readable),
+                None => written(text),
+            },
+        }
+    }
+    fn look_in_prose(&self, text: &str, seen: Seen, current: &impl Fn() -> bool) -> Option<Seen> {
+        use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
+        let mut matchers: Vec<_> = self
+            .missing(seen)
+            .filter(|(_, pattern)| !pattern.is_empty())
+            .map(|(term, pattern)| (term, Matcher::new(pattern, 0)))
+            .collect();
+        // Text without marks or line breaks reads as it is written.
+        if matchers.is_empty() || !text.contains(['\n', '*', '_', '`', '[', '~', '\\', '&', '<']) {
+            return Some(0);
+        }
+        let options =
+            Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+        let mut found = 0;
+        for event in Parser::new_ext(text, options) {
+            if !current() {
+                return None;
+            }
+            let text = match event {
+                Event::Text(text) | Event::Code(text) => text,
+                Event::SoftBreak => CowStr::Borrowed(" "),
+                // Emphasis and links read on with the words around them.
+                Event::Start(
+                    Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. },
+                )
+                | Event::End(
+                    TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
+                ) => continue,
+                _ => {
+                    for (_, matcher) in &mut matchers {
+                        matcher.split();
+                    }
+                    continue;
+                }
+            };
+            let mut index = 0;
+            while index < matchers.len() {
+                if matchers[index].1.feed(0, &text, current)? {
+                    found |= matchers.swap_remove(index).0;
+                } else {
+                    index += 1;
+                }
+            }
+            if matchers.is_empty() {
+                break;
+            }
+        }
+        Some(found)
+    }
+    /// The terms `text` holds as it is written, and where the first of them
+    /// is.
+    pub fn first(&self, text: &str, current: &impl Fn() -> bool) -> Option<Option<(Seen, usize)>> {
+        let mut first: Option<(Seen, usize)> = None;
+        for (term, pattern) in self.missing(0) {
+            let found = matched_pattern_checked(text, pattern, 1, current)?;
+            if let Some(range) = found.ranges.first() {
+                let (seen, at) = first.unwrap_or((0, range.start));
+                first = Some((seen | term, at.min(range.start)));
+            }
+        }
+        Some(first)
+    }
+    /// Every place `text` holds one of the terms, in order and apart, up to
+    /// `limit` of them.
+    pub fn highlights(
+        &self,
+        text: &str,
+        limit: usize,
+        current: &impl Fn() -> bool,
+    ) -> Option<Highlights> {
+        if let [term] = &self.terms[..] {
+            return matched_pattern_checked(text, term, limit, current);
+        }
+        let mut all = Highlights::empty();
+        // Past the last match of a term that has too many of them, its own
+        // would be missing among the others'.
+        let mut until = usize::MAX;
+        for term in &self.terms {
+            let found = matched_pattern_checked(text, term, limit, current)?;
+            if found.truncated {
+                all.truncated = true;
+                until = until.min(found.ranges.last().map_or(0, |last| last.end));
+            }
+            all.ranges.extend(found.ranges);
+        }
+        all.ranges
+            .sort_unstable_by_key(|range| (range.start, std::cmp::Reverse(range.end)));
+        all.ranges.retain(|range| range.start < until);
+        // One term can stand inside another, or run on into it.
+        all.ranges.dedup_by(|next, kept| {
+            let joined = next.start < kept.end;
+            if joined {
+                kept.end = kept.end.max(next.end);
+            }
+            joined
+        });
+        if all.ranges.len() > limit {
+            all.truncated = true;
+            all.ranges.truncate(limit);
+        }
+        all.ranges.shrink_to_fit();
+        Some(all)
     }
 }
 struct Matcher<'a> {
@@ -451,64 +683,6 @@ pub enum Reading {
     Output,
 }
 
-/// Whether `text` holds the pattern, read as `reading` says. `None` when it
-/// is no longer wanted.
-pub fn holds(
-    text: &str,
-    reading: Reading,
-    pattern: &Pattern,
-    current: &impl Fn() -> bool,
-) -> Option<bool> {
-    let written = |text: &str| {
-        matched_pattern_checked(text, pattern, 0, current).map(|result| result.truncated)
-    };
-    match reading {
-        Reading::Written => written(text),
-        Reading::Prose => Some(written(text)? || prose_holds(text, pattern, current)?),
-        Reading::Input => match super::readable::readable(text) {
-            Some(readable) => written(&readable.text),
-            None => written(text),
-        },
-        Reading::Output => match super::readable::result(text) {
-            Some(readable) => written(&readable),
-            None => written(text),
-        },
-    }
-}
-
-fn prose_holds(text: &str, pattern: &Pattern, current: &impl Fn() -> bool) -> Option<bool> {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    // Text without marks or line breaks reads as it is written.
-    if pattern.is_empty() || !text.contains(['\n', '*', '_', '`', '[', '~', '\\', '&', '<']) {
-        return Some(false);
-    }
-    let options =
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let mut matcher = Matcher::new(pattern, 0);
-    for event in Parser::new_ext(text, options) {
-        if !current() {
-            return None;
-        }
-        let found = match event {
-            Event::Text(text) | Event::Code(text) => matcher.feed(0, &text, current)?,
-            Event::SoftBreak => matcher.feed(0, " ", current)?,
-            // Emphasis and links read on with the words around them.
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. })
-            | Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
-            ) => false,
-            _ => {
-                matcher.split();
-                false
-            }
-        };
-        if found {
-            return Some(true);
-        }
-    }
-    Some(false)
-}
-
 /// How an item's two bodies read: a message's text, a command's output, the
 /// patches of an edit or an image's description, and a tool's input and then
 /// its output.
@@ -586,18 +760,21 @@ pub fn captions<'a>(
     }
 }
 
-/// Whether a loaded item holds the pattern. `None` when it is no longer
+/// Which of the query's terms a loaded item holds. `None` when it is no longer
 /// wanted.
-pub fn item_holds(
+pub fn look_in_item(
     item: &Item,
     directory: &Path,
     home: Option<&Path>,
-    pattern: &Pattern,
+    query: &Query,
     current: &impl Fn() -> bool,
-) -> Option<bool> {
+) -> Option<Seen> {
+    let everything = query.everything();
+    let mut seen = 0;
     for text in captions(&item.content, directory, home) {
-        if holds(&text, Reading::Written, pattern, current)? {
-            return Some(true);
+        seen |= query.look(&text, Reading::Written, seen, current)?;
+        if seen == everything {
+            return Some(seen);
         }
     }
     let [first, second] = bodies(item);
@@ -614,11 +791,12 @@ pub fn item_holds(
         ItemContent::WebSearch { .. } => Vec::new(),
     };
     for (text, reading) in texts {
-        if holds(text, reading.unwrap_or(Reading::Written), pattern, current)? {
-            return Some(true);
+        seen |= query.look(text, reading.unwrap_or(Reading::Written), seen, current)?;
+        if seen == everything {
+            break;
         }
     }
-    Some(false)
+    Some(seen)
 }
 
 #[cfg(test)]
@@ -626,8 +804,80 @@ mod tests {
     use super::*;
 
     fn reads(text: &str, reading: Reading, query: &str) -> bool {
-        let pattern = Pattern::prepare(query, &|| true).unwrap();
-        holds(text, reading, &pattern, &|| true).unwrap()
+        let query = Query::phrase(query, &|| true).unwrap();
+        query.look(text, reading, 0, &|| true).unwrap() == query.everything()
+    }
+
+    #[test]
+    fn a_query_is_its_words_and_its_quoted_passages() {
+        assert_eq!(terms("needle"), ["needle"]);
+        assert_eq!(terms(" linker  memory "), ["linker", "memory"]);
+        assert_eq!(terms("linker memory linker"), ["linker", "memory"]);
+        assert_eq!(terms(r#""linker exited" 1"#), ["linker exited", "1"]);
+        assert_eq!(terms(r#""linker ex"#), ["linker ex"], "still being typed");
+        assert_eq!(terms(r#"say"it" x"#), [r#"say"it""#, "x"]);
+        for query in ["", " ", "\t ", "\"", "\"\""] {
+            assert_eq!(terms(query), [query], "looked for as it is");
+        }
+        let passage = "a b c d e f g h i j k l m n o p q";
+        assert_eq!(terms(passage), [passage]);
+        assert_eq!(terms(&passage[..passage.len() - 2]).len(), WORD_LIMIT);
+    }
+
+    #[test]
+    fn every_word_is_wanted_wherever_it_stands() {
+        let query = Query::prepare("memory linker", &|| true).unwrap();
+        let look = |text: &str, seen| query.look(text, Reading::Prose, seen, &|| true).unwrap();
+        assert_eq!(
+            look("The **lin**ker ran\nout of Memory", 0),
+            query.everything()
+        );
+        assert_eq!(look("the linker", 0), 0b10);
+        assert_eq!(look("the linker", 0b10), 0, "already seen");
+        assert_eq!(
+            look("the memory", 0b10) | 0b10,
+            query.everything(),
+            "in another part of the same item"
+        );
+        let at = query.first("the linker's memory", &|| true).unwrap();
+        assert_eq!(at, Some((0b11, 4)));
+        assert_eq!(query.first("neither", &|| true), Some(None));
+    }
+
+    #[test]
+    fn the_places_of_several_words_come_in_order_and_apart() {
+        let places = |query: &str, text: &str, limit| {
+            let query = Query::prepare(query, &|| true).unwrap();
+            query.highlights(text, limit, &|| true).unwrap()
+        };
+        let found = places("memory link linker", "Memory, linker, link memory", 9);
+        assert_eq!(found.ranges, [0..6, 8..14, 16..20, 21..27]);
+        assert!(!found.truncated);
+        // The second word stands after as many of the first as are kept.
+        let found = places("a b", &format!("{}b", "a ".repeat(8)), 4);
+        assert_eq!(found.ranges, [0..1, 2..3, 4..5, 6..7]);
+        assert!(found.truncated);
+    }
+
+    #[test]
+    fn a_query_of_one_text_is_asked_for_as_it_always_was() {
+        let request = Request {
+            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            query: "linker".into(),
+            from: Start::Before(Place {
+                item: 3,
+                inside: Some((1, 9)),
+                seen: 0,
+            }),
+            directory: String::new(),
+            home: None,
+            retry: false,
+            known: None,
+            words: false,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert!(!text.contains("words") && !text.contains("seen"), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
     }
 
     #[test]

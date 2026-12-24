@@ -223,9 +223,19 @@ pub(super) fn owner(id: &str) -> u64 {
     ("find-match", canonical(id)).hash(&mut hash);
     hash.finish().max(1)
 }
-/// Whether Find in `target` is at the item whose text is marked by `owner`.
-pub(super) fn at_match(target: Target, owner: u64) -> bool {
-    highlight_context(target).is_some_and(|context| context.marked.load(Ordering::Acquire) == owner)
+/// How the matches in the text marked by `owner` are drawn in `target`:
+/// `Some(true)` where Find is at that item, and `None` where the item holds
+/// some of the words but is no match.
+pub(super) fn marking(target: Target, owner: u64) -> Option<bool> {
+    let Some(context) = highlight_context(target) else {
+        return Some(false);
+    };
+    if let Some(matched) = &context.plan.matched
+        && !matched.contains(&owner)
+    {
+        return None;
+    }
+    Some(context.marked.load(Ordering::Acquire) == owner)
 }
 /// The launch whose row holds the report `item`.
 fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
@@ -479,21 +489,32 @@ impl Cagents {
                         let Input::Catalog { catalog, ids } = work.input() else {
                             unreachable!()
                         };
+                        // The first block that holds the most of the words.
+                        let mut best = None;
                         for (item, identity, text) in catalog.search_blocks_for(ids) {
-                            let found =
-                                find::matched_pattern_checked(text, &plan.pattern, 1, &|| {
-                                    proof.document_current(epoch)
-                                })
-                                .ok_or(RawFailure::Canceled)?;
-                            if let Some(range) = found.ranges.first() {
-                                return Ok(Some(Hit {
+                            let Some((seen, byte)) = plan
+                                .query
+                                .first(text, &|| proof.document_current(epoch))
+                                .ok_or(RawFailure::Canceled)?
+                            else {
+                                continue;
+                            };
+                            if best
+                                .as_ref()
+                                .is_none_or(|(most, _)| seen.count_ones() > *most)
+                            {
+                                let hit = Hit {
                                     item: item.to_string(),
                                     identity,
-                                    byte: range.start,
-                                }));
+                                    byte,
+                                };
+                                best = Some((seen.count_ones(), hit));
+                            }
+                            if seen == plan.query.everything() {
+                                break;
                             }
                         }
-                        Ok(None)
+                        Ok(best.map(|(_, hit)| hit))
                     }))
                     .unwrap_or(Err(RawFailure::Worker));
                     work.finish(outcome)
@@ -628,6 +649,14 @@ impl Cagents {
         let Some(handle) = handle else {
             return Task::none();
         };
+        // One text is asked for as it is, without quotes around it, so that
+        // a daemon that predates several words finds it too.
+        let terms = find::terms(&query);
+        let words = terms.len() > 1;
+        let query = match terms[..] {
+            [text] => text.to_owned(),
+            _ => query,
+        };
         let request = chat::find::Request {
             chat: handle.id(),
             query,
@@ -642,6 +671,7 @@ impl Cagents {
             home: crate::ui_controls::home_folder().map(|home| home.to_string_lossy().into_owned()),
             retry: ask.retry,
             known: runtime.find_navigation.whole.known().map(str::to_owned),
+            words,
         };
         cosmic::task::future(async move {
             if !ask.after.is_zero() {
@@ -671,6 +701,14 @@ impl Cagents {
             if let Some(Err(error)) = &found {
                 tracing::warn!(%error, chat = %runtime.session.id, "a conversation could not be searched");
             }
+            // One that looked for several words as one text says nothing of
+            // where each of them is.
+            let several = runtime
+                .find
+                .as_deref()
+                .is_some_and(|query| find::terms(query).len() > 1);
+            let found =
+                found.map(|found| found.map(|found| found.filter(|found| found.words || !several)));
             runtime
                 .find_navigation
                 .whole
@@ -1181,11 +1219,30 @@ impl std::ops::Deref for RawOutput {
 }
 pub struct RawData {
     query_epoch: u64,
-    pattern: Arc<find::Pattern>,
+    query: Arc<find::Query>,
+    /// The [`owner`] of each match, where a text can hold some of several
+    /// words and be none.
+    matched: Option<HashSet<u64>>,
     context: Option<String>,
     groups: Vec<(String, Arc<[ItemPlan]>)>,
     tools: Vec<(u64, Weak<str>, String, Weak<chat::Item>)>,
     _metadata: MetadataBudget,
+}
+fn matched_owners(
+    groups: &[(String, Arc<[ItemPlan]>)],
+    query: &find::Query,
+) -> Option<HashSet<u64>> {
+    (query.everything().count_ones() > 1).then(|| {
+        groups
+            .iter()
+            .flat_map(|(_, plans)| plans.iter())
+            .flat_map(|plan| {
+                let own = plan.own.then_some(plan.id.as_str());
+                own.into_iter().chain(plan.report.as_deref())
+            })
+            .map(owner)
+            .collect()
+    })
 }
 fn raw_groups(runtime: &Runtime) -> Vec<(String, Vec<(usize, bool)>)> {
     if let Some(child) = &runtime.selected_subagent {
@@ -1396,11 +1453,12 @@ impl Runtime {
             let input = capture_raw(self);
             let query = self.find.as_deref().unwrap_or_default();
             if !query.is_empty()
-                && let Ok((groups, tools, metadata, pattern)) = raw_scan(&input, query, &|| true)
+                && let Ok((groups, tools, metadata, query)) = raw_scan(&input, query, &|| true)
             {
                 let result = RawOutput(Arc::new(RawOwner(Some(RawData {
                     query_epoch: self.find_navigation.search.load(Ordering::Acquire),
-                    pattern,
+                    matched: matched_owners(&groups, &query),
+                    query,
                     context: self.selected_subagent.clone(),
                     groups,
                     tools,
@@ -1763,7 +1821,7 @@ type Scan = (
     Vec<(String, Arc<[ItemPlan]>)>,
     Vec<(u64, Weak<str>, String, Weak<chat::Item>)>,
     MetadataBudget,
-    Arc<find::Pattern>,
+    Arc<find::Query>,
 );
 fn raw_scan(
     input: &RawInput,
@@ -1782,11 +1840,12 @@ fn raw_scan_inner(
     Vec<(String, Arc<[ItemPlan]>)>,
     Vec<(u64, Weak<str>, String, Weak<chat::Item>)>,
     MetadataBudget,
-    Arc<find::Pattern>,
+    Arc<find::Query>,
 )> {
     const MAX: usize = 8 * 1024 * 1024;
-    let pattern = Arc::new(find::Pattern::prepare(query, current)?);
-    let mut cost = pattern.bytes().checked_mul(2)?;
+    let query = Arc::new(find::Query::prepare(query, current)?);
+    let everything = query.everything();
+    let mut cost = query.bytes().checked_mul(2)?;
     if cost > MAX {
         failure.set(RawFailure::TooLarge);
         return None;
@@ -1811,32 +1870,48 @@ fn raw_scan_inner(
             }
             let item = &raw.item;
             // A message reads its pull request addresses as their labels.
-            let labelled = |text: &str| match pull_request_links::rendition(text, &input.labels) {
-                Some(read) => matches_checked(&read, &pattern, current),
-                None => Some(false),
+            let labelled = |text: &str, seen| {
+                pull_request_links::rendition(text, &input.labels).map_or(Some(0), |read| {
+                    query.look(&read, find::Reading::Written, seen, current)
+                })
             };
-            let matched = chat::find::item_holds(
-                item,
-                &input.directory,
-                input.home.as_deref(),
-                &pattern,
-                current,
-            )? || match &item.content {
-                ItemContent::Text { text, .. } => labelled(text)?,
-                // A notice's body is drawn verbatim; other deliveries are
-                // prose with labelled links.
-                ItemContent::Delivery { kind, body, .. } if *kind != chat::DeliveryKind::Notice => {
-                    labelled(body)?
-                }
-                _ => false,
+            let prose = |text: &str| {
+                let seen = query.look(text, find::Reading::Prose, 0, current)?;
+                Some(seen | labelled(text, seen)?)
             };
+            let look = |item: &chat::Item| {
+                let seen = chat::find::look_in_item(
+                    item,
+                    &input.directory,
+                    input.home.as_deref(),
+                    &query,
+                    current,
+                )?;
+                let text = match &item.content {
+                    ItemContent::Text { text, .. } => text,
+                    // A notice's body is drawn verbatim; other deliveries are
+                    // prose with labelled links.
+                    ItemContent::Delivery { kind, body, .. }
+                        if *kind != chat::DeliveryKind::Notice =>
+                    {
+                        body
+                    }
+                    _ => return Some(seen),
+                };
+                Some(seen | labelled(text, seen)?)
+            };
+            let seen = look(item)?;
+            let matched = seen == everything;
             let coordinated = chat::coordination::recognize(item, input.provider);
             if !current() {
                 return None;
             }
             charge(item.id.len().checked_add(128)?)?;
             let mut parts = Vec::new();
-            let mut own = matched;
+            // What the item holds with everything its row draws besides, and
+            // each folded part of the row that holds some of it.
+            let mut whole = seen;
+            let mut folds = Vec::new();
             let mut report = None;
             // What a coordinating step said and collected is drawn, folded,
             // in its open detail; a match there opens the detail and unfolds
@@ -1894,37 +1969,49 @@ fn raw_scan_inner(
                         .as_ref()
                         .map(|run| ("result".into(), run.result.as_str())),
                 );
-                let mut opens = place.is_some();
                 for (part, text) in texts {
-                    if chat::find::holds(text, chat::find::Reading::Prose, &pattern, current)?
-                        || labelled(text)?
-                    {
-                        if part == super::coordination::REPORT_PART {
-                            report = raw
-                                .report
-                                .as_ref()
-                                .map(|report| canonical(&report.id).to_owned());
-                        } else {
-                            own = true;
+                    let found = prose(text)?;
+                    if found == 0 {
+                        continue;
+                    }
+                    if part == super::coordination::REPORT_PART {
+                        // A report is a message of its own, so that it holds
+                        // the words by itself.
+                        if let Some(reported) = &raw.report
+                            && look(reported)? == everything
+                        {
+                            report = Some(canonical(&reported.id).to_owned());
+                            folds.push((place, part, everything));
                         }
-                        let part = super::coordination::step_part(place, &part);
-                        charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
-                        parts.push(format!("{}#{part}", item.id));
-                        // One of several steps opens on its own, under
-                        // its row.
-                        if std::mem::take(&mut opens) {
-                            charge(item.id.len().checked_add(128)?)?;
-                            let open = super::coordination::step_part(
-                                place,
-                                super::coordination::OPEN_PART,
-                            );
-                            parts.push(format!("{}#{open}", item.id));
-                        }
+                    } else {
+                        whole |= found;
+                        folds.push((place, part, found));
                     }
                 }
             }
+            let own = whole == everything;
+            // Where no one text holds every word, each that holds one of them
+            // is opened.
+            let entire = matched || folds.iter().any(|(.., found)| *found == everything);
+            let worth = |found: find::Seen| found == everything || (own && !entire && found != 0);
+            let mut opened = HashSet::new();
+            for (place, part, _) in folds.iter().filter(|(.., found)| worth(*found)) {
+                let part = super::coordination::step_part(*place, part);
+                charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
+                parts.push(format!("{}#{part}", item.id));
+                // One of several steps opens on its own, under its row.
+                if place.is_some() && opened.insert(*place) {
+                    charge(item.id.len().checked_add(128)?)?;
+                    let open =
+                        super::coordination::step_part(*place, super::coordination::OPEN_PART);
+                    parts.push(format!("{}#{open}", item.id));
+                }
+            }
+            // A text drawn at a bounded height, or folded, shows all of itself
+            // where it has something to show.
+            let shows = |found: find::Seen| found == everything || (own && found != 0);
             for (identity, text) in &raw.tools {
-                if matches_checked(text, &pattern, current)? {
+                if shows(query.look(text, find::Reading::Written, 0, current)?) {
                     charge(item.id.len().checked_add(128)?)?;
                     uncap.push((
                         *identity,
@@ -1974,18 +2061,16 @@ fn raw_scan_inner(
                     summary,
                     body,
                     ..
-                } => matches_checked(
+                } => shows(query.look(
                     &literal_content::notice_parts(summary, body).1,
-                    &pattern,
+                    find::Reading::Written,
+                    0,
                     current,
-                )?,
-                ItemContent::Delivery { body, .. } => {
-                    chat::find::holds(body, chat::find::Reading::Prose, &pattern, current)?
-                        || labelled(body)?
-                }
+                )?),
+                ItemContent::Delivery { body, .. } => shows(prose(body)?),
                 _ => false,
             };
-            if matched || !parts.is_empty() {
+            if own || report.is_some() {
                 plans.push(ItemPlan {
                     id: item.id.clone(),
                     own,
@@ -2018,15 +2103,8 @@ fn raw_scan_inner(
             permit: Some(metadata),
             epoch: input.metadata.epoch,
         },
-        pattern,
+        query,
     ))
-}
-fn matches_checked(
-    text: &str,
-    pattern: &find::Pattern,
-    current: &impl Fn() -> bool,
-) -> Option<bool> {
-    find::matched_pattern_checked(text, pattern, 0, current).map(|result| result.truncated)
 }
 impl Cagents {
     fn start_raw_find(&mut self, target: Target) -> Option<Task<Message>> {
@@ -2089,10 +2167,11 @@ impl Cagents {
                     })
                 }))
                 .unwrap_or(Err(RawFailure::Worker))
-                .map(|(groups, tools, metadata, pattern)| {
+                .map(|(groups, tools, metadata, query)| {
                     RawOutput(Arc::new(RawOwner(Some(RawData {
                         query_epoch,
-                        pattern,
+                        matched: matched_owners(&groups, &query),
+                        query,
                         context,
                         groups,
                         tools,
@@ -2364,13 +2443,11 @@ impl Cagents {
                     let Input::Highlight(source) = work.input() else {
                         unreachable!()
                     };
-                    let found = find::matched_pattern_checked(
-                        source,
-                        &context.plan.pattern,
-                        find::HIGHLIGHT_LIMIT,
-                        &|| context.current(),
-                    )
-                    .ok_or(RawFailure::Canceled)?;
+                    let found = context
+                        .plan
+                        .query
+                        .highlights(source, find::HIGHLIGHT_LIMIT, &|| context.current())
+                        .ok_or(RawFailure::Canceled)?;
                     Ok(Highlight {
                         clock: context.clock.clone(),
                         epoch: context.epoch,
@@ -2533,6 +2610,12 @@ fn small_raw_work(runtime: &Runtime) -> bool {
     if query > 4096 {
         return false;
     }
+    // Each word of the query passes over every text.
+    let limit = 4096
+        / runtime
+            .find
+            .as_deref()
+            .map_or(1, |query| find::terms(query).len());
     let mut work = query;
     let mut count = 0usize;
     for item in raw_items(runtime) {
@@ -2609,11 +2692,11 @@ fn small_raw_work(runtime: &Runtime) -> bool {
         work = work
             .saturating_add(item.id.len())
             .saturating_add(fields * 32);
-        if work > 4096 {
+        if work > limit {
             return false;
         }
     }
-    work <= 4096
+    work <= limit
 }
 
 struct MarkBudget(Option<tokio::sync::OwnedSemaphorePermit>);
@@ -2632,12 +2715,10 @@ pub(super) fn inline_highlights(target: Target, text: &str) -> Marks {
     }
     highlight_context(target)
         .and_then(|context| {
-            find::matched_pattern_checked(
-                text,
-                &context.plan.pattern,
-                find::HIGHLIGHT_LIMIT,
-                &|| context.current(),
-            )
+            context
+                .plan
+                .query
+                .highlights(text, find::HIGHLIGHT_LIMIT, &|| context.current())
         })
         .map_or_else(Marks::default, |found| found.ranges.into())
 }

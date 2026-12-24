@@ -4668,15 +4668,13 @@ pub(super) fn found_before_the_window(app: &mut Cagents, target: Target) -> Task
         }],
         start: 328,
         end: 0,
-        next: Place {
-            item: 0,
-            inside: None,
-        },
+        next: Place::default(),
         known: None,
         newest: None,
         since: None,
         done: true,
         earlier: Earlier::None,
+        words: false,
     };
     app.handle_chat_ui(Action::FindWhole(target, epoch, ask, Some(Ok(Some(found)))))
 }
@@ -4730,6 +4728,48 @@ fn find_brings_in_a_match_outside_the_loaded_part_and_lands_on_it() {
         "the match is gone to once it is loaded"
     );
     assert!(runtime.commands.is_idle(), "and asked for only once");
+}
+
+#[test]
+fn several_words_find_the_messages_that_hold_them_all() {
+    use find_navigation::whole::Missing;
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+        snapshot.history.before = 200;
+        snapshot.items = [
+            ("both", "The linker ran out of memory."),
+            ("one", "The linker is `lld`."),
+            ("turned", "Memory, says **the linker**, is short."),
+        ]
+        .map(|(id, body)| presentation_text(id, body))
+        .to_vec();
+    });
+    let find = |app: &mut Cagents, query: &str| {
+        drop(find_navigation::find_for_test(app, target, query.into()));
+        chat_runtime(app, card).find_count()
+    };
+    assert_eq!(find(&mut app, "memory linker"), "2 of 2");
+    assert_eq!(find(&mut app, "\"the linker\" memory"), "2 of 2");
+    assert_eq!(find(&mut app, "\"memory linker\""), "No matches");
+    assert_eq!(find(&mut app, "\"out of memory\""), "1 of 1");
+    let marks = |app: &Cagents, item: &str| {
+        find_navigation::marking(chat_runtime(app, card).target, find_navigation::owner(item))
+    };
+    assert_eq!(find(&mut app, "memory linker"), "2 of 2");
+    assert_eq!(marks(&app, "turned"), Some(true));
+    assert_eq!(marks(&app, "both"), Some(false));
+    assert_eq!(marks(&app, "one"), None, "it holds one of the words only");
+
+    // A daemon that looked for them as one text has not searched what comes
+    // before the window.
+    drop(found_before_the_window(&mut app, target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.find_count(), "2 of 2");
+    assert_eq!(
+        runtime.find_navigation.whole.missing(Instant::now()),
+        Some(Missing::Older)
+    );
 }
 
 #[test]

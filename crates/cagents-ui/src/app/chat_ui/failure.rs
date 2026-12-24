@@ -1919,12 +1919,11 @@ impl Runtime {
             .find
             .as_deref()
             .filter(|query| !query.is_empty())
+            .and_then(|query| find::Query::prepare(query, &|| true))
             .and_then(|query| {
                 sources.iter().enumerate().find_map(|(index, text)| {
-                    find::highlights(text, query)
-                        .ranges
-                        .first()
-                        .map(|range| (index, range.start))
+                    let (_, at) = query.first(text, &|| true)??;
+                    Some((index, at))
                 })
             });
         let mut order: Vec<_> = (0..sources.len()).collect();

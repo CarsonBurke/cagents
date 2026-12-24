@@ -1027,15 +1027,19 @@ impl Selectable {
         state.hit(position)
     }
 
-    /// Whether Find is at the message or step this text belongs to. Read as
-    /// it is painted, so stepping to another match rebuilds nothing.
-    fn at_match(&self) -> bool {
-        self.find_enabled
-            && self
-                .logical
-                .as_ref()
-                .and_then(|logical| logical.owner)
-                .is_some_and(|owner| find_navigation::at_match(self.target, owner))
+    /// Those of `matches` to draw, and whether Find is at the message or step
+    /// this text belongs to. Read as it is painted, so stepping to another
+    /// match rebuilds nothing.
+    fn marks<'a>(
+        &self,
+        matches: &'a [std::ops::Range<usize>],
+    ) -> (&'a [std::ops::Range<usize>], bool) {
+        let owner = self.logical.as_ref().and_then(|logical| logical.owner);
+        let Some(owner) = owner.filter(|_| self.find_enabled && !matches.is_empty()) else {
+            return (matches, false);
+        };
+        find_navigation::marking(self.target, owner)
+            .map_or((&[], false), |at_match| (matches, at_match))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1052,6 +1056,7 @@ impl Selectable {
         selection: std::ops::Range<usize>,
         clip_to_bounds: bool,
     ) {
+        let (matches, at_match) = self.marks(matches);
         let clip = if clip_to_bounds
             && (prepared.bounds.width > layout.bounds().width + 0.5
                 || prepared.bounds.height > layout.bounds().height + 0.5)
@@ -1097,7 +1102,7 @@ impl Selectable {
                         .shape
                         .map_or(f32::INFINITY, |shape| shape.bounds.width),
                     matches,
-                    self.at_match(),
+                    at_match,
                     selection,
                     self.size,
                     layout.position(),
@@ -1707,6 +1712,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
+        let (matches, at_match) = self.marks(&self.matches);
         paint_shaped(
             renderer,
             theme,
@@ -1716,8 +1722,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             paragraph,
             &self.spans,
             self.inlines.as_deref(),
-            &self.matches,
-            self.at_match(),
+            matches,
+            at_match,
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
             state.shape,

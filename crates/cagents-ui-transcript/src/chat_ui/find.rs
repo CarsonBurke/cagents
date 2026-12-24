@@ -3,7 +3,7 @@
 use super::revised::Revised;
 use std::collections::{HashMap, HashSet};
 
-pub use crate::chat::find::{HIGHLIGHT_LIMIT, Pattern, highlights, matched_pattern_checked};
+pub use crate::chat::find::{HIGHLIGHT_LIMIT, Query, Reading, Seen, terms};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::chat::find::{contains, first, ranges};
 
