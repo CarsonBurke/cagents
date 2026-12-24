@@ -701,15 +701,13 @@ impl Runtime {
         let in_strip = |item: &Arc<chat::Item>| {
             !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none()
         };
-        // Thoughts alone lead to the edits beneath them. With other work the
-        // strip is named for that work, and stands where it does.
+        // Only what comes first decides, thoughts included, so that nothing
+        // the agent does next moves a row that is already there.
         let edits_lead = self.turn_has_edits(turn)
             && turn
                 .steps
                 .iter()
-                .filter(|placed| {
-                    placed.slot == turn::Slot::Step && items.get(placed.index).is_some_and(in_strip)
-                })
+                .filter(|placed| items.get(placed.index).is_some_and(in_strip))
                 .map(|placed| placed.index)
                 .min()
                 .is_some_and(|step| self.turn_edits_first(turn) < step);

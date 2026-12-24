@@ -1223,7 +1223,8 @@ enum TurnPart {
     Worked,
     /// The strip that folds the exchange's steps.
     Steps,
-    /// A card for each file the exchange's steps edited, after its strip.
+    /// A card for each file the exchange's steps edited, above its strip or
+    /// beneath it, as they began.
     Edits,
     /// A message to, or launch of, another agent, at this position of the
     /// exchange's prose.

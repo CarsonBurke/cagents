@@ -542,7 +542,7 @@ impl Runtime {
         }
     }
 
-    /// `turn`'s cards, as the row after its strip of steps.
+    /// `turn`'s cards, as the row beside its strip of steps.
     pub(super) fn turn_edits_view(&self, turn: &turn::Turn) -> Element<'static, Message> {
         let target = self.target;
         let Edits {

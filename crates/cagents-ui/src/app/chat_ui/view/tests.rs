@@ -18257,8 +18257,8 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     assert_eq!(parts, vec![TurnPart::Edits]);
 }
 
-/// A check stands beneath the edits it was run on, and what was read before
-/// them above, whatever was thought on the way.
+/// A check stands beneath the edits it was run on, and what was read or
+/// thought before them above.
 #[test]
 fn edits_and_the_other_steps_are_drawn_in_the_order_they_began() {
     let item = |id: &str, content| chat::Item {
@@ -18322,17 +18322,29 @@ fn edits_and_the_other_steps_are_drawn_in_the_order_they_began() {
     let edits_first = vec![TurnPart::Edits, TurnPart::Steps];
     let steps_first = vec![TurnPart::Steps, TurnPart::Edits];
     assert_eq!(drawn(&[edited("e1"), ran("c1")]), edits_first);
-    assert_eq!(
-        drawn(&[thought("t1"), edited("e1"), ran("c1")]),
-        edits_first
-    );
     assert_eq!(drawn(&[ran("c1"), edited("e1")]), steps_first);
-    // What follows never moves what is already there.
-    assert_eq!(
-        drawn(&[edited("e1"), ran("c1"), edited("e2"), ran("c2")]),
-        edits_first
-    );
-    assert_eq!(drawn(&[ran("c1"), edited("e1"), ran("c2")]), steps_first);
+    // What the agent does next never moves what is already there.
+    for (work, order) in [
+        (
+            vec![
+                edited("e1"),
+                thought("t1"),
+                ran("c1"),
+                edited("e2"),
+                ran("c2"),
+            ],
+            &edits_first,
+        ),
+        (
+            vec![thought("t1"), edited("e1"), ran("c1"), edited("e2")],
+            &steps_first,
+        ),
+        (vec![ran("c1"), edited("e1"), ran("c2")], &steps_first),
+    ] {
+        for shown in 2..=work.len() {
+            assert_eq!(&drawn(&work[..shown]), order, "{shown} items");
+        }
+    }
 }
 
 #[test]
@@ -18409,7 +18421,7 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
             parts2.push(part);
         }
     });
-    assert_eq!(parts2, vec![TurnPart::Steps, TurnPart::Edits]);
+    assert_eq!(parts2, vec![TurnPart::Edits, TurnPart::Steps]);
     let mut view2 = rt2.turn_part_view(&rt2.turns[0], TurnPart::Steps, settings);
     let said2 = texts(&mut view2, iced::Size::new(640.0, 200.0));
     assert!(
