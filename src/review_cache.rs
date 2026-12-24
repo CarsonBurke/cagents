@@ -167,7 +167,8 @@ pub struct Snapshot {
     pub drafts_owner: Option<String>,
     #[serde(default)]
     pub drafts_version: Option<String>,
-    /// Version this window last loaded or successfully saved.
+    /// Version of the drafts this window's text comes from: the one it last
+    /// loaded or saved, if that held any.
     #[serde(skip)]
     pub drafts_basis: Option<String>,
     pub saved_ms: u64,
@@ -178,10 +179,13 @@ impl Snapshot {
     pub fn merge_drafts(&mut self, previous: &Self) -> Result<(), String> {
         if self.drafts_changed
             && self.drafts_owner != previous.drafts_owner
-            && (previous.drafts.is_some() || previous.drafts_version.is_some())
+            && (previous.drafts.is_some() || self.drafts_basis.is_some())
             && self.drafts_basis != previous.drafts_version
         {
             if self.drafts.is_some() {
+                if previous.drafts.is_none() {
+                    return Err("This draft was sent or cleared in another window, so it can't be sent from here too. Your text is still here; copy it, clear it, then write it again if it's still needed.".into());
+                }
                 return Err("Draft changed in another window. Your text is still here; copy it, then cancel and reopen this review to load the saved draft.".into());
             }
             // Cancelling local input must not erase another window's saved draft.
@@ -818,6 +822,44 @@ mod draft_durability_tests {
         let directory = tempfile::tempdir().unwrap();
         let store = JsonStore::new(directory.path().join("review.json"));
         assert_draft_protection(&store);
+    }
+
+    /// Once another window has sent its draft, what was written apart from it
+    /// can be saved, and a copy of it can't.
+    #[test]
+    fn a_draft_sent_elsewhere_refuses_only_its_copies() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = JsonStore::new(directory.path().join("review.json"));
+        let window = |owner: &str, version: &str, basis: Option<&str>, text: Option<&str>| {
+            let mut snapshot = cache::fixture();
+            snapshot.drafts = text.map(|text| cache::Drafts {
+                composer: None,
+                summary: String::new(),
+                event: crate::github::ReviewEvent::Comment,
+                unknown: None,
+                sent: None,
+                comment: text.into(),
+            });
+            snapshot.drafts_changed = true;
+            snapshot.drafts_owner = Some(owner.into());
+            snapshot.drafts_version = Some(version.into());
+            snapshot.drafts_basis = basis.map(str::to_owned);
+            snapshot
+        };
+        let save = |snapshot, tick| store.save(&snapshot, &cache::WriteOrder::fixture(tick));
+        save(window("a", "v1", None, Some("Reads well.")), 1).unwrap();
+        save(window("a", "v2", Some("v1"), None), 2).unwrap();
+
+        let copy = || window("b", "v3", Some("v1"), Some("Reads well."));
+        let refusal = save(copy(), 3).unwrap_err();
+        assert!(refusal.contains("sent or cleared"), "{refusal}");
+        // Clearing the copy doesn't make it this window's to send.
+        save(window("b", "v4", Some("v1"), None), 4).unwrap();
+        assert!(save(copy(), 5).is_err());
+
+        save(window("b", "v5", None, Some("One more thing.")), 6).unwrap();
+        let saved = store.load(&cache::fixture().key).unwrap().unwrap();
+        assert_eq!(saved.drafts.unwrap().comment, "One more thing.");
     }
 
     #[test]

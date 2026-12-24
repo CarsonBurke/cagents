@@ -2435,11 +2435,24 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     assert_eq!(second.discussion.comment.text(), "Reads well.");
     assert_eq!(api.comments.lock().unwrap().len(), 1);
 
+    // One that never had it can post its own.
+    let mut third = ready_unselected();
+    third.api = api.clone();
+    third.git = Arc::new(RemoteOnly);
+    third.cache = Some(store.clone());
+    third.restore_drafts(saved().drafts, saved().drafts_version);
+    write_comment(&mut third, "So do I.");
+    let posted = post(&mut third).await;
+    drop(third.update_discussion(posted));
+    assert_eq!(third.discussion.comment.text(), "");
+    assert_eq!(api.comments.lock().unwrap().len(), 2);
+    keep(&mut third).await;
+
     // The first can go on to another.
     first.load = LoadState::Ready;
     write_comment(&mut first, "One more thing.");
     let posted = post(&mut first).await;
     drop(first.update_discussion(posted));
     assert_eq!(first.discussion.comment.text(), "");
-    assert_eq!(api.comments.lock().unwrap().len(), 2);
+    assert_eq!(api.comments.lock().unwrap().len(), 3);
 }

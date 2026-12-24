@@ -278,6 +278,7 @@ pub(super) struct DiscussionState {
     drafts_saved: bool,
     /// Fences asynchronous anchor mapping to the draft and destination it read.
     composer_revision: u64,
+    /// The version of the saved drafts what is written here comes from.
     cache_version: Option<String>,
 }
 
@@ -384,7 +385,7 @@ impl State {
         self.discussion.drafts_saved = true;
         self.drop_unsaved_notice();
         if version.is_some() {
-            self.discussion.cache_version = version;
+            self.discussion.cache_version = version.filter(|_| self.discussion.has_draft());
         }
     }
 
@@ -415,7 +416,7 @@ impl State {
         if self.discussion.has_local_work() {
             return;
         }
-        self.discussion.cache_version = version;
+        self.discussion.cache_version = version.filter(|_| drafts.is_some());
         let (Some(drafts), Some(target)) = (drafts, self.target.clone()) else {
             return;
         };
