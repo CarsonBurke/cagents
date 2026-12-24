@@ -170,7 +170,7 @@ pub enum Message {
     /// The reader asked a lost terminal's pane to look again now.
     TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
-        result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
+        result: Result<Vec<(TerminalId, Result<(), String>)>, String>,
     },
     /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),

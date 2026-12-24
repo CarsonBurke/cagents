@@ -671,24 +671,19 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
         &superseded_success,
         &superseded_failure,
     ] {
-        app.terminal_recovery
-            .pending_handoffs
-            .insert(terminal.id, terminal.clone());
-    }
-    for terminal in [&superseded_success, &superseded_failure] {
-        app.terminal_recovery
-            .pending_handoffs
-            .get_mut(&terminal.id)
-            .unwrap()
-            .resume_hint = Some("new descriptor".into());
+        app.terminal_recovery.owe_handoff(terminal);
     }
     app.terminal_recovery.handoff_commit_inflight = true;
+    // Recorded again by the same daemon, so only the time tells them apart.
+    for terminal in [&superseded_success, &superseded_failure] {
+        app.terminal_recovery.owe_handoff(terminal);
+    }
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Ok(vec![
-            (accepted.clone(), Ok(())),
-            (refused.clone(), Err("receipt refused".into())),
-            (superseded_success.clone(), Ok(())),
-            (superseded_failure.clone(), Err("obsolete failure".into())),
+            (accepted.id, Ok(())),
+            (refused.id, Err("receipt refused".into())),
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Err("obsolete failure".into())),
         ]),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
@@ -717,10 +712,10 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .all(|notice| !notice.contains("obsolete failure"))
     );
 
-    // A successful retry removes only the previously failed descriptor;
-    // newer receipts that arrived during the batch still need a save.
+    // A successful retry removes only the previously failed receipt;
+    // newer ones that arrived during the batch still need a save.
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(refused.clone(), Ok(()))]),
+        result: Ok(vec![(refused.id, Ok(()))]),
     });
     assert!(
         !app.terminal_recovery
@@ -728,6 +723,15 @@ fn terminal_handoff_completion_retires_only_exact_successes_and_reports_only_fai
             .contains_key(&refused.id)
     );
     assert_eq!(app.terminal_recovery.pending_handoffs.len(), 2);
+
+    // The next acknowledgement covers those, and settles them.
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![
+            (superseded_success.id, Ok(())),
+            (superseded_failure.id, Ok(())),
+        ]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
@@ -751,9 +755,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         unreachable!()
     };
     Arc::make_mut(&mut app.durable).cards.push(card.clone());
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(flush_failed());
     assert_eq!(reports(&app), 0);
     assert!(app.notices.entries.iter().any(|entry| {
@@ -780,7 +782,7 @@ fn only_an_unsaved_return_to_terminal_is_reported_as_one() {
         .unwrap();
     assert!(!details.contains("flush") && !details.contains(&card.id.to_string()));
     let _ = app.update(Message::TerminalHandoffsCommitted {
-        result: Ok(vec![(terminal.clone(), Err("receipt refused".into()))]),
+        result: Ok(vec![(terminal.id, Err("receipt refused".into()))]),
     });
     assert_eq!(reports(&app), 0);
     assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
@@ -813,18 +815,56 @@ fn terminal_handoff_flush_failure_keeps_all_receipts_pending() {
     let CardKind::Terminal(terminal) = terminal_card_state().kind else {
         unreachable!()
     };
-    app.terminal_recovery
-        .pending_handoffs
-        .insert(terminal.id, terminal.clone());
+    app.terminal_recovery.owe_handoff(&terminal);
     app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
     let _ = app.update(Message::TerminalHandoffsCommitted {
         result: Err("session flush: unavailable".into()),
     });
     assert!(!app.terminal_recovery.handoff_commit_inflight);
-    assert_eq!(
-        app.terminal_recovery.pending_handoffs.get(&terminal.id),
-        Some(&terminal)
+    assert!(
+        app.terminal_recovery
+            .pending_handoffs
+            .contains_key(&terminal.id)
     );
+
+    // The next flush covers what was recorded during the failed one.
+    assert!(app.terminal_recovery.handoffs_since_commit.is_empty());
+    let _ = app.update(Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    });
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
+}
+
+// The flush behind an acknowledgement may predate a return to terminal made
+// while it was under way, so the return isn't saved yet.
+#[test]
+fn a_return_to_terminal_during_an_acknowledgement_stays_unsaved() {
+    let mut app = context_inspector_test_app(false);
+    let card = terminal_card_state();
+    let CardKind::Terminal(terminal) = card.kind else {
+        unreachable!()
+    };
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery.handoff_commit_inflight = true;
+    app.terminal_recovery.owe_handoff(&terminal);
+    app.terminal_recovery
+        .unsaved_chat_returns
+        .insert(terminal.id, card.id);
+    let acknowledged = || Message::TerminalHandoffsCommitted {
+        result: Ok(vec![(terminal.id, Ok(()))]),
+    };
+
+    let _ = app.update(acknowledged());
+    assert!(
+        app.terminal_recovery
+            .unsaved_chat_returns
+            .contains_key(&terminal.id)
+    );
+
+    let _ = app.update(acknowledged());
+    assert!(app.terminal_recovery.unsaved_chat_returns.is_empty());
+    assert!(app.terminal_recovery.pending_handoffs.is_empty());
 }
 
 #[test]
