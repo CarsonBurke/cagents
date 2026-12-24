@@ -10,11 +10,16 @@ use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
 
+/// The comparison lines an agent reported changing come from. It may not have
+/// said which lines they are, and then a quote names the file alone.
+pub const REPORTED: &str = "a reported edit";
+
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quote {
     raw: Arc<str>,
     path: Range<usize>,
+    /// Empty when only the file is known.
     lines: Range<usize>,
     old: bool,
     comparison: Range<usize>,
@@ -33,11 +38,17 @@ impl Quote {
         let start = "About ".len();
         let (reference, comparison) = place[..heading].strip_suffix(':')?.rsplit_once(", in ")?;
         let old = reference.strip_suffix(" (old)");
-        let (path, lines) = old.unwrap_or(reference).rsplit_once(':')?;
-        let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
         let number =
             |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
-        if path.is_empty() || comparison.is_empty() || !number(first) || !number(last) {
+        let (path, lines) = old
+            .unwrap_or(reference)
+            .rsplit_once(':')
+            .filter(|(_, lines)| {
+                let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
+                number(first) && number(last)
+            })
+            .or_else(|| (comparison == REPORTED).then_some((reference, "")))?;
+        if path.is_empty() || comparison.is_empty() {
             return None;
         }
 
@@ -79,7 +90,9 @@ impl Quote {
             .count();
 
         let path = start..start + path.len();
-        let lines = path.end + 1..path.end + 1 + lines.len();
+        // After the colon, where there is one.
+        let first = path.end + usize::from(!lines.is_empty());
+        let lines = first..first + lines.len();
         let comparison = start + heading - 1 - comparison.len()..start + heading - 1;
         Some(Self {
             raw: text[..end].into(),
@@ -112,6 +125,9 @@ impl Quote {
             .and_then(|kind| kind.strip_suffix(" changes"))
             .or_else(|| comparison.strip_prefix("this branch "))
             .unwrap_or(comparison);
+        if self.lines.is_empty() {
+            return comparison.to_owned();
+        }
         format!("{lines}, {comparison}")
     }
 

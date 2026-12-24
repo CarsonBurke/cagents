@@ -435,6 +435,7 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     );
     let mut queued = waiting.clone();
     queued.run = Some(crate::model::RunId::new());
+    queued.diagnostic = None;
     assert_eq!(firing_state_label(&queued, &Calendar::now()), "Queued");
 
     let automation = test_support::automation();
@@ -468,10 +469,37 @@ fn a_run_waiting_for_an_agent_slot_reads_as_waiting() {
     let mut finished = state.rows[0].clone();
     finished.last_state = Some(FiringState::Succeeded);
     finished.active_firing = None;
-    state.forget_slot_wait(&finished);
+    state.forget_wait(&finished);
     state.rows[0] = finished;
     state.rows[0].last_state = Some(FiringState::Accepted);
     state.rows[0].active_firing = Some(Uuid::new_v4());
+    assert_eq!(state.last_label(&state.rows[0]), "Queued");
+}
+
+/// A run its account stopped says so beside its automation too, though it
+/// already started.
+#[test]
+fn a_run_waiting_for_its_account_reads_as_waiting() {
+    use crate::automations::FiringState;
+    let automation = test_support::automation();
+    let mut waiting = history_firing(100, FiringState::Accepted);
+    waiting.automation = automation.id;
+    waiting.run = Some(crate::model::RunId::new());
+    waiting.diagnostic = Some("Waiting for usage: Personal is out until 14:30.".into());
+    assert_eq!(
+        firing_state_label(&waiting, &Calendar::now()),
+        "Waiting for usage"
+    );
+    let mut state = State {
+        rows: vec![automation.summary(None)].into(),
+        ..Default::default()
+    };
+    state.refresh_last_outcome(&waiting, true);
+    state.rows[0].active_firing = Some(waiting.id);
+    assert_eq!(state.last_label(&state.rows[0]), "Waiting for usage");
+
+    waiting.diagnostic = None;
+    state.refresh_last_outcome(&waiting, true);
     assert_eq!(state.last_label(&state.rows[0]), "Queued");
 }
 

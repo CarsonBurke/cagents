@@ -4302,6 +4302,10 @@ pub(super) struct Runtime {
     /// beside its transcript, as it was when the transcript was last drawn:
     /// the transcript's closing line then leaves counting them to that list.
     agents_beside: std::cell::Cell<bool>,
+    /// The worktree that holds the folder, and whether lines can be asked
+    /// about, as [`Runtime::show_patches_of`] last had them.
+    worktree: std::cell::RefCell<Option<PathBuf>>,
+    quotable: std::cell::Cell<bool>,
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,

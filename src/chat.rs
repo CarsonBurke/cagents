@@ -3114,13 +3114,9 @@ pub const CONTINUE_ON_ACCOUNT: &str = "cagents moved this conversation to anothe
 /// for that move: no conversation leaves such an account by itself.
 pub const CONTINUE_SIGNED_OUT: &str = "The user moved this conversation to another account because the one it was using was signed out, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
-/// Why a conversation left the account it was on.
-#[cfg(feature = "host")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeftAccount {
-    OutOfUsage,
-    SignedOut,
-}
+/// What the daemon asks an automation's agent it moved to another account
+/// because the one it was on was signed out or had no capacity for its model.
+pub const CONTINUE_ELSEWHERE: &str = "cagents moved this conversation to another account because the one it was using could take no more work, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off. If a subagent was working for you, it may have stopped for the same reason: have it continue, or start it again. If a message above has no answer yet, answer it.";
 
 /// What the daemon asks an agent whose turn a usage limit stopped, once that
 /// limit has lifted where the agent is.
@@ -3146,47 +3142,61 @@ pub const CONTINUE_AFTER_CUT: &str = "You were cut off while working on this, be
 /// The summary of the notice that stands for [`CONTINUE_AFTER_CUT`].
 pub const CONTINUED_AFTER_CUT_NOTICE: &str = "Carried on after being cut off";
 
+/// What the daemon asks an automation's agent whose turn a sign-in that had
+/// ended stopped, once its account is signed in again.
+pub const CONTINUE_SIGNED_IN: &str = "Your account was signed out, and that stopped your turn before it finished. It is signed in again. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_SIGNED_IN`].
+pub const CONTINUED_SIGNED_IN_NOTICE: &str = "Carried on now that the account is signed in";
+
+/// What the daemon asks an automation's agent whose turn ended because its
+/// provider had no capacity for its model.
+pub const CONTINUE_WITH_CAPACITY: &str = "Your model had no capacity, and that stopped your turn before it finished. Check what you had already done, then carry on with the task from where you left off.";
+
+/// The summary of the notice that stands for [`CONTINUE_WITH_CAPACITY`].
+pub const CONTINUED_WITH_CAPACITY_NOTICE: &str = "Carried on after the model had no capacity";
+
 /// The sentence every prompt [`internal_prompt`] recognizes contains, for a
 /// search of encoded items that opens only those that may hold one.
 pub const CARRY_ON: &str =
     "Check what you had already done, then carry on with the task from where you left off.";
 
 /// The prompt that carries a conversation on after a move to another
-/// account. `notice` is one line and says what happened to a reader; `ended`
-/// is how many background commands ended with the account's process.
+/// account. `notice` is one line and says what happened to a reader, `why` is
+/// [`CONTINUE_ON_ACCOUNT`], [`CONTINUE_SIGNED_OUT`] or [`CONTINUE_ELSEWHERE`],
+/// and `ended` is how many background commands ended with the account's process.
 #[cfg(feature = "host")]
-pub fn continue_on_account(notice: &str, left: LeftAccount, ended: usize) -> String {
-    let words = match left {
-        LeftAccount::OutOfUsage => CONTINUE_ON_ACCOUNT,
-        LeftAccount::SignedOut => CONTINUE_SIGNED_OUT,
-    };
+pub fn continue_on_account(notice: &str, why: &str, ended: usize) -> String {
     let ended = match ended {
         0 => String::new(),
         1 => "\n\nThe move ended a command you had running in the background. Start it again if you still need it.".into(),
         ended => format!("\n\nThe move ended {ended} commands you had running in the background. Start again what you still need."),
     };
-    format!("{notice}\n\n{words}{ended}")
+    format!("{notice}\n\n{why}{ended}")
 }
 
 /// The line a reader sees for a prompt of cagents' own, and the words it
 /// stands for.
 fn internal_notice(text: &str) -> Option<(&str, &str)> {
     let text = text.trim();
-    if text == CONTINUE_AFTER_UPDATE {
-        return Some((CONTINUED_AFTER_UPDATE_NOTICE, text));
+    for (prompt, notice) in [
+        (CONTINUE_AFTER_UPDATE, CONTINUED_AFTER_UPDATE_NOTICE),
+        (CONTINUE_PAST_LIMIT, CONTINUED_PAST_LIMIT_NOTICE),
+        (CONTINUE_AFTER_CUT, CONTINUED_AFTER_CUT_NOTICE),
+        (CONTINUE_SIGNED_IN, CONTINUED_SIGNED_IN_NOTICE),
+        (CONTINUE_WITH_CAPACITY, CONTINUED_WITH_CAPACITY_NOTICE),
+    ] {
+        if text == prompt {
+            return Some((notice, text));
+        }
     }
-    if text == CONTINUE_PAST_LIMIT
-        || CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text)
-    {
+    if CONTINUE_PAST_LIMIT.strip_suffix(ANSWER_THOSE_ABOVE) == Some(text) {
         return Some((CONTINUED_PAST_LIMIT_NOTICE, text));
     }
-    if text == CONTINUE_AFTER_CUT {
-        return Some((CONTINUED_AFTER_CUT_NOTICE, text));
-    }
     let (notice, words) = text.split_once("\n\n")?;
-    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT]
+    let moved = [CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, CONTINUE_ELSEWHERE]
         .iter()
-        .any(|asked| words.starts_with(asked));
+        .any(|why| words.starts_with(why));
     (!notice.contains('\n') && moved).then_some((notice, words))
 }
 

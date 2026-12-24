@@ -3571,6 +3571,12 @@ impl Cagents {
                     &runtime.session.launch.recipe,
                 );
                 let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
+                if runtime.may_show_patches() {
+                    runtime.show_patches_of(
+                        self.worktree_scope_for(runtime.working_directory()),
+                        self.takes_messages(card),
+                    );
+                }
                 let view = runtime.view_with_resets(
                     self.chat_auth_recovery(runtime),
                     self.chat_pane_transition(card),

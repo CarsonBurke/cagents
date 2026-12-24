@@ -82,8 +82,9 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
 #[cfg(feature = "host")]
 fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
     use super::{
-        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ON_ACCOUNT, CONTINUE_SIGNED_OUT, DeliveryKind,
-        Item, ItemContent, LeftAccount, Phase, Role, continue_on_account, internal_prompt,
+        CARRY_ON, CONTINUE_AFTER_UPDATE, CONTINUE_ELSEWHERE, CONTINUE_ON_ACCOUNT,
+        CONTINUE_SIGNED_OUT, DeliveryKind, Item, ItemContent, Phase, Role, continue_on_account,
+        internal_prompt,
     };
     let item = |text: &str| Item {
         id: "prompt".into(),
@@ -96,20 +97,22 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         started_at: None,
         at: None,
     };
-    for (left, asked, notice) in [
+    for (why, notice) in [
         (
-            LeftAccount::OutOfUsage,
             CONTINUE_ON_ACCOUNT,
             "Continued on Work. Personal is out until Tuesday.",
         ),
         (
-            LeftAccount::SignedOut,
             CONTINUE_SIGNED_OUT,
             "Continued on Work. Personal is signed out.",
         ),
+        (
+            CONTINUE_ELSEWHERE,
+            "Continued on Work. Personal had no capacity for the model.",
+        ),
     ] {
         for ended in 0..3 {
-            let sent = continue_on_account(notice, left, ended);
+            let sent = continue_on_account(notice, why, ended);
             assert_eq!(sent.contains("in the background"), ended > 0);
             let Some(ItemContent::Delivery {
                 kind,
@@ -122,7 +125,7 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
             };
             assert_eq!(kind, DeliveryKind::Notice);
             assert_eq!(summary, notice);
-            assert!(body.starts_with(asked));
+            assert!(body.starts_with(why));
             assert_eq!(super::OpeningTitle::from_text(&sent), None);
         }
     }
