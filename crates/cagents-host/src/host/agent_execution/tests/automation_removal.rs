@@ -268,12 +268,14 @@ fn removal_retires_only_completed_missing_providers_from_a_proven_previous_boot(
 
 /// An automation's agent whose run ended in `state` when a daemon was killed
 /// together with its helper, which still runs until `helper` is ended.
+#[cfg(target_os = "linux")] // Darwin requires exact same-boot retirement evidence.
 struct Lost {
     host: SharedHost,
     run: Run,
     helper: std::process::Child,
 }
 
+#[cfg(target_os = "linux")]
 fn lost_with_its_helper(state: State) -> Lost {
     use crate::daemon::holder_registry::{Kind, Process, Record};
     let (host, request, _path) = fixture();
@@ -345,6 +347,7 @@ fn lost_with_its_helper(state: State) -> Lost {
     Lost { host, run, helper }
 }
 
+#[cfg(target_os = "linux")]
 impl Lost {
     fn end_helper(&mut self) {
         self.helper.kill().unwrap();
@@ -355,6 +358,7 @@ impl Lost {
 /// A daemon killed together with the helpers of its agents leaves no word of
 /// how they ended. What the helpers left tells, and until it does the agent
 /// is kept.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
     if isolated("host::agent_execution::tests::automation_removal::an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs").is_some() {
@@ -381,6 +385,7 @@ fn an_agent_lost_with_its_helper_is_released_once_nothing_of_it_runs() {
 
 /// One cut off mid-work is closed instead, by an automation that goes on
 /// after that.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_interrupted_agent_lost_with_its_helper_is_closed() {
     if isolated("host::agent_execution::tests::automation_removal::an_interrupted_agent_lost_with_its_helper_is_closed").is_some() {

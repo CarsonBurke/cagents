@@ -477,6 +477,10 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             drop(store);
             super::super::chat::let_go_of_lost(host, source);
+            if !keep_history {
+                super::super::state::retire_unattached_upgrade_chat(host, source.id);
+                super::super::state::retire_recovered_upgrade_chat(host, source.id);
+            }
             drop(reservation);
             announce(host, &registry);
             return Ok(if keep_history {
