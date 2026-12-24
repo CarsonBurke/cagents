@@ -664,7 +664,11 @@ impl EditorDocument {
 
     /// The buffer holds the saved text, however it came to.
     fn hold_saved_text(&mut self) {
-        self.history.adopt_revision(self.saved_history_revision);
+        // Adopting a revision ends the typing step, which a save landing
+        // under it must not.
+        if self.history.revision() != self.saved_history_revision {
+            self.history.adopt_revision(self.saved_history_revision);
+        }
         self.dirty = false;
         // Edits from here are made from the file, even if this text was
         // arrived at by editing older text.
