@@ -20936,6 +20936,51 @@ fn a_restored_review_can_read_its_cache_when_the_sidebar_list_is_offline() {
     );
 }
 
+/// A fork's checkout names the fork until gh says whose pull requests it
+/// shows, and the fork hasn't the one the pane was left on.
+#[test]
+fn a_restored_review_opens_once_a_forks_parent_is_known() {
+    let (mut app, project) = pull_request_test_app(&[7]);
+    let answered = app
+        .repository_load
+        .github_availability
+        .remove(&project)
+        .unwrap();
+    app.repository_load.review_watches.remove(&project);
+    let fork = GitHubRepoKey::new("github.com", None, "me", "r").unwrap();
+    app.repository_load
+        .review_repositories
+        .insert(project, fork.clone());
+    let (card, _) = app.add_pull_requests_card("/repo".into());
+    if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) {
+        pane.pending_number = Some(7);
+    }
+    drop(app.open_pending_pull_requests(project));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.review.unfound(), Some(7), "looked up in the fork");
+
+    app.repository_load
+        .github_availability
+        .insert(project, answered);
+    drop(app.open_pending_pull_requests(project));
+
+    assert_eq!(reviewed_number(&app, card), Some(7));
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+        panic!("missing review")
+    };
+    assert_eq!(pane.pending_number, None);
+    assert!(
+        !pane
+            .review
+            .source()
+            .unwrap()
+            .repository
+            .same_repository(&fork)
+    );
+}
+
 /// The pane's surfaces each add and remove named controls (the refresh
 /// spinner, the viewed marks, the file toolbar), which is the condition
 /// that strands a named node; see the repository surface test above.
