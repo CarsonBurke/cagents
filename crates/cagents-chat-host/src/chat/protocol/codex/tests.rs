@@ -3133,7 +3133,24 @@ fn the_attempts_of_one_outage_share_a_row_that_says_what_went_wrong() {
 
     // Part of an answer arrives, and the same request drops again.
     let delta = json!({"method":"item/agentMessage/delta","params":{"threadId":"thread-exact","turnId":"turn","itemId":"answer","delta":"Hel"}});
-    adapter.receive(delta.clone()).unwrap();
+    let answered = adapter.receive(delta.clone()).unwrap();
+    let ended = |step: &Step| {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Item(item) if item.id == first => Some(item.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let [settled] = ended(&answered).try_into().unwrap();
+    assert_retry_notice(
+        &settled,
+        "Reconnected",
+        "stream disconnected before completion: 3/5",
+    );
+    // It is said once, however much more of the answer comes.
+    assert!(ended(&adapter.receive(delta.clone()).unwrap()).is_empty());
     assert_eq!(row(&mut adapter, "turn", "4/5"), first);
 
     // A later request has a count of its own.
@@ -3205,9 +3222,14 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
 #[test]
 fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
     let retry = "Reconnecting... 1/2";
-    for (outcome, status, detail) in [
-        ("completed", ToolStatus::Succeeded, ""),
-        ("failed", ToolStatus::Failed, "Turn failed"),
+    for (outcome, status, detail, ended) in [
+        ("completed", ToolStatus::Succeeded, "", "Reconnected"),
+        (
+            "failed",
+            ToolStatus::Failed,
+            "Turn failed",
+            "Lost the connection",
+        ),
     ] {
         let (parent, mut frames) = child_error_runtime_fixture();
         frames.push(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":retry}}}));
@@ -3229,7 +3251,7 @@ fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
         assert_eq!(child.status, status);
         assert_eq!(child.detail, detail);
         assert_eq!(child.items.len(), 2);
-        assert_retry_notice(&child.items[1], retry, "");
+        assert_retry_notice(&child.items[1], ended, "");
     }
 }
 
@@ -3880,7 +3902,7 @@ fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
         (
             json!("organizationSpendLimitExceeded"),
             "Your API organization has reached its spend limit.",
-            Some(FailureKind::AccountLimit),
+            None,
         ),
         (
             json!("flexUnavailable"),
@@ -3890,7 +3912,7 @@ fn an_error_s_code_tells_its_kind_where_its_words_do_not() {
         (
             json!({"httpConnectionFailed":{"httpStatusCode":401}}),
             "unexpected status 401 Unauthorized: Missing bearer",
-            Some(FailureKind::Authentication),
+            None,
         ),
         // The words say it better than the code, or it says nothing certain.
         (

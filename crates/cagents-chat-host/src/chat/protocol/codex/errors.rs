@@ -31,26 +31,14 @@ pub(super) fn error_report(error: &Value) -> String {
     }
 }
 
-/// What `codexErrorInfo` says for certain. A rate limit passes by itself
-/// within the minute, unlike an account's, and a lost connection has no one
-/// cause, so neither is told by its code.
+/// What `codexErrorInfo` says for certain about the account and its model. A
+/// run can move to another account on it, so what another account may not mend
+/// keeps only its words: a rate limit passes within the minute, a budget set
+/// for an API key, project or organization has no reset, and the server that
+/// answers 401 may have been given another provider's key.
 fn error_code(info: &Value) -> Option<CodexErrorCode> {
-    let Some(name) = info.as_str() else {
-        return [
-            "httpConnectionFailed",
-            "responseStreamConnectionFailed",
-            "responseStreamDisconnected",
-            "responseTooManyFailedAttempts",
-        ]
-        .into_iter()
-        .any(|failure| info[failure]["httpStatusCode"] == 401)
-        .then_some(CodexErrorCode::RequestUnauthorized);
-    };
-    match name {
-        "usageLimitExceeded"
-        | "apiKeySpendLimitExceeded"
-        | "projectSpendLimitExceeded"
-        | "organizationSpendLimitExceeded" => Some(CodexErrorCode::UsageLimit),
+    match info.as_str()? {
+        "usageLimitExceeded" => Some(CodexErrorCode::UsageLimit),
         "serverOverloaded" | "flexUnavailable" | "policyCapacityUnavailable" => {
             Some(CodexErrorCode::Overloaded)
         }

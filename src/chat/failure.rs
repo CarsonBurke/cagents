@@ -773,30 +773,21 @@ pub fn claude_error_parts(message: &str) -> Option<(&str, &str)> {
 /// What the code of a Codex error says for certain, whatever its words do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexErrorCode {
-    /// The account, or a budget set for it, is spent.
+    /// The account's allowance is spent.
     UsageLimit,
     Overloaded,
     /// Codex's own sign-in was refused.
     Unauthorized,
-    /// The model's server refused the credentials it was given, which can be
-    /// another provider's key.
-    RequestUnauthorized,
 }
 
 impl CodexErrorCode {
-    const ALL: [Self; 4] = [
-        Self::UsageLimit,
-        Self::Overloaded,
-        Self::Unauthorized,
-        Self::RequestUnauthorized,
-    ];
+    const ALL: [Self; 3] = [Self::UsageLimit, Self::Overloaded, Self::Unauthorized];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::UsageLimit => "usage_limit",
             Self::Overloaded => "overloaded",
             Self::Unauthorized => "unauthorized",
-            Self::RequestUnauthorized => "request_unauthorized",
         }
     }
 
@@ -804,7 +795,7 @@ impl CodexErrorCode {
         match self {
             Self::UsageLimit => FailureKind::AccountLimit,
             Self::Overloaded => FailureKind::Capacity,
-            Self::Unauthorized | Self::RequestUnauthorized => FailureKind::Authentication,
+            Self::Unauthorized => FailureKind::Authentication,
         }
     }
 }
@@ -821,7 +812,7 @@ pub fn codex_error_report(code: CodexErrorCode, body: String) -> String {
 }
 
 /// The code and words of a [`codex_error_report`].
-pub(super) fn codex_error_parts(message: &str) -> Option<(CodexErrorCode, &str)> {
+pub fn codex_error_parts(message: &str) -> Option<(CodexErrorCode, &str)> {
     let (name, body) = message.strip_prefix("Codex: ")?.split_once('\n')?;
     let code = CodexErrorCode::ALL
         .into_iter()
@@ -2579,11 +2570,6 @@ mod tests {
             (
                 CodexErrorCode::Unauthorized,
                 "Your session has ended.",
-                FailureKind::Authentication,
-            ),
-            (
-                CodexErrorCode::RequestUnauthorized,
-                "unexpected status 401 Unauthorized: Missing bearer",
                 FailureKind::Authentication,
             ),
         ] {

@@ -1753,9 +1753,11 @@ impl Codex {
                 if method == "turn/completed" && current && turn["status"] == "interrupted" {
                     step.events.push(Event::Item(stopped_marker(turn_id)));
                 }
-                // Its diff can no longer change, and its row says all of it.
+                // Its diff can no longer change, and its row says all of it. Nor
+                // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
+                    self.outage_turn_ended(turn_id, &turn["status"], &mut step);
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -1824,7 +1826,7 @@ impl Codex {
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);
                 } else if !done {
-                    self.model_answered(params);
+                    self.model_answered(params, &mut step);
                 }
                 if thread.is_some()
                     && !step.suppress_current_notification
@@ -1929,7 +1931,7 @@ impl Codex {
             | "item/plan/delta"
             | "item/reasoning/summaryTextDelta"
             | "item/reasoning/textDelta" => {
-                self.model_answered(params);
+                self.model_answered(params, &mut step);
                 let base = item_key(string(params, "turnId")?, string(params, "itemId")?);
                 let thinking = method.contains("reasoning");
                 let id = if thinking {

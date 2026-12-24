@@ -3,10 +3,12 @@
 //! Codex announces each attempt in an `error` notification of its own, worded
 //! `Reconnecting... 2/5`, with what went wrong in `additionalDetails`. The
 //! attempts of one outage are one piece of news, so they share a row, which
-//! says the latest of them.
+//! says the latest of them, and how it ended.
 use super::*;
 use crate::chat::DeliveryKind;
 
+/// How Codex begins the message of an attempt.
+const RECONNECTING: &str = "Reconnecting... ";
 /// How much of a message's first line its row shows.
 const HEADING_BYTES: usize = 160;
 
@@ -19,6 +21,9 @@ pub(super) struct Outage {
     attempt: Option<u64>,
     /// The model has sent something since the last attempt.
     answered: bool,
+    /// What the row says beneath its heading, while that says Codex is still
+    /// reconnecting.
+    reconnecting: Option<String>,
 }
 
 impl Outage {
@@ -32,6 +37,12 @@ impl Outage {
                     .zip(self.attempt)
                     .is_some_and(|(next, last)| next > last))
     }
+
+    /// The row once it no longer says Codex is reconnecting, if it did.
+    fn ended(&mut self, summary: &str) -> Option<Event> {
+        let body = self.reconnecting.take()?;
+        Some(row(self.id.clone(), summary.into(), body))
+    }
 }
 
 impl Codex {
@@ -44,12 +55,6 @@ impl Codex {
             Some(outage) if outage.continues(turn, attempt) => (outage.id, outage.attempt),
             _ => (format!("codex-retry:{}", uuid::Uuid::new_v4()), None),
         };
-        self.outage = Some(Outage {
-            turn: turn.into(),
-            id: id.clone(),
-            attempt: attempt.or(last),
-            answered: false,
-        });
         let (summary, rest) = headed(message);
         let cause = params["error"]["additionalDetails"]
             .as_str()
@@ -60,36 +65,59 @@ impl Codex {
             (rest, "") => rest.to_owned(),
             (rest, cause) => format!("{rest}\n\n{cause}"),
         };
-        // Work is still in progress. The row is advice, without the
-        // provenance of an error that ended something.
-        Event::Item(Item {
-            id,
-            role: Role::System,
-            content: ItemContent::Delivery {
-                kind: DeliveryKind::Notice,
-                from: String::new(),
-                sender: String::new(),
-                summary,
-                body,
-            },
-            started_at: None,
-            at: None,
-        })
+        self.outage = Some(Outage {
+            turn: turn.into(),
+            id: id.clone(),
+            attempt: attempt.or(last),
+            answered: false,
+            reconnecting: summary.starts_with(RECONNECTING).then(|| body.clone()),
+        });
+        row(id, summary, body)
     }
 
     /// The model sent something in the turn `params` names.
-    pub(super) fn model_answered(&mut self, params: &Value) {
+    pub(super) fn model_answered(&mut self, params: &Value, step: &mut Step) {
         if let Some(outage) = &mut self.outage
             && params["turnId"] == outage.turn.as_str()
         {
             outage.answered = true;
+            step.events.extend(outage.ended("Reconnected"));
+        }
+    }
+
+    /// `turn` ended with `status`, so nothing in it is reconnecting any more.
+    pub(super) fn outage_turn_ended(&mut self, turn: &str, status: &Value, step: &mut Step) {
+        if let Some(mut outage) = self.outage.take_if(|outage| outage.turn == turn) {
+            step.events.extend(outage.ended(if status == "completed" {
+                "Reconnected"
+            } else {
+                "Lost the connection"
+            }));
         }
     }
 }
 
+/// An outage's row. Codex goes on working, so it is advice, without the
+/// provenance of an error that ended something.
+fn row(id: String, summary: String, body: String) -> Event {
+    Event::Item(Item {
+        id,
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary,
+            body,
+        },
+        started_at: None,
+        at: None,
+    })
+}
+
 /// Which attempt `Reconnecting... 2/5` is. A wait for the network has none.
 fn attempt(message: &str) -> Option<u64> {
-    let (attempt, _) = message.strip_prefix("Reconnecting... ")?.split_once('/')?;
+    let (attempt, _) = message.strip_prefix(RECONNECTING)?.split_once('/')?;
     attempt.parse().ok()
 }
 
