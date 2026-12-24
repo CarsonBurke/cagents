@@ -339,7 +339,6 @@ fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
             CancellationToken::new(),
             true,
             Some(ProjectKind::Folder),
-            |_| None,
         )
         .unwrap();
         loaded.github = avatar_availability("octocat", "repo");

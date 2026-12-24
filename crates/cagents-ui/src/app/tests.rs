@@ -17896,15 +17896,7 @@ fn a_folder_s_section_saved_closed_opens_on_the_first_press() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("directory");
     std::fs::create_dir(&root).unwrap();
-    let loaded = load_project(
-        &root,
-        None,
-        CancellationToken::default(),
-        true,
-        None,
-        |_| None,
-    )
-    .unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), true, None).unwrap();
     let project = loaded.project.id;
     let mut app = context_inspector_test_app(false);
     app.repository_load.generations.insert(project, 1);
@@ -17925,15 +17917,7 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("directory");
     std::fs::create_dir(&root).unwrap();
-    let loaded = load_project(
-        &root,
-        None,
-        CancellationToken::default(),
-        true,
-        None,
-        |_| None,
-    )
-    .unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), true, None).unwrap();
     assert_eq!(loaded.project.kind, ProjectKind::Folder);
     assert!(loaded.repository.is_none());
     assert!(loaded.worktrees.is_empty());
@@ -17974,31 +17958,18 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     std::fs::write(root.join(".git/HEAD"), "invalid ref\n").unwrap();
     let alias = directory.path().join("alias");
     std::os::unix::fs::symlink(&root, &alias).unwrap();
-    let refreshed = load_project(
+    let refreshed = repository_load::load_known_project(
         &alias,
-        Some(project),
+        project,
         CancellationToken::default(),
         true,
         None,
-        |canonical| {
-            assert_eq!(canonical, root);
-            Some(ProjectKind::Folder)
-        },
+        &[(root.clone(), ProjectKind::Folder)],
     )
     .unwrap();
     assert_eq!(refreshed.project.kind, ProjectKind::Folder);
     assert_eq!(refreshed.project.repository, root);
-    assert!(
-        load_project(
-            &root,
-            None,
-            CancellationToken::default(),
-            true,
-            None,
-            |_| None
-        )
-        .is_err()
-    );
+    assert!(load_project(&root, None, CancellationToken::default(), true, None).is_err());
 }
 
 #[test]

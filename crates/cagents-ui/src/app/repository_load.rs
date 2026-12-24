@@ -125,7 +125,6 @@ pub(super) fn load_known_project(
             cancellation.clone(),
             read_github,
             kind,
-            |_| None,
         )
     };
     let directory = path.canonicalize().ok();
@@ -167,7 +166,6 @@ pub(super) fn load_project(
     cancellation: CancellationToken,
     read_github: bool,
     known_kind: Option<ProjectKind>,
-    kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
@@ -175,7 +173,7 @@ pub(super) fn load_project(
     let directory = path
         .canonicalize()
         .map_err(|error| project_path_error(path, known_kind, error))?;
-    let folder = match known_kind.or_else(|| kind_at(&directory)) {
+    let folder = match known_kind {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {

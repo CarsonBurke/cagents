@@ -802,7 +802,6 @@ mod tests {
                 CancellationToken::default(),
                 true,
                 Some(ProjectKind::Folder),
-                |_| None,
             )
             .unwrap();
             let repository = loaded.project.repository.clone();
