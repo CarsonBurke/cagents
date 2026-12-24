@@ -1253,16 +1253,22 @@ impl Cagents {
         )
     }
 
+    /// The title of the conversation that asked for `proposal`, where this
+    /// window has read it.
+    fn request_asker_title(&self, proposal: &Proposal) -> Option<&str> {
+        self.automation_approval
+            .askers
+            .get(&proposal.asker_lineage()?)?
+            .title
+            .as_deref()
+    }
+
     /// Who asked for `proposal`, which no open pane shows.
     fn unplaced_request_origin(&self, proposal: &Proposal) -> String {
-        proposal
-            .asker_lineage()
-            .and_then(|asker| self.automation_approval.askers.get(&asker))
-            .and_then(|asker| asker.title.as_deref())
-            .map_or_else(
-                || "Asked by a chat that isn't open here.".to_owned(),
-                |title| format!("Asked by “{title}”, which isn't open here."),
-            )
+        self.request_asker_title(proposal).map_or_else(
+            || "Asked by a chat that isn't open here.".to_owned(),
+            |title| format!("Asked by “{title}”, which isn't open here."),
+        )
     }
 
     /// Whether an open pane here shows `proposal`.
@@ -1844,7 +1850,11 @@ impl Cagents {
                     approval_summary(automation, account, &crate::ui_controls::Calendar::now());
                 let mut content = widget::column::with_children(vec![
                     design::title("Approve scheduled work?").into(),
-                    notice_body("A hosted chat requests recurring work. Approval enables only this saved configuration, including its unattended tools and account."),
+                    notice_body(format!(
+                        "{} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account.",
+                        self.request_asker_title(proposal)
+                            .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
+                    )),
                     notice_body(description),
                     notice_body(&definition.prompt),
                 ])

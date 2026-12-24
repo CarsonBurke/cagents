@@ -21252,6 +21252,16 @@ fn a_project_offers_its_requests_that_no_pane_shows() {
         assert!(!offered(&state, false, true), "offered behind a dialog");
         state.apply(&SidebarAction::ToggleProject(id));
     }
+    // A search finds it by its name.
+    for (query, found) in [("triage", 1), ("nothing like it", 0)] {
+        state.apply(&SidebarAction::SearchChanged(query.into()));
+        assert_eq!(
+            filtered_projects(&model, &state, false).len(),
+            found,
+            "{query}"
+        );
+    }
+    state.apply(&SidebarAction::SearchChanged(String::new()));
     // The row tells of it, so the heading does not repeat it.
     assert_eq!(state.project_attention(id).state(), None);
     assert_ne!(quiet, sidebar_props(&model, &state));
