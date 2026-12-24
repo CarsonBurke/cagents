@@ -1007,7 +1007,7 @@ mod tests {
                 format!("/fix these in order\n\n{}", list(2)),
                 "these in order",
             ),
-            (command, "fix Work through these in order"),
+            (command, "Work through these in order"),
             (list(33), "33 issues of octo-org/atlas"),
             (list(1), "1 issue of octo-org/atlas"),
         ] {
