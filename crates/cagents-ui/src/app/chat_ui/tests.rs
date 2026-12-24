@@ -7450,6 +7450,91 @@ fn codex_limit() -> crate::agent_execution::directory::UsageLimit {
     }
 }
 
+/// A candidate's row stops saying that its agent has no usage left as soon as
+/// that agent's chat is closed, not when something else is read.
+#[test]
+fn closing_a_chat_takes_its_usage_limit_off_its_candidate() {
+    use crate::{candidates as wire, candidates_ui as ui, work_ui as board};
+    let (mut app, card, target) = live_app(Some("limited"));
+    let session = chat_runtime(&app, card).session.id;
+    app.settings.candidates_enabled = true;
+    app.settings.candidates_pull_request_filter = crate::settings::PullRequestFilter::Any;
+    drop(app.open_candidates(None));
+    let generation = app.work_ui.watch_generation();
+    drop(app.update_work_ui(board::Action::Watched(
+        generation,
+        board::Watch::Board {
+            version: board::BoardVersion {
+                daemon: Arc::new(crate::model::HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("host"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("one"),
+                }),
+                revision: 1,
+            },
+            board: Arc::new(crate::work::Board {
+                generated_at_unix_ms: 1_000,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: Vec::new(),
+                linear_unavailable: None,
+            }),
+            first: true,
+        },
+    )));
+    let filed = wire::Candidate {
+        id: wire::CandidateId::from(uuid::Uuid::from_u128(7)),
+        title: "Close the seam".into(),
+        description: String::new(),
+        project: "/src/atlas/.git".into(),
+        worktree: "/trees/atlas-seam".into(),
+        branch: "fix/seam".into(),
+        base_branch: "refs/heads/main".into(),
+        author: Some(wire::Author {
+            session,
+            lineage: crate::agent_execution::Lineage(session),
+            channel: None,
+            transcript_item: None,
+            identity: None,
+        }),
+        created_ms: 100,
+        updated_ms: 100,
+        state: wire::State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let ticket = app.candidates_ui.reading_ticket().expect("a read");
+    drop(app.update_candidates_ui(ui::Action::Listed(
+        ticket,
+        Ok(Some(ui::Listed::new(vec![filed], Vec::new(), None))),
+    )));
+    // C opens the chat of an agent that can't go on, and nothing otherwise.
+    let halted = |app: &Cagents| {
+        app.candidates_ui.key(&keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("c".into()),
+            modified_key: keyboard::Key::Character("c".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    assert!(halted(&app).is_none());
+
+    app.chat_runtime_mut(target).unwrap().usage_limit = Some(codex_limit());
+    app.refresh_limit_rows();
+    assert!(matches!(
+        halted(&app),
+        Some(ui::Action::OpenChat(chat)) if chat == session
+    ));
+
+    app.teardown_removed_card(card);
+    assert!(halted(&app).is_none());
+}
+
 /// What waits for the next turn isn't sent to an account that has just run
 /// out: not while the daemon has yet to judge the turn, nor while the limit
 /// stands. It goes once, when the limit is gone.
