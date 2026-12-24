@@ -1915,7 +1915,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
         for text in [
             "Retained partial result",
             "This result was shortened to keep history bounded.",
-            "Its session is still closing, and the automation starts no other run until it has. If that takes long, the automation's page says why.",
+            "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
             "Cancel run",
             "Open agent",
             "Run history",
@@ -5974,11 +5974,13 @@ fn an_automation_stopped_at_a_run_leads_to_that_run() {
 fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup() {
     use crate::automations::LifecycleCause;
     let mut held = automation();
-    assert_eq!(held_reason(&held), None);
+    assert_eq!(held_reason(&held, None), None);
     held.active_firing = Some(Uuid::new_v4());
-    assert!(held_reason(&held).unwrap().contains("cancel it"));
+    assert!(held_reason(&held, None).unwrap().contains("cancel it"));
     held.blocked = Some("Its session could not be closed".into());
-    assert!(held_reason(&held).unwrap().contains("stopped at"));
+    assert!(held_reason(&held, None).unwrap().contains("stopped at"));
+    let cleaning = held_reason(&held, Some(LifecycleCause::PrecheckInterrupted));
+    assert!(cleaning.unwrap().contains("cleaning up"));
 
     let resumes = |blocked: bool, cause| {
         let mut paused = automation();
@@ -5996,9 +5998,11 @@ fn an_automation_says_why_it_cannot_be_removed_and_how_it_goes_on_after_cleanup(
         Outline::of(&state, 900.0, 700.0)
             .texts
             .iter()
-            .any(|(text, _)| text.starts_with("That session has closed since."))
+            .any(|(text, _)| text.starts_with("Nothing holds this automation up"))
     };
     assert!(resumes(false, LifecycleCause::ReleaseBlocked));
+    assert!(resumes(false, LifecycleCause::RunInterrupted));
+    assert!(resumes(false, LifecycleCause::PrecheckInterrupted));
     assert!(!resumes(true, LifecycleCause::ReleaseBlocked));
     assert!(!resumes(false, LifecycleCause::ProjectClosed));
 }

@@ -1459,10 +1459,20 @@ fn blocking_run(automation: &Automation) -> Option<Uuid> {
     run.filter(|_| automation.blocked.is_some())
 }
 
-/// Why `automation` can't be run by hand or removed yet, and what to do.
-fn held_reason(automation: &Automation) -> Option<&'static str> {
+/// Why `automation`, paused by `cause`, can't be run by hand or removed yet,
+/// and what to do.
+fn held_reason(
+    automation: &Automation,
+    cause: Option<crate::automations::LifecycleCause>,
+) -> Option<&'static str> {
     if automation.blocked.is_some() {
-        Some("See to the run it is stopped at first")
+        Some(match cause {
+            // There is no session to close: the daemon settles this itself.
+            Some(crate::automations::LifecycleCause::PrecheckInterrupted) => {
+                "cagents is still cleaning up after its first command"
+            }
+            _ => "See to the run it is stopped at first",
+        })
     } else if automation.active_firing.is_some() {
         Some("Wait for its current run to end, or cancel it on the run's page")
     } else {
@@ -4470,6 +4480,8 @@ impl State {
                                 ),
                             },
                         ));
+                        let cause = self.pause_cause();
+                        let held = held_reason(selected, cause);
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
                             // It may be far down the history.
@@ -4477,14 +4489,20 @@ impl State {
                                 content =
                                     content.push(button("See the run", Action::Run(run), !busy));
                             }
-                        } else if self.pause_cause()
-                            == Some(crate::automations::LifecycleCause::ReleaseBlocked)
+                        } else if held.is_none()
+                            && matches!(
+                                cause,
+                                Some(
+                                    crate::automations::LifecycleCause::ReleaseBlocked
+                                        | crate::automations::LifecycleCause::RunInterrupted
+                                        | crate::automations::LifecycleCause::PrecheckInterrupted
+                                )
+                            )
                         {
                             content = content.push(crate::design::body(
-                                "That session has closed since. Enable the automation to carry on.",
+                                "Nothing holds this automation up any more. Enable it to carry on.",
                             ));
                         }
-                        let held = held_reason(selected);
                         let mut actions: Vec<Element<'_, Action>> = vec![
                             button("Edit", Action::Edit, !busy),
                             // Pausing, enabling or running relabels its
@@ -4776,7 +4794,7 @@ impl State {
                         .filter(|selected| blocking_run(selected) == Some(run.firing.id))
                         .and_then(|selected| selected.blocked.as_deref());
                     content = content.push(crate::design::body(stuck.unwrap_or(
-                        "Its session is still closing, and the automation starts no other run until it has. If that takes long, the automation's page says why.",
+                        "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
                     )));
                 }
                 if let Some(on) = run.firing.describe_account(|id| self.account_name(id)) {
