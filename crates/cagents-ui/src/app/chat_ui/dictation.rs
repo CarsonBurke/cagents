@@ -580,7 +580,7 @@ impl Runtime {
             }
             return;
         }
-        let among = at(start) < at(change.start) && at(change.start) < at(end);
+        let among = at(start) <= at(change.start) && at(change.start) < at(end);
         session.start.changed(change);
         session.end.changed(change);
         if among {
@@ -2540,6 +2540,17 @@ mod tests {
         assert_eq!(draft(&app, card), "Look pasted at this");
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
         assert_eq!(draft(&app, card), "Look pasted at this");
+
+        // Over the first of them.
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let mut look = caret(0);
+        look.selection = Some(caret("Look".len()).position);
+        let applied = runtime.apply_attachment_insert(look, "See", Vec::new(), Default::default());
+        assert!(matches!(applied, draft_input::AppliedInput::Text(_)));
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card), "See at");
     }
 
     #[test]
