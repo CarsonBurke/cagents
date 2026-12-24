@@ -862,6 +862,7 @@ impl Registry {
                     Some(crate::automations::AWAITING_SIGN_IN) => {
                         "Cancelled while waiting for a sign-in"
                     }
+                    Some(crate::automations::AWAITING_RETRY) => "Cancelled before it could start",
                     _ => "Cancelled while waiting for an agent slot",
                 }
                 .into(),
@@ -3092,8 +3093,8 @@ impl Registry {
     /// Whether asking again for a waiting firing's agent slot would change
     /// it: a slot is free for its automation, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
-    /// scheduler can ask on every wake. It neither notices what would fail
-    /// the firing outright, such as a reused agent left with an interrupted
+    /// scheduler can ask on every wake. It neither notices what else would
+    /// refuse the firing, such as a reused agent left with an interrupted
     /// run, nor refreshes the counts in the firing's details; asking again
     /// on the scheduler's timer does both.
     pub(crate) fn automation_slot_retry_due(
@@ -3110,9 +3111,10 @@ impl Registry {
             return Ok(true);
         }
         let origin = crate::agent_execution::Origin::Automation { id: automation.id };
-        // Only the scheduler's timer asks whether an account is usable again.
+        // Only the scheduler's timer asks whether an account is usable again,
+        // or whether what refused the run has passed.
         Ok(check_capacity
-            && firing.waits_for_account().is_none()
+            && firing.waits_for() == Some(crate::automations::AWAITING_AGENT_SLOT)
             && !super::execution::limit_reached(&self.db, &origin, self.concurrency())?)
     }
 
@@ -3438,6 +3440,15 @@ fn accept_firing(
                 }
                 error => error.to_string(),
             };
+            // The savepoint took back all there was, so nothing was sent and
+            // the same firing is tried again, for a merge its only one. A
+            // person may answer a prompt instead of waiting for its run.
+            if !definition.when.answers_prompts() {
+                super::automation_sign_ins::start_refused(tx, firing, &diagnostic, now_ms)?;
+                firing.state = FiringState::Accepted;
+                firing.diagnostic = Some(unsent::tried_again(&diagnostic));
+                return Ok(None);
+            }
             firing.state = FiringState::Failed;
             firing.finished_ms = Some(now_ms);
             crate::agent_execution::truncate(

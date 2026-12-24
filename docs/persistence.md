@@ -704,7 +704,10 @@ stores, so an old copy can never feed a later upgrade or seed.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for
   an account to be signed in, and `automation_sign_in_notices`, the notice sent
   for each such account, so that many runs waiting for one account make one
-  notice, also over a restart. The 70 → 69 step drops both tables. The runs
+  notice, also over a restart. Both also keep the runs refused before they had
+  an agent, by automation and reason in place of the account. The 70 → 69 step
+  drops both tables, and any pending notice of a chat that couldn't be closed,
+  which an older daemon refuses to read. The runs
   stay, and an older daemon starts those yet to start as if they had waited for
   an agent slot.
 - An added field needs no step: a reader skips it. An automation's

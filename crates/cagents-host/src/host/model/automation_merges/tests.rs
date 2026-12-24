@@ -433,3 +433,48 @@ fn an_automation_a_merge_starts_survives_a_downgrade_as_history_and_returns_to_o
     assert!(registry.automation(check.id).is_err());
     assert!(!registry.builtin_added(builtin::MERGED_WORKTREES).unwrap());
 }
+
+/// A merge starts an automation once, so a start refused with nothing sent
+/// keeps that one run rather than using it up.
+#[test]
+fn a_merge_whose_run_is_refused_is_tried_again_and_runs_once() {
+    let (mut registry, _directory, target) = fixture();
+    let automation = registry
+        .create_automation(on_merges(target.clone()), 100, identity())
+        .unwrap();
+    registry
+        .set_event_automation_enabled(automation.id, automation.revision, true, true, 500)
+        .unwrap();
+    registry
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_run BEFORE INSERT ON main.agent_runs
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+    let merged = merge(&target.repository, 7);
+    let refused = claim(&mut registry, automation.id, &merged, 1_000).unwrap();
+    assert_eq!(refused.retry_cause(), Some("refused"));
+
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_run")
+        .unwrap();
+    let crate::host::model::automations::SlotRetry::Started(_) =
+        registry.retry_automation_slot(refused.id, 2_000).unwrap()
+    else {
+        panic!("the merge's run starts once nothing refuses it");
+    };
+    // The same merge seen again starts nothing.
+    let _ = claim(&mut registry, automation.id, &merged, 3_000);
+    let (runs, prompt): (usize, String) = registry
+        .db
+        .query_row(
+            "SELECT count(*), json_extract(request, '$.prompt') FROM agent_runs",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(runs, 1);
+    assert!(prompt.ends_with(&merged.input()), "{prompt}");
+}

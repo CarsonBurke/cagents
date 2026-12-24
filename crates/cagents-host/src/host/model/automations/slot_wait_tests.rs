@@ -571,3 +571,97 @@ fn a_waiting_firing_says_which_limit_it_waits_on() {
         )
     );
 }
+
+/// A trigger that refuses each new run with `why`.
+fn slot_wait_refuse(registry: &Registry, why: &str) {
+    registry
+        .db
+        .execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS temp.refuse_run;
+             CREATE TEMP TRIGGER refuse_run BEFORE INSERT ON main.agent_runs
+             BEGIN SELECT RAISE(ABORT, '{why}'); END;"
+        ))
+        .unwrap();
+}
+
+/// What refuses a run may need the person, who hears of each cause once, and
+/// not of one that passes within a minute.
+#[test]
+fn a_refused_run_is_tried_again_and_makes_one_notice_for_each_cause() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "first cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let id = refused.firing.id;
+    assert_eq!(
+        refused.firing.state_label(),
+        crate::automations::AWAITING_RETRY
+    );
+    assert_eq!(refused.firing.retry_cause(), Some("first cause"));
+    // A free agent slot is not what it waits for.
+    assert!(!registry.automation_slot_retry_due(id, true).unwrap());
+
+    assert_eq!(registry.untold_wait(60_999).unwrap(), None);
+    let first = registry.untold_wait(61_000).unwrap().expect("a notice");
+    assert_eq!(first.automation, automation.id);
+    assert_eq!(
+        first.evidence_key(),
+        format!("automation:{}:start:{id}:1000", automation.id)
+    );
+    registry.told_of_wait(&first).unwrap();
+    assert!(matches!(
+        registry.retry_automation_slot(id, 70_000).unwrap(),
+        SlotRetry::Waiting
+    ));
+    assert_eq!(registry.untold_wait(200_000).unwrap(), None);
+    assert!(registry.wait_notices_over().unwrap().is_empty());
+
+    slot_wait_refuse(&registry, "second cause");
+    assert!(matches!(
+        registry.retry_automation_slot(id, 200_000).unwrap(),
+        SlotRetry::Waiting
+    ));
+    assert_eq!(
+        registry.wait_notices_over().unwrap(),
+        [(automation.id.to_string(), first.sequence)]
+    );
+    assert_eq!(registry.untold_wait(259_999).unwrap(), None);
+    let second = registry.untold_wait(260_000).unwrap().expect("a notice");
+    assert_ne!(second.evidence_key(), first.evidence_key());
+    registry.told_of_wait(&second).unwrap();
+
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_run")
+        .unwrap();
+    let SlotRetry::Started(accepted) = registry.retry_automation_slot(id, 270_000).unwrap() else {
+        panic!("the run starts once nothing refuses it");
+    };
+    assert_eq!(slot_wait_rows(&registry, "agent_runs"), 1);
+    let started = registry.automation_firing(id).unwrap();
+    assert_eq!(started.run, Some(accepted.run.id));
+    assert_eq!(started.diagnostic, None);
+    assert_eq!(registry.wait_notices_over().unwrap().len(), 1);
+    assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+}
+
+#[test]
+fn a_refused_run_can_be_cancelled_before_it_starts() {
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    slot_wait_refuse(&registry, "a cause");
+    let refused = slot_wait_claim(&mut registry, automation.id, 1_000);
+    let cancelled = registry
+        .cancel_unstarted_automation_firing(automation.id, refused.firing.id, 2_000)
+        .unwrap();
+    assert_eq!(cancelled.state, FiringState::Cancelled);
+    assert_eq!(
+        cancelled.diagnostic.as_deref(),
+        Some("Cancelled before it could start")
+    );
+    assert_eq!(registry.untold_wait(900_000).unwrap(), None);
+}

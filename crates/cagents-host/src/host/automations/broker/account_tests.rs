@@ -192,7 +192,7 @@ impl Fixture {
     /// The account the reader is still to be told to sign in to.
     fn untold(&self) -> Option<Untold> {
         let registry = self.handle.0.registry.lock().unwrap();
-        registry.untold_sign_in().unwrap()
+        registry.untold_wait(service::now().unwrap()).unwrap()
     }
 
     /// Whether the notice `told` asked for has nothing left to ask for.
@@ -722,7 +722,7 @@ fn a_signed_out_account_makes_one_notice() {
         .registry
         .lock()
         .unwrap()
-        .told_of_sign_in(&told)
+        .told_of_wait(&told)
         .unwrap();
     assert_eq!(fixture.untold(), None);
     assert!(!fixture.is_over(&told));

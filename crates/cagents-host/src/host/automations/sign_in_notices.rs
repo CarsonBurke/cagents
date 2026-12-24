@@ -1,7 +1,8 @@
 //! Tells the reader, once, of a signed-out account that automations wait
-//! for. As with the other automation attention, nothing waits for the
-//! notification journal under the registry's lock, and what the journal
-//! hasn't confirmed is sent again after a restart.
+//! for, or of what keeps an automation from starting its run. As with the
+//! other automation attention, nothing waits for the notification journal
+//! under the registry's lock, and what the journal hasn't confirmed is sent
+//! again after a restart.
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -15,10 +16,12 @@ use crate::{
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
 
-/// Which account isn't said: the desktop shows this outside the app. The
-/// automation, which the notice opens, says it.
-const PREVIEW: &str =
+/// Which account isn't said, nor why a run can't start: the desktop shows this
+/// outside the app. The automation, which the notice opens, says it.
+const SIGNED_OUT: &str =
     "Its account is signed out. Sign in to it under Accounts, and it goes on by itself.";
+const REFUSED: &str =
+    "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
 
 #[derive(Default)]
 pub(super) struct Transfer {
@@ -66,22 +69,23 @@ impl Transfer {
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .told_of_sign_in(told)?;
+                .told_of_wait(told)?;
             self.sent = None;
         }
         let over = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .sign_in_notices_over()?;
+            .wait_notices_over()?;
         if over != self.over {
             if !over.is_empty() {
                 notifications.reconcile_automation_attention();
             }
             self.over = over;
         }
+        let now = super::service::now()?;
         let untold = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            registry.untold_sign_in()?.map(|untold| {
+            registry.untold_wait(now)?.map(|untold| {
                 let name = registry
                     .automation(untold.automation)
                     .map(|automation| automation.definition.name)
@@ -115,7 +119,11 @@ fn event(untold: &Untold, name: &str) -> Event {
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(PREVIEW),
+            preview: presentation::plain_preview(if untold.is_refused_start() {
+                REFUSED
+            } else {
+                SIGNED_OUT
+            }),
             request: None,
         }),
     }

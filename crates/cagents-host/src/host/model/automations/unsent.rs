@@ -253,12 +253,18 @@ fn firing_of(db: &Connection, run: &Run) -> Result<Option<Firing>, String> {
     .transpose()
 }
 
-fn say(tx: &Transaction<'_>, firing: &mut Firing, why: &str) -> Result<(), String> {
+/// What a firing says while it is tried again after `why` stopped it.
+pub(super) fn tried_again(why: &str) -> String {
     let mut diagnostic = format!("{AWAITING_RETRY}: {why}");
     crate::agent_execution::truncate(
         &mut diagnostic,
         crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
     );
+    diagnostic
+}
+
+fn say(tx: &Transaction<'_>, firing: &mut Firing, why: &str) -> Result<(), String> {
+    let diagnostic = tried_again(why);
     if firing.diagnostic.as_ref() == Some(&diagnostic) {
         return Ok(());
     }
