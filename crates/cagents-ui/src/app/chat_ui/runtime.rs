@@ -3336,6 +3336,11 @@ impl Runtime {
         }
     }
 
+    /// Whether a turn runs, as the provider last said.
+    pub(in crate::app) fn turn_runs(&self) -> bool {
+        self.snapshot.busy
+    }
+
     /// What to say of the agent while its account has no usage left.
     pub(in crate::app) fn out_of_usage(&self) -> Option<String> {
         crate::usage_limit::out_of_usage(

@@ -317,12 +317,16 @@ impl Cagents {
     /// What this window itself knows of its open chats, by pane: those whose
     /// accounts have no usage left, and those that could not start.
     pub(in crate::app) fn window_facts(&self) -> BTreeMap<CardId, Fact> {
-        self.cards
-            .iter()
-            .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) => Some((*card, runtime.limit_fact()?)),
-                _ => None,
-            })
+        // A later one stands for a pane an earlier one names too.
+        self.waiting_facts()
+            .chain(
+                self.cards
+                    .iter()
+                    .filter_map(|(card, runtime)| match runtime {
+                        CardRuntime::Chat(runtime) => Some((*card, runtime.limit_fact()?)),
+                        _ => None,
+                    }),
+            )
             .chain(
                 self.notification_ui
                     .refused_starts

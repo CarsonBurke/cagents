@@ -18,6 +18,8 @@ use crate::{
 pub(super) struct Waits {
     /// Those that rest until the person starts them, in any window.
     resting: Vec<LimitWaitView>,
+    /// Those that go on by themselves once there is usage.
+    waiting: Vec<LimitWaitView>,
     /// What the person just decided here, until the daemon answers.
     asking: Vec<(TerminalId, LimitWaitChange)>,
 }
@@ -36,9 +38,29 @@ fn rests(wait: &LimitWaitView) -> bool {
     matches!(wait.state, LimitWaitState::Overdue | LimitWaitState::Unsure)
 }
 
+fn goes_on(wait: &LimitWaitView) -> bool {
+    wait.state == LimitWaitState::Waiting && !wait.back
+}
+
+/// Puts what is now known of `chat` in `waits`.
+fn replace(waits: &mut Vec<LimitWaitView>, chat: TerminalId, wait: Option<LimitWaitView>) {
+    let at = waits.iter().position(|wait| wait.chat == chat);
+    match (at, wait) {
+        (Some(at), Some(wait)) => waits[at] = wait,
+        (Some(at), None) => {
+            waits.remove(at);
+        }
+        (None, Some(wait)) => waits.push(wait),
+        (None, None) => {}
+    }
+}
+
 impl Waits {
     fn all(&mut self, waits: Vec<LimitWaitView>) {
-        self.resting = waits.into_iter().filter(rests).collect();
+        let (resting, others): (Vec<_>, Vec<_>) = waits.into_iter().partition(rests);
+        self.resting = resting;
+        self.waiting = others;
+        self.waiting.retain(goes_on);
     }
 
     /// `chat` was resumed by the update's offer, so it no longer rests. The
@@ -126,7 +148,35 @@ fn not_started_notice(labels: &[String], why: &str) -> String {
 
 impl Cagents {
     pub(in crate::app) fn limit_waits_told(&mut self, waits: Vec<LimitWaitView>) {
+        let waiting = self.update_resume.waits.waiting.clone();
         self.update_resume.waits.all(waits);
+        if self.update_resume.waits.waiting != waiting {
+            self.refresh_limit_rows();
+        }
+    }
+
+    /// What a row says of each open chat that waits for usage, by its pane. A
+    /// chat reopened since its limit hasn't hit it again, so only the daemon
+    /// knows of the wait.
+    pub(in crate::app) fn waiting_facts(
+        &self,
+    ) -> impl Iterator<Item = (CardId, crate::chat::unfinished::Fact)> + '_ {
+        let now = crate::chat::now_ms().unwrap_or_default();
+        self.update_resume
+            .waits
+            .waiting
+            .iter()
+            .filter_map(move |wait| {
+                let (card, _) = self.session_card(wait.chat)?;
+                let busy = matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.turn_runs()
+                );
+                if busy || self.card_device(card) != DeviceKey::Primary {
+                    return None;
+                }
+                Some((card, crate::usage_limit::waiting_fact(wait.until_ms, now)?))
+            })
     }
 
     /// `chat`'s pane asked what it waits for: `wait`, or nothing.
@@ -135,15 +185,12 @@ impl Cagents {
         chat: TerminalId,
         wait: Option<LimitWaitView>,
     ) {
-        let resting = &mut self.update_resume.waits.resting;
-        let at = resting.iter().position(|wait| wait.chat == chat);
-        match (at, wait.filter(rests)) {
-            (Some(at), Some(wait)) => resting[at] = wait,
-            (Some(at), None) => {
-                resting.remove(at);
-            }
-            (None, Some(wait)) => resting.push(wait),
-            (None, None) => {}
+        let waits = &mut self.update_resume.waits;
+        let was = waits.waiting.clone();
+        replace(&mut waits.waiting, chat, wait.clone().filter(goes_on));
+        replace(&mut waits.resting, chat, wait.filter(rests));
+        if waits.waiting != was {
+            self.refresh_limit_rows();
         }
     }
 
