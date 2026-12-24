@@ -3018,6 +3018,12 @@ impl Cagents {
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }
+            Message::LinesAsked {
+                card,
+                quote,
+                target,
+                workers,
+            } => self.put_lines_in_agents_chat(card, quote, *target, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();

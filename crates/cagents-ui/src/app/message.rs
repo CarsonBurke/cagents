@@ -836,6 +836,13 @@ pub enum Message {
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
     },
+    /// The same for `quote`, lines of that pull request selected on `card`.
+    LinesAsked {
+        card: CardId,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),

@@ -5,8 +5,14 @@ use super::*;
 impl Cagents {
     /// Puts `quote`, the lines selected in the comparison `card` shows, with
     /// whatever is written in the chat [`Self::chat_beside`] it, or else in a
-    /// new chat, folded above the words. Nothing is sent.
+    /// new chat, folded above the words. A pull request's go to whose work it
+    /// is, see [`Self::put_lines_in_agents_chat`]. Nothing is sent.
     pub(in crate::app) fn ask_about_lines(&mut self, card: CardId, quote: String) -> Task<Message> {
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)
+            && let Some(target) = pane.review.target()
+        {
+            return self.ask_agent_about_lines(card, target.clone(), quote);
+        }
         let Some(directory) = self
             .card_state(card)
             .and_then(worktree_ui::card_directory)
@@ -14,7 +20,20 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let Some(chat) = self.chat_beside(card, &directory) else {
+        let chat = self.chat_beside(card, &directory);
+        self.quote_beside(card, chat, directory, quote)
+    }
+
+    /// Puts `quote` from `card` in `chat`, or else in a new one in
+    /// `directory`.
+    pub(super) fn quote_beside(
+        &mut self,
+        card: CardId,
+        chat: Option<CardId>,
+        directory: PathBuf,
+        quote: String,
+    ) -> Task<Message> {
+        let Some(chat) = chat else {
             // A new chat here wouldn't have that device's folder.
             if let Some(device) = self.card_elsewhere_device(card) {
                 self.refuse_elsewhere(device);
@@ -59,13 +78,14 @@ impl Cagents {
     }
 
     /// The chat used last among the panes beside `card` that works in
-    /// `directory` and can take a message. A pull request's lines are asked about in any of them:
-    /// they aren't those of the files in a chat's folder either way.
-    fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
+    /// `directory` and can take a message. A pull request's lines aren't
+    /// those of the files in a chat's folder, so any of its project will do.
+    pub(super) fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
         let pull_request = matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::PullRequests(_))
         );
+        let project = self.project_of(directory);
         let recent = &self.slots_ui.recent_panes;
         let device = self.card_elsewhere_device(card);
         self.workspace
@@ -75,18 +95,20 @@ impl Cagents {
             .filter(|pane| self.takes_messages(*pane))
             .filter(|pane| self.card_elsewhere_device(*pane) == device)
             .filter(|pane| {
-                pull_request
-                    || self
-                        .card_state(*pane)
-                        .and_then(worktree_ui::card_directory)
-                        .is_some_and(|folder| {
-                            // A worktree inside the repository has files of
-                            // its own.
-                            folder.starts_with(directory)
-                                && self
-                                    .worktree_scope_for(folder)
-                                    .is_none_or(|root| directory.starts_with(root))
-                        })
+                self.card_state(*pane)
+                    .and_then(worktree_ui::card_directory)
+                    .is_some_and(|folder| {
+                        if pull_request {
+                            return folder.starts_with(directory)
+                                || (project.is_some() && self.project_of(folder) == project);
+                        }
+                        // A worktree inside the repository has files of its
+                        // own.
+                        folder.starts_with(directory)
+                            && self
+                                .worktree_scope_for(folder)
+                                .is_none_or(|root| directory.starts_with(root))
+                    })
             })
             .min_by_key(|pane| {
                 recent
