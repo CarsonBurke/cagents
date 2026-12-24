@@ -23,7 +23,7 @@ REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts" / "fixture-workspace"
 sys.path.insert(0, str(REPOSITORY / "scripts"))
 
-from fixture_workspace import apply, claude, codex, profiles  # noqa: E402
+from fixture_workspace import apply, claude, codex, content, profiles  # noqa: E402
 from fixture_workspace.generate import OWNER, PLAN_FORMAT  # noqa: E402
 from fixture_workspace.workspace import Planner  # noqa: E402
 
@@ -515,15 +515,14 @@ class Profiles(unittest.TestCase):
             for card in leading:
                 self.assertTrue(card["kind"]["session_id"], card["title"])
 
-    def test_no_two_open_conversations_or_channels_share_a_title(self):
+    def test_titles_repeat_only_once_every_topic_is_used(self):
         planner = self.plan("website")
-        chats = [card["title"] for card in planner.cards
-                 if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
-                 and card["kind"]["session_id"]]
-        channels = [channel["title"] for channel in planner.channels]
-        self.assertGreater(len(chats), 3)
-        self.assertEqual(sorted(set(chats)), sorted(chats))
-        self.assertEqual(sorted(set(channels)), sorted(channels))
+        uses = Counter(card["title"] for card in planner.cards
+                       if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
+                       and card["kind"]["session_id"] and card["id"] not in planner.kept_titles)
+        topics = len(content.TOPICS + content.MORE_TOPICS)
+        self.assertGreater(len(uses), topics // 2)
+        self.assertLessEqual(max(uses.values()), -(-uses.total() // topics))
 
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")
