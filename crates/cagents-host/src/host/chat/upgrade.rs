@@ -93,7 +93,11 @@ pub(in crate::host) fn paired_upgrade_recipe(
     if !launch.resumes_in_terminal(&recipe) {
         return Err("The confirmed Codex source account or launch changed before upgrade".into());
     }
-    Ok(recipe)
+    // A checkpoint names the launch as recorded, the form every version reads.
+    // Restoring it leaves out the permission options.
+    launch
+        .terminal_recipe()
+        .ok_or_else(|| "The confirmed Codex source has no exact recipe".into())
 }
 
 pub(super) fn restore_selection(
