@@ -45,8 +45,9 @@ use row_interaction::{RowInteraction, RowKeys};
 mod attention;
 mod digest;
 mod long_titles;
+pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
-    Concern as UpdateConcern, Failure, State as AttentionState, Summary as AttentionSummary,
+    Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
@@ -57,8 +58,8 @@ mod attention_inputs;
 
 mod members;
 pub use members::{
-    Ground as MembersGround, Member as ChannelMember, MemberState as ChannelMemberState,
-    Members as ChannelMembers, view as members_mark,
+    Ground as MembersGround, Member as ChannelMember, Members as ChannelMembers,
+    view as members_mark,
 };
 
 pub mod navigation;
@@ -954,17 +955,15 @@ pub enum StandIn<'a> {
 /// itself or waits for the person, so there is nothing to mark as done.
 pub const OUT_OF_USAGE: &str = "out_of_usage";
 
-/// The kind of a [`Fact`](crate::chat::unfinished::Fact) a window tells its
-/// rows of a chat that could not start, whose message is still to be sent.
-pub const START_REFUSED: &str = "start_refused";
-
 /// Whether the person can say that `fact` left nothing to do. One without
 /// usage goes on, and so does one that only lost its console; one that never
 /// started has its message left.
 pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
     !matches!(
         fact.kind.as_str(),
-        OUT_OF_USAGE | START_REFUSED | crate::chat::unfinished::CONSOLE_DISCONNECTED
+        OUT_OF_USAGE
+            | crate::chat::unfinished::START_REFUSED
+            | crate::chat::unfinished::CONSOLE_DISCONNECTED
     )
 }
 
@@ -1250,29 +1249,15 @@ impl SidebarChannel {
         if !self.has_panes {
             name.push_str(", no open panes");
         }
-        // The members already say who is working, waiting or stopped by a
-        // usage limit, so the attention line adds only what they don't:
-        // unread news, a failure, or an agent the members leave out.
-        let described = AttentionSummary {
-            working: self.members.agents_in(ChannelMemberState::Working),
-            waiting: [
-                ChannelMemberState::Approval,
-                ChannelMemberState::Plan,
-                ChannelMemberState::Question,
-                ChannelMemberState::Waiting,
-            ]
-            .map(|state| self.members.agents_in(state))
-            .iter()
-            .sum(),
-            approval: self.members.agents_in(ChannelMemberState::Approval),
-            plan: self.members.agents_in(ChannelMemberState::Plan),
-            question: self.members.agents_in(ChannelMemberState::Question),
-            limited: self.members.agents_in(ChannelMemberState::Limited),
-            background: self.members.agents_in(ChannelMemberState::Background),
-            ..AttentionSummary::default()
-        };
-        let attention =
-            Unfinished::news(self.unfinished.as_ref(), self.attention.without(described));
+        // The members already say who is working, waiting, failed or out of
+        // usage, so the attention line adds only what they don't: unread
+        // news, or an agent the members leave out.
+        // The line on what stopped them says some of the same again.
+        let mut described = self.members.summary();
+        if let Some(left) = &self.unfinished {
+            described.union(left.counted);
+        }
+        let attention = self.attention.without(described).description();
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
         let branch = self
             .branch

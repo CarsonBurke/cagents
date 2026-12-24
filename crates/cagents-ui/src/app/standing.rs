@@ -1,0 +1,105 @@
+//! What the agent in a pane is doing, for every view that names it: the
+//! worktrees page, a channel's members and the palette.
+use super::*;
+use crate::agent::{
+    ActivityState, Provider,
+    standing::{Evidence, Standing},
+};
+
+/// Whether a terminal still has a shell or an agent in it. One that ended,
+/// or whose runtime failed, has nobody.
+pub(super) fn terminal_occupied(session: &TerminalSession) -> bool {
+    !terminal_ended(session) && !matches!(session.continuity, TerminalContinuity::Failed { .. })
+}
+
+impl Cagents {
+    /// The agent in `card` and what it is doing, or `None` for a pane that
+    /// holds none.
+    pub(super) fn card_agent(&self, card: &CardState) -> Option<(Provider, Standing)> {
+        let known = self.sidebar_state.card_evidence(card.id);
+        let reported = self.sidebar_state.card_activity(card.id);
+        let (provider, evidence) = match &card.kind {
+            CardKind::Chat(session) => {
+                let runtime = self.cards.get(&card.id);
+                // An automatic attempt to reconnect starts nothing: until it
+                // succeeds, nobody can say what the agent does.
+                let lost = self.chat_out_of_reach(card.id);
+                // A chat reports an unknown state once its provider ended,
+                // and before it started. Its last snapshot still says so once
+                // the connection went too.
+                let ended = session.is_unstarted()
+                    || known.activity == Some(ActivityState::Unknown)
+                    || matches!(runtime, Some(CardRuntime::Chat(runtime))
+                        if runtime.latest_snapshot().exited);
+                // One this window has yet to open says nothing either way.
+                let opening = !ended
+                    && (self.chat_awaiting_admission(card.id)
+                        || matches!(runtime, None | Some(CardRuntime::Loading)));
+                let starting = !lost && (opening || self.chat_start_pending(card.id));
+                let connected = matches!(runtime, Some(CardRuntime::Chat(runtime))
+                    if runtime.is_connected_live());
+                (
+                    session.launch.provider,
+                    Evidence {
+                        starting,
+                        ended,
+                        out_of_reach: lost || known.activity.is_none() && !ended && !connected,
+                        ..known
+                    },
+                )
+            }
+            CardKind::Terminal(session) => {
+                let provider = match reported {
+                    Some(activity) => activity.provider,
+                    None if terminal_occupied(session) => {
+                        Provider::recognize_launch(&session.launch)?
+                    }
+                    None => return None,
+                };
+                // One saved by an earlier window is looked for first, and
+                // runs nothing unless it is found.
+                let looked_for = self.saved_terminal_status(card.id).map(|(_, busy)| busy);
+                (
+                    provider,
+                    Evidence {
+                        starting: self.pending_terminal_spawn(card.id) || looked_for == Some(true),
+                        out_of_reach: self.terminal_rejoin_state(card.id).is_some()
+                            || looked_for == Some(false),
+                        ended: looked_for.is_none()
+                            && self.saved_terminal_current(card.id).is_some(),
+                        ..known
+                    },
+                )
+            }
+            _ => return None,
+        };
+        Some((provider, evidence.standing()))
+    }
+
+    /// Who a channel's row counts for `card`: its agent, a shell, or nobody.
+    pub(super) fn channel_member(&self, card: &CardState) -> Option<sidebar::ChannelMember> {
+        match (self.card_agent(card), &card.kind) {
+            // A chat whose provider has not started, or has ended, has no one
+            // to show, unless something is left to say of how it ended.
+            (Some((_, Standing::NotRunning)), CardKind::Chat(_)) => None,
+            (Some((_, Standing::Starting)), CardKind::Chat(_))
+                if self
+                    .sidebar_state
+                    .card_activity(card.id)
+                    .is_none_or(|activity| activity.state == ActivityState::Unknown) =>
+            {
+                None
+            }
+            (Some((provider, standing)), _) => {
+                Some(sidebar::ChannelMember::Agent(provider, standing))
+            }
+            (None, CardKind::Terminal(session)) => {
+                terminal_occupied(session).then_some(sidebar::ChannelMember::Terminal)
+            }
+            (None, _) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

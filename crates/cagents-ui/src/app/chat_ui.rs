@@ -600,6 +600,8 @@ pub(super) struct ProjectionInputs {
     channel_title: Option<String>,
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
+    /// What the pane's agent is doing, which also follows its connection.
+    standing: Option<(Provider, crate::agent::standing::Standing)>,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -642,6 +644,7 @@ impl ProjectionInputs {
                     .cloned()
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
+            standing: scope.card(app).and_then(|state| app.card_agent(state)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
