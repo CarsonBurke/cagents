@@ -2032,14 +2032,14 @@ fn summary(agent: &str, run: &str) -> Summary {
 
 #[test]
 fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
-    assert_eq!(list_human(&[], &[], "cagents"), "No open agents");
+    assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
         "12345678-0000-4000-8000-000000000001",
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], "cagents");
+    let human = list_human(std::slice::from_ref(&entry), &[], &[], "cagents");
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2049,7 +2049,71 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], "cagents").contains("Outcome uncertain"));
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+}
+
+/// What an agent lost when the computer stopped shows beside a run that
+/// succeeded, and not while a run of its own goes on.
+#[test]
+fn an_agent_cut_off_after_its_run_says_so() {
+    let mut entry = summary(
+        "abcdef00-0000-4000-8000-000000000001",
+        "12345678-0000-4000-8000-000000000001",
+    );
+    let why = "cut off; 1 command was still running: Run host tests";
+    let lost = |agent, name: Option<&str>| AgentLost {
+        agent,
+        why: why.to_owned(),
+        name: name.map(str::to_owned),
+    };
+    let stopped = [lost(entry.agent.id, None)];
+    entry.state = cagents::agent_execution::State::Succeeded;
+    let human = list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents");
+    assert_eq!(
+        human,
+        "AGENT     PROVIDER  STATE      RUN       STOPPED\n\
+             abcdef00  claude    Succeeded  12345678  cut off; 1 command was still running: Run host tests\n\
+             (project at /repo)\n\
+             hint: `cagents agent status abcdef00` shows its latest result; \
+             `cagents agent send abcdef00 PROMPT` goes on with one that stopped"
+    );
+    let row = summary_row(&entry, &[], &stopped, Detail::Sparse);
+    assert_eq!(row["stopped"], why);
+    entry.state = cagents::agent_execution::State::Interrupted;
+    assert!(!list_human(std::slice::from_ref(&entry), &[], &stopped, "cagents").contains("send"));
+    entry.state = cagents::agent_execution::State::Running;
+    assert!(!list_human(&[entry], &[], &stopped, "cagents").contains("STOPPED"));
+    assert_eq!(
+        with_second_line("Agent a: Succeeded\nDone", "Stopped"),
+        "Agent a: Succeeded\nStopped\nDone"
+    );
+
+    // An uncertain run goes on only once its owner names it.
+    let (_, Reply::Status { agent, mut run }) = running() else {
+        unreachable!()
+    };
+    run.state = cagents::agent_execution::State::Interrupted;
+    assert_eq!(
+        go_on(&agent, &run, true, false, "cagents").unwrap(),
+        format!(
+            "cagents agent send {} --acknowledge-interrupted {} PROMPT",
+            agent.id, run.id
+        )
+    );
+    // Nobody else's agent, with no conversation to reopen.
+    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
+
+    // One the caller didn't start has no row of its own to say it in.
+    let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
+    assert_eq!(
+        list_human(&[], &[], &[lost(other, Some("fixer"))], "cagents"),
+        format!(
+            "No open agents started from here\n\nOther agents that stopped:\n\
+             AGENT                                 NAME   STOPPED\n\
+             {other}  fixer  {why}\n\
+             hint: `cagents resume` lists the other conversations that can be reopened"
+        )
+    );
 }
 
 /// Agents of one project are listed relative to it, under its name;
@@ -2075,7 +2139,7 @@ fn agent_rows_are_placed_by_project() {
         kind: Default::default(),
         ordinal: 0,
     }];
-    let human = list_human(&[first.clone(), second.clone()], &projects, "cagents");
+    let human = list_human(&[first.clone(), second.clone()], &projects, &[], "cagents");
     assert_eq!(
         human,
         "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
@@ -2089,7 +2153,7 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, "cagents");
+    let human = list_human(&[first, elsewhere], &projects, &[], "cagents");
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"

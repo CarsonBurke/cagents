@@ -35,7 +35,7 @@ use crate::{
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositoryInfo, RepositorySnapshot, SavedDiscard,
         SnapshotDigest, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_file_tree, build_file_tree_with_directories,
+        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -69,7 +69,7 @@ mod rail;
 mod source_control;
 pub use source_control::{
     IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
-    join_mutation_failures, mutation_report, push_report,
+    failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
 mod worktree_panel;
@@ -127,6 +127,7 @@ use worktree_panel::{
 use worktree_panel::{
     compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
+pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -285,6 +286,8 @@ pub enum SidebarDataState {
 pub struct SidebarModel {
     pub mode: SidebarMode,
     pub data_state: SidebarDataState,
+    /// This computer's editors that open the window's files: in a device's
+    /// window, those that reach the device over SSH.
     pub external_editors: SharedRevisioned<Vec<SidebarEditor>>,
     /// Enables standalone editor file actions; other hosts keep editor-only menus.
     pub file_management: bool,
@@ -294,6 +297,9 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether the daemon keeps a steward queue, which a worktree's menu then
+    /// offers to put its work on.
+    pub steward_queue: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -489,6 +495,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -517,6 +524,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            steward_queue: false,
         }
     }
 
@@ -525,6 +533,7 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            steward: self.steward_queue,
         }
     }
 
@@ -780,6 +789,18 @@ pub struct WorktreeOperationRow {
     /// A failure whose input the create dialog can take back, to edit or to
     /// run again.
     pub reopenable: bool,
+}
+
+/// A request to schedule work in a project that waits for the user's approval
+/// while no open pane shows the conversation that asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRequest {
+    pub id: uuid::Uuid,
+    pub revision: u64,
+    /// What the work would be called.
+    pub name: String,
+    /// Who asked, for the tooltip and the accessible name.
+    pub origin: String,
 }
 
 /// A deletion the user has confirmed, as the row being deleted shows it.
@@ -1502,6 +1523,18 @@ impl SidebarProject {
                     worktree_id: worktree.id,
                     canonical_path: worktree.path.clone(),
                 })
+        })
+    }
+
+    /// Whether an open pull request merges into `branch`, going by the last
+    /// list read while GitHub gives no newer one.
+    pub fn pull_requests_target(&self, branch: &str) -> bool {
+        self.display_pull_requests().iter().any(|pull_request| {
+            pull_request.base_ref == branch
+                && matches!(
+                    pull_request.state,
+                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+                )
         })
     }
 
@@ -3431,6 +3464,9 @@ struct NavigationListState {
     long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
+    /// The requests of each project that wait for the user's approval with no
+    /// open pane to show them, oldest first.
+    project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -3808,6 +3844,15 @@ impl NavigationListState {
             .unwrap_or_default()
     }
 
+    /// The project's requests that no open pane shows, each a row under its
+    /// header whether or not the project is folded.
+    fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
+        self.project_requests
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     /// How much of their project's attention the rows of `channels` speak
     /// for: what [`Self::project_attention`] counts of the conversations in
     /// them, each once however many of them show it. Before attention has
@@ -4118,6 +4163,11 @@ pub enum SidebarAction {
         worktree_id: Option<WorktreeId>,
         command: ProjectCommand,
     },
+    /// Opens the review of a request to schedule work.
+    ReviewRequest {
+        id: uuid::Uuid,
+        revision: u64,
+    },
     CancelWorktreeOperation(crate::model::OperationId),
     /// Removes the row of a creation that ended without a worktree.
     DismissWorktreeOperation(crate::model::OperationId),
@@ -4324,6 +4374,8 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         scope: ChangeTreeScope,
         path: RepoPath,
+        /// The last of the folders that share its row.
+        innermost: RepoPath,
     },
     /// Opens one tracked file in the worktree's repository card.
     OpenFile {
@@ -4448,6 +4500,12 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         message: String,
         amend: bool,
+    },
+    /// Stages everything [`SourceControlModel::commit_all_selection`] lists
+    /// when this is handled, then commits it.
+    CommitAll {
+        key: ActiveWorktreeKey,
+        message: String,
     },
     Push {
         key: ActiveWorktreeKey,

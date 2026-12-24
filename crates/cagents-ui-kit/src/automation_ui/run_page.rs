@@ -1,0 +1,264 @@
+//! One run, read from the top as an account of it: how it ended and when, why
+//! it stopped or never started, then what its agent said.
+
+use super::rows::event_label;
+use super::*;
+use crate::automations::{FiringState, Trigger};
+
+impl State {
+    /// `run`'s page, beneath the trail that leads back from it.
+    pub(super) fn run_page<'a>(
+        &'a self,
+        run: &'a RunDetail,
+        calendar: &Calendar,
+        busy: bool,
+    ) -> Vec<Element<'a, Action>> {
+        let firing = &run.firing;
+        let mut page = vec![
+            breadcrumb(self.run_trail(run), "Run", Some(1), busy),
+            crate::design::title(format!(
+                "{} · {}",
+                run.definition.name,
+                firing_state_label(firing, calendar)
+            ))
+            .into(),
+            crate::design::caption(self.run_facts(run, calendar)).into(),
+            run_actions(run, busy),
+        ];
+        if firing.state.is_active() && run.chat_detached {
+            page.push(crate::design::caption("This chat is now managed from its own pane.").into());
+        }
+        if let Err(Some(reason)) = run_agent_for_open(run) {
+            page.push(crate::design::caption(reason).into());
+        }
+        // One that moved to another account says so among its reasons.
+        if firing
+            .account
+            .as_ref()
+            .is_some_and(|on| on.instead_of.is_none())
+            && let Some(on) = firing.describe_account(|id| self.account_name(id))
+        {
+            page.push(crate::design::caption(on).into());
+        }
+        page.extend(self.run_reasons(run));
+        page.extend(self.run_answer(run));
+        page
+    }
+
+    /// What started the run, when it ran and for how long, and where.
+    fn run_facts(&self, run: &RunDetail, calendar: &Calendar) -> String {
+        let firing = &run.firing;
+        let mut facts = vec![run_origin(firing, calendar)];
+        if let Some(started) = firing.started_ms {
+            facts.push(format!("Started {}", moment(calendar, started)));
+            if let Some(finished) = firing.finished_ms {
+                // One that was cut off or cancelled is dated by when cagents
+                // learned of it, which says nothing of how long it worked.
+                facts.push(match firing.state {
+                    FiringState::Succeeded | FiringState::Failed => format!(
+                        "Finished {} after {}",
+                        moment(calendar, finished),
+                        took(finished.saturating_sub(started))
+                    ),
+                    _ => format!("Ended {}", moment(calendar, finished)),
+                });
+            }
+        } else if firing.awaits_start() {
+            facts.push(format!(
+                "Waiting since {}",
+                moment(calendar, firing.created_ms)
+            ));
+        } else {
+            // One on a schedule is known by the time it was due.
+            if !matches!(firing.trigger, Trigger::Scheduled { .. }) {
+                facts.push(format!("Requested {}", moment(calendar, firing.created_ms)));
+            }
+            facts.extend(
+                firing
+                    .finished_ms
+                    .filter(|_| firing.state != FiringState::Skipped)
+                    .map(|finished| format!("Ended {}", moment(calendar, finished))),
+            );
+        }
+        // An item of the steward queue is worked on in its own worktree.
+        let target = run
+            .agent
+            .as_ref()
+            .map_or(&run.definition.agent.target, |agent| &agent.spec.target);
+        facts.push(crate::ui_controls::display_path(&target.directory).into_owned());
+        facts.join(" · ")
+    }
+
+    /// Why the run stopped, waits or never started, and what to do about it.
+    fn run_reasons<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+        let firing = &run.firing;
+        let failed = matches!(firing.state, FiringState::Failed | FiringState::Interrupted);
+        let reason = |text: &'a str| -> Element<'a, Action> {
+            if failed {
+                crate::design::failure(text)
+            } else {
+                crate::design::body(text).into()
+            }
+        };
+        let mut reasons = Vec::new();
+        if let Some(skip) = firing
+            .skip
+            .as_ref()
+            .filter(|_| firing.state == FiringState::Skipped)
+        {
+            reasons.push(crate::design::body(skip.why()).into());
+        }
+        let diagnostic = firing.diagnostic.as_deref();
+        reasons.extend(diagnostic.map(&reason));
+        // What else its agent's process reported.
+        reasons.extend(
+            run.run
+                .as_ref()
+                .and_then(|run| run.result.diagnostic.as_deref())
+                .filter(|other| diagnostic != Some(*other))
+                .map(&reason),
+        );
+        if firing.release_pending {
+            // Where that got stuck, what to do about it.
+            let stuck = self
+                .selected
+                .as_ref()
+                .filter(|selected| blocking_run(selected) == Some(firing.id))
+                .and_then(|selected| selected.blocked.as_deref());
+            reasons.push(
+                crate::design::body(stuck.unwrap_or(
+                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+                ))
+                .into(),
+            );
+        }
+        if firing
+            .account
+            .as_ref()
+            .is_some_and(|on| on.instead_of.is_some())
+            && let Some(on) = firing.describe_account(|id| self.account_name(id))
+        {
+            reasons.push(crate::design::body(on).into());
+        }
+        if firing.waits_for().is_some()
+            && !firing.trigger.follows_enabled()
+            && self.is_paused(firing.automation)
+        {
+            reasons.push(
+                crate::design::body(
+                    "The automation is paused, but this run was started by hand, so it still goes on.",
+                )
+                .into(),
+            );
+        }
+        reasons
+    }
+
+    /// What the run's agent said last.
+    fn run_answer<'a>(&'a self, run: &'a RunDetail) -> Vec<Element<'a, Action>> {
+        let Some(result) = run.run.as_ref().map(|run| &run.result) else {
+            return Vec::new();
+        };
+        let over = !run.firing.state.is_active();
+        if result.text.is_empty() {
+            // A terminal's run keeps nothing its agent said, and one that
+            // didn't finish says why instead.
+            let silent = run.firing.state == FiringState::Succeeded
+                && run
+                    .agent
+                    .as_ref()
+                    .is_some_and(|agent| agent.spec.surface == Surface::Chat);
+            return silent
+                .then(|| {
+                    crate::design::caption("The agent finished without a final message.").into()
+                })
+                .into_iter()
+                .collect();
+        }
+        let mut answer = Vec::new();
+        if over && run.firing.state != FiringState::Succeeded {
+            answer.push(crate::design::caption("The last thing its agent said:").into());
+        }
+        answer.push(self.run_result.view());
+        if result.truncated {
+            answer.push(
+                crate::design::caption("This result was shortened to keep history bounded.").into(),
+            );
+        }
+        answer
+    }
+}
+
+/// The run's commands, above what it said so that a long answer doesn't put
+/// them out of reach.
+fn run_actions<'a>(run: &RunDetail, busy: bool) -> Element<'a, Action> {
+    let firing = &run.firing;
+    let mut actions = vec![
+        crate::ui_controls::button::secondary("Open agent")
+            .id(open_run_agent_id(firing.id))
+            .on_press_maybe(
+                (!busy && run_agent_for_open(run).is_ok()).then_some(Action::OpenSession),
+            )
+            .into(),
+    ];
+    // It goes with the run, so it is last: nothing moves under the pointer
+    // when the run finishes.
+    if firing.state.is_active() {
+        actions.push(
+            crate::ui_controls::button::secondary("Cancel run")
+                .id(cancel_run_id(firing.id))
+                .on_press_maybe((!busy && can_cancel_run(run)).then_some(Action::CancelRun {
+                    automation: firing.automation,
+                    firing: firing.id,
+                }))
+                .into(),
+        );
+    }
+    widget::row::with_children(actions)
+        .spacing(space::S)
+        .wrap()
+        .into()
+}
+
+/// What started the run, and for a scheduled one the time it was due.
+fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
+    match &firing.trigger {
+        // A group's state gives its times.
+        Trigger::Scheduled { .. } if firing.skipped_occurrences.is_some() => "Scheduled".into(),
+        Trigger::Scheduled { occurrence } => {
+            format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
+        }
+        Trigger::Manual { .. } => "Run by hand".into(),
+        trigger => event_label(trigger),
+    }
+}
+
+/// How long something took, to the unit a reader would give it in.
+fn took(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => "less than a second".into(),
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, _) => format!("{minutes} min"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn how_long_a_run_took_reads_in_one_or_two_units() {
+        for (milliseconds, said) in [
+            (400, "less than a second"),
+            (41_900, "41 s"),
+            (14 * 60_000 + 59_000, "14 min"),
+            (3_600_000, "1 h"),
+            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
+        ] {
+            assert_eq!(took(milliseconds), said);
+        }
+    }
+}

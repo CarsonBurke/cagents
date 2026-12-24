@@ -60,6 +60,33 @@ are listed there too, if there are any.
   projects keep their identity and channels. `cagents project open PATH` and
   `cagents channel spawn --repository PATH` accept the same folders.
 
+### Trust a project in chats
+
+A repository can carry configuration for the agents that work in it. Claude Code, Codex and Muse hold part of it back until you say you trust the folder. In chats, cagents trusts every project you added, and its worktrees, so you aren't asked. A folder that isn't one of your projects, a repository nested inside one, and your home folder aren't trusted this way.
+
+> [!IMPORTANT]
+> A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks and MCP servers run on your computer. Read what it brings first, or turn this off.
+
+To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects, so you can turn one off or change an answer; a change applies to the project's next chat.
+
+| Provider | What trusting a project turns on in a chat |
+| --- | --- |
+| Claude Code | The permission rules and extra folders in the project's `.claude/settings.json` and `.claude/settings.local.json`, and MCP servers in `.mcp.json` that run a command for their headers. Its hooks and other MCP servers run in a chat either way. Hooks and MCP servers that belong to one of the project's subagents stay off until you trust the folder in Claude Code itself |
+| Codex | The project's `.codex` folder: its settings, MCP servers, hooks and command rules |
+| Muse | The project's own settings, skills, rules and hooks |
+| Antigravity, Oh My Pi | Nothing. They hold nothing back in a chat |
+
+- cagents trusts the project for that one chat and doesn't change the provider's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
+- If you already answered in the provider, that answer stands, including one not to trust the project in Codex or Muse, whatever the switch in cagents says.
+- Trusting a project, or not, doesn't change a chat's permission mode by itself: it starts in the mode shown beside the message box. A project you trust can set one in its own configuration, as it can add rules. In Codex, a chat whose mode nothing sets stays read-only until you choose another, where Codex's terminal lets a trusted project be edited.
+- A terminal is the provider's own app, so its own question appears there.
+- An agent that may write in the project can change what it brings, so the next chat you start there has those rules too, as it would in the provider's own terminal.
+- Codex can't start in a project it trusts while the project's `.codex/config.toml` isn't valid TOML. Such a chat starts without the project's trust instead, and names the file to correct.
+- cagents never trusts a project for an agent that another agent started. Its chat says what is off, and has it once you trust the project in the provider itself. One exception: a conversation such an agent had in a terminal you have since closed is yours like any other when you resume it, because cagents no longer knows who started it.
+- A permission rule that holds a password or key, such as an approved command with a token in it, isn't passed to Claude Code, so that command asks again.
+- A submodule, or a repository made with `--separate-git-dir`, that you added as a project of its own isn't trusted. The provider starts there as it does without cagents.
+- Chats started from your phone, by an automation or on a linked computer can't ask. They follow the settings of the computer they run on, and say what is off if the project isn't trusted.
+
 ### Open terminals, chats and other panes
 
 - Each worktree has a horizontal strip of panes: terminals, native chats,
@@ -680,13 +707,23 @@ Worktrees pane with `Ctrl+Shift+E` and choose **New worktree…**. Name it, choo
 ### Names and locations for new worktrees
 
 Enter a branch name, a Linear issue ID such as
-`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. URLs use
-the issue ID and title slug without fetching Linear metadata.
+`APP-42`, or an `https://linear.app/.../issue/APP-42/title-slug` URL. With a
+[Linear key saved](#linear-tickets-from-the-cli), the dialog shows the issue's
+title, uses the branch name Linear suggests and links the new worktree to the
+issue, so `cagents linear issue --current` works there. **Name it APP-42** keeps
+what you typed as the branch instead. Without a key, or when Linear can't be
+reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
 a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one.
+
+What the new branch started from is also what its changes are compared with
+afterwards. Once another branch shares a later commit with it, such as `main`
+after the branch beneath a stacked one was merged there, that one is used, so
+that only the branch's own changes show. The name is kept as
+`branch.<name>.cagents-base` in the repository's Git configuration.
 
 New worktrees go under `.worktrees/` in the repository by default; Settings
 accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
@@ -1282,7 +1319,12 @@ cagents work rm fix/login --discard --yes    # delete unsaved changes
 cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
+cagents work restore 1767225600000-0123456789ab  # bring one back
 ```
+
+The plan is bound to the content it judged. `--dry-run --json` returns its
+token, and `--token` makes the removal refuse if anything changed since that
+plan.
 
 ### Remove every landed worktree
 
@@ -1312,13 +1354,53 @@ names those and fails. Remove a worktree that stays by naming its branch.
 Commits only its own reflog still reaches, such as those a `git reset --hard`
 left behind, go with a worktree, as they do when Git removes one.
 
+### Delete finished worktrees by themselves
+
+On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
+the daemon deletes worktrees whose work is done, with or without a window open.
+It is off until you turn it on, and applies to every project on that computer.
+A worktree goes only if all of this holds:
+
+- its branch counts as **Landed** on the Work board, everything in it is in the
+  default branch, and you haven't pinned its card
+- for a day, nothing was committed, its pull request didn't change, and no file
+  or folder at its top level did
+- it lies in the project's worktree directory, and isn't locked
+- no pane, agent or automation opens in it, even one that is stopped or turned
+  off, and none of your programs on that computer is in it
+- `cagents work rm --landed` would remove it: there are no uncommitted changes,
+  untracked files or ignored files outside folders that tools recreate
+
+Its branch always stays, so `git worktree add` brings the worktree back. Files
+in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
+not kept.
+
+The daemon looks every 10 minutes and deletes one worktree at a time, with a
+rest after each. Its log names each one it deleted, and why a finished one
+stays.
+Turning the setting off stops it before the next one.
+
+Everything is checked again right before the deletion. A program outside cagents
+that starts writing into the worktree in the moment Git deletes it can still
+lose what it writes. The daemon also can't see a container that has the folder
+mounted, another user's programs, or another computer that shares the disk.
+Lock a worktree that any of these uses, with `git worktree lock`, or leave the
+setting off.
+
 ### Restore what a removal kept
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project, on the
-device it was taken on. The plan is bound to the content it judged.
-`--dry-run --json` returns its token, and `--token` makes the removal refuse if
-anything changed since that plan.
+`cagents work restore SNAPSHOT` makes the removed worktree again at the same
+path, with its staged, changed and new files; `cagents work snapshots` lists the
+names. It is on its branch again, which is made anew if it went too. If the branch
+has moved on or is checked out elsewhere, the worktree is on the commit it was on
+and on no branch. Nothing happens if something is at the path now. Ignored files,
+such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+`post-checkout` hook doesn't run, since it could get in the way of your files.
+Only you can restore a worktree, not an agent.
+
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+work into another worktree of the project, run `git stash apply --index REF` there,
+on the device it was taken on.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1415,7 +1497,7 @@ overlapping deadline is skipped rather than queued behind it.
 
 You get a notification on this computer when a scheduled run is skipped, whether
 cagents could not start it in time or the run before it hadn't finished. It opens
-the automation, whose history says which, and where **Run now** makes up for it.
+the automation, whose history says why, and where **Run now** makes up for it.
 A scheduled run that fails before its agent starts, as when its first command
 times out, is told of the same way. There is at most one a day for each
 automation; its history lists every such run. A precheck that says no is not a
@@ -1430,8 +1512,8 @@ automatically. Precheck supervision uses two short-lived helper processes per
 active precheck, with at most four prechecks at once. A scheduled run that is due
 while four are running waits for one to end, for up to 15 minutes.
 
-A run that reaches the limit on concurrent agent runs is not failed. It stays
-**Queued** and its details say how many runs hold the slots. It starts when
+A run that reaches the limit on concurrent agent runs is not failed. It reads
+**Waiting for an agent slot** and its details say how many runs hold the slots. It starts when
 another run ends and frees a slot, and within a minute when a slot frees some
 other way. Deadlines that pass meanwhile are skipped as overlapping, and only
 the automation's name can be edited while the run waits. Cancel the run to stop
@@ -1627,10 +1709,12 @@ The definition is saved separately from schedules. The request appears in the
 chat that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that chat,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose chat isn't open appears at the top of
-the window while that project is shown. You get one notification too, unless you
-turned off the ones for agents that need you or are looking at the chat. **Review request** opens **Approve scheduled work?** with the saved prompt,
-schedule and timezone, directory, channel, account, model, permissions, and any
+window shows. A request whose chat isn't open has its own row under its
+project in the sidebar, which opens the review from any project, and appears at
+the top of the window while its project is shown. You get one notification too,
+unless you turned off the ones for agents that need you or are looking at the
+chat. **Review request** opens **Approve scheduled work?** with the saved
+prompt, schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting chat
 receives that decision without asking you to copy a terminal command.
@@ -1722,7 +1806,8 @@ worktrees by their paths.
 
 The steward queue holds branches and pull requests you marked for an agent to
 take further. Mark them in the Candidates list, on their page, on a pull
-request's page or with `cagents work steward add`, in one of two ways:
+request's page, in a worktree's menu in the sidebar or in Worktrees, or with
+`cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. Marking
 starts nothing by itself: an automation of yours does, once you choose **When
 the steward queue has items** under **Starts** in its editor and turn it on.
@@ -1967,10 +2052,24 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
+- Unsaved edits are kept in a private file on this computer while you type. If
+  the app or the computer goes down, opening the file again brings them back as
+  unsaved edits, and you choose between them and the file.
+- A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor or terminal.
+
+### Typing
+
+- **Tab** and **Shift+Tab** indent and outdent the selected lines, and **Enter**
+  keeps the indentation, in the style the file or its `.editorconfig` uses.
+- An opening bracket or quote brings its closing one, or goes around the
+  selection. Turn off **Close brackets and quotes** in Settings to type both.
+  The bracket beside the caret and the one it pairs with are outlined.
+- **Ctrl+/** (**Cmd+/** on macOS) turns the selected lines into comments and
+  back. **Ctrl+Shift+Up** / **Ctrl+Shift+Down** moves them past the line above or below.
 
 ### Find and replace in a file
 
@@ -2002,9 +2101,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
   palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
-  unless macOS uses it to switch input sources; arrow keys choose a
+  unless macOS uses it to switch input sources, where **Option+Escape** does; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+  **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
+  its language server does.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
   definition, a line or another file took you away, and **Alt+Right** goes forward
   again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
@@ -2583,9 +2684,9 @@ scraping, a most-recent-session lookup, or a fork, and there is no
 chat chooser or ID to copy. A confirmed fresh OMP session can switch
 before it has saved a chat: cagents waits for the replacement's
 resumable identity before stopping the source. Missing or ambiguous identities
-leave the terminal intact; for OMP, Claude and Muse, resume the exact
-chat in the provider CLI and retry. An unrelated, unmanaged terminal
-without a proven identity is never touched. Managed Codex threads keep their identity
+leave the terminal intact; for OMP, Claude and, except on macOS, Muse, resume
+the exact chat in the provider CLI and retry. An unrelated, unmanaged
+terminal without a proven identity is never touched. Managed Codex threads keep their identity
 across native and CLI views automatically.
 
 - **OMP and Claude** use a stop-and-resume handoff: active work is interrupted,
@@ -2600,11 +2701,15 @@ across native and CLI views automatically.
   Client Protocol server, `agy acp`, which cagents always runs with telemetry
   off. A terminal offers **Switch to chat** only once its command names its
   chat, as `agy --conversation ID` does, since `agy` reports no other
-  sign of which chat it is in. Antigravity has no accounts of its own
-  in cagents: chats use the Google sign-in `agy` keeps in `~/.gemini`, and
-  **Sign in** in the Accounts pane runs `agy acp --login`.
-- **Muse** uses the same stop-and-resume handoff. Before returning to the
-  terminal, choose a permission mode in chat that Muse's terminal also has.
+  sign of which chat it is in. On macOS such a terminal can't switch,
+  as cagents can't confirm there that `agy` is still in that chat.
+  Antigravity has no accounts of its own in cagents: chats use the Google
+  sign-in `agy` keeps in `~/.gemini`, and **Sign in** in the Accounts pane runs
+  `agy acp --login`.
+- **Muse** uses the same stop-and-resume handoff, except on macOS, where its
+  terminal can't switch for the same reason as Antigravity's. Before returning
+  to the terminal, choose a permission mode in chat that Muse's terminal also
+  has.
 - **Codex** threads use a cagents-owned local server, so native and CLI views
   attach to the same thread, even mid-response, and switching keeps drafts,
   attachments, and pending native commands. A Codex terminal can switch to
@@ -2690,10 +2795,10 @@ and path so the producer can supply a concrete supported image.
   below the text says when part of the chat isn't searched.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
-  and `Ctrl+End` move the chat.
+  and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
 - While an agent is working, messages you send wait in the queue above the
   composer. `Up` in an empty composer (or `Alt+Up` with a draft) takes the
-  newest one back to edit. Escape in the composer interrupts active
+  newest one back to edit, and `Ctrl+Up` (`Cmd+Up` on macOS) takes them all. Escape in the composer interrupts active
   work when no picker is open. With Claude Code 2.1.323 or later, background
   subagents keep running and can each be stopped on their own; an older one
   ends them with the turn, so Escape asks for a second press first. `Ctrl+End` returns to the latest messages;
@@ -2784,9 +2889,10 @@ it, and provider session storage remains the source for resumed history.
 
 ### Find, copy and paste in a terminal
 
-- **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
-  navigate matches; the search controls can match case. The current match has
-  a stronger highlight than the other matches.
+- **Ctrl+Shift+F** searches retained terminal scrollback, starting at the newest
+  match in view or above it. **Enter** and **Shift+Enter** navigate matches; the
+  search controls can match case. The current match has a stronger highlight than
+  the other matches.
 - **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
   **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
   go to the previous and next command, in a shell that marks its prompts: fish
@@ -2811,6 +2917,13 @@ it, and provider session storage remains the source for resumed history.
 
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
+
+### After the computer restarts
+
+A shell or command pane that starts again, by itself or with **Retry**, first
+shows the end of what it last printed, above a line that says where it started
+again. The programs that ran in it are not started again. Output is recorded
+for this in a private log per terminal, which keeps the newest 1 MiB at most.
 
 ### Search a finished terminal
 

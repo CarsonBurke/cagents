@@ -34,8 +34,14 @@ permissions:
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
-  # with the newest. A dispatched run waits for, and replaces, no other.
-  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  # with the newest. Runs of main take turns by number in two groups, so that
+  # while one tests, what landed since already compiles. A dispatched run waits
+  # for, and replaces, no other.
+  group: >-
+    rust-${{ github.event_name != 'push' && github.run_id
+    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even'
+    || 'main-odd' }}
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0
@@ -49,7 +55,7 @@ jobs:
   lane:
     name: Rust ${{ matrix.lane }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 74
     strategy:
       fail-fast: false
       matrix:
@@ -210,6 +216,13 @@ jobs:
         if: steps.plan.outputs.needed == 'true'
         timeout-minutes: 14
         run: python3 -I -B scripts/rust-ci test ${{ matrix.lane }}
+
+      # Tests turn on features the product lacks, so this compiles what they can't
+      # vouch for. After a failed test too, so that one run says all it can.
+      - name: Check the executable as it ships
+        if: steps.build.outcome == 'success' && !cancelled()
+        timeout-minutes: 14
+        run: python3 -I -B scripts/rust-ci shipped ${{ matrix.lane }}
 
       - name: Record the verdict
         if: always() && steps.plan.outputs.needed == 'true'

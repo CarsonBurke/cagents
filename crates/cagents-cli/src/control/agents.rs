@@ -11,7 +11,7 @@ use cagents::{
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
-    terminal::ipc::capabilities::Capability,
+    terminal::ipc::{capabilities::Capability, named::AgentLost},
     workspace_model::primary_checkout,
 };
 mod console;
@@ -246,7 +246,12 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
 }
 
 /// A compact row for an agent, separate from the full record printed by `agent status`. `created_at` is in Unix seconds.
-fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> Value {
+fn summary_row(
+    summary: &Summary,
+    projects: &[ModelProject],
+    stopped: &[AgentLost],
+    detail: Detail,
+) -> Value {
     use super::fields::{Row, seconds, word};
     let agent = &summary.agent;
     let target = &agent.spec.target;
@@ -266,6 +271,7 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
         .put("account", &agent.spec.account)
         .put("state", word(summary.state))
         .put("run", summary.run)
+        .put("stopped", stopped_note(summary, stopped))
         .put(
             "project",
             projects
@@ -286,8 +292,14 @@ fn summary_row(summary: &Summary, projects: &[ModelProject], detail: Detail) -> 
 /// tell their agent and run IDs apart. A project every agent works in is
 /// named once, after the rows, and their directories are shown relative to
 /// it; agents across projects each name theirs and show directories whole.
-fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -> String {
+fn list_human(
+    summaries: &[Summary],
+    projects: &[ModelProject],
+    stopped: &[AgentLost],
+    program: &str,
+) -> String {
     use super::format;
+    let others = other_stopped(summaries, stopped);
     // Handles name an agent or a run, so a prefix must tell both apart.
     let handles = Handles::among(summaries, &[]);
     let project_of = |summary: &Summary| {
@@ -334,6 +346,9 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
                     Some(root) if directory == root => String::new(),
                     root => format::location(directory, root),
                 },
+                stopped_note(summary, stopped)
+                    .map(format::plain)
+                    .unwrap_or_default(),
             ]
         })
         .collect();
@@ -346,9 +361,14 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "RUN",
             "PROJECT",
             "DIRECTORY",
+            "STOPPED",
         ],
         rows,
-        "No open agents",
+        if others.is_empty() {
+            "No open agents"
+        } else {
+            "No open agents started from here"
+        },
     );
     if let Some((name, root)) = &single {
         let location = format::location(root, None);
@@ -364,6 +384,25 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
                 format::plain(name)
             ));
         }
+    }
+    if !others.is_empty() {
+        // Those outside the list above are known only by their whole IDs.
+        let rows = others
+            .iter()
+            .map(|lost| {
+                [
+                    lost.agent.to_string(),
+                    lost.name.as_deref().map(format::plain).unwrap_or_default(),
+                    format::plain(&lost.why),
+                ]
+            })
+            .collect();
+        out.push_str("\n\nOther agents that stopped:\n");
+        out.push_str(&format::sparse_table(
+            ["AGENT", "NAME", "STOPPED"],
+            rows,
+            "",
+        ));
     }
     // One agent is named in its hints; several leave the choice.
     let handle = |wanted: &dyn Fn(&Summary) -> bool| {
@@ -393,11 +432,84 @@ fn list_human(summaries: &[Summary], projects: &[ModelProject], program: &str) -
             "lists what it asks",
         ));
     }
+    if let Some(agent) = handle(&|summary| {
+        // An uncertain run is continued by its own ID, as the refusal says.
+        summary.state != State::Interrupted && stopped_note(summary, stopped).is_some()
+    }) {
+        steps.push((
+            format!("{program} agent send {agent} PROMPT"),
+            "goes on with one that stopped",
+        ));
+    }
+    if !others.is_empty() {
+        steps.push((
+            format!("{program} resume"),
+            "lists the other conversations that can be reopened",
+        ));
+    }
     if !steps.is_empty() {
         out.push('\n');
         out.push_str(&format::hint(&steps));
     }
     out
+}
+
+/// How long a list or status may wait to learn why agents stopped.
+const STOPPED_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Said when it couldn't be learned in that time.
+const STOPPED_UNKNOWN: &str = "Couldn't check whether anything was cut off";
+
+/// Why the agent of `summary` stopped, once its run is over: one still going
+/// is taken up by itself.
+fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+    stopped
+        .iter()
+        .find(|lost| lost.agent == summary.agent.id)
+        .filter(|_| summary.state.is_terminal())
+        .map(|lost| lost.why.as_str())
+}
+
+/// The agents that stopped and `summaries`, the caller's own, leaves out. The
+/// person may read those another agent or an automation started.
+fn other_stopped<'a>(summaries: &[Summary], stopped: &'a [AgentLost]) -> Vec<&'a AgentLost> {
+    stopped
+        .iter()
+        .filter(|lost| {
+            summaries
+                .iter()
+                .all(|summary| summary.agent.id != lost.agent)
+        })
+        .collect()
+}
+
+/// The command that goes on with an agent that stopped after `run`: its
+/// owner's next message, or reopening its conversation for anyone else, unless
+/// it is `open` already and goes on in its pane.
+fn go_on(agent: &Agent, run: &Run, own: bool, open: bool, program: &str) -> Option<String> {
+    if !own {
+        let HostedSession::Chat(session) = agent.session.as_ref().filter(|_| !open)? else {
+            return None;
+        };
+        return Some(format!("{program} resume {}", session.id));
+    }
+    let uncertain = if run.state == State::Interrupted {
+        format!(" --acknowledge-interrupted {}", run.id)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{program} agent send {}{uncertain} PROMPT",
+        agent.id
+    ))
+}
+
+/// A status with `line` after its first, before what the run printed.
+fn with_second_line(lines: &str, line: &str) -> String {
+    match lines.split_once('\n') {
+        Some((head, rest)) => format!("{head}\n{line}\n{rest}"),
+        None => format!("{lines}\n{line}"),
+    }
 }
 
 /// How long naming an accepted run may wait on the agent list.
@@ -1030,6 +1142,24 @@ impl Session {
         )
     }
 
+    /// Why agents the caller may read stopped, where the daemon knows, or
+    /// `None` if it couldn't say. One that predates the question knows of
+    /// none, rather than have every listing say so until it is updated. A run
+    /// that succeeded says nothing of the command its agent had left running,
+    /// which ended with the daemon or the computer. Read only briefly.
+    fn stopped(&mut self) -> Option<Vec<AgentLost>> {
+        let authority = self.context.authority.clone();
+        let deadline = Instant::now() + STOPPED_TIMEOUT;
+        match self.client().ok()?.agents_lost(authority, deadline) {
+            Ok(lost) => Some(lost.unwrap_or_default()),
+            Err(_) => {
+                // A late reply must not answer this session's next request.
+                self.connection = None;
+                None
+            }
+        }
+    }
+
     fn summaries(&mut self) -> Result<&[Summary], AppError> {
         if self.summaries.is_none() {
             let Reply::Listed(summaries) = self.call(Operation::List)? else {
@@ -1571,10 +1701,41 @@ pub(super) fn execute_with_context(
             let members = session.members(&[status.agent.id]);
             let member = member_of(&members, status.agent.id);
             let now = super::sessions::now_ms();
-            let human = with_standing(status.lines(false, show, handles, true), member, now);
+            let mut human = with_standing(status.lines(false, show, handles, true), member, now);
             let mut data = status.data();
             data["timed_out"] = json!(false);
             standing_json(&mut data, member, now);
+            if status.run.state.is_terminal() {
+                match session.stopped() {
+                    Some(stopped) => {
+                        if let Some(lost) =
+                            stopped.iter().find(|lost| lost.agent == status.agent.id)
+                        {
+                            let own = session
+                                .summaries()?
+                                .iter()
+                                .any(|summary| summary.agent.id == status.agent.id);
+                            let open = member.is_some_and(|member| !member.exited);
+                            let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
+                            if let Some(command) = go_on(
+                                &status.agent,
+                                &status.run,
+                                own,
+                                open,
+                                &super::format::program(),
+                            ) {
+                                line.push_str(&format!("\nGo on with `{command}`"));
+                            }
+                            human = with_second_line(&human, &line);
+                            data["stopped"] = json!(lost.why);
+                        }
+                    }
+                    None => {
+                        human = with_second_line(&human, STOPPED_UNKNOWN);
+                        data["stopped_unknown"] = json!(true);
+                    }
+                }
+            }
             Ok(CommandOutput {
                 command: "agent.status",
                 data,
@@ -1595,17 +1756,33 @@ pub(super) fn execute_with_context(
                     .map(|(_, projects)| projects)
                     .unwrap_or_default()
             };
-            let human = list_human(&summaries, &projects, &super::format::program());
+            let read = session.stopped();
+            let unknown = read.is_none();
+            let stopped = read.unwrap_or_default();
+            let mut human = list_human(&summaries, &projects, &stopped, &super::format::program());
+            if unknown {
+                human = format!("{human}\n{STOPPED_UNKNOWN}");
+            }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
             let rows = summaries
                 .iter()
-                .map(|summary| summary_row(summary, &projects, detail))
+                .map(|summary| summary_row(summary, &projects, &stopped, detail))
                 .collect();
-            let data = match detail {
+            let mut data = match detail {
                 Detail::Sparse => json!({ "agents": rows }),
                 Detail::Complete => json!({"agents": super::fields::select(rows, &fields)}),
             };
+            let others = other_stopped(&summaries, &stopped);
+            if !others.is_empty() {
+                data["other_stopped"] = others
+                    .iter()
+                    .map(|lost| json!({"id": lost.agent, "name": lost.name, "stopped": lost.why}))
+                    .collect();
+            }
+            if unknown {
+                data["stopped_unknown"] = json!(true);
+            }
             Ok(CommandOutput {
                 command: "agent.list",
                 data,
@@ -2129,7 +2306,7 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     if !refused(&error) {
         error.message = format!(
             "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-            error.message
+            error.message.trim_end_matches('.')
         );
     }
     with_detail(&mut error, "idempotency_key", json!(key));

@@ -299,7 +299,8 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
     Ok(lease.as_raw_fd())
 }
 
-/// Git lock files are evidence, never debris this service is entitled to remove.
+/// Git lock files are evidence, never debris this service is entitled to
+/// remove. The daemon removes those from before the computer started.
 fn git_locks_present(common: &Path) -> io::Result<bool> {
     pub(super) fn walk(path: &Path, depth: usize) -> io::Result<bool> {
         if depth > 64 {
@@ -1055,6 +1056,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 let mut upstream = self.set_upstream_command(&journal.request)?;
                 upstream.inherited_lease = Some(inherited_worktree_lease(&lease)?);
                 self.run_checked(&upstream, cancellation)?;
+            }
+            // Only the branch view reads it, so the worktree is as good
+            // without it.
+            if journal.existing_branch_oid.is_none()
+                && journal.pr_checkout.is_none()
+                && !cancellation.is_cancelled()
+                && let Err(error) = self.record_base(&journal.request, &lease, cancellation)
+            {
+                tracing::warn!(%error, "could not note what the new branch was started from");
             }
             // Keep Git's operation-id lock until after durable settlement. It is
             // ownership evidence, not permission to replay or mutate on restart.

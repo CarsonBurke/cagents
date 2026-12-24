@@ -57,7 +57,7 @@ impl FileHost {
 
     /// Whether the pane's files are on this computer, so that what only this
     /// computer has (a directory lease, a filesystem watch, crash-recovery
-    /// custody, language servers, an external editor) applies to them.
+    /// custody, language servers) applies to them.
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local)
     }

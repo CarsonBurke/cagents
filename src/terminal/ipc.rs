@@ -702,7 +702,7 @@ pub const TERMINAL_CLOSE_SOURCE_ABSENT: &str =
 pub const CANDIDATE_LINE_PROTOCOL: u16 = 128;
 
 mod failure;
-pub use failure::{Admission, FailureClass, RetryAdvice};
+pub use failure::{Admission, DISK_FULL, FailureClass, RetryAdvice, says_disk_is_full};
 mod peer_encoding;
 pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_MERGES,

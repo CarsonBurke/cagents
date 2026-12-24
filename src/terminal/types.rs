@@ -21,8 +21,8 @@ pub struct TerminalConfig {
     pub minimum_contrast: TerminalMinimumContrast,
     pub command_capacity: usize,
     pub pty_capacity: usize,
-    /// Cap on PTY bytes per transcript, including output already on disk.
-    /// When output crosses the cap, the writer appends a truncation marker.
+    /// The most output a transcript holds, including what is already on disk.
+    /// Its older half makes room for more, which a marker at its start says.
     pub transcript_max_bytes: u64,
     /// Exact native execution environment for a host-owned CLI replacement.
     /// Never serialized with the terminal's durable launch recipe.

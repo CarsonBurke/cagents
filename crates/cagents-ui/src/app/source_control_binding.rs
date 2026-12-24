@@ -748,11 +748,46 @@ impl Cagents {
         &self,
         key: &ActiveWorktreeKey,
     ) -> Option<crate::repository::Oid> {
-        let head = self.sidebar_state.amended_commit(key).or_else(|| {
-            self.source_control_model(key)
-                .and_then(|source| source.head_oid.as_deref())
-        })?;
-        crate::repository::Oid::parse_object(head).ok()
+        self.sidebar_state
+            .commit_to_amend(self.source_control_model(key)?)
+    }
+
+    /// The commit of what is staged in `key`'s checkout, held to what the
+    /// panel shows of it.
+    pub(super) fn commit_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        message: String,
+        amend: bool,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: key.canonical_path.clone(),
+                message,
+            },
+            amend,
+            amends: self.commit_to_amend(key).filter(|_| amend),
+            shown: self
+                .source_control_model(key)
+                .map(SourceControlModel::shown_checkout),
+        }
+    }
+
+    /// The `--continue` of the step the panel shows `key`'s checkout at.
+    pub(super) fn continue_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        kind: crate::repository::OperationKind,
+        message: Option<String>,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Continue {
+            worktree: key.canonical_path.clone(),
+            kind,
+            message,
+            shown: self
+                .source_control_model(key)
+                .and_then(SourceControlModel::shown_step),
+        }
     }
 
     /// Reads the last commit's message for a draft that is to amend it and
@@ -1069,6 +1104,23 @@ impl Cagents {
         + Send
         + 'static,
     ) -> Task<Message> {
+        self.mutation_work(key, operation, action, move |cancellation| {
+            report(cagents_source_control::answer_repository(
+                request,
+                cancellation,
+            ))
+        })
+    }
+
+    /// As [`Self::mutation_task`], for one that takes several requests: `work`
+    /// asks them off the UI thread and reports on them all.
+    pub(super) fn mutation_work(
+        &self,
+        key: ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        action: MutationOperation,
+        work: impl FnOnce(&CancellationToken) -> (Option<MutationReport>, bool) + Send + 'static,
+    ) -> Task<Message> {
         let mutation = self
             .source_control_mutations
             .get(&key.canonical_path)
@@ -1085,10 +1137,7 @@ impl Cagents {
         };
         let run = cosmic::task::future(async move {
             let joined = tokio::task::spawn_blocking(move || {
-                let (outcome, committed) = report(cagents_source_control::answer_repository(
-                    request,
-                    &cancellation,
-                ));
+                let (outcome, committed) = work(&cancellation);
                 let outcome = if cancellation.is_cancelled() {
                     outcome.map(MutationReport::cancelled)
                 } else {

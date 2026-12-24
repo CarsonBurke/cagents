@@ -21,6 +21,9 @@
 mod board;
 mod census;
 mod conversations;
+#[cfg(target_os = "linux")]
+mod dead_locks;
+pub(in crate::host) mod finished;
 mod forge;
 mod holders;
 mod items;
@@ -302,6 +305,8 @@ struct Tracked {
     /// When a scan that re-read every worktree last finished. Most scans
     /// read only what an event moved, so a recent one is not a fresh board.
     last_full_scan: Option<Instant>,
+    /// Whether the watcher has reported on this project yet.
+    registered: bool,
     /// Whether the watcher covers everything this project asked it to.
     covered: bool,
     /// With Git's bookkeeping watched, the worktrees whose own files are
@@ -364,6 +369,7 @@ impl Tracked {
             urgent: false,
             last_scan: None,
             last_full_scan: None,
+            registered: false,
             covered: false,
             unwatched: None,
             watch_recoverable: false,
@@ -998,6 +1004,8 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
+    #[cfg(target_os = "linux")]
+    dead_locks: dead_locks::Held,
     cancellation: CancellationToken,
 }
 
@@ -1453,6 +1461,8 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
+            #[cfg(target_os = "linux")]
+            dead_locks: dead_locks::Held::default(),
             store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation: CancellationToken::new(),
@@ -2127,6 +2137,10 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
+                #[cfg(target_os = "linux")]
+                self.0
+                    .dead_locks
+                    .clear(&job.repository, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
@@ -2672,6 +2686,8 @@ impl Scanner {
             let Some(change) = changes.get(&tracked.id) else {
                 continue;
             };
+            let first =
+                change.coverage.is_some() && !std::mem::replace(&mut tracked.registered, true);
             if let Some(covered) = change.coverage {
                 tracked.covered = covered;
                 tracked.watch_recoverable = change.recoverable;
@@ -2688,6 +2704,21 @@ impl Scanner {
                 let mut change = change.clone();
                 change.coverage = None;
                 change.error = None;
+                // The first registration names every worktree, but the first
+                // scan has read them. An edit in one whose files the plan
+                // doesn't ask to watch goes unseen a moment later too, so
+                // only a moved index, `HEAD` or configuration, which the
+                // rescan compares, is worth reading it again for.
+                if first
+                    && tracked.unwatched.is_some()
+                    && let Some(plan) = tracked.local.as_ref().and_then(|local| local.plan.as_ref())
+                {
+                    for worktree in &plan.worktrees {
+                        if worktree.interest() == git_watch::Interest::Metadata {
+                            change.worktrees.remove(&worktree.id);
+                        }
+                    }
+                }
                 tracked
                     .pending
                     .get_or_insert_with(Default::default)

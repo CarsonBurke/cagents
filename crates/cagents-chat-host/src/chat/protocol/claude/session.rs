@@ -981,6 +981,7 @@ impl Claude {
     pub(super) fn status(&mut self, busy: bool, detail: impl Into<String>, step: &mut Step) {
         self.activity.set_reserved(busy);
         if !busy {
+            self.trying_again = None;
             // Claude Code compacts only within a turn, so one that has
             // ended has stopped compacting, whatever it last said.
             self.activity.set_compacting(false);
@@ -1011,10 +1012,13 @@ impl Claude {
     }
     /// The status of the turn. A Stop decides the turn, and a compaction
     /// holds it until it ends: what else the turn reports meanwhile, such as
-    /// a queued message's progress, waits beneath them.
+    /// a queued message's progress, waits beneath them. A request that is made
+    /// again holds up either work.
     pub(super) fn turn_status(&self) -> Event {
         let detail = if self.stopping() {
             chat::TURN_STOPPING
+        } else if let Some(again) = &self.trying_again {
+            again
         } else if self.activity.is_compacting() {
             COMPACTING
         } else if self.compaction_failed {
@@ -1026,6 +1030,45 @@ impl Claude {
             &self.reported
         };
         self.activity.status(detail)
+    }
+    /// Claude Code's request failed and it makes it again by itself, which it
+    /// does for minutes when the network is gone. A first time that is soon
+    /// over says nothing. One of a subagent mostly comes as its tool's
+    /// progress instead.
+    pub(super) fn try_again(&mut self, frame: &Value, step: &mut Step) {
+        if frame["parent_tool_use_id"]
+            .as_str()
+            .is_some_and(|parent| !parent.is_empty())
+            || !self.activity.is_busy()
+        {
+            return;
+        }
+        let (Some(attempt), Some(most)) =
+            (frame["attempt"].as_u64(), frame["max_retries"].as_u64())
+        else {
+            return;
+        };
+        // Such as a wait for a usage limit, or for an answer that never began.
+        let long = most == 1 || frame["retry_delay_ms"].as_u64() >= Some(5_000);
+        if attempt < 2 && !long {
+            return;
+        }
+        let why = match frame["error_status"].as_u64() {
+            // It got no answer at all.
+            None => "Can't reach Claude",
+            Some(429) => "Claude is limiting requests",
+            Some(529) => "Claude is overloaded",
+            Some(500..) => "Claude's service has a problem",
+            Some(_) => "Claude's request failed",
+        };
+        self.trying_again = Some(chat::trying_again(why, attempt, most));
+        step.events.push(self.turn_status());
+    }
+    /// The model answers, so Claude Code no longer tries again.
+    pub(super) fn answered(&mut self, step: &mut Step) {
+        if self.trying_again.take().is_some() {
+            step.events.push(self.turn_status());
+        }
     }
     /// Claude Code's `system/status`: what the running turn is doing, or,
     /// as `null`, that what it last named is over. A frame that only
@@ -1044,10 +1087,17 @@ impl Claude {
         }
         match frame["status"].as_str() {
             Some("compacting") => {
+                let written = frame["compact_output_chars"].as_u64();
                 if self.activity.is_compacting() {
-                    // Claude Code repeats it while the compaction runs.
+                    // Claude Code repeats it while the compaction runs. Only
+                    // more of the summary shows that Claude answers.
+                    if written > self.compacted {
+                        self.compacted = written;
+                        self.answered(step);
+                    }
                     return;
                 }
+                self.compacted = written;
                 // Claude Code compacts only within a turn. One that it
                 // started by itself, such as for a background task's notice,
                 // or the one that takes the messages a Send now made way for,
@@ -1100,6 +1150,7 @@ impl Claude {
             return;
         }
         self.activity.set_compacting(false);
+        self.trying_again = None;
         self.compaction_failed = failed;
         step.events.push(self.turn_status());
     }

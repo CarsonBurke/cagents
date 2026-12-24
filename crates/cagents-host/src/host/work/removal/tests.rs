@@ -272,6 +272,101 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
+    let Some(root) = isolated("a_finished_worktree_goes_only_if_nothing_would_miss_it") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    let handle = fixture.service.handle();
+    let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
+    let card = Handle::card(&board, "landed").unwrap();
+    let judged = std::cell::Cell::new(0);
+    // The daemon stops at this judgement, if it comes to that.
+    let stops_at = std::cell::Cell::new(None);
+    let remove = |allowed: usize| {
+        judged.set(0);
+        let cancellation = CancellationToken::new();
+        let still = |_: &crate::work::Board, item: &crate::work::Item| {
+            assert_eq!(item.key, card.key);
+            judged.set(judged.get() + 1);
+            if stops_at.get() == Some(judged.get()) {
+                cancellation.cancel();
+            }
+            if judged.get() > allowed {
+                return Err("no longer allowed".into());
+            }
+            Ok(())
+        };
+        handle.remove_finished(&fixture.host, &card, &landed, still, &cancellation)
+    };
+    // As if nobody had been there for two days.
+    let age = || {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 60 * 60);
+        let times = std::fs::FileTimes::new().set_modified(then);
+        let entries = std::fs::read_dir(&landed).unwrap();
+        for path in entries
+            .map(|entry| entry.unwrap().path())
+            .chain([landed.clone()])
+        {
+            std::fs::File::open(path).unwrap().set_times(times).unwrap();
+        }
+    };
+    let stays = |allowed, why: &str| {
+        let error = remove(allowed).unwrap_err();
+        assert!(error.to_string().contains(why), "{error}");
+        assert!(landed.join("readme").exists());
+        error
+    };
+
+    stays(2, "changed within the last day");
+    age();
+    stays(0, "no longer allowed");
+    // Turned off while the worktree was being read.
+    let error = stays(1, "no longer allowed");
+    assert!(matches!(error, Stays::Passing(_)));
+    assert_eq!(judged.get(), 2);
+    // The daemon stops before the worktree is read, and after.
+    for judgement in [1, 2] {
+        stops_at.set(Some(judgement));
+        stays(2, "");
+        assert_eq!(judged.get(), judgement);
+    }
+    stops_at.set(None);
+
+    // An agent that isn't running would come back to it.
+    let db = rusqlite::Connection::open(root.join("data/registry.sqlite3")).unwrap();
+    db.execute(
+        "INSERT INTO agents(id,origin,record,closed)
+         VALUES('fixture','\"user\"',json_object('directory',?1),0)",
+        [landed.to_str().unwrap()],
+    )
+    .unwrap();
+    stays(2, "an agent");
+    db.execute("DELETE FROM agents WHERE id='fixture'", [])
+        .unwrap();
+
+    let note = landed.join("note");
+    std::fs::write(&note, "a person's\n").unwrap();
+    age();
+    let error = stays(2, "would lose");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::remove_file(&note).unwrap();
+    age();
+
+    let removed = remove(2).unwrap();
+    assert_eq!(removed.path, landed);
+    assert_eq!(removed.deleted_branch, None);
+    assert!(!landed.exists());
+    assert!(!fixture.worktrees().contains(".worktrees/landed"));
+    git(
+        &fixture.repository,
+        &["rev-parse", "--verify", "refs/heads/landed"],
+    );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn an_archived_automation_does_not_block_worktree_removal() {
     use crate::{
         agent::Provider,

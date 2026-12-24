@@ -34,9 +34,12 @@ use crate::{
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
         PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_file_tree, line_change_counts,
+        build_change_tree, line_change_counts,
     },
-    sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
+    sidebar::{
+        CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
+        toggle_folded,
+    },
     ui_controls::{CheckState, Holds, Icon, field, icon_button},
 };
 
@@ -495,6 +498,9 @@ pub struct AgentAsk {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    innermost: RepoPath,
     depth: usize,
     label: Box<str>,
     /// Index into [`State::files`] for a file row; `None` for a directory.
@@ -2097,9 +2103,12 @@ impl State {
                 ActionTask::none()
             }
             Action::ToggleDirectory(path) => {
-                if !self.collapsed_directories.remove(&path) {
-                    self.collapsed_directories.insert(path);
-                }
+                let innermost = self
+                    .rows
+                    .iter()
+                    .find(|row| row.file.is_none() && row.path == path)
+                    .map_or(&path, |row| &row.innermost);
+                toggle_folded(&mut self.collapsed_directories, &path, innermost);
                 self.clamp_file_viewport();
                 ActionTask::none()
             }
@@ -4024,7 +4033,7 @@ impl State {
     ) -> Element<'a, Action> {
         let state = (unknown == 0).then(|| CheckState::of(viewed, total));
         let all_viewed = state == Some(CheckState::Checked);
-        let collapsed = self.collapsed_directories.contains(&row.path);
+        let collapsed = is_folded(&self.collapsed_directories, &row.path, &row.innermost);
         let content = widget::row::with_children(vec![
             widget::Space::new()
                 .width(Length::Fixed(f32::from(
@@ -4048,7 +4057,7 @@ impl State {
             .name(format!(
                 "{} folder {}",
                 if collapsed { "Expand" } else { "Collapse" },
-                row.path.display()
+                row.innermost.display()
             ))
             .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
             .padding([0.0, space::XS])
@@ -4057,7 +4066,7 @@ impl State {
         widget::row::with_children(vec![
             folder.into(),
             viewed_control(
-                &row.path,
+                &row.innermost,
                 state,
                 if all_viewed {
                     "Mark folder not viewed"
@@ -5028,7 +5037,7 @@ fn visible_review_rows<'a>(
             }
             skip_below = None;
         }
-        if row.file.is_none() && collapsed.contains(&row.path) {
+        if row.file.is_none() && is_folded(collapsed, &row.path, &row.innermost) {
             skip_below = Some(row.depth);
         }
         true
@@ -5043,10 +5052,10 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
         .enumerate()
         .map(|(index, path)| (path, index))
         .collect();
-    build_file_tree(&paths)
+    build_change_tree(&paths)
         .into_iter()
         .map(|entry| Row {
-            label: entry.path.file_name().into_owned().into_boxed_str(),
+            label: entry.label.into_boxed_str(),
             file: if entry.directory {
                 None
             } else {
@@ -5054,6 +5063,7 @@ fn tree_rows(files: &[ReviewFile]) -> Vec<Row> {
             },
             depth: entry.depth,
             path: entry.path,
+            innermost: entry.innermost,
         })
         .collect()
 }
