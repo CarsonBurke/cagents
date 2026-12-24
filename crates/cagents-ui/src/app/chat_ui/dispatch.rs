@@ -3955,7 +3955,7 @@ impl Cagents {
                     .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
-                    self.refresh_sidebar_channels();
+                    self.refresh_limit_rows();
                 }
             }
             Action::RelabelTimes => {

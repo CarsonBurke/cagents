@@ -18,6 +18,8 @@ use crate::{
 pub(super) struct Waits {
     /// Those that rest until the person starts them, in any window.
     resting: Vec<LimitWaitView>,
+    /// Those that go on by themselves once there is usage.
+    waiting: Vec<LimitWaitView>,
     /// What the person just decided here, until the daemon answers.
     asking: Vec<(TerminalId, LimitWaitChange)>,
 }
@@ -36,9 +38,29 @@ fn rests(wait: &LimitWaitView) -> bool {
     matches!(wait.state, LimitWaitState::Overdue | LimitWaitState::Unsure)
 }
 
+fn goes_on(wait: &LimitWaitView) -> bool {
+    wait.state == LimitWaitState::Waiting
+}
+
+/// Puts what is now known of `chat` in `waits`.
+fn replace(waits: &mut Vec<LimitWaitView>, chat: TerminalId, wait: Option<LimitWaitView>) {
+    let at = waits.iter().position(|wait| wait.chat == chat);
+    match (at, wait) {
+        (Some(at), Some(wait)) => waits[at] = wait,
+        (Some(at), None) => {
+            waits.remove(at);
+        }
+        (None, Some(wait)) => waits.push(wait),
+        (None, None) => {}
+    }
+}
+
 impl Waits {
     fn all(&mut self, waits: Vec<LimitWaitView>) {
-        self.resting = waits.into_iter().filter(rests).collect();
+        let (resting, others): (Vec<_>, Vec<_>) = waits.into_iter().partition(rests);
+        self.resting = resting;
+        self.waiting = others;
+        self.waiting.retain(goes_on);
     }
 
     /// `chat` was resumed by the update's offer, so it no longer rests. The
@@ -126,7 +148,59 @@ fn not_started_notice(labels: &[String], why: &str) -> String {
 
 impl Cagents {
     pub(in crate::app) fn limit_waits_told(&mut self, waits: Vec<LimitWaitView>) {
-        self.update_resume.waits.all(waits);
+        self.change_waits(|known| known.all(waits));
+    }
+
+    /// Changes what is known of the waits, and the rows that say so.
+    fn change_waits(&mut self, change: impl FnOnce(&mut Waits)) {
+        let waits = &mut self.update_resume.waits;
+        let was = waits.waiting.clone();
+        change(waits);
+        if waits.waiting != was {
+            self.refresh_limit_rows();
+        }
+    }
+
+    /// The open chats that wait for usage, by their panes.
+    fn waiting_cards(&self) -> impl Iterator<Item = (CardId, &LimitWaitView)> {
+        self.update_resume.waits.waiting.iter().filter_map(|wait| {
+            let (card, _) = self.session_card(wait.chat)?;
+            (self.card_device(card) == DeviceKey::Primary).then_some((card, wait))
+        })
+    }
+
+    /// Marks the panes of the chats that wait for usage as stopped by their
+    /// limit. A chat reopened since says only that its last turn failed.
+    pub(in crate::app) fn mark_usage_waits(&mut self) {
+        let cards = self.waiting_cards().map(|(card, _)| card).collect();
+        self.sidebar_state.set_usage_waits(cards);
+    }
+
+    /// When a row of [`Self::waiting_facts`] next says something else.
+    pub(in crate::app) fn waiting_facts_change_at(&self, now: u64) -> Option<u64> {
+        self.waiting_cards()
+            .filter_map(|(_, wait)| wait.until_ms.filter(|until| *until > now))
+            .min()
+    }
+
+    /// What a row says of each open chat that waits for usage, with its pane. A
+    /// chat reopened since its limit hasn't hit it again, so only the daemon
+    /// knows of the wait.
+    pub(in crate::app) fn waiting_facts(
+        &self,
+    ) -> impl Iterator<Item = (CardId, TerminalId, crate::chat::unfinished::Fact)> + '_ {
+        let now = crate::chat::now_ms().unwrap_or_default();
+        self.waiting_cards()
+            .filter(|(card, _)| {
+                !matches!(
+                    self.cards.get(card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.turn_runs()
+                )
+            })
+            .map(move |(card, wait)| {
+                let fact = crate::usage_limit::waiting_fact(wait.until_ms, wait.back, now);
+                (card, wait.chat, fact)
+            })
     }
 
     /// `chat`'s pane asked what it waits for: `wait`, or nothing.
@@ -135,16 +209,10 @@ impl Cagents {
         chat: TerminalId,
         wait: Option<LimitWaitView>,
     ) {
-        let resting = &mut self.update_resume.waits.resting;
-        let at = resting.iter().position(|wait| wait.chat == chat);
-        match (at, wait.filter(rests)) {
-            (Some(at), Some(wait)) => resting[at] = wait,
-            (Some(at), None) => {
-                resting.remove(at);
-            }
-            (None, Some(wait)) => resting.push(wait),
-            (None, None) => {}
-        }
+        self.change_waits(|waits| {
+            replace(&mut waits.waiting, chat, wait.clone().filter(goes_on));
+            replace(&mut waits.resting, chat, wait.filter(rests));
+        });
     }
 
     /// Those at `state` that this window holds a tab for.
@@ -209,14 +277,16 @@ impl Cagents {
             refused,
             waits,
         } = answer;
-        let state = &mut self.update_resume.waits;
-        state.asking.retain(|(chat, _)| !chats.contains(chat));
-        match waits {
-            Some(waits) => state.all(waits),
-            None => state.resting.retain(|wait| {
-                !chats.contains(&wait.chat) || refused.iter().any(|(chat, _)| *chat == wait.chat)
-            }),
-        }
+        self.change_waits(|state| {
+            state.asking.retain(|(chat, _)| !chats.contains(chat));
+            match waits {
+                Some(waits) => state.all(waits),
+                None => state.resting.retain(|wait| {
+                    !chats.contains(&wait.chat)
+                        || refused.iter().any(|(chat, _)| *chat == wait.chat)
+                }),
+            }
+        });
         if let Some((_, why)) = refused.first() {
             let labels: Vec<_> = refused
                 .iter()
