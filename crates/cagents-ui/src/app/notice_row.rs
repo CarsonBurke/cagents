@@ -205,6 +205,8 @@ pub enum Action {
     ToggleDetails(Source),
     /// Go to the pane a notice is about.
     OpenPane(CardId),
+    /// Go to the page of Settings a notice speaks of.
+    OpenSettings(SettingsCategory),
 }
 
 /// What the row says.
@@ -372,6 +374,7 @@ impl Cagents {
                         NoticeKey::TerminalSave(..)
                             | NoticeKey::UpdateVerification(_)
                             | NoticeKey::MergedWorktree(_)
+                            | NoticeKey::DiskFull
                     )
                 )
                 && self.logged_actions(entry).is_empty()

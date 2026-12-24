@@ -3296,7 +3296,7 @@ impl Cagents {
             }
             message @ (Message::DismissStatus | Message::DismissAllNotices) => {
                 let saved = if matches!(message, Message::DismissAllNotices) {
-                    self.acknowledge_merged_worktree_notices(None)
+                    self.acknowledge_notices(None)
                 } else {
                     Task::none()
                 };
@@ -3310,7 +3310,7 @@ impl Cagents {
             }
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
-                let saved = self.acknowledge_merged_worktree_notices(Some(id));
+                let saved = self.acknowledge_notices(Some(id));
                 let put_aside = self.put_update_failure_aside(Some(id));
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();

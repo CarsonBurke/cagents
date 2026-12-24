@@ -236,6 +236,21 @@ enum DiskFill {
     Full,
 }
 
+/// What this window has said of a full disk since it last had room.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DiskNotice {
+    said: bool,
+    /// The person saw or dismissed it. Kept across restarts, so that it isn't
+    /// said to them again.
+    pub(super) seen: bool,
+}
+
+impl DiskNotice {
+    pub(super) fn restored(seen: bool) -> Self {
+        Self { said: seen, seen }
+    }
+}
+
 /// A disk that was full has room once this much of it is free again.
 const ROOMY_PERCENT: u8 = CRITICAL_PERCENT - 5;
 
@@ -326,40 +341,40 @@ impl Cagents {
     /// takes it back once there is room. Agents stop with it, and the ring in
     /// the status bar doesn't say what to do.
     pub(super) fn say_disk_is_full(&mut self) -> Task<Message> {
-        let said = &mut self.device_ui.said_disk_is_full;
-        match disk_fill(&self.device_ui.load.get()) {
-            DiskFill::Full if !*said => {
-                *said = true;
+        let fill = disk_fill(&self.device_ui.load.get());
+        let before = &mut self.device_ui.disk_notice;
+        match fill {
+            DiskFill::Full if !before.said => {
+                before.said = true;
                 self.report_notice(self.full_disk_notice());
+                Task::none()
             }
-            DiskFill::Room if *said => {
-                *said = false;
+            DiskFill::Room if before.said => {
+                let saved = std::mem::take(before).seen;
                 self.resolve_notice(NoticeKey::DiskFull);
+                if saved && self.session.is_some() && !self.settings_write_blocked {
+                    self.save_settings_task(false)
+                } else {
+                    Task::none()
+                }
             }
-            _ => return Task::none(),
-        }
-        if self.session.is_some() && !self.settings_write_blocked {
-            self.save_settings_task(false)
-        } else {
-            Task::none()
+            _ => Task::none(),
         }
     }
 
     fn full_disk_notice(&self) -> TransientNotice {
-        let [_, _, gauge] = gauges(&self.device_ui.load.get());
-        let percent = gauge.percent.unwrap_or(100);
         let disk = match crate::device::selected() {
             Some(device) => format!("The home disk of {}", device.name),
             None => "Your home disk".to_owned(),
         };
         let notice = TransientNotice::warning(
             Raised::Background,
-            format!("{disk} is {percent}% full. Agents and builds fail once it is."),
+            format!("{disk} is almost full. Agents and builds fail when it runs out of space."),
         )
         .with_key(NoticeKey::DiskFull);
         if self.offers_finished_worktrees() {
             notice.with_details(
-                "cagents can delete worktrees whose work has merged, if nothing in them would be lost: see Delete finished worktrees in the Projects settings.",
+                "cagents can delete each worktree a day after its pull request merged, if it holds no unsaved work. Turn on Delete finished worktrees in the Projects settings.",
             )
         } else {
             notice
@@ -373,6 +388,17 @@ impl Cagents {
         cfg!(target_os = "linux")
             && crate::device::selected().is_none()
             && !self.settings.delete_finished_worktrees
+            && std::env::var_os("HOME").is_some_and(|home| self.has_worktrees_in(Path::new(&home)))
+    }
+
+    /// Whether a project has a worktree beside its main checkout in `home`.
+    fn has_worktrees_in(&self, home: &Path) -> bool {
+        self.sidebar_model.projects.iter().any(|project| {
+            project.worktrees.iter().any(|worktree| {
+                project.repository.parent() != Some(worktree.path.as_path())
+                    && worktree.path.starts_with(home)
+            })
+        })
     }
 
     /// The device's load for the status bar: read-only, beside the device
@@ -995,11 +1021,12 @@ impl Drop for CloseOnDrop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::device_stats::{Cpu, Disk, Memory};
+    use crate::model::WorktreeId;
 
-    fn reading(cpu: u8, memory: u64, disk: u64) -> DeviceLoad {
+    pub(in crate::app) fn reading(cpu: u8, memory: u64, disk: u64) -> DeviceLoad {
         DeviceLoad::Live(DeviceStats {
             cpu: Some(Cpu {
                 percent: cpu,
@@ -1151,6 +1178,28 @@ mod tests {
     fn a_full_disk_is_said_once_until_it_has_room() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         app.settings.delete_finished_worktrees = false;
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let worktree = |path: PathBuf| {
+            SidebarWorktree::new(
+                WorktreeId::new(),
+                path,
+                None,
+                false,
+                false,
+                None,
+                None,
+                None,
+            )
+        };
+        let root = home.join("repo");
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "repo".into(),
+            root.join(".git"),
+            vec![worktree(root.clone()), worktree("/elsewhere/repo-a".into())],
+            Vec::new(),
+        )];
         let read = |app: &mut Cagents, disk| {
             drop(app.update(Message::DeviceLoad(reading(35, 40, disk))));
             app.notice_stands(NoticeKey::DiskFull)
@@ -1158,7 +1207,11 @@ mod tests {
         assert!(!read(&mut app, 89));
         assert!(read(&mut app, 90));
         let entry = app.notices.recent().next().unwrap().clone();
-        assert!(entry.notice.message.contains("90% full"), "{entry:?}");
+        // Deleting worktrees on another disk makes no room on this one.
+        assert!(app.entry_actions(&entry).is_empty());
+        app.sidebar_model.projects[0]
+            .worktrees
+            .push(worktree(root.join(".worktrees/a")));
         assert_eq!(
             app.entry_actions(&entry).len(),
             usize::from(cfg!(target_os = "linux"))
