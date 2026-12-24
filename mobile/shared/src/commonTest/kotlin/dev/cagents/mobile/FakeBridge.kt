@@ -8,6 +8,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ClosedReceiveChannelException
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -69,6 +70,12 @@ class FakeConnection {
     /** Simulates a socket write that can only be interrupted by closing the transport. */
     var stallPingWrite = false
 
+    /** Holds a photo's write up until it completes, as a slow link would; [drain] says that some of it left. */
+    var photoLeaves: CompletableDeferred<Unit>? = null
+
+    /** When bytes the app sent last left, as the transport would see it; set by [drain]. */
+    private var drained: TimeMark? = null
+
     /** A read the app's own close interrupts throws, as SSH's does, rather than ending the stream. */
     var closingFailsReads = false
 
@@ -77,11 +84,20 @@ class FakeConnection {
 
     val clientSide = object : LineChannel {
         override val lastActivity: TimeMark? get() = activity
+        override val lastWritten: TimeMark? get() = drained
 
         override suspend fun readLine(): String? = toClient.receiveCatching().getOrNull()
             ?: if (closingFailsReads && closed.isCompleted) throw ConnectFailure.Network("Socket closed") else null
         override suspend fun writeLine(line: String) {
             writing.withLock {
+                photoLeaves?.takeIf { "conversation.send_image" in line }?.let { left ->
+                    withContext(NonCancellable) {
+                        select {
+                            left.onAwait { }
+                            closed.onAwait { throw ConnectFailure.Network("Socket closed") }
+                        }
+                    }
+                }
                 toServer.send(line)
                 if (stallPingWrite && Json.parseToJsonElement(line).jsonObject.op == "ping") {
                     withContext(NonCancellable) { closed.await() }
@@ -127,6 +143,11 @@ class FakeConnection {
     /** Part of a long line arrives, at [now], with nothing yet to read. */
     fun trickle(now: TimeMark) {
         activity = now
+    }
+
+    /** Part of what the app is sending leaves, at [now]. */
+    fun drain(now: TimeMark) {
+        drained = now
     }
 
     fun ok(request: JsonObject) = send("""{"type":"ok","id":${request.id}}""")

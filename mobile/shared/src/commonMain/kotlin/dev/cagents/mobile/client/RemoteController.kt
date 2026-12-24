@@ -1223,9 +1223,18 @@ class RemoteController(
         resumes: ReceiveChannel<Unit>,
         checkingOnReturn: Boolean,
     ): Boolean = coroutineScope {
-        val sent = timeSource.markNow()
+        val asked = timeSource.markNow()
+        val written = MutableStateFlow<TimeMark?>(null)
+
+        /**
+         * How long ago the check left. Until it has, how long ago the last
+         * bytes did of what it waits behind, such as a photo: while those
+         * move, the connection is alive.
+         */
+        fun sinceSent(): Duration = (written.value ?: bridge.lastWritten)?.elapsedNow() ?: Duration.INFINITE
+
         /** How long nothing has moved since [since]. */
-        fun quiet(since: TimeMark = sent) = minOf(since.elapsedNow(), bridge.quietFor())
+        fun quiet(since: TimeMark = asked) = minOf(since.elapsedNow(), bridge.quietFor(), sinceSent())
 
         // Silence while the check waits says, before its deadline, that the
         // computer may be gone; anything heard meanwhile says it isn't.
@@ -1244,7 +1253,7 @@ class RemoteController(
         // Time the reply independently so we can close the channel even if writing the ping stalls.
         val reply = async {
             try {
-                bridge.call(Call.Ping)
+                bridge.ping { written.value = timeSource.markNow() }
                 true
             } catch (_: RequestFailed) {
                 true // Even a negative reply proves the connection works.
@@ -1259,11 +1268,14 @@ class RemoteController(
          * since [since]: a reply queued behind a long update on a slow link
          * is still coming.
          */
-        suspend fun replyWithin(limit: Duration, since: TimeMark = sent, wait: suspend () -> Boolean?): Boolean? {
+        suspend fun replyWithin(limit: Duration, since: TimeMark = asked, wait: suspend () -> Boolean?): Boolean? {
             while (true) {
                 // However busy the connection, an answer stuck behind it this
                 // long is one that isn't coming: a fresh connection is.
-                val left = minOf(limit - quiet(since), config.pingTimeout * PING_GIVE_UP - sent.elapsedNow())
+                val latest = config.pingTimeout * PING_GIVE_UP - minOf(asked.elapsedNow(), sinceSent())
+                // The end of what was slow to leave goes ahead of the check, which takes more than the short limit.
+                val heldUp = bridge.lastHeldUp?.let { it.elapsedNow() < config.pingTimeout } == true
+                val left = minOf((if (heldUp) config.pingTimeout else limit) - quiet(since), latest)
                 if (!left.isPositive()) return null
                 withTimeoutOrNull(left) { wait() }?.let { return it }
             }
