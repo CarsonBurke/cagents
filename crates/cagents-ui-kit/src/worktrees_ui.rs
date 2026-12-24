@@ -1551,9 +1551,7 @@ impl<'a> View<'a> {
                     .into(),
             ),
             Some(RowDeletion::Failed {
-                reason,
-                can_keep,
-                review,
+                can_keep, review, ..
             }) => {
                 let (said, tone, again, keep) = if *review {
                     (
