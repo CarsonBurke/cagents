@@ -182,8 +182,12 @@ impl Snapshot {
             );
         }
         match job.phase {
-            UpdatePhase::AwaitingConfirmation => "The update waits for your answer in a cagents window that is already open.".into(),
-            UpdatePhase::ClosingWindows => "Your windows are saving and closing. Drafts are kept.".into(),
+            UpdatePhase::AwaitingConfirmation => {
+                "The update waits for your answer in a cagents window that is already open.".into()
+            }
+            UpdatePhase::ClosingWindows => {
+                "Your windows are saving and closing. Drafts are kept.".into()
+            }
             _ => "Keep this window open. It opens cagents when the update is done.".into(),
         }
     }

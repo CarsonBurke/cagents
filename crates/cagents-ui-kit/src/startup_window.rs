@@ -300,7 +300,11 @@ impl cosmic::Application for Window {
             .into(),
         );
         if !self.watch_failed {
-            body.push(design::caption("Closing this window doesn't stop the update.").wrapping(wrap).into());
+            body.push(
+                design::caption("Closing this window doesn't stop the update.")
+                    .wrapping(wrap)
+                    .into(),
+            );
         }
         if let Some(notice) = &self.notice {
             body.push(design::body(notice).wrapping(wrap).into());
