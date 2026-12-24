@@ -29,6 +29,7 @@ mod events;
 mod goal;
 mod hooks;
 mod images;
+mod recorded_agents;
 mod reports;
 pub mod rollout;
 mod session;

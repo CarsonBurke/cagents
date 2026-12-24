@@ -2178,9 +2178,7 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                     let _ = self.0.wait();
                 }
             }
-            let mut output = tempfile::tempdir().unwrap();
-            output.disable_cleanup(true);
-            eprintln!("Upgrade fixture output: {}", output.path().display());
+            let output = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
             let runtime = output.path().canonicalize().unwrap().join("run");
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
@@ -2213,10 +2211,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                 if Instant::now() >= deadline {
                     let _ = child.0.kill();
                     let _ = child.0.wait();
-                    let retained = output.keep();
                     panic!(
                         "upgrade fixture timed out; retained at {}; stdout: {}; stderr: {}",
-                        retained.display(),
+                        output.path().display(),
                         fs::read_to_string(&stdout_path).unwrap_or_default(),
                         fs::read_to_string(&stderr_path).unwrap_or_default()
                     );
@@ -2237,10 +2234,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             let qualified = summaries.len() == 1
                 && summaries[0].starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;");
             if !status.success() || !named || !qualified {
-                let retained = output.keep();
                 panic!(
                     "upgrade fixture child failed: {status}; retained at {}; stdout: {stdout}; stderr: {stderr}",
-                    retained.display()
+                    output.path().display()
                 );
             }
             output.close().unwrap();
@@ -2531,14 +2527,9 @@ pub(super) fn a_carried_terminal_survives_a_failed_recovery_after_adoption() {
 fn carried_terminal_across_upgrade(invalid_successor: bool) {
     use crate::upgrade::handoff::{Phase, Store};
     use std::os::fd::AsRawFd;
-    let mut directory = tempfile::tempdir().unwrap();
-    // Preserve the exact detached socket/checkpoint namespace on success
-    // and panic until the outer original-family guardian has settled it.
-    directory.disable_cleanup(true);
-    eprintln!(
-        "Retained terminal carry fixture: {}",
-        directory.path().display()
-    );
+    // Every case ends by closing the detached terminal, so a pass leaves
+    // nothing that uses its sockets and checkpoint.
+    let directory = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
     let holders = directory.path().join("holders");
     let empty_proc = directory.path().join("proc");
     fs::create_dir(&empty_proc).unwrap();
@@ -4932,6 +4923,36 @@ fn held_followups_queries_do_not_block_on_host_state_mutex() {
     assert!(!host.held_followups().is_held(other_chat));
     assert!(!host.held_followups().has_client(11));
     assert!(host.held_followups().held_chats().is_empty());
+}
+
+#[test]
+fn follow_ups_are_lined_up_until_the_last_window_has_sent_them() {
+    use crate::host::agent_execution::EXECUTION_CLIENT;
+    let host = HostLock::new(test_host());
+    let held = host.held_followups();
+    let [chat, next] = [(); 2].map(|()| TerminalId::new());
+    // The daemon holds mail back with this, not a person.
+    held.set_held(chat, EXECUTION_CLIENT, true);
+    assert_eq!(held.lined_up(chat), LinedUp::No);
+    held.set_held(chat, 11, true);
+    held.set_held(chat, 12, true);
+    held.set_held(chat, 12, false);
+    assert_eq!(held.lined_up(chat), LinedUp::Held);
+    held.release_client(11);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+    assert!(
+        !held.expects(chat),
+        "a window that holds more wrote it since"
+    );
+    held.set_held(chat, EXECUTION_CLIENT, false);
+    assert!(matches!(held.lined_up(chat), LinedUp::Coming(_)));
+
+    held.expect(next, Duration::from_secs(60));
+    assert!(held.expects(next));
+    assert!(matches!(held.lined_up(next), LinedUp::Coming(_)));
+    held.expect(next, Duration::ZERO);
+    assert!(!held.expects(next));
+    assert_eq!(held.lined_up(next), LinedUp::No);
 }
 
 #[test]

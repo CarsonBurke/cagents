@@ -10795,10 +10795,19 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
     );
     assert!(result.writes.is_empty());
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    for response in [
-        json!({"account":null,"requiresOpenaiAuth":true}),
-        json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
-        json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+    for (response, reason) in [
+        (
+            json!({"account":null,"requiresOpenaiAuth":true}),
+            "still unavailable",
+        ),
+        (
+            json!({"account":{"type":"chatgpt","email":"different@example.test"}}),
+            "different",
+        ),
+        (
+            json!({"account":{"type":"apiKey"},"requiresOpenaiAuth":false}),
+            "Start a new chat",
+        ),
     ] {
         let request = adapter
             .command(Command::ResumeAfterLogin {
@@ -10810,7 +10819,9 @@ fn resume_login_verifies_same_account_without_replaying_or_resetting_thread() {
             .receive(json!({"id":request.writes[0]["id"],"result":response}))
             .unwrap();
         assert!(
-            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured,..}] if captured == failure)
+            matches!(&result.events[..], [Event::LoginVerificationFailed {failure: captured, detail}] if captured == failure && detail.contains(reason)),
+            "{:?}",
+            result.events
         );
         assert!(result.writes.is_empty());
     }
@@ -11061,22 +11072,22 @@ fn decisions_with_terms_read_as_words() {
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
-            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
-            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("allow"),
             "Always allow registry.npmjs.org",
-            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         (
             network("deny"),
             "Always deny registry.npmjs.org",
-            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
         ),
         // Nothing the wording would leave out goes unsaid.
         (
@@ -12488,7 +12499,20 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     ] {
         assert!(quick(request).is_empty(), "{}", request.description);
     }
-    assert_eq!(summary(&other_directory).summary, "Run: rm -rf build");
+    assert_eq!(
+        summary(&other_directory).summary,
+        "Run: rm -rf build (in /work/other)"
+    );
+    // Writing anywhere is what this asks, whatever the reason shows.
+    assert_eq!(
+        summary(&file_change).summary,
+        "Write anywhere in / (asks for more)"
+    );
+    assert!(
+        summary(&permissions)
+            .summary
+            .starts_with("Additional permissions: ")
+    );
     // A fence in the reason changes nothing: the line is the command Codex
     // runs, which is all the request asks.
     assert_eq!(

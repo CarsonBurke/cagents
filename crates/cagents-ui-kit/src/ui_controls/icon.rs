@@ -168,6 +168,7 @@ icons! {
     Users => "users",
     Utilities => "utilities",
     Warning => "warning",
+    Whitespace => "whitespace",
     Worktree => "worktree",
     WorktreeAdd => "worktree-add",
     Wrap => "wrap",

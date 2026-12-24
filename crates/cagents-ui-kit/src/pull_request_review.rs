@@ -24,6 +24,8 @@ use cosmic::{
 };
 use url::Url;
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::repository::RepositoryService;
 use crate::{
     design::{self, ROW_ICON_SIZE, space},
     github::{
@@ -33,8 +35,8 @@ use crate::{
     question::Question,
     repository::{
         CancellationToken, ChangeKind, DiffBasis, DiffEntry, Oid, PullRequestFetch,
-        PullRequestRange, RepoPath, RepositoryError, RepositoryService, ValidatedBranchName,
-        build_change_tree, line_change_counts,
+        PullRequestRange, RepoPath, RepositoryError, ValidatedBranchName, build_change_tree,
+        line_change_counts,
     },
     sidebar::{
         CheckStatus, FileListMode, WorktreePullRequestState, is_folded, sidebar_button_style,
@@ -97,8 +99,9 @@ impl Default for QuestionIds {
     }
 }
 
+pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
-pub mod checkout;
+pub use checkout::CheckoutTarget;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
@@ -108,6 +111,7 @@ mod merging;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
+pub use viewed::ShownPart;
 
 /// Indent per tree level, matching the sidebar's file tree.
 const TREE_INDENT: u16 = 12;
@@ -133,40 +137,6 @@ pub struct ReviewTarget {
     pub repository: GitHubRepoKey,
     pub worktree: PathBuf,
     pub pull_request: Arc<PullRequest>,
-}
-
-/// A checkout always starts from the exact commit shown by the review. The
-/// private fetch ref can move when another window refreshes the same PR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckoutTarget {
-    pub repository: PathBuf,
-    pub number: u64,
-    pub head: crate::repository::Oid,
-    pub pull_request: Option<PullRequestKey>,
-    pub head_ref_name: String,
-    pub head_repository: Option<GitHubRepoKey>,
-}
-
-impl CheckoutTarget {
-    /// A caller without a forge identity can still request a local commit checkout.
-    pub fn read_only(repository: PathBuf, number: u64, head: crate::repository::Oid) -> Self {
-        Self {
-            repository,
-            number,
-            head,
-            pull_request: None,
-            head_ref_name: String::new(),
-            head_repository: None,
-        }
-    }
-
-    pub fn suggested_branch(&self) -> String {
-        if self.head_ref_name.is_empty() {
-            format!("pr/{}", self.number)
-        } else {
-            self.head_ref_name.clone()
-        }
-    }
 }
 
 /// Whether a file's local viewed mark matches GitHub's.
@@ -338,6 +308,13 @@ pub enum Action {
         load: u64,
         result: Result<Arc<Loaded>, String>,
     },
+    /// How the version under review compares with one `seen` before, if Git
+    /// could tell.
+    Compared {
+        comparisons: u64,
+        seen: viewed::Version,
+        compared: Option<Arc<viewed::Compared>>,
+    },
     Refresh,
     RefreshIfDue(Instant),
     /// Marks the pane owed past monotonic-clock sleep or disconnect recovery
@@ -378,8 +355,13 @@ pub enum Action {
         directory: RepoPath,
         viewed: bool,
     },
-    /// Marks the selected file viewed and moves to the next one.
-    ToggleViewedAndAdvance,
+    /// Marks the selected file viewed and moves to the next one that isn't.
+    MarkViewedAndAdvance,
+    /// Shows all of a file's changes, or only those since it was viewed.
+    ShowWhole {
+        path: RepoPath,
+        whole: bool,
+    },
     ViewedApplied {
         sending: u64,
         /// The pull request the marks are on, which may have been left.
@@ -407,6 +389,7 @@ impl Action {
             Self::ExistingCheckout(checkout_ui::Action::Finished { .. })
                 | Self::FilePage(file_pages::PageAction::Loaded { .. })
                 | Self::Loaded { .. }
+                | Self::Compared { .. }
                 | Self::ListLoaded { .. }
                 | Self::BrowserLapsed(_)
                 | Self::TargetLoaded { .. }
@@ -852,10 +835,6 @@ pub struct State {
     unavailable_link: Option<Url>,
     discussion: discussion_ui::DiscussionState,
     existing_checkout: checkout_ui::Confirmation,
-    /// The device a device window's review runs on. Checking a pull request
-    /// out works this computer's worktrees, so the pane says where to do it
-    /// instead of offering it.
-    checkout_device: Option<String>,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
     /// The steward queue, where the shell has one.
@@ -942,6 +921,17 @@ pub struct State {
     /// Marks GitHub answered for since the running read started, which may
     /// not have them yet. They hold until a read started later.
     viewed_after_load: BTreeMap<RepoPath, (bool, ViewedSync)>,
+    /// Files whose viewed mark GitHub took back because they changed since.
+    updated: BTreeSet<RepoPath>,
+    /// What was seen of each file marked viewed.
+    seen: viewed::Seen,
+    /// What the marks made here on this version replaced.
+    before_mark: BTreeMap<RepoPath, viewed::Before>,
+    comparisons: viewed::Comparisons,
+    /// The selected file opens once it is compared with what was seen of it.
+    opening_waits: bool,
+    /// Updated files whose whole changes were asked for all the same.
+    show_whole: BTreeSet<RepoPath>,
     load: LoadState,
     /// True while a refresh runs behind an already listed set of files.
     refreshing: bool,
@@ -1026,6 +1016,7 @@ impl State {
         }
         self.restore_drafts(snapshot.drafts.clone(), snapshot.drafts_version.clone());
         self.restore_selection = snapshot.selected.clone();
+        self.seen = viewed::Seen::restored(&snapshot.viewer, &snapshot.viewed_at);
         // The row the review was opened from may have come without it.
         if let Some(target) = &mut self.target
             && target.pull_request.body.is_none()
@@ -1043,6 +1034,8 @@ impl State {
             "Cached review for {} · read only until GitHub answers",
             snapshot.viewer
         ));
+        self.updated = snapshot.updated;
+        self.plan_comparisons(&snapshot.range);
         self.range = Some(snapshot.range);
         self.files = snapshot
             .files
@@ -1083,6 +1076,13 @@ impl State {
         };
         Some(cache::Snapshot {
             key,
+            viewed_at: self.seen.of_viewer(&viewer),
+            updated: self
+                .files
+                .iter()
+                .filter(|file| self.updated_since_viewed(file))
+                .map(|file| file.entry.path.clone())
+                .collect(),
             viewer,
             pull_request,
             range: range.clone(),
@@ -1174,7 +1174,6 @@ impl State {
             unavailable_link: None,
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
-            checkout_device: None,
             merges: false,
             steward: None,
             steward_menu: None,
@@ -1226,6 +1225,12 @@ impl State {
             viewed: viewed::Sending::default(),
             left_viewed: Vec::new(),
             viewed_after_load: BTreeMap::new(),
+            updated: BTreeSet::new(),
+            seen: viewed::Seen::default(),
+            before_mark: BTreeMap::new(),
+            comparisons: viewed::Comparisons::default(),
+            opening_waits: false,
+            show_whole: BTreeSet::new(),
             load: LoadState::Idle,
             refreshing: false,
             context: None,
@@ -1425,39 +1430,6 @@ impl State {
 
     pub fn report_checkout_error(&mut self, error: String) {
         self.notice = Some(format!("Could not prepare PR checkout. {error}"));
-    }
-
-    /// Reviews on `device`, which can't yet check a pull request out into a
-    /// worktree: Check out pull request is then unavailable, and says how
-    /// to check it out on the device instead.
-    pub fn set_checkout_device(&mut self, device: Option<String>) {
-        self.checkout_device = device;
-    }
-
-    /// How to check out the pull request on the review's device, when the
-    /// pane can't, as Check out pull request's tooltip says it.
-    pub fn checkout_guidance(&self) -> Option<String> {
-        self.guidance_for(self.target.as_ref()?.pull_request.number)
-    }
-
-    fn guidance_for(&self, number: u64) -> Option<String> {
-        let device = self.checkout_device.as_deref()?;
-        Some(format!(
-            "Checking out isn't available in a device window yet. \
-             Run \"gh pr checkout {number}\" in a terminal on {device}."
-        ))
-    }
-
-    /// Shows how to check out pull request `number` on the device as the
-    /// pane's notice, for a checkout asked for other than by its button.
-    /// Whether one was shown.
-    pub fn report_checkout_guidance(&mut self, number: u64) -> bool {
-        let guidance = self.guidance_for(number);
-        let shown = guidance.is_some();
-        if shown {
-            self.notice = guidance;
-        }
-        shown
     }
 
     /// The pane's notice, as text.
@@ -1684,9 +1656,29 @@ impl State {
         action: Action,
         runtime: &mut crate::repository_widget::RepositoryRuntime,
     ) -> (ActionTask, AppliedRepositoryEffects) {
-        let task = self.update(action);
+        // Back goes to another file or version than the one this would mark.
+        let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
+            self.notice = Some(
+                "The diff on screen isn’t the one under review. Choose a file to go back to it."
+                    .into(),
+            );
+            ActionTask::none()
+        } else {
+            self.update(action)
+        };
         let applied = self.apply_repository_effects(card, runtime);
         (task, applied)
+    }
+
+    /// Whether `runtime` shows another file or version than the selected one,
+    /// which hasn't just changed.
+    fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
+        let (Some(selected), Some(shown)) = (&self.selected, runtime.selected_path()) else {
+            return false;
+        };
+        self.context.is_some()
+            && !self.opening_waits
+            && (selected.as_path() != shown || !self.is_current(runtime.selected_diff_basis()))
     }
 
     /// Takes the effects accumulated since the last drain, oldest first.
@@ -1735,15 +1727,19 @@ impl State {
                     return ActionTask::none();
                 }
                 self.cache_loading = false;
+                let mut comparing = ActionTask::none();
                 match result {
-                    Ok(Some(snapshot)) => self.adopt_cache(Arc::unwrap_or_clone(snapshot)),
+                    Ok(Some(snapshot)) => {
+                        self.adopt_cache(Arc::unwrap_or_clone(snapshot));
+                        comparing = self.start_comparisons();
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         self.notice = Some(format!("Could not read review cache: {error}"))
                     }
                 }
                 self.refreshing = self.load == LoadState::Ready;
-                self.start_load()
+                ActionTask::batch([comparing, self.start_load()])
             }
             Action::CacheSaved {
                 generation,
@@ -1965,10 +1961,11 @@ impl State {
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         self.look_for_pictures_again();
+                        let comparing = self.start_comparisons();
                         if unchanged_conversation {
-                            return ActionTask::none();
+                            return comparing;
                         }
-                        return self.load_discussion();
+                        return ActionTask::batch([comparing, self.load_discussion()]);
                     }
                     Err(message) => {
                         self.pages.hidden_reread = false;
@@ -1986,6 +1983,14 @@ impl State {
                         }
                     }
                 }
+                ActionTask::none()
+            }
+            Action::Compared {
+                comparisons,
+                seen,
+                compared,
+            } => {
+                self.compared(comparisons, seen, compared);
                 ActionTask::none()
             }
             Action::Refresh => self.refresh(),
@@ -2115,7 +2120,16 @@ impl State {
                 let indices = self.files_under(&directory);
                 self.set_viewed(indices, viewed)
             }
-            Action::ToggleViewedAndAdvance => {
+            Action::ShowWhole { path, whole } => {
+                if whole {
+                    self.show_whole.insert(path.clone());
+                } else {
+                    self.show_whole.remove(&path);
+                }
+                self.select_file(path);
+                ActionTask::none()
+            }
+            Action::MarkViewedAndAdvance => {
                 if self.context.is_none() {
                     return ActionTask::none();
                 }
@@ -2131,10 +2145,13 @@ impl State {
                     self.pages.hydrate_all = true;
                     return ActionTask::none();
                 }
-                let viewed = !self.files[index].viewed;
-                let task = self.set_viewed(vec![index], viewed);
-                if viewed {
-                    self.step_file(1);
+                if self.refuses_unread(&[index]) {
+                    return ActionTask::none();
+                }
+                let task = self.set_viewed(vec![index], true);
+                self.next_unviewed();
+                if self.files.iter().all(|file| file.viewed) {
+                    self.notice = Some("Every file is viewed.".into());
                 }
                 task
             }
@@ -2168,11 +2185,6 @@ impl State {
                 ActionTask::none()
             }
             Action::Checkout => {
-                if let Some(number) = self.target.as_ref().map(|t| t.pull_request.number)
-                    && self.report_checkout_guidance(number)
-                {
-                    return ActionTask::none();
-                }
                 if !self.refreshing
                     && !self.existing_checkout.busy()
                     && let (Some(target), Some(context), Some(range)) =
@@ -2718,6 +2730,12 @@ impl State {
         self.force_conversation = true;
         self.range = None;
         self.files.clear();
+        self.updated.clear();
+        self.seen = viewed::Seen::default();
+        self.before_mark.clear();
+        self.comparisons = viewed::Comparisons::default();
+        self.opening_waits = false;
+        self.show_whole.clear();
         self.pages = file_pages::Pages::default();
         self.file_scroll_id = widget::Id::unique();
         self.reveal_row = None;
@@ -2979,7 +2997,23 @@ impl State {
             self.pages.revalidate.clear();
             self.pages.error = None;
         }
+        // The base branch moving on by itself changes neither what is compared
+        // nor what was seen.
+        let version = viewed::Version::of(&loaded.range);
+        // What the open file is compared with was another account's.
+        let other_viewer = self.range.is_some() && !self.seen.is_of(&loaded.context.viewer);
+        if other_viewer {
+            self.show_whole.clear();
+        }
+        if other_viewer || self.range.as_ref().map(viewed::Version::of) != Some(version) {
+            self.updated.clear();
+            self.before_mark.clear();
+            self.comparisons = viewed::Comparisons::default();
+        }
         self.files = join_files(&loaded.entries, &loaded.files);
+        self.keep_seen_of(&loaded.context.viewer);
+        self.read_marks(&loaded.files.files, &loaded.range);
+        self.plan_comparisons(&loaded.range);
         if loaded.next_file_cursor.is_some() {
             let known: BTreeSet<&str> = loaded
                 .files
@@ -3055,10 +3089,13 @@ impl State {
         }
         if let Some(selected) = self.selected.clone() {
             match self.file_index(&selected) {
-                Some(index) if basis_changed => self.emit_open(index),
+                Some(index) if basis_changed || other_viewer || self.opening_waits => {
+                    self.open_when_compared(index)
+                }
                 Some(_) => {}
                 None => {
                     self.selected = None;
+                    self.opening_waits = false;
                     self.effects.push(Effect::CloseFile);
                 }
             }
@@ -3092,14 +3129,14 @@ impl State {
                     .position(|index| self.files[index].entry.path == *path)
             })
             .map_or(0, |index| index + 1);
-        self.select_unviewed(start);
+        self.select_unviewed(start, Self::select_file);
     }
 
     /// Selects the first file not viewed yet, from the one at `start` in the
     /// displayed ordering, collapsed folders included, and around once. Where
     /// it depends on marks not read yet it asks for those instead. False when
     /// every file is viewed.
-    fn select_unviewed(&mut self, start: usize) -> bool {
+    fn select_unviewed(&mut self, start: usize, select: fn(&mut Self, RepoPath)) -> bool {
         let files: Vec<usize> = self.rows.iter().filter_map(|row| row.file).collect();
         let next = (0..files.len())
             .map(|offset| files[(start + offset) % files.len()])
@@ -3113,7 +3150,7 @@ impl State {
             self.pages.wanted = Some(self.files[index].entry.path.clone());
             self.pages.seek_unviewed = true;
         } else {
-            self.select_file(self.files[index].entry.path.clone());
+            select(self, self.files[index].entry.path.clone());
         }
         true
     }
@@ -3136,9 +3173,20 @@ impl State {
     }
 
     fn select_file(&mut self, path: RepoPath) {
-        let Some(index) = self.file_index(&path) else {
-            return;
-        };
+        if let Some(index) = self.show_selected(path) {
+            self.emit_open(index);
+        }
+    }
+
+    /// Goes on to a file nobody has just asked for.
+    fn go_on_to_file(&mut self, path: RepoPath) {
+        if let Some(index) = self.show_selected(path) {
+            self.open_when_compared(index);
+        }
+    }
+
+    fn show_selected(&mut self, path: RepoPath) -> Option<usize> {
+        let index = self.file_index(&path)?;
         self.collapsed_directories
             .retain(|directory| !path.as_path().starts_with(directory.as_path()));
         self.pages.seek_unviewed = false;
@@ -3147,18 +3195,35 @@ impl State {
         self.selected = Some(path);
         self.reveal_selected_file();
         self.cache_dirty = true;
-        self.emit_open(index);
+        Some(index)
     }
 
     fn emit_open(&mut self, index: usize) {
+        self.opening_waits = false;
         let Some(range) = &self.range else {
             return;
         };
-        let entry = &self.files[index].entry;
-        self.effects.push(Effect::OpenFile {
-            path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
-            basis: range.basis(),
+        let file = &self.files[index];
+        let path = file.entry.path.clone();
+        let since = self
+            .viewed_head(file)
+            .filter(|_| !self.show_whole.contains(&path));
+        self.effects.push(match since {
+            Some(viewed) => Effect::OpenFile {
+                path,
+                // It had this name when it was viewed.
+                old_path: None,
+                basis: DiffBasis::PullRequestSince {
+                    number: range.number,
+                    head: range.head.clone(),
+                    viewed: viewed.clone(),
+                },
+            },
+            None => Effect::OpenFile {
+                path,
+                old_path: file.entry.old_path.clone(),
+                basis: range.basis(),
+            },
         });
     }
 
@@ -3281,18 +3346,15 @@ impl State {
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
         .into();
-        let checkout = match self.checkout_guidance() {
-            Some(guidance) => icon_button(Icon::Branch, guidance).focus_stop(),
-            None => icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
-                (!modal_open
-                    && !busy
-                    && !preparing_checkout
-                    && !self.existing_checkout.busy()
-                    && self.context.is_some()
-                    && self.range.is_some())
-                .then(|| self.fenced(Action::Checkout)),
-            ),
-        };
+        let checkout = icon_button(Icon::Branch, "Check out pull request").on_press_maybe(
+            (!modal_open
+                && !busy
+                && !preparing_checkout
+                && !self.existing_checkout.busy()
+                && self.context.is_some()
+                && self.range.is_some())
+            .then(|| self.fenced(Action::Checkout)),
+        );
         let mut controls: Vec<Element<'_, Action>> = first.into_iter().collect();
         controls.extend(self.steward_control(modal_open));
         controls.extend([
@@ -3659,6 +3721,9 @@ impl State {
         // Keep the scrollable in a stable child slot when pagination finishes
         // or fails. Moving it within the column discards its scroll state.
         let mut status = Vec::new();
+        if let Some(updated) = self.updated_notice() {
+            status.push(design::caption(updated).into());
+        }
         if unknown > 0 {
             status.push(design::caption(format!("{unknown} viewed states not loaded")).into());
         }
@@ -3681,7 +3746,7 @@ impl State {
         widget::column::with_capacity(4)
             .push_maybe(self.description_row(modal_open))
             .push(toolbar)
-            .push(widget::container(widget::column::with_children(status)))
+            .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3823,12 +3888,23 @@ impl State {
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
-        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(5);
+        let mut trailing: Vec<Element<'a, Action>> = Vec::with_capacity(6);
         if draft {
             trailing.push(
                 widget::tooltip(
                     design::caption("Draft"),
                     design::caption("Your comment here isn't sent yet"),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            );
+        }
+        let updated = self.updated_since_viewed(file);
+        if updated {
+            trailing.push(
+                widget::tooltip(
+                    design::caption("Updated"),
+                    design::caption("Changed since you viewed it"),
                     widget::tooltip::Position::Top,
                 )
                 .into(),
@@ -3908,7 +3984,11 @@ impl State {
         .height(Length::Fill);
         button::custom(content)
             .class(sidebar_button_style(selected))
-            .name(format!("Review {}", row.path.display()))
+            .name(if updated {
+                format!("Review {}, changed since you viewed it", row.path.display())
+            } else {
+                format!("Review {}", row.path.display())
+            })
             .selected(selected)
             .padding([0.0, space::XS])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))

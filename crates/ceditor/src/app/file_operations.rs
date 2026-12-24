@@ -473,7 +473,7 @@ impl Editor {
                     .await
                     .unwrap_or_else(|_| {
                         Err(editor::FileIoError::Io(
-                            "the desktop's trash didn't answer".into(),
+                            "the desktop's trash didn't answer, and may still take it".into(),
                         ))
                     })
                     .map(|()| FileOperationOutcome::new(destination))
@@ -538,9 +538,9 @@ impl Editor {
                 let untrashed =
                     matches!(dialog.kind, FileOperationKind::Delete { .. }) && !dialog.permanent;
                 dialog.error = Some(if untrashed {
-                    // Nothing was trashed; deleting it for good is the
-                    // reader's call, so a second press of the key that
-                    // trashed it must not make it.
+                    // Nothing was trashed, or the trash hasn't answered.
+                    // Deleting it for good is the reader's call, so a second
+                    // press of the key that trashed it must not make it.
                     dialog.permanent = true;
                     format!("It couldn't be moved to the trash: {error}")
                 } else {

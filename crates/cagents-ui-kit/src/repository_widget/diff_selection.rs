@@ -24,17 +24,25 @@ pub(super) struct DiffTextState {
 }
 
 /// The two texts of a comparison, as its identity: another comparison, or the
-/// same one read again, has others.
-pub(super) struct Texts([Weak<str>; 2]);
+/// same one read again, has others. The same texts have other rows when their
+/// whitespace is ignored.
+pub(super) struct Texts {
+    sides: [Weak<str>; 2],
+    ignores_whitespace: bool,
+}
 
 impl Texts {
     pub(super) fn of(model: &DiffModel) -> Self {
-        Self([Arc::downgrade(&model.before), Arc::downgrade(&model.after)])
+        Self {
+            sides: [Arc::downgrade(&model.before), Arc::downgrade(&model.after)],
+            ignores_whitespace: model.ignored_whitespace.is_some(),
+        }
     }
 
     pub(super) fn are_of(&self, model: &DiffModel) -> bool {
-        let [before, after] = &self.0;
-        std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
+        let [before, after] = &self.sides;
+        self.ignores_whitespace == model.ignored_whitespace.is_some()
+            && std::ptr::addr_eq(before.as_ptr(), Arc::as_ptr(&model.before))
             && std::ptr::addr_eq(after.as_ptr(), Arc::as_ptr(&model.after))
     }
 }
@@ -161,7 +169,9 @@ fn carried(
 }
 
 /// `selection` in the other layout of the same comparison, or `None` for one
-/// with lines of both sides, which no column of the split layout holds.
+/// with lines of both sides, which no column of the split layout holds. An end
+/// in the old text of a line whose whitespace change is hidden has no place in
+/// the unified row, which shows the new text.
 fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Selection> {
     let (start, end) = selection.ends();
     match from {
@@ -185,6 +195,9 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
                     .position(|row: &SplitDiffRow| {
                         number(row.old_line, row.new_line) == Some(wanted)
                     })
+                    .filter(|row| {
+                        side != OLD || !model.hides_whitespace_in(&model.split_rows[*row])
+                    })
                     .map(|row| At { row, ..at })
             };
             Some(Selection {
@@ -197,6 +210,9 @@ fn relaid(model: &DiffModel, from: DiffMode, selection: Selection) -> Option<Sel
             let old = selection.side == OLD;
             let place = |at: At| {
                 let row = model.split_rows.get(at.row)?;
+                if old && model.hides_whitespace_in(row) {
+                    return None;
+                }
                 let wanted = if old { row.old_line } else { row.new_line }?;
                 model
                     .inline_rows
@@ -262,6 +278,9 @@ impl RepositoryRuntime {
     }
 
     fn diff_patch(&self) -> Option<String> {
+        if self.hunks_withheld().is_some() {
+            return None;
+        }
         let (lines, _) = self.selected_diff_lines()?;
         let path = self.diff_pathspec()?;
         let old = self.comparison_old_path();
@@ -280,7 +299,7 @@ impl RepositoryRuntime {
         let (lines, side) = self.selected_diff_lines()?;
         let path = self.diff_pathspec()?;
         let old = self.comparison_old_path();
-        let comparison = match &self.diff_basis {
+        let mut comparison = match &self.diff_basis {
             DiffBasis::IndexToWorktree => "the unstaged changes".to_owned(),
             DiffBasis::HeadToIndex => "the staged changes".to_owned(),
             DiffBasis::MergeBaseToHead { base_ref, .. } => {
@@ -288,7 +307,16 @@ impl RepositoryRuntime {
             }
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
+            DiffBasis::PullRequestSince { number, viewed, .. } => {
+                format!("pull request #{number} since commit {}", viewed.short())
+            }
         };
+        if self
+            .diff_model()
+            .is_some_and(|model| model.hidden_whitespace() > 0)
+        {
+            comparison.push_str(" (whitespace changes are hidden)");
+        }
         lines.quote(old.as_deref().unwrap_or(&path), &path, side, &comparison)
     }
 
@@ -395,7 +423,9 @@ impl RepositoryRuntime {
         let copies = copy_entries(
             self.text_without_removed().is_some(),
             nothing,
-            nothing.or((!changes).then_some("No changed line is selected")),
+            nothing
+                .or((!changes).then_some("No changed line is selected"))
+                .or(self.hunks_withheld()),
             nothing,
         );
         let editor = nothing.or_else(|| {
@@ -406,7 +436,7 @@ impl RepositoryRuntime {
         let groups = vec![
             copies,
             vec![
-                ("Ask an agent", DiffTextCommand::AskAgent, nothing),
+                ("Ask about these lines", DiffTextCommand::AskAgent, nothing),
                 ("Open in editor", DiffTextCommand::OpenInEditor, editor),
             ],
             vec![
@@ -480,7 +510,7 @@ impl Document for RepositoryRuntime {
     }
 
     fn row_id(&self, side: Side, row: usize) -> widget::Id {
-        widget::Id::new(format!("{:?}.{side}.{row}", self.diff_scroll_id))
+        crate::ui_controls::listbox::option_id(format!("{:?}.{side}.{row}", self.diff_scroll_id))
     }
 
     fn neighbour(&self, row: usize, forward: bool) -> Option<usize> {

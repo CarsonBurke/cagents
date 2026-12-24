@@ -119,7 +119,7 @@ impl Cagents {
             return;
         };
         let (state, background) = handle.take_activity();
-        let activity = Activity::new(runtime.session.launch.provider, state);
+        let activity = runtime.observed_activity(state);
         self.observe_agent_status_for_card(target.card, Some(activity), background);
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -218,6 +218,7 @@ impl Cagents {
                 && (channel.title_source == crate::model::ChannelTitleSource::Manual
                     && !channel.title.is_empty()
                     || channel.title == title && channel.title_source == source
+                    || !channel.title.is_empty() && self.agent_leads(channel, target.card)
                     // One that names no task is only for a channel with none.
                     || source == crate::model::ChannelTitleSource::Prompt
                         && !channel.title.is_empty()
@@ -247,12 +248,20 @@ impl Cagents {
     }
 
     /// The name channel `id`'s conversation has given it, as this window's
-    /// copy of that conversation knows it.
+    /// copy of that conversation knows it. None where an agent in a terminal
+    /// names the channel first: only the daemon knows what it is called.
     pub(in crate::app) fn automatic_channel_name(
         &self,
         id: crate::model::ChannelId,
     ) -> Option<&str> {
         let target = self.channel_naming_chat(id)?;
+        let channels = &self.durable.channels;
+        if channels
+            .iter()
+            .any(|channel| channel.id == id && self.agent_leads(channel, target.card))
+        {
+            return None;
+        }
         self.chat_ui
             .channel_names
             .get(&target)?
@@ -1948,6 +1957,11 @@ impl Cagents {
             // Restored prompts are only waited for while nothing else
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
+        }
+        // What the person has finished first begins before what waits here.
+        let chat = runtime.session.id;
+        if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
+            return looks_again;
         }
         if self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))

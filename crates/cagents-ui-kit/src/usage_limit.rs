@@ -70,6 +70,7 @@ fn out_fact(words: String, detail: Option<String>) -> Fact {
         words,
         unfinished: false,
         at_ms: None,
+        restarted_at_ms: None,
         detail,
         pull_request: None,
     }

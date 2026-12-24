@@ -181,3 +181,51 @@ fn a_project_list_opened_with_a_click_rings_no_choice() {
     keyboard.update(open);
     assert!(chat_runtime(keyboard.app, card).picker_keyboard);
 }
+
+/// The pane given the keyboard last keeps it, in whichever order the tasks of
+/// one update run.
+#[test]
+fn the_pane_given_the_keyboard_last_keeps_it() {
+    let mut app = context_inspector_test_app(false);
+    let left = live_chat_for_provider(&mut app, Provider::Claude, Some("left"));
+    let right = live_chat_for_provider(&mut app, Provider::Codex, Some("right"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    for (first, last) in [(left, right), (right, left)] {
+        let _ = window.app.workspace.focus(last);
+        let earlier = window.app.focus_pane_keyboard(first);
+        let later = window.app.focus_pane_keyboard(last);
+        window.run(Task::batch([later, earlier]));
+        assert_eq!(
+            window.focused(),
+            Some(card_control_id(last, "chat-composer"))
+        );
+    }
+}
+
+/// With one account, its shortcut shows it in the bar's popup, and Escape
+/// there goes back to the message rather than to the bar.
+#[test]
+fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = context_inspector_test_app(false);
+    let system = crate::account::Account::system(Provider::Codex).id();
+    app.account_ui.set_session_usage_fixture(&system, Some(0.4));
+    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    drop(app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    for all_accounts in [false, true] {
+        window.focus(&composer);
+        window.update(Message::RunCommand(GlobalShortcut::ChatAccount));
+        if all_accounts {
+            window.update(Message::AccountUi(
+                crate::app::account_ui::Action::AccountList,
+            ));
+        }
+        assert!(window.app.accounts_popup_is_open());
+        window.press(Named::Escape);
+        assert!(!window.app.accounts_popup_is_open());
+        assert_eq!(window.focused(), Some(composer.clone()));
+    }
+}

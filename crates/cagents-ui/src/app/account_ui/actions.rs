@@ -350,18 +350,6 @@ impl Cagents {
         self.locate_accounts_for(None)
     }
 
-    /// Looks whether an agent the person is installing is there yet, unless a
-    /// look is already under way: one begun over another would drop its
-    /// answer, and a slow device would never give one.
-    pub(in crate::app) fn watch_for_installed(&mut self) -> Task<Message> {
-        if self.account_ui.discovery_running.is_some() {
-            return Task::none();
-        }
-        let look = self.locate_accounts();
-        self.account_ui.discovery_running = Some(Discovery::Watching);
-        look
-    }
-
     pub(super) fn locate_accounts_for(
         &mut self,
         manual: Option<(AccountId, u64)>,
@@ -1579,18 +1567,14 @@ impl Cagents {
                 if generation != self.account_ui.discovery_generation {
                     return Task::none();
                 }
-                let watching =
-                    self.account_ui.discovery_running.take() == Some(Discovery::Watching);
+                self.account_ui.discovery_running = false;
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
+                        self.account_ui.discovery_failed = true;
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        if watching && !requested {
-                            tracing::debug!(%error, "couldn't look for an agent on the device");
-                            return Task::none();
-                        }
                         self.status = Some(TransientNotice::failure(
                             Raised::asked_if(requested),
                             "Couldn't read the device's accounts. Try again.",
@@ -1705,7 +1689,7 @@ impl Cagents {
                 let now = now_ms();
                 let current_discovery = loaded.generation == self.account_ui.discovery_generation;
                 if current_discovery {
-                    self.account_ui.discovery_running = None;
+                    self.account_ui.discovery_running = false;
                     self.account_ui.installed = loaded.installed;
                     self.account_ui.installed_provisional = loaded.provisional;
                 }
@@ -1780,7 +1764,7 @@ impl Cagents {
                     // A newer discovery is in flight and drains manual intent.
                     return Task::none();
                 }
-                self.account_ui.discovery_running = None;
+                self.account_ui.discovery_running = false;
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than
@@ -1903,6 +1887,9 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
+                let opened_for = self
+                    .popup_opened_for()
+                    .filter(|_| self.accounts_popup_is_open());
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
@@ -1911,7 +1898,7 @@ impl Cagents {
                 if !open {
                     return Task::none();
                 }
-                crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
+                self.leave_popup(opened_for, opener)
             }
             Action::Popover(id) => {
                 let shown = self.account_popover().map(|account| account.id.clone());
@@ -2426,9 +2413,8 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Install(provider) => self.open_clicked_link(
-                url::Url::parse(install_url(provider)).expect("fixed install URL"),
-            ),
+            Action::Install(provider) => self.install_agent(provider),
+            Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
                 // The field stays, with what was typed, and says why.
                 if let Some((id, draft)) = &self.account_ui.table.rename
