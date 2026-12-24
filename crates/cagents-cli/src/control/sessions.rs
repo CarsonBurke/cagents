@@ -1,6 +1,7 @@
 use super::fields::{self, Detail, Row as Fields};
 use super::format::listing_output;
 use super::*;
+use cagents::agent::standing::Standing;
 use cagents::agent_execution::{
     Authority, Operation, Reply,
     directory::{
@@ -404,14 +405,7 @@ fn format_member_line(member: &Member) -> String {
         .session
         .provider
         .map_or("shell", |provider| provider.executable());
-    let state = if member.exited {
-        "exited".to_owned()
-    } else {
-        fields::word(member.session.state)
-            .as_str()
-            .unwrap_or("unknown")
-            .to_owned()
-    };
+    let state = member.state_label().unwrap_or("unknown").replace(' ', "_");
     let title = member
         .session
         .title
@@ -1952,7 +1946,11 @@ fn current_directory() -> Result<PathBuf, AppError> {
 }
 
 fn read(scope: Scope) -> Result<Sessions, AppError> {
-    read_with(&mut control_daemon_client()?, scope)
+    let mut client = control_daemon_client()?;
+    let mut directory = read_with(&mut client, scope)?;
+    let standings = standings(&mut client);
+    tell_standings(&mut directory.caller, &mut directory.sessions, &standings);
+    Ok(directory)
 }
 
 /// The sessions in `scope`, read over a connection the caller already has.
@@ -1981,10 +1979,18 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
 /// out of every scope but all projects, without saying how many.
 fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
     let mut client = control_daemon_client()?;
-    if let Some(reply) = client
+    if let Some(mut reply) = client
         .session_listing(Authority::from_environment(), listed.clone(), answerers)
         .map_err(protocol_error)?
     {
+        let (caller, sessions) = match &mut reply.listing {
+            DaemonListing::Sessions(listing) => {
+                let read = &mut listing.context.sessions;
+                (&mut read.caller, &mut read.sessions)
+            }
+            DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
+        };
+        tell_standings(caller, sessions, &standings(&mut client));
         return Ok((reply.listing, reply.answerers_left_out));
     }
     let operation = baseline_operation(listed, answerers)?;
@@ -1997,6 +2003,28 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
         _ => return Err(unexpected_reply()),
     };
     Ok((listing, 0))
+}
+
+/// What the daemon says each agent is doing. A listing stands without it, in
+/// the words of a daemon that can't say. `client` has no use after this: a
+/// failed read may leave its reply behind.
+pub(super) fn standings(client: &mut ControlClient) -> BTreeMap<TerminalId, Standing> {
+    client
+        .agent_standings(Authority::from_environment())
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read what each agent is doing");
+            BTreeMap::new()
+        })
+}
+
+pub(super) fn tell_standings(
+    caller: &mut Option<Member>,
+    sessions: &mut [Member],
+    standings: &BTreeMap<TerminalId, Standing>,
+) {
+    for member in caller.iter_mut().chain(sessions) {
+        member.standing = standings.get(&member.session.id).copied();
+    }
 }
 
 /// The read a daemon without [`Selection`] reads gives instead: it lists

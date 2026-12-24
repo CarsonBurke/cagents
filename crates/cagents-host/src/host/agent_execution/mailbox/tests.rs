@@ -2460,6 +2460,7 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
         context: None,
         request: None,
         background: None,
+        standing: None,
     };
     let listed = member(TerminalId::new(), crate::agent::ActivityState::Idle);
     // Listed as idle, though it was steered: the receipt keeps the

@@ -100,8 +100,9 @@ impl ApprovalLine {
         known.then(|| Self {
             tool: tool.to_owned(),
             target: ApprovalTarget::Argument(value.to_owned()),
-            // Spaces around the value go to the call but not into the line.
-            whole: value.trim() == value,
+            // Spaces around the value go to the call but not into the line, and
+            // a name that has to be quoted is one to read before answering.
+            whole: value.trim() == value && !super::readable::misleads(key),
         })
     }
 }

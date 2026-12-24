@@ -169,8 +169,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   after 300 milliseconds.
 - Deleting a worktree warns about uncommitted files and unsaved editor changes.
   Confirming discards those changes and removes the worktree, while retaining
-  its branch. Primary and locked worktrees cannot be deleted; pending editor
-  saves must finish first.
+  its branch. The primary worktree cannot be deleted, nor one locked with
+  `git worktree lock`; a lock that an interrupted creation left behind is
+  cleared for you. Pending editor saves must finish first.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 

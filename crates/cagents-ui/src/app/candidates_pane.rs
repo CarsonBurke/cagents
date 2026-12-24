@@ -851,8 +851,11 @@ impl Cagents {
             && dialog.project_id == project_id
             && dialog.worktree.as_deref() == Some(candidate.worktree.as_path())
         {
-            dialog.title = candidate.title.clone();
-            dialog.body = candidate.description.clone().into();
+            // What the person wrote for this branch stays as they left it.
+            if !dialog.edited {
+                dialog.title = candidate.title.clone();
+                dialog.body = candidate.description.clone().into();
+            }
             if dialog.base.trim().is_empty() {
                 dialog.base = git::short_ref(&candidate.base_branch).to_owned();
             }
