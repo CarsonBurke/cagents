@@ -21,8 +21,9 @@
 # in each of "Stream 4" to "Stream 8". The daemon runs at most eight unsettled
 # runs for one caller, which these fill. `measure` watches, switches channels,
 # scrolls a long transcript and types, for a few minutes, and marks each in the
-# side's UI log; the summary reports each mark's UI thread CPU, frames a
-# second, longest steps and key latency.
+# side's UI log. Only switching runs with a screen reader's accessibility tree,
+# which finding a channel by its label needs. The summary reports each mark's UI
+# thread CPU, frames a second, longest steps and key latency.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -112,6 +113,14 @@ together_shown() {
         return 1
     }
 }
+# The session says a screen reader runs, so that `drive` can find labels. The
+# window then builds its accessibility tree each time it draws, which few
+# people's does, so what needs no label is measured with this `false`.
+screen_reader() {
+    evidence nested gdbus call --session --dest org.a11y.Bus --object-path /org/a11y/bus \
+        --method org.freedesktop.DBus.Properties.Set \
+        org.a11y.Status ScreenReaderEnabled "<$1>" >/dev/null
+}
 rest() {
     evidence drive hover 1,1 >/dev/null
     sleep "$1"
@@ -151,10 +160,12 @@ cmd_measure() {
     show_project
     open "$together"
     together_shown
-    rest 6
     evidence shot streams-together
+    screen_reader false
+    rest 6
     mark watch-three
     rest 21
+    screen_reader true
     mark switch
     while short; do
         for n in 4 5 6 7 8; do
@@ -164,10 +175,15 @@ cmd_measure() {
     done
     together_shown --gone
     evidence shot streams-switched
+    screen_reader false
     mark watch-one
     rest 21
+    # Ends the phase, so that what finds the channel isn't measured.
+    mark return
+    screen_reader true
     open "$together"
     together_shown
+    screen_reader false
     rest 6
     mark scroll
     while short; do
@@ -192,8 +208,9 @@ cmd_measure() {
             evidence drive key $(sed 's/./& /g' <<<"$n") space >/dev/null
         done
     done
-    evidence shot streams-typed
     mark end
+    screen_reader true
+    evidence shot streams-typed
 }
 
 case ${1:-} in
