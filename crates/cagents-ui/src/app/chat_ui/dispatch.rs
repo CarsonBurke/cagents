@@ -1076,6 +1076,12 @@ impl Cagents {
             Action::LocalDraftStartPermissionChecked(checked, result) => {
                 return self.local_draft_start_permission_checked(*checked, result);
             }
+            Action::ProjectTrustChecked(checked) => {
+                return self.project_trust_checked(*checked);
+            }
+            Action::AnswerProjectTrust(target, trusted) => {
+                return self.answer_project_trust(target, trusted);
+            }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)

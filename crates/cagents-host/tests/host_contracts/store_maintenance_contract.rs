@@ -386,7 +386,8 @@ fn a_failed_strip_repair_keeps_the_managed_workspace_usable() {
         .unwrap();
     let pane = Pane {
         id: CardId::new(),
-        title: "Legacy worktree pane".into(),
+        // Its site, as starting names a browser pane anything else is saved under.
+        title: "example.invalid".into(),
         user_title: None,
         agent_title: None,
         pending_terminal_start: false,

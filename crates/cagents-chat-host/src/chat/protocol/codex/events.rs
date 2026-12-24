@@ -456,11 +456,18 @@ impl Codex {
                         renamed: None,
                         source_order: self.next_id.saturating_add(1),
                     };
-                    if self.thread.is_some() {
-                        self.call(&mut step, "thread/resume", json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}), pending)?;
+                    let (method, mut params) = if self.thread.is_some() {
+                        (
+                            "thread/resume",
+                            json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}),
+                        )
                     } else {
-                        self.call(&mut step, "thread/start", self.start.clone(), pending)?;
+                        ("thread/start", self.start.clone())
+                    };
+                    if let Some(projects) = &self.projects {
+                        params["config"]["projects"] = projects.clone();
                     }
+                    self.call(&mut step, method, params, pending)?;
                     self.call(
                         &mut step,
                         "model/list",

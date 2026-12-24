@@ -1,6 +1,16 @@
 use super::*;
 
 impl Adapter for Codex {
+    fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
+        self.projects = Some(trust.projects);
+        // What the launch chose stands. A resumed thread keeps its own.
+        for (setting, value) in trust.modes {
+            if self.start.get(setting).is_none() {
+                self.start[setting] = value.into();
+            }
+        }
+    }
+
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         let idle_policy = self
             .idle_retirement

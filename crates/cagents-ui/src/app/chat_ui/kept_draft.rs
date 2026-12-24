@@ -1117,6 +1117,38 @@ mod tests {
         assert_eq!(app.chat_working_session(card), None);
     }
 
+    /// The question says what the chat does now, not what it did when the
+    /// question opened (#2254).
+    #[test]
+    fn the_close_question_follows_what_the_chat_does() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.ready = true;
+        snapshot.busy = true;
+        handle.publish_snapshot_for_test(snapshot.clone());
+        drop(app.update(Message::EndCard(card)));
+        assert!(dialog_text(&app).contains("It is still working"));
+
+        snapshot.waiting = true;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot.clone());
+        let text = dialog_text(&app);
+        assert!(text.contains("It is waiting for your answer"), "{text}");
+
+        snapshot.waiting = false;
+        snapshot.busy = false;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        assert!(app.chat_close_dialog_visible());
+        let text = dialog_text(&app);
+        assert!(!text.contains("working"), "{text}");
+        assert!(!text.contains("Stop"), "{text}");
+        close(&mut app, card);
+    }
+
     /// Closes `card` as its close button does, answering any question with
     /// its confirmation, and checks the card is gone.
     fn close(app: &mut Cagents, card: CardId) {

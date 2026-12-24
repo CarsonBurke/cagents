@@ -918,7 +918,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
     }
     settle(&mut app);
 
-    // An external editor would open this computer's path.
+    // No editor here reaches the device.
     app.status = None;
     drop(
         app.update(Message::Sidebar(SidebarAction::OpenFileInEditor {
@@ -1146,14 +1146,33 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     crate::device::select(Some("navigation-test")).unwrap();
     let mut app = super::super::tests::context_inspector_test_app(false);
     drop(app.update(Message::GitUi(git_ui::Action::Changed)));
+    let editor = sidebar::SidebarEditor {
+        id: "vscode".into(),
+        name: "VS Code".into(),
+        icon: "vscode".into(),
+    };
     drop(
         app.update(Message::ProjectUi(project_ui::Action::EditorsLoaded(Ok(
-            Vec::new(),
+            vec![crate::external_editor::Editor {
+                choice: editor.clone(),
+                executable: "/usr/bin/code".into(),
+            }],
         )))),
     );
+    assert_eq!(*app.sidebar_model.external_editors, [editor]);
+    drop(app.update(Message::ProjectUi(project_ui::Action::Finished(Ok(())))));
     assert!(
         app.status.is_none(),
         "Background local completions must not warn in a device window"
+    );
+    drop(
+        app.update(Message::ProjectUi(project_ui::Action::Finished(Err(
+            "code exited".into(),
+        )))),
+    );
+    assert_eq!(
+        app.status.take().unwrap().message,
+        "Couldn't open that app."
     );
     let root = tempfile::tempdir().unwrap();
     let local_target = root.path().join("unrelated-local");
@@ -2449,27 +2468,22 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         }),
         None
     );
-    for action in [
-        SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new()),
-        command(sidebar::ProjectCommand::OpenEditor("code".into())),
-        SidebarAction::OpenFileInEditor {
-            key,
-            path: crate::repository::RepoPath::parse("src/main.rs").unwrap(),
-            editor_id: "code".into(),
-        },
-    ] {
-        assert!(
-            matches!(sidebar_route(&action), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty()),
-            "{action:?}"
-        );
-    }
+    let retry = SidebarAction::RetryWorktreeOperation(crate::model::OperationId::new());
+    assert!(
+        matches!(sidebar_route(&retry), Some(SidebarRoute::Unavailable(reason)) if !reason.is_empty())
+    );
 }
 
 #[test]
 fn a_device_window_menu_offers_nothing_its_routing_refuses() {
     let project_id = ProjectId::new();
     for worktree_id in [None, Some(crate::model::WorktreeId::new())] {
-        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd") {
+        let editors = [sidebar::SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "code".into(),
+        }];
+        for command in sidebar::device_menu_commands(project_id, worktree_id, "amd", &editors) {
             let action = SidebarAction::ProjectCommand {
                 project_id,
                 worktree_id,
