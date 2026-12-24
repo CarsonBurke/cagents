@@ -1988,14 +1988,14 @@ fn an_agent_cut_off_after_its_run_says_so() {
     };
     run.state = cagents::agent_execution::State::Interrupted;
     assert_eq!(
-        go_on(&agent, &run, true, "cagents").unwrap(),
+        go_on(&agent, &run, true, false, "cagents").unwrap(),
         format!(
             "cagents agent send {} --acknowledge-interrupted {} PROMPT",
             agent.id, run.id
         )
     );
     // Nobody else's agent, with no conversation to reopen.
-    assert_eq!(go_on(&agent, &run, false, "cagents"), None);
+    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
 
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();

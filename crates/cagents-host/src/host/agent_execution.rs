@@ -4703,8 +4703,8 @@ pub(in crate::host) fn interrupt(
 }
 
 /// What each open agent whose status the caller may read lost when it
-/// stopped, those the person didn't start included; see
-/// [`crate::terminal_ipc::named::AgentsLost`].
+/// stopped, those the person didn't start included, unless it still has a run
+/// to go on with by itself; see [`crate::terminal_ipc::named::AgentsLost`].
 pub(in crate::host) fn losses(
     host: &SharedHost,
     authority: &Authority,
@@ -4714,24 +4714,35 @@ pub(in crate::host) fn losses(
         return Ok(Vec::new());
     };
     let owner = (!answerer.person).then_some(&answerer.origin);
-    let agents = registry(host)?
+    let registry = registry(host)?;
+    let agents = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agents(owner)?;
-    Ok(agents
-        .into_iter()
-        .filter(|agent| answerer.may_answer(agent))
-        .filter_map(|agent| {
-            let Some(HostedSession::Chat(session)) = &agent.session else {
-                return None;
-            };
-            Some(crate::terminal_ipc::named::AgentLost {
+    let mut losses = Vec::new();
+    for agent in agents {
+        let Some(HostedSession::Chat(session)) = &agent.session else {
+            continue;
+        };
+        if !answerer.may_answer(&agent) {
+            continue;
+        }
+        let Some(why) = unfinished.lost(session) else {
+            continue;
+        };
+        let (_, state) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .standing_agent_run_state(agent.id)?;
+        if state.is_terminal() {
+            losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
-                why: unfinished.lost(session)?,
+                why,
                 name: agent.name,
-            })
-        })
-        .collect())
+            });
+        }
+    }
+    Ok(losses)
 }
 
 enum ConsoleError {

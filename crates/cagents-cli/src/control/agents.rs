@@ -480,10 +480,11 @@ fn other_stopped<'a>(summaries: &[Summary], stopped: &'a [AgentLost]) -> Vec<&'a
 }
 
 /// The command that goes on with an agent that stopped after `run`: its
-/// owner's next message, or reopening its conversation for anyone else.
-fn go_on(agent: &Agent, run: &Run, own: bool, program: &str) -> Option<String> {
+/// owner's next message, or reopening its conversation for anyone else, unless
+/// it is `open` already and goes on in its pane.
+fn go_on(agent: &Agent, run: &Run, own: bool, open: bool, program: &str) -> Option<String> {
     if !own {
-        let HostedSession::Chat(session) = agent.session.as_ref()? else {
+        let HostedSession::Chat(session) = agent.session.as_ref().filter(|_| !open)? else {
             return None;
         };
         return Some(format!("{program} resume {}", session.id));
@@ -1135,14 +1136,15 @@ impl Session {
     }
 
     /// Why agents the caller may read stopped, where the daemon knows, or
-    /// `None` if it didn't say, as one that predates the question. A run that succeeded says nothing of the
-    /// command its agent had left running, which ended with the daemon or the
-    /// computer. Read only briefly.
+    /// `None` if it couldn't say. One that predates the question knows of
+    /// none, rather than have every listing say so until it is updated. A run
+    /// that succeeded says nothing of the command its agent had left running,
+    /// which ended with the daemon or the computer. Read only briefly.
     fn stopped(&mut self) -> Option<Vec<AgentLost>> {
         let authority = self.context.authority.clone();
         let deadline = Instant::now() + STOPPED_TIMEOUT;
         match self.client().ok()?.agents_lost(authority, deadline) {
-            Ok(lost) => lost,
+            Ok(lost) => Some(lost.unwrap_or_default()),
             Err(_) => {
                 // A late reply must not answer this session's next request.
                 self.connection = None;
@@ -1677,10 +1679,15 @@ pub(super) fn execute_with_context(
                                 .summaries()?
                                 .iter()
                                 .any(|summary| summary.agent.id == status.agent.id);
+                            let open = member.is_some_and(|member| !member.exited);
                             let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
-                            if let Some(command) =
-                                go_on(&status.agent, &status.run, own, &super::format::program())
-                            {
+                            if let Some(command) = go_on(
+                                &status.agent,
+                                &status.run,
+                                own,
+                                open,
+                                &super::format::program(),
+                            ) {
                                 line.push_str(&format!("\nGo on with `{command}`"));
                             }
                             human = with_second_line(&human, &line);
