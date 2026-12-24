@@ -1436,6 +1436,7 @@ fn a_pull_request_seen_since_the_board_read_it_is_read() {
     let read = state.opened_on_github(&url).expect("it is listed");
     assert_eq!(read.items[0].1.head, Some("c".repeat(40)));
     assert!(unread(&state).is_empty());
+    assert_eq!(state.opened_on_github(&url), None, "read already");
 }
 
 #[test]

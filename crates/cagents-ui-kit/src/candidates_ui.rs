@@ -871,6 +871,10 @@ impl State {
             let shown = item.pull_request.as_ref()?;
             (row.pull_request && shown.url == url).then_some((row, item))
         })?;
+        // Read here already, perhaps at a commit the list has yet to hear of.
+        if self.looks.is_some() && !self.unread.contains(&row.card) {
+            return None;
+        }
         let read = Read {
             items: vec![self.as_listed(row, item)],
             filed: Vec::new(),

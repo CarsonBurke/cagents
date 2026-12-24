@@ -319,7 +319,9 @@ impl Cagents {
         let attends = attends(&action);
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
-            pull_request_review::Action::OpenNumber(number) => Some(*number),
+            pull_request_review::Action::OpenNumber(number)
+            | pull_request_review::Action::ShowDescription(number)
+            | pull_request_review::Action::ReviewChanges(number) => Some(*number),
             _ => None,
         };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
