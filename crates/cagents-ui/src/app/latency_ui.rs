@@ -240,7 +240,7 @@ impl Cagents {
             save_health: None,
             restore_warnings: Vec::new(),
             unread_device_layouts: 0,
-            settings_warnings: Vec::new(),
+            settings_problem: None,
         }
     }
 }

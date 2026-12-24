@@ -157,8 +157,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         before: Option<Uuid>,
     },
-    /// Takes items off the queue. One that a run has is refused: its run is
-    /// stopped first.
+    /// Takes items off the queue. Those that a run has stay until it is
+    /// stopped; that is refused where there are no others.
     Remove {
         ids: Vec<Uuid>,
     },

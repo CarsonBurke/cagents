@@ -20,7 +20,7 @@ pub const MAX_QUOTE_BYTES: usize = 4 * 1024;
 pub const MAX_ITEMS: usize = 500;
 
 /// Names an item of the board.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemRef {
     /// The project as the board names it. Empty to name a pull request by
     /// itself; see [`Self::of_pull_request`].

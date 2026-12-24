@@ -237,6 +237,7 @@ mod tests {
                         generation: 0,
                         path: "/fixture/settings.toml".into(),
                         settings: Arc::new(app.settings.clone()),
+                        reset: None,
                     };
                     drop(app.startup_panes_saved(Ok(saved), Ok(())));
                     assert!(app.startup_gate.fixture_verdict().2);

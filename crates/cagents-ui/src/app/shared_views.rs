@@ -599,6 +599,16 @@ pub(super) struct AwaitedMove {
     published: Option<crate::workspace_model::ChannelIncarnation>,
 }
 
+/// Where a pane moves from.
+pub(super) struct PaneSource<'a> {
+    pub(super) scope: Cow<'a, Scope>,
+    /// The revision of the view that lists it. None lists a terminal only
+    /// this window shows, which moving shares.
+    pub(super) revision: Option<u64>,
+    /// The project it is shown in.
+    pub(super) shown_in: &'a Path,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) struct RequestedTransfer {
     pub(in crate::app) card: CardId,
@@ -850,7 +860,13 @@ pub(super) struct State {
     pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
     /// Worktree closes that can be published again using their original source.
     worktree_close_retries: HashMap<CardId, PendingPaneClose>,
+    /// Worktree chat closes refused before the chat had stopped, with why.
+    /// Each is sent once more when it has, and none while it still runs.
+    worktree_closes_after_stop: HashMap<CardId, (PendingPaneClose, String)>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
+    /// Names this window's own panes had, for the shared panes that took their
+    /// place, until they can be published.
+    carried_names: Vec<reconcile::CarriedName>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
     pub chat_adoptions: HashMap<CardId, crate::session::ChatIdentityAdoption>,
@@ -1218,7 +1234,9 @@ impl State {
             quarantined,
             detached_closes,
             worktree_close_retries,
+            worktree_closes_after_stop,
             adoptions,
+            carried_names,
             chat_adoptions,
             restorations,
             restoration_requests,
@@ -1290,7 +1308,9 @@ impl State {
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
             worktree_close_retries: worktree_close_retries.clone(),
+            worktree_closes_after_stop: worktree_closes_after_stop.clone(),
             adoptions: adoptions.clone(),
+            carried_names: carried_names.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
             restoration_requests: restoration_requests.clone(),

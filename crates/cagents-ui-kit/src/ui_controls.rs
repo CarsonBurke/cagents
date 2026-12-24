@@ -96,6 +96,7 @@ pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;
+pub(crate) use popover::is_escape;
 pub(crate) use popover::popover_scope;
 pub(crate) use popover::whole_pixel_surface;
 pub use popover::{

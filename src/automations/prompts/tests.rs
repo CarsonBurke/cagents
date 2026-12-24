@@ -562,3 +562,37 @@ fn what_runs_make_of_prompts_travels_in_json_and_leaves_the_numbered_layout_alon
         (baseline, 7)
     );
 }
+
+#[test]
+fn an_answer_kept_for_later_chats_is_told_from_one_that_ends_with_its_own() {
+    let described = |id: &str, label: &str, description: &str| chat::Choice {
+        description: description.into(),
+        ..choice(id, label)
+    };
+    for kept in [
+        choice(chat::ALLOW_TOOL_ALWAYS, chat::ALLOW_AND_REMEMBER),
+        described(
+            "decision-2",
+            "Always allow \u{201c}cargo test\u{201d}",
+            "Allows",
+        ),
+        described("decision-3", "Accept with file policy", "{}"),
+        choice("acceptAlways", "Accept always"),
+        described("7", "Yes, in this chat", chat::ACP_LASTING_DESCRIPTION),
+        described("7", "Always allow", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+    ] {
+        assert!(outlasts_chat(&kept), "{kept:?}");
+    }
+    for ends in [
+        choice("allow", "Allow once"),
+        choice("allow_session", "Allow in this chat"),
+        choice(chat::ALLOW_TOOL_IN_CHAT, "Allow in this chat"),
+        described("decision-1", "Allow these 3 files in this chat", "Allows"),
+        described("decision-0", "Allow once", "Codex may also take this"),
+        choice("decline", "Deny"),
+        choice("approve:acceptEdits", "Approve"),
+        described("7", "Yes, this time", chat::ACP_ALLOW_ONCE_DESCRIPTION),
+    ] {
+        assert!(!outlasts_chat(&ends), "{ends:?}");
+    }
+}

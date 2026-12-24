@@ -6,29 +6,31 @@ speaks the [mobile API](../docs/mobile-api.md). Nothing passes through a
 server, except the wake-ups of [notifications](#notifications), if you turn
 them on, which say nothing about your agents.
 
+Pair it with each of your computers and it shows all of them together. A
+computer is named only where that tells things apart, such as a project two
+of them have, or explains something, such as one that can't be reached.
+
 What it does:
 
-- **Projects.** The computer's projects and channels, in its sidebar's
+- **Projects.** Your projects and channels, in each computer's sidebar
   order, with the same marks: whose agent leads a channel, and what in it
   needs you, works or failed. A row waiting on you or failed says why
   beneath its name. Nothing moves as states change. Projects collapse, and
   stay as you left them. Tapping a channel opens it.
-- **Search.** The field at the top of Projects finds projects, channels,
-  chats and worktrees as you type, each in its place in the list, and the
-  computer's saved conversations beneath them, by title and by what was said
-  in them. The chips under it, **Needs you**, **Not finished**, **Working**
-  and **Done**, count the agents in each state; tap one to see only those,
-  and what each asks or why it stopped. Back clears both.
+- **Search.** The magnifier at the top of Projects finds projects, channels,
+  chats and worktrees as you type, each in its place in the list, and your
+  computers' saved chats beneath them, by title and by what was said
+  in them. Back closes it.
 - **Channels.** A channel's sessions as tabs, in the computer's order, as
   the desktop shows them, opening on the one that needs you. A chat tab is
   its conversation; a terminal agent's tab shows its screen as it changes,
   read-only. **Earlier output**, at the top of that screen, reads up through
   what it printed before, and **Latest** goes back.
-- **Resume conversation.** The clock at the top of Projects lists the
-  conversations Claude Code, Codex and Oh My Pi keep on the computer, for
-  its open projects, newest first, whether or not cagents started them.
-  Tap one, here or in the search, to read how it ended, then open it where
-  it already is, or send a message and an agent goes on with it.
+- **Resume chat.** The clock at the top of Projects lists the chats Claude
+  Code, Codex and Oh My Pi keep on your computers, for their open projects,
+  newest first, whether or not cagents started them. Tap one, here or in
+  the search, to read how it ended, then open it where it already is, or
+  send a message and an agent goes on with it.
 - **Attention.** What waits for your answer, then runs that failed, then
   those that finished. A request whose line says all of it is answered on its
   card, such as Allow once or Deny for a short command. The rest open over
@@ -36,24 +38,36 @@ What it does:
   tab, and Back returns to Attention.
 - **Work.** The pull requests in progress, last touched first, and one
   press away the branches without one: what each does, how much it
-  changes, and its checks and review. Work nobody has touched for a
-  while is folded away. Tapping one reads as a page: what the pull
+  changes, and its checks and review. The filter at the top keeps to one
+  project, and work nobody has touched for a while is folded away. Tapping one reads as a page: what the pull
   request or its commits say, its checks, its commits, and the files it
   changes, committed or not, each opening as a patch. **Changes** in a
   conversation opens the page of the branch its agent works on.
 - **Conversations.** Follow a chat as it streams. Commands, edits and tool
   calls stay one line each until you tap them. On supported computers, open
   saved output, full file patches and stored images when you need them.
+- **New chat.** The button on Projects asks for a message and starts a chat
+  with it. The title names the project; tap it for another, on any of your
+  computers. The model's button lists every agent's models, so choosing one
+  also chooses the agent, with its reasoning effort beneath. It starts on
+  the agent and model used last on that computer, and the first one in a
+  project with an agent at work. Permissions are always the ones that
+  computer would use. Those, the account and a new worktree are behind
+  **+**, and what differs from the computer's own choice is said above the
+  message.
 - **Older computers.** The app shows only what the computer's cagents
   serves. Where a newer one would do more, such as opening a command's
-  output, it says to update cagents on that computer, by name.
+  output, it says to update cagents on that computer, by name. One that
+  doesn't list its models has each agent's default model.
 - **Decisions.** Answer approvals and questions with the options the agent
   offers. Nothing is approved by default.
-- **Messages.** Send a message. While a turn runs, steer it now or queue the
-  message for after it, or stop the turn. Use the attachment button to send
-  a photo to a conversation that accepts images.
+- **Messages.** The message box is the same in a new chat and in one under
+  way: the message with its photos and files, and beneath it **+**, the
+  model, dictation and Send. While a turn runs, send while it works or when
+  it's done, or stop the turn. **+** attaches photos and files where the chat
+  takes them, and has its commands and permissions.
 - **Sharing.** Share text or files from another app to cagents and choose the
-  computer and chat they go to. They join the message you are writing there;
+  chat they go to. They join the message you are writing there;
   nothing is sent until you send it. Text can start a new chat instead.
 - **App lock.** Opening the app, or coming back to it after a minute away,
   asks for your fingerprint, face or screen lock. A link that opened the

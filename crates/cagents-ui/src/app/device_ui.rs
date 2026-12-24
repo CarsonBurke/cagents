@@ -1080,7 +1080,7 @@ impl Cagents {
                 Ok(navigation)
             } else {
                 Err(ReadFailure::Failed(
-                    "The device returned a different project identity".into(),
+                    "The device answered for a different project".into(),
                 ))
             }
         }) {
@@ -3447,7 +3447,7 @@ impl Cagents {
             self.device_ui.set_original(observed.clone());
             self.device_ui.file_revision = Some(revision);
             if content == observed {
-                self.device_ui.notice = Some("Saved text verified on device".into());
+                self.device_ui.notice = Some("Saved on the device".into());
                 return Task::none();
             }
         }

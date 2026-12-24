@@ -1572,11 +1572,24 @@ impl Client {
         if !card.visible {
             return;
         }
-        if let (Some(pane), Some(host)) = (card.pane, &mut self.host)
-            && let Some(request) = input::request(pane, event)
-        {
-            host.send(request);
+        let (Some(pane), Some(host)) = (card.pane, &mut self.host) else {
+            return;
+        };
+        let Some(request) = input::request(pane, event) else {
+            return;
+        };
+        // Many files' paths may be too long for one message.
+        if let Request::DropFiles { pane, x, y, paths } = request {
+            match attach(paths) {
+                Ok((paths, fds)) => host.send_with(Request::DropFiles { pane, x, y, paths }, fds),
+                Err(error) => {
+                    tracing::warn!(%error, "could not pass on dropped files");
+                    host.send(Request::DragFiles { pane, at: None });
+                }
+            }
+            return;
         }
+        host.send(request);
     }
 
     fn apply_coalesced(&mut self, index: usize, commands: CoalescedCommands) {

@@ -1308,6 +1308,8 @@ impl Cagents {
                 .file_panel_width
                 .map_or(design::NAVIGATION_DEFAULT_WIDTH, f32::from),
             file_panel_collapsed: view.file_panel_collapsed,
+            read: None,
+            attended: false,
         }
     }
 
@@ -1403,10 +1405,15 @@ impl Cagents {
         open: pull_request_review::Action,
     ) -> Task<Message> {
         let resume = pull_request_review::Action::ResumeReview(number);
-        Task::batch([
+        let tasks = Task::batch([
             self.apply_pull_request_review(card, open),
             self.apply_pull_request_review(card, resume),
-        ])
+        ]);
+        // The window put it back, not the person.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.attended = false;
+        }
+        tasks
     }
 
     /// Every restored pull request card still waiting on this project.
@@ -1430,12 +1437,33 @@ impl Cagents {
         )
     }
 
+    /// Whether opening one of `project`'s pull requests shows its review
+    /// pane. One the project's GitHub state no longer lists can still be read
+    /// on GitHub.
+    pub(super) fn reviews_pull_request(&self, project: ProjectId, number: u64) -> bool {
+        self.settings.pull_request_open_target == PullRequestOpenTarget::Review
+            && self.pull_request_target(project, number).is_some()
+            && !self.project_elsewhere(project)
+    }
+
     /// Shows a pull request in the review pane for its project: the open
     /// pull request card for that repository in this workspace, or a new one.
     /// It opens on its description, or with `changes` on its first file not
     /// viewed yet.
     pub(super) fn review_pull_request(
         &mut self,
+        project: ProjectId,
+        number: u64,
+        changes: bool,
+    ) -> Task<Message> {
+        self.review_pull_request_from(None, project, number, changes)
+    }
+
+    /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
+    /// pane it was opened from, where both panes are in view.
+    pub(super) fn review_pull_request_from(
+        &mut self,
+        list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
@@ -1461,7 +1489,10 @@ impl Cagents {
             Some(card) => (card.id, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
-        let focus = cosmic::task::message(Message::FocusCard(card));
+        let focus = cosmic::task::message(match list {
+            Some(list) => Message::ShowBeside { card, list },
+            None => Message::FocusCard(card),
+        });
         let source = self.ensure_pull_request_source(card);
         let action = target.map_or(
             pull_request_review::Action::OpenNumber(number),

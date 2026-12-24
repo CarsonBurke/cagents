@@ -174,6 +174,7 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             "save changes",
         ],
         Message::Palette(Action::OpenSettingsPage(page)) => page_names(*page),
+        Message::Palette(Action::OpenSettingsFile) => &["config file", "toml", "edit settings"],
         Message::AccountUi(account_ui::Action::OpenPane) => {
             &["accounts", "usage", "limits", "sign in", "log in", "login"]
         }
@@ -234,6 +235,9 @@ fn command_names(command: Command) -> &'static [&'static str] {
         Command::ReopenPane => &["reopen", "undo close", "restore pane"],
         Command::NewTerminal => &["terminal", "shell", "console", "command line"],
         Command::NewEditor => &["editor", "open editor"],
+        Command::GoBack => &["back", "previous location"],
+        Command::GoForward => &["forward", "next location"],
+        Command::GoToLine => &["line", "goto", "jump to line"],
         Command::NewChannel => &["channel", "create channel"],
         Command::ClonePane => &["clone", "duplicate", "copy pane"],
         Command::CloseFocusedCard => &["close", "close pane", "close tab"],

@@ -8,17 +8,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -43,11 +43,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -77,16 +76,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.pictureHint
-import dev.cagents.mobile.client.transcriptRows
-import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
+import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
@@ -125,8 +124,8 @@ fun ConversationScreen(
         combine(vm.remote, vm.name) { remote, computer -> ConversationView.of(remote, computer, session) }
             .distinctUntilChanged()
     }.collectAsStateWithLifecycle(remember(vm, session) { ConversationView.of(vm.remote.value, vm.name.value, session) })
-    val among by vm.among.collectAsStateWithLifecycle()
     val conversation = view.conversation
+    val among = whereItRuns(vm, view)
     val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsStateWithLifecycle()
     // A tab beside the one showing, as while swiping between them, isn't read.
     val visible = lifecycleState == Lifecycle.State.RESUMED && inChannel?.shown != false
@@ -176,7 +175,6 @@ fun ConversationScreen(
                         onBack = onBack,
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
-                        onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
                         place = among?.let { "on $it" },
                     )
                 }
@@ -202,7 +200,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.leadingRequest, live, visible, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.provider, view.providerLabel, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -224,18 +222,12 @@ fun ConversationScreen(
         LaunchedEffect(watch, given) { watch.addShared(context, room) }
         val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
-        // The channel's bar asks for this tab's settings.
-        inChannel?.chrome?.let { chrome ->
-            LaunchedEffect(chrome.settingsFor) {
-                if (chrome.settingsFor == session) {
-                    chrome.settingsFor = null
-                    if (changeable) watch.sheet = SheetFrom.Settings
-                }
+        if (changeable) {
+            when (watch.sheet) {
+                ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
+                ChatSheet.Model -> ChatModelSheet(vm, session, conversation, live) { watch.sheet = null }
+                null -> Unit
             }
-        }
-        val from = watch.sheet
-        if (from != null && changeable) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit, chooseFiles)
         }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
@@ -253,18 +245,11 @@ fun ConversationScreen(
 
 /**
  * How a conversation shows as a tab of its channel: [above] is how much of
- * the screen the channel's bar takes, [shown] whether it is the tab showing
- * rather than one beside it, as while swiping between them, and [chrome]
- * what the channel's bar asks of it.
+ * the screen the channel's bar takes, and [shown] whether it is the tab
+ * showing rather than one beside it, as while swiping between them.
  */
 @Immutable
-class InChannel(val above: () -> Dp, val shown: Boolean, val chrome: ChannelChrome)
-
-/** What the channel's bar asks of its tabs: [settingsFor] is the session whose settings to open. */
-@Stable
-class ChannelChrome {
-    var settingsFor by mutableStateOf<String?>(null)
-}
+class InChannel(val above: () -> Dp, val shown: Boolean)
 
 /**
  * What a conversation's screen shows of the remote state. Its conversation
@@ -288,13 +273,10 @@ internal data class ConversationView(
     val limit: SessionLimit? = null,
     /** Whether this phone can't have it go on until it is paired again. */
     val startWorkWithheld: Boolean = false,
+    /** The name of the project it is in, if any. */
+    val project: String? = null,
 ) {
     val computer: String get() = capabilities.computer
-
-    /** Whether the conversation's settings can change now: it is open, and the computer can change them from here. */
-    val settingsOpen: Boolean
-        get() = conversation?.loaded == true && conversation.ended == null && !conversation.state.exited &&
-            conversation.state.readOnly == null && capabilities.can(Feature.ChatSettings)
 
     /**
      * The provider for the header's status line, beneath a title that is the
@@ -314,6 +296,7 @@ internal data class ConversationView(
                 provider = listed?.provider,
                 limit = listed?.limit,
                 startWorkWithheld = remote.withholds(Feature.StartWork),
+                project = listed?.project,
             )
         }
     }
@@ -358,6 +341,22 @@ internal data class Capabilities(
             computer = computer,
             withheld = Feature.entries.filterTo(mutableSetOf(), remote::withholds),
         )
+    }
+}
+
+/**
+ * The computer's name, for the title of a chat: where its project leaves
+ * open whose it is, and while it asks for something, since where that would
+ * be done is part of what is asked.
+ */
+@Composable
+internal fun whereItRuns(vm: MainViewModel, view: ConversationView): String? {
+    val among by vm.among.collectAsStateWithLifecycle()
+    return when {
+        view.conversation?.state?.requests?.isNotEmpty() == true -> among
+        // Its project is known once the computer has listed it.
+        view.listedName != null -> vm.tellingApart(view.project)
+        else -> null
     }
 }
 
@@ -501,6 +500,8 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
+    provider: String?,
+    agent: String?,
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
@@ -541,7 +542,8 @@ private fun BottomPanel(
     }
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
-    Surface(tonalElevation = if (deciding) 0.dp else 2.dp) {
+    // On the chat's own ground: the message box is what stands out.
+    Surface {
         Column {
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
@@ -582,7 +584,7 @@ private fun BottomPanel(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                     )
                 } else {
-                    Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                    Composer(vm, session, conversation, connected, caps, provider, agent, watch, waiting = requests.isNotEmpty(), onSent)
                 }
             }
         }

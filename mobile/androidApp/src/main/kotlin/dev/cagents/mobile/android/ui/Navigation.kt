@@ -1,19 +1,19 @@
 package dev.cagents.mobile.android.ui
 
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Inbox
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.Folder
-import androidx.compose.material.icons.outlined.Work
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Inbox
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Work
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.Inbox
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Work
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
@@ -49,9 +49,9 @@ sealed interface ComputerKey : NavKey {
     val computer: String
 }
 
-/** The conversations the computer's providers keep, opened from Projects. */
+/** The conversations the computers' providers keep, opened from Projects. */
 @Serializable
-data class HistoryRoute(override val computer: String = "") : ComputerKey
+data object HistoryRoute : NavKey
 
 /** What the computer's accounts have left, over whichever screen asked. */
 @Serializable
@@ -254,7 +254,7 @@ class Navigator(
     }
 
     /**
-     * Whether a dialog about the current computer's host key may show. Not
+     * Whether a dialog about a computer's host key may show. Not
      * while pairing: the code carries the key the phone will trust, and the
      * pairing screen already says when it replaces another, so warning that
      * the old computer changed its identity would only alarm the person
@@ -278,11 +278,9 @@ class Navigator(
                 when (top) {
                     is ConversationRoute -> returnFocus.row = top.session
                     is WorkItemRoute -> returnFocus.row = top.item
-                    // Projects lists places; Work every session, so the tab
-                    // showing; Attention only some, so the card that opened it.
+                    // Projects lists places; Attention some sessions, so the card that opened it.
                     is ChannelRoute -> returnFocus.row = when (top.from) {
                         Destination.Projects -> top.place
-                        Destination.Work -> top.marked ?: top.place
                         else -> top.tab ?: top.marked ?: top.place
                     }
                 }
@@ -315,20 +313,8 @@ class Navigator(
         }
     }
 
-    /**
-     * Projects and Work show [current] now, of the computers in [all]: what
-     * was open beside them of another goes, but for the list of saved
-     * conversations, which becomes [current]'s. Attention keeps what is open
-     * from any of them, and nothing is left of a computer no longer there.
-     */
-    fun keepTo(current: String?, all: Set<String>) {
-        removeAll { it is ComputerKey && it.computer !in all && it !is HistoryRoute }
-        for (from in listOf(Destination.Projects, Destination.Work)) {
-            val stack = stacks.getValue(from)
-            stack.forEachIndexed { index, key -> if (key is HistoryRoute && current != null) stack[index] = HistoryRoute(current) }
-            stack.removeAll { it is ComputerKey && it.computer != current }
-        }
-    }
+    /** Nothing is left open of a computer that isn't in [all] any more. */
+    fun keepTo(all: Set<String>) = removeAll { it is ComputerKey && it.computer !in all }
 
     /** Removes what [predicate] matches from every stack, keeping each destination's top. */
     fun removeAll(predicate: (NavKey) -> Boolean) {

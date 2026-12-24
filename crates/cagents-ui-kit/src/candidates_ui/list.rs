@@ -16,7 +16,7 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, Seen, State, author,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
     candidates, files, old_id, row_id,
     rows::{self, Group, Line, Row},
 };
@@ -441,14 +441,16 @@ impl<'a> View<'a> {
             } else {
                 placeholder(format!("Nothing matches “{query}”")).icon(Icon::Search.handle())
             };
-            if !query.is_empty() && hidden {
+            if !query.is_empty() && state.misses_pull_requests() {
+                nothing = nothing.detail(if hidden {
+                    "The pull requests couldn’t be read, and your filters hide work that matches."
+                } else {
+                    "The pull requests couldn’t be read."
+                });
+            } else if !query.is_empty() && hidden {
                 nothing = nothing.detail(match state.filter.pull_requests {
                     PullRequestFilter::With if !state.filter.narrows_otherwise() => {
-                        if state.misses_pull_requests() {
-                            "The pull requests couldn’t be read. Some branches match."
-                        } else {
-                            "Branches without a pull request are left out."
-                        }
+                        "Branches without a pull request are left out."
                     }
                     _ => "Your filters hide work that matches.",
                 });
@@ -490,7 +492,7 @@ impl<'a> View<'a> {
         let state = self.state;
         let nothing = match (state.filter.worked_on, state.filter.pull_requests) {
             (false, PullRequestFilter::Any) => "Nothing",
-            (false, PullRequestFilter::With) if state.misses_pull_requests() => {
+            (_, PullRequestFilter::With) if state.misses_pull_requests() => {
                 "Couldn’t read the pull requests"
             }
             (false, PullRequestFilter::With) => "Nothing with a pull request",
@@ -623,7 +625,7 @@ impl<'a> View<'a> {
 
         let mut title = vec![
             // What the person hasn't opened as it is now stands out.
-            if entry.unseen() {
+            if state.unread.contains(&row.card) {
                 FadeText::heading(row.title.as_str()).font(cosmic::font::semibold())
             } else {
                 ui_controls::fade_text(row.title.as_str())
@@ -661,7 +663,12 @@ impl<'a> View<'a> {
         let steward = state.steward.as_deref();
         let stewarded = steward.zip(state.stewarded(&row.card));
         about.extend(stewarded.map(|(queue, stewarded)| {
-            steward_ui::state_text(steward_ui::words(queue, stewarded), stewarded)
+            let merged = state.item(row).and_then(steward_ui::merged);
+            steward_ui::state_text(
+                steward_ui::words(queue, stewarded, merged),
+                stewarded,
+                merged,
+            )
         }));
         about.push(entry.status());
 
@@ -925,6 +932,9 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut name = vec![format!("Open {}", row.title)];
+        if state.unread.contains(&row.card) {
+            name.push("unread".to_owned());
+        }
         if state.several_projects {
             name.push(state.facts.project_name(&row.card.project).into_owned());
         }
@@ -957,7 +967,11 @@ impl<'a> View<'a> {
         if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
             name.push(format!(
                 "{} in the steward queue",
-                steward_ui::words(queue, stewarded)
+                steward_ui::words(
+                    queue,
+                    stewarded,
+                    state.item(row).and_then(steward_ui::merged)
+                )
             ));
         }
         name.extend(size_words(&row.size));
@@ -1007,6 +1021,20 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
+        let unread = state.selected_unread().count();
+        if unread > 0 {
+            toolbar = toolbar.push(
+                icon_button(
+                    Icon::Check,
+                    if unread == listed {
+                        "Mark as read".to_owned()
+                    } else {
+                        format!("Mark the {unread} unread as read")
+                    },
+                )
+                .on_press_maybe(self.gated(Action::ReadSelected)),
+            );
+        }
         let dismissable = state.targets(rows::is_open).len();
         if state.dismissing {
             toolbar = toolbar.push(
@@ -1099,14 +1127,6 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    /// Whether it was filed for review and the person hasn't opened it since
-    /// it last changed.
-    fn unseen(&self) -> bool {
-        self.filed.is_some_and(|candidate| {
-            rows::is_open(&candidate.state) && Seen::of(candidate) != Seen::Current
-        })
-    }
-
     /// The agent on it that most needs a look. A terminal without one is
     /// nobody.
     fn agent(&self) -> Option<&'a crate::work::Session> {

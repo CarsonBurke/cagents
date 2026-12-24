@@ -60,6 +60,25 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
                 TouchState::Cancel => wire::Touch::Cancel,
             },
         },
+        BrowserInput::DragFiles { at } => Request::DragFiles {
+            pane,
+            at: at.map(|point| (point.x as f32, point.y as f32)),
+        },
+        BrowserInput::DropFiles { point, paths } => {
+            // Chromium names files in Unicode, so it can't open one whose
+            // name isn't. Such a drop is taken back whole: a page that got
+            // only some of the files would look as if it had them all.
+            let named: Option<Vec<&str>> = paths.iter().map(|path| path.to_str()).collect();
+            let Some(paths) = named.filter(|paths| !paths.is_empty()) else {
+                return Some(Request::DragFiles { pane, at: None });
+            };
+            Request::DropFiles {
+                pane,
+                x: point.x as f32,
+                y: point.y as f32,
+                paths: paths.join("\0"),
+            }
+        }
         BrowserInput::Key {
             state,
             key,
@@ -212,6 +231,33 @@ mod tests {
         assert!(pressed);
         assert_eq!((key.as_str(), code.as_str()), ("a", "KeyA"));
         assert!(modifiers.control && !modifiers.shift);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_drop_with_a_file_chromium_cannot_name_is_taken_back() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
+        let dropped = |paths: Vec<PathBuf>| {
+            request(
+                PANE,
+                BrowserInput::DropFiles {
+                    point: DevicePoint { x: 1.0, y: 2.0 },
+                    paths,
+                },
+            )
+        };
+        let named = PathBuf::from("/a b.txt");
+        assert!(matches!(
+            dropped(vec![named.clone()]),
+            Some(Request::DropFiles { paths, .. }) if paths == "/a b.txt"
+        ));
+        let unnamed = PathBuf::from(OsStr::from_bytes(b"/\xff"));
+        for paths in [vec![unnamed.clone()], vec![named, unnamed]] {
+            assert!(matches!(
+                dropped(paths),
+                Some(Request::DragFiles { at: None, .. })
+            ));
+        }
     }
 
     #[test]

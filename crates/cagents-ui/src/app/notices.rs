@@ -117,6 +117,11 @@ pub(super) enum NoticeKey {
     /// the pane again, a later unload, or the pane failing or closing
     /// withdraws it.
     PaneUnload(CardId),
+    /// Reading the settings file, which holds something cagents can't use. A
+    /// later read of it mended withdraws this.
+    SettingsFile,
+    /// Resetting every setting, or failing to.
+    SettingsReset,
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,
@@ -1165,16 +1170,14 @@ pub(super) fn quarantined_write_line<'a>(
             |title| format!("Window layout and panes (pane “{title}” was refused)"),
         ),
         WriteSubject::Pane { card } => card_title(*card).map_or_else(
-            || "Latest changes to a pane (storage keeps its last saved state)".to_owned(),
-            |title| {
-                format!("Latest changes to pane “{title}” (storage keeps its last saved state)")
-            },
+            || "Latest changes to a pane (its last saved state is kept)".to_owned(),
+            |title| format!("Latest changes to pane “{title}” (its last saved state is kept)"),
         ),
         WriteSubject::CardIdentity {
             card,
             kind: ReplacedIdentity::Terminal,
         } => card_title(*card).map_or_else(
-            || "A relaunched terminal's new identity".to_owned(),
+            || "A relaunched terminal".to_owned(),
             |title| format!("Relaunched terminal “{title}”"),
         ),
         WriteSubject::CardIdentity {
@@ -1232,10 +1235,10 @@ pub(super) fn save_quarantine_view<'a>(
             .iter()
             .any(|write| write.subject.is_whole_window()) =>
         {
-            "Changes in this window aren't being saved — storage refused them".to_owned()
+            "Changes in this window aren't being saved".to_owned()
         }
-        1 => "A change cannot be saved — storage refused it".to_owned(),
-        count => format!("{count} changes cannot be saved — storage refused them"),
+        1 => "A change can't be saved".to_owned(),
+        count => format!("{count} changes can't be saved"),
     };
     let mut detail = health
         .quarantined
@@ -1261,7 +1264,7 @@ pub(super) fn save_quarantine_view<'a>(
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
-                "Offer the refused changes to storage again",
+                "Try to save these changes again",
                 widget::Id::new("session-save.retry"),
                 Message::RetrySessionSave,
             )
@@ -1313,9 +1316,12 @@ pub(super) fn save_lane_view(
             attempts,
         } => (
             NoticeSeverity::Warning,
-            format!("Session changes are not saved — {}", category.label()),
             format!(
-                "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                "Changes in this window aren't being saved — {}",
+                category.label()
+            ),
+            format!(
+                "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                 unix_time_label(*first_failed_at_unix_ms),
             ),
             "Automatic retries are still running; cagents remains usable.",
@@ -1334,15 +1340,18 @@ pub(super) fn save_lane_view(
                 "Retry save",
                 "Retrying save…",
                 health.retry_requested,
-                "Retry saving the session",
+                "Try to save this window again",
                 widget::Id::new("session-save.retry"),
                 Message::RetrySessionSave,
             ));
             (
                 NoticeSeverity::Error,
-                format!("Session changes are not saved — {}", category.label()),
                 format!(
-                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast successful flush: {last_success}",
+                    "Changes in this window aren't being saved — {}",
+                    category.label()
+                ),
+                format!(
+                    "Database: {path}\nFirst failure: {} · Attempts: {attempts}\nLast saved: {last_success}",
                     unix_time_label(*first_failed_at_unix_ms),
                 ),
                 guidance,
@@ -1353,25 +1362,25 @@ pub(super) fn save_lane_view(
             recovered_at_unix_ms,
         } => (
             NoticeSeverity::Success,
-            "Session saving recovered".to_owned(),
+            "Saving works again".to_owned(),
             format!(
-                "Database: {path}\nRecovered: {}\nLast successful flush: {last_success}",
+                "Database: {path}\nRecovered: {}\nLast saved: {last_success}",
                 unix_time_label(*recovered_at_unix_ms),
             ),
             "Changes are being saved again.",
             Some(
                 crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
-                    .name("Dismiss session saving recovered")
+                    .name("Dismiss that saving works again")
                     .on_press(Message::AcknowledgeSessionRecovery)
                     .into(),
             ),
         ),
         SessionSaveHealth::WriterUnavailable => (
             NoticeSeverity::Error,
-            "Session changes cannot be saved — writer unavailable".to_owned(),
-            format!("Database: {path}\nLast successful flush: {last_success}"),
-            "Keep cagents open if you need the running terminals, then restart it to restore session saving.",
+            "Changes in this window can't be saved".to_owned(),
+            format!("Database: {path}\nLast saved: {last_success}"),
+            "Keep cagents open if you need the running terminals, then restart it to save again.",
             None,
         ),
     };
