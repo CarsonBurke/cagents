@@ -2577,7 +2577,8 @@ across native and CLI views automatically.
   when Codex was given its own sandbox, approval, profile or configuration
   options, or credentials or a proxy its chat wouldn't have. Commands Codex left
   running in the background end with it, and so does text you typed but didn't
-  send. A Codex started without approvals asks for them in chat. cagents never
+  send. A Codex started without approvals asks for them in chat, and permissions or
+  a model you chose inside Codex are chosen again there. cagents never
   picks a thread by directory or recency.
 
 The handoff keeps the source process's provider account, environment, and trust

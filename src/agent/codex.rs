@@ -64,6 +64,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--no-alt-screen",
         "--search",
         "--dangerously-bypass-approvals-and-sandbox",
+        "--yolo",
     ],
     resume_flag: "resume",
     resume_precedes_options: true,

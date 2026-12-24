@@ -27,6 +27,7 @@ impl Home {
         std::fs::write(
             &codex,
             "#!/bin/bash
+source \"$HOME/exports\"
 fd=20
 while read -r rollout; do
     eval \"exec $fd>>\\\"\\$rollout\\\"\"
@@ -38,7 +39,14 @@ exec -a \"$0\" /bin/cat \"$@\"
         .unwrap();
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::create_dir_all(root.join("home/.codex/sessions/2026/12/24")).unwrap();
-        Self(root.to_owned())
+        let home = Self(root.to_owned());
+        home.export("");
+        home
+    }
+
+    /// What a shell sets before it runs Codex.
+    fn export(&self, commands: &str) {
+        std::fs::write(self.0.join("home/exports"), commands).unwrap();
     }
 
     fn rollout(&self, thread: &str) -> PathBuf {
@@ -61,7 +69,8 @@ exec -a \"$0\" /bin/cat \"$@\"
         self.run_with(host, threads, &[], &[])
     }
 
-    /// [`Self::run`] with `arguments`, and `environment` in its shell.
+    /// [`Self::run`] with `arguments`, and `environment` set by the
+    /// terminal's launch.
     fn run_with(
         &self,
         host: &SharedHost,
@@ -171,6 +180,8 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     if isolated(NAME).is_some() {
         return;
     }
+    // SAFETY: this isolated child has started no thread that reads it.
+    unsafe { std::env::set_var("CODEX_API_KEY", "from-login") };
     let (host, _, path) = fixture();
     let home = Home::new(path.parent().unwrap());
     host.lock().unwrap().register_client(CLIENT);
@@ -194,8 +205,27 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
         assert!(!handle.is_completed(), "a refusal leaves Codex running");
     }
 
+    // A key of the shell's own, which nothing but Codex has.
+    home.export("export CODEX_API_KEY=from-shell");
+    let (id, handle) = home.run(&host, &[&thread]);
+    let refusal = end_codex(&host, id).unwrap_err();
+    assert_eq!(refusal.message, SHELL);
+    assert!(!handle.is_completed(), "a refusal leaves Codex running");
+    // The one from login is the daemon's too, and so its chat's.
+    home.export("");
+
     // One chat too many is refused while there is still a terminal to keep.
     let (id, handle) = home.run(&host, &[&thread]);
+    let environment = std::fs::read(format!(
+        "/proc/{}/environ",
+        handle.observe_agent_process().unwrap().pid
+    ))
+    .unwrap();
+    assert!(
+        environment
+            .split(|byte| *byte == 0)
+            .any(|entry| entry == b"CODEX_API_KEY=from-login")
+    );
     let capacity = std::mem::replace(&mut host.lock().unwrap().native_chat_capacity, 0);
     let refusal = end_codex(&host, id).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::ChatCapacity);
@@ -219,5 +249,5 @@ fn an_option_is_read_in_either_spelling() {
         Some("-a")
     );
     assert_eq!(own(&["--dangerously-bypass-approvals-and-sandbox"]), None);
-    assert_eq!(own(&["resume", "--search"]), None);
+    assert_eq!(own(&["resume", "--search", "--yolo"]), None);
 }

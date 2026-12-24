@@ -11,7 +11,8 @@ use crate::{
     agent::ActivityState,
     model::agent_recovery::{
         AgentProcess, CodexConversationRefusal, bind_session, codex_live_conversation,
-        hint_from_launch, native_environment, recipe_from_hint, unkept_setting,
+        hint_from_launch, native_environment, recipe_from_hint, settings_shared_with,
+        unkept_setting,
     },
     terminal::TerminalHandle,
 };
@@ -36,6 +37,7 @@ const OWN_PERMISSIONS: [&str; 8] = [
     "--profile",
     "-p",
 ];
+const SHELL: &str = "This Codex uses settings from its shell, such as an account key, which its chat wouldn't have, so it stays a terminal.";
 const NOT_CODEX: &str = "Codex isn't running in the foreground of this terminal.";
 
 /// Ends the Codex of `terminal` and answers with what resumes its
@@ -148,8 +150,15 @@ impl Conversation {
         }
         let mut recipe =
             bind_session(&process.recovery, &id).ok_or_else(|| unavailable(OPTIONS))?;
+        // What the daemon has too, such as a key exported at login, its chat
+        // has without being given it.
+        let mut known = settings_shared_with(&process);
+        known.extend(explicit.clone());
         let (durable, execution) =
-            native_environment(&process, explicit, None).map_err(unavailable)?;
+            native_environment(&process, &known, None).map_err(|failure| {
+                tracing::warn!(error = %failure, "Codex's environment can't go with it to chat");
+                error(SHELL)
+            })?;
         recipe.environment = durable;
         let hint = hint_from_launch(&recipe).ok_or_else(|| unavailable(OPTIONS))?;
         // The window starts the chat from the hint alone.

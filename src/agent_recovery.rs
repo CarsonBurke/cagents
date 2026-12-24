@@ -1928,6 +1928,19 @@ pub fn native_environment(
     Ok((durable, environment))
 }
 
+/// The settings of `process` that this daemon has too, value for value, so
+/// that whatever it starts has them without being given them.
+#[cfg(feature = "host")]
+pub fn settings_shared_with(process: &AgentProcess) -> std::collections::BTreeMap<String, String> {
+    let Some(bytes) = ProcessView::native(process.pid).environment() else {
+        return Default::default();
+    };
+    let source: std::collections::HashSet<&[u8]> = bytes.split(|byte| *byte == 0).collect();
+    let mut shared = fresh_native_environment(process.provider, false);
+    shared.retain(|name, value| source.contains(format!("{name}={value}").as_bytes()));
+    shared
+}
+
 /// The first setting of `execution`, the environment [`native_environment`]
 /// read, that decides an agent's account or how it runs and that a
 /// conversation keeping `kept` would not have when this daemon starts it.
