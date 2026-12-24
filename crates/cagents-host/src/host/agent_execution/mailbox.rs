@@ -362,12 +362,6 @@ pub(in crate::host) fn hand(
             .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
-        if let Some(agent) = waits_for_reopening(host, &registry, message)? {
-            return Ok(AgentDelivery::Managed(Some(Handoff::Held {
-                agent,
-                reason: PUT_AWAY.into(),
-            })));
-        }
         let route = to_agent(host, &registry, &seal, message, limited)?;
         if !matches!(
             &route,
@@ -615,40 +609,6 @@ pub(super) fn run_stays_unsaid(
     }
     Ok(crate::host::unfinished::is_halted(host, &registry, session)? != Some(false))
 }
-
-/// The agent `message` is for, where that is a session's message and someone
-/// put the agent away after its provider ended: it is not to start by itself,
-/// so the message waits until the person reopens it.
-fn waits_for_reopening(
-    host: &SharedHost,
-    registry: &SharedRegistry,
-    message: &Message,
-) -> Result<Option<crate::model::AgentId>, String> {
-    // What the person sends is theirs to start it with, and cagents looks for
-    // itself before it writes to an agent.
-    if message.from.lineage.is_none() && message.from.session.is_none() {
-        return Ok(None);
-    }
-    let Some(lineage) = message.to.lineage else {
-        return Ok(None);
-    };
-    let agent = {
-        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        match registry.lineage_agent(lineage)? {
-            Some(agent) if registry.was_put_away(&agent)? => agent,
-            _ => return Ok(None),
-        }
-    };
-    let runs = agent.session.as_ref().is_some_and(|session| {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let chat = state.chats.get(&session.id());
-        chat.is_some_and(|chat| chat.provider_running())
-    });
-    Ok((!runs).then_some(agent.id))
-}
-
-const PUT_AWAY: &str =
-    "Its conversation was closed; it receives the message once that is open again";
 
 /// Has an agent cagents hosts take this message as its next run. Only an
 /// agent a session or the user's CLI owns qualifies, and only until a
@@ -2584,9 +2544,6 @@ impl Handle {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         waits: Waits,
     ) -> Result<Delivered, String> {
-        if waits_for_reopening(host, &self.0.registry, message)?.is_some() {
-            return Ok(Delivered::Elsewhere);
-        }
         let returned = if exact.is_none() {
             match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
                 Ok(AgentDelivery::Conversation(_)) => false,
