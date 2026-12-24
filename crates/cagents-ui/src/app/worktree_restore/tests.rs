@@ -55,6 +55,7 @@ fn offer(app: &mut Cagents, deleted: Vec<Deleted>) -> Option<uuid::Uuid> {
             project: deleted.project,
             label: deleted.label.clone(),
             branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
         })
         .collect();
     let (latest, earlier) = gone.split_last().unwrap();
@@ -247,4 +248,31 @@ fn a_restored_worktree_says_which_ignored_files_are_still_gone() {
     let whole = report(&[(deleted("a"), Ok(restored(None)))]);
     assert_eq!(whole.message, "Restored a with the unsaved work.");
     assert!(!whole.kept);
+}
+
+/// A worktree made again and deleted again has the same name, so restoring one
+/// leaves the other among those the next report names.
+#[test]
+fn restoring_one_of_two_namesakes_leaves_the_other_deleted() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = deleted("feature");
+    let mut second = first.clone();
+    second.saved.refname = Some("refs/cagents/snapshots/feature-2".into());
+    app.project_ui.deleted = [&first, &second]
+        .map(|deleted| worktree_deletion::Gone {
+            project: deleted.project,
+            label: deleted.label.clone(),
+            branch: worktree_deletion::BranchOutcome::Kept,
+            snapshot: deleted.saved.refname.clone(),
+        })
+        .into();
+    let id = offer(&mut app, vec![second]).unwrap();
+    drop(app.update(Message::WorktreeRestore(Action::Restore(id))));
+    let left: Vec<_> = app
+        .project_ui
+        .deleted
+        .iter()
+        .map(|gone| gone.snapshot.clone())
+        .collect();
+    assert_eq!(left, [first.saved.refname]);
 }

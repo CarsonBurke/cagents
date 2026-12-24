@@ -183,6 +183,7 @@ fn gone(label: &str, branch: BranchOutcome) -> Gone {
         project: ProjectId::new(),
         label: label.into(),
         branch,
+        snapshot: None,
     }
 }
 

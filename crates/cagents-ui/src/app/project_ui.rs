@@ -2372,6 +2372,7 @@ impl Cagents {
                                 }
                             };
                         self.persist();
+                        let snapshot = done.saved.as_ref().and_then(|saved| saved.refname.clone());
                         self.project_ui.saved_work.extend(done.saved.map(|saved| {
                             worktree_restore::Deleted {
                                 project: target.project,
@@ -2384,6 +2385,7 @@ impl Cagents {
                             project: target.project,
                             label: target.label.clone(),
                             branch: done.branch,
+                            snapshot,
                         };
                         let saved = self.project_ui.saved_work.clone();
                         let notice = worktree_deletion::report(

@@ -930,6 +930,9 @@ pub(super) struct Gone {
     /// Its name in the sidebar.
     pub(super) label: String,
     pub(super) branch: BranchOutcome,
+    /// The snapshot of its unsaved work. A worktree made and deleted again has
+    /// the same name, but another snapshot.
+    pub(super) snapshot: Option<String>,
 }
 
 /// How the window reports that `latest` is gone, together with the `earlier`

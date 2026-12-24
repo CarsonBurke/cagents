@@ -222,7 +222,9 @@ impl Cagents {
                     .retain(|saved| !deleted.contains(saved));
                 self.project_ui.deleted.retain(|gone| {
                     !deleted.iter().any(|deleted| {
-                        deleted.project == gone.project && deleted.label == gone.label
+                        deleted.project == gone.project
+                            && deleted.label == gone.label
+                            && deleted.saved.refname == gone.snapshot
                     })
                 });
                 self.status = Some(TransientNotice::progress(
