@@ -309,8 +309,16 @@ impl Cagents {
         }
         if let Action::OpenLink(link) = &action {
             return match url::Url::parse(link) {
-                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
-                _ => Task::none(),
+                Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
+                    self.open_clicked_link(url)
+                }
+                _ => {
+                    self.status = Some(TransientNotice::error(
+                        Raised::Asked,
+                        "Only web links and files can be opened from here.",
+                    ));
+                    Task::none()
+                }
             };
         }
         // Turning on an automation that answers permission prompts changes

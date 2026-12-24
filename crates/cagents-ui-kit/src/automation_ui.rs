@@ -3034,6 +3034,7 @@ impl State {
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         let enabled = self.selected.as_ref().is_some_and(|saved| saved.enabled);
+                        self.requested_run = None;
                         self.notice = Some(
                             if enabled {
                                 "Saved."

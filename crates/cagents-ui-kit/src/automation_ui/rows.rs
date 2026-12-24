@@ -134,7 +134,7 @@ pub(super) struct RunRow {
     id: Uuid,
     label: String,
     /// What came of it, on a line: what it said, or why it said nothing.
-    outcome: Option<String>,
+    pub(super) outcome: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
