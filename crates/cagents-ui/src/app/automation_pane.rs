@@ -303,7 +303,9 @@ impl Cagents {
         {
             return None;
         }
-        let read_of = if reads {
+        // Only a conversation tells reading from writing: what is typed in a
+        // terminal goes straight to its program.
+        let read_of = if reads && matches!(source, HostedSession::Chat(_)) {
             self.automation_for_card(card)
         } else {
             None
