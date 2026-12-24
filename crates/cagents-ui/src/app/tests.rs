@@ -10523,6 +10523,37 @@ mod repository_clone_navigation {
         assert!(runtime(app, card).blocks_navigation());
     }
 
+    /// A pane follows a tracked change to its checkout once the burst is
+    /// over, with no panel open and no tick, and another checkout's never.
+    #[tokio::test]
+    async fn a_watched_change_refreshes_the_panes_on_its_checkout() {
+        let fixture = Fixture::new().await;
+        let (mut app, card) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let key = bind_sidebar(&mut app, &fixture, card);
+        std::fs::write(fixture.root.join("other.txt"), "changed on disk\n").unwrap();
+        let change = |worktree| crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([worktree]),
+            ..Default::default()
+        };
+        let lists_change = |app: &Cagents| {
+            runtime(app, card)
+                .listed_files()
+                .iter()
+                .any(|file| file.path == Path::new("other.txt") && file.unstaged)
+        };
+
+        app.apply_git_changes([(key.project_id, change(WorktreeId::new()))]);
+        assert_eq!(app.refresh_ui.source_reload.due(), None);
+        app.apply_git_changes([(key.project_id, change(key.worktree_id))]);
+        let due = app.refresh_ui.source_reload.due().expect("a read is owed");
+        assert!(!lists_change(&app));
+
+        let task = app.update(Message::RefreshUi(refresh_ui::Action::SourceReload(due)));
+        settle(&mut app, task).await;
+        assert!(lists_change(&app));
+    }
+
     /// Two browsers on the fixture: the first editing current.txt without
     /// saving and focused, the second clean. other.txt is modified and
     /// new.txt untracked on disk, and Source Control shows both.

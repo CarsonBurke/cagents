@@ -1158,6 +1158,18 @@ impl RepositoryRuntime {
         self.load_files(card)
     }
 
+    /// The checkout is known to have changed. A file on this computer is
+    /// watched and reads itself again; one on a device is only read here.
+    pub fn refresh_changed(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if !self.host.is_local() && matches!(self.document, DocumentState::Editable(_)) {
+            self.document_reload_pending = true;
+        }
+        Task::batch([
+            self.reload_changed_document(card),
+            self.refresh_visible(card),
+        ])
+    }
+
     /// Whether a file-list read is genuinely still in flight.
     ///
     /// A read whose result the shell dropped would otherwise wedge this card

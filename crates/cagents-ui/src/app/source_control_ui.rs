@@ -122,6 +122,21 @@ impl DeviceSourcePoll {
     }
 }
 
+/// Whether a read found its checkout other than `shown` was read from. The
+/// same rows can carry a new digest, such as when a file that was already
+/// modified is edited again, so only a matching digest says it did not move.
+pub(super) fn checkout_moved(
+    shown: Option<&SourceControlModel>,
+    result: &Result<SourceControlRead, String>,
+) -> bool {
+    let digest = match result {
+        Ok(SourceControlRead::Unchanged { digest }) => digest.as_ref(),
+        Ok(SourceControlRead::Changed(model)) => model.source_digest(),
+        Err(_) => return false,
+    };
+    digest.is_none() || shown.and_then(SourceControlModel::source_digest) != digest
+}
+
 impl Cagents {
     pub(super) fn source_control_loaded(
         &mut self,
@@ -142,24 +157,11 @@ impl Cagents {
         if !self.source_control_is_bound(&key) {
             return ControlFlow::Break(Task::none());
         }
-        // Identical rows can still carry a new digest, such as when a file
-        // that was already modified is edited again. Only a matching digest
-        // proves a device poll found the checkout unchanged.
-        let repository_changed = match &result {
-            Ok(SourceControlRead::Unchanged {
-                digest: Some(digest),
-            }) => {
-                self.sidebar_model
-                    .source_control
-                    .as_ref()
-                    .and_then(SourceControlModel::source_digest)
-                    != Some(digest)
-            }
-            _ => true,
-        };
+        let moved = checkout_moved(self.sidebar_model.source_control.as_ref(), &result);
         self.refresh_ui
             .device_source_poll
-            .finished(repository_changed);
+            .finished(changed || moved);
+        let panes = self.device_checkout_read(&key, moved);
         let model = match result {
             Ok(SourceControlRead::Changed(model)) => *model,
             Ok(SourceControlRead::Unchanged { digest }) => {
@@ -182,6 +184,7 @@ impl Cagents {
                 self.leave_empty_branch();
                 let amended = self.load_amended_message(&key);
                 return ControlFlow::Continue(Task::batch([
+                    panes,
                     branch,
                     amended,
                     self.load_deferred_files(),
@@ -212,7 +215,22 @@ impl Cagents {
         let branch = self.refresh_branch_changes(&snapshot);
         self.leave_empty_branch();
         let amended = self.load_amended_message(&key);
-        ControlFlow::Continue(Task::batch([branch, amended, self.load_deferred_files()]))
+        ControlFlow::Continue(Task::batch([
+            panes,
+            branch,
+            amended,
+            self.load_deferred_files(),
+        ]))
+    }
+
+    /// Nothing watches a device's files, so its panes learn from the
+    /// panel's reads that their checkout changed.
+    fn device_checkout_read(&mut self, key: &ActiveWorktreeKey, moved: bool) -> Task<Message> {
+        if moved && crate::device::is_remote() && self.mark_changed_panes(|pane| pane == key) {
+            self.refresh_changed_panes()
+        } else {
+            Task::none()
+        }
     }
 
     /// Reads the bound worktree again when Files is shown over rows whose
@@ -728,6 +746,7 @@ impl Cagents {
         }
         entry.cancel = None;
         let dirty_during_read = entry.dirty;
+        let moved = checkout_moved(Some(&entry.model), &result);
         let status = match result {
             Ok(SourceControlRead::Changed(model)) => {
                 let mut next = *model;
@@ -751,13 +770,14 @@ impl Cagents {
         if let Some(status) = status {
             self.apply_worktree_status(&key, &status);
         }
+        let panes = self.device_checkout_read(&key, moved);
         let amended = self.load_amended_message(&key);
         let follow_up = if dirty_during_read {
             self.secondary_source_snapshot_task(key)
         } else {
             self.load_pending_history()
         };
-        ControlFlow::Continue(Task::batch([amended, follow_up]))
+        ControlFlow::Continue(Task::batch([panes, amended, follow_up]))
     }
 
     pub(super) fn secondary_directory_files_loaded(

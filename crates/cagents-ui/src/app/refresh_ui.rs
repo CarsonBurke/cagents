@@ -129,6 +129,24 @@ impl SourceReload {
     }
 }
 
+/// What a watched change says of one checkout's index, `HEAD` and tracked
+/// files: `None` when it did not touch them, otherwise whether it reached
+/// only untracked paths.
+pub(super) fn checkout_change(
+    change: &crate::git_watch::Change,
+    worktree: crate::model::WorktreeId,
+) -> Option<bool> {
+    if change.worktrees.contains(&worktree)
+        || change.references
+        || change.configuration
+        || change.rescan
+    {
+        Some(false)
+    } else {
+        change.untracked.contains(&worktree).then_some(true)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub(super) git: git_ui::State,
@@ -179,6 +197,9 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
+    /// Repository panes whose checkout changed since they last read it. One
+    /// out of view waits here until it is shown.
+    pub(super) changed_panes: HashSet<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
@@ -644,16 +665,7 @@ impl Cagents {
             .source_control
             .as_ref()
             .filter(|source| source.key.project_id == project)?;
-        let worktree = source.key.worktree_id;
-        if change.worktrees.contains(&worktree)
-            || change.references
-            || change.configuration
-            || change.rescan
-        {
-            Some(false)
-        } else {
-            change.untracked.contains(&worktree).then_some(true)
-        }
+        checkout_change(change, source.key.worktree_id)
     }
 
     /// Marks any open secondary inspector's worktree in `project` whose
@@ -669,23 +681,52 @@ impl Cagents {
             if key.project_id != project {
                 continue;
             }
-            let worktree = key.worktree_id;
-            let hit = if change.worktrees.contains(&worktree)
-                || change.references
-                || change.configuration
-                || change.rescan
-            {
-                Some(false)
-            } else {
-                change.untracked.contains(&worktree).then_some(true)
-            };
-            if let Some(only_untracked) = hit {
+            if let Some(only_untracked) = checkout_change(change, key.worktree_id) {
                 entry.dirty = true;
                 untracked_only =
                     Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
             }
         }
         untracked_only
+    }
+
+    /// Owes a read to every repository pane on a checkout that `changed`
+    /// names, and says whether one of them is in view.
+    pub(super) fn mark_changed_panes(
+        &mut self,
+        changed: impl Fn(&sidebar::ActiveWorktreeKey) -> bool,
+    ) -> bool {
+        let mut visible = false;
+        for (&card, runtime) in &self.cards {
+            if let CardRuntime::Repository(runtime) = runtime
+                && self
+                    .sidebar_model
+                    .worktree_at(&runtime.descriptor.worktree)
+                    .is_some_and(|key| changed(&key))
+            {
+                self.refresh_ui.changed_panes.insert(card);
+                visible |= self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+            }
+        }
+        visible
+    }
+
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked.
+    pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        let cards = &mut self.cards;
+        let workspace = &self.workspace;
+        self.refresh_ui.changed_panes.retain(|&card| {
+            let Some(CardRuntime::Repository(runtime)) = cards.get_mut(&card) else {
+                return false;
+            };
+            if workspace.visibility(card) != Some(VisibilityClass::Visible) {
+                return true;
+            }
+            tasks.push(repository_task(runtime.refresh_changed(card)));
+            false
+        });
+        Task::batch(tasks)
     }
 
     /// Whether the panel's read lists untracked files, and so whether their
@@ -701,6 +742,7 @@ impl Cagents {
         if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
+        let panes = self.refresh_changed_panes();
         let remote = crate::device::is_remote();
         let shown = self.workspace_view_shown();
         let secondary = if shown.is_some() {
@@ -709,7 +751,7 @@ impl Cagents {
             Task::none()
         };
         if self.refresh_ui.source_cancel.is_some() {
-            return secondary;
+            return Task::batch([panes, secondary]);
         }
         let key = self
             .sidebar_model
@@ -739,7 +781,7 @@ impl Cagents {
                 Task::none()
             }
         };
-        Task::batch([primary, secondary])
+        Task::batch([panes, primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of
@@ -1089,7 +1131,14 @@ impl Cagents {
         let accounts = self.accounts_pane_on_screen();
         let accounts_newly = accounts && !self.refresh_ui.shown_accounts;
         self.refresh_ui.shown_accounts = accounts;
-        if newly.is_empty() && !candidates_newly && !accounts_newly {
+        // On this computer, one in view may still be waiting out its burst.
+        let changed = (crate::device::is_remote() || self.refresh_ui.source_reload.due().is_none())
+            && self
+                .refresh_ui
+                .changed_panes
+                .iter()
+                .any(|card| self.workspace.visibility(*card) == Some(VisibilityClass::Visible));
+        if newly.is_empty() && !candidates_newly && !accounts_newly && !changed {
             return None;
         }
         let now = Instant::now();
@@ -1104,6 +1153,9 @@ impl Cagents {
         }
         if accounts_newly {
             tasks.push(self.accounts_pane_shown_again());
+        }
+        if changed {
+            tasks.push(self.refresh_changed_panes());
         }
         Some(Task::batch(tasks))
     }

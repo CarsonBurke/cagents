@@ -281,6 +281,32 @@ fn text(runtime: &RepositoryRuntime) -> String {
     document.content.text()
 }
 
+/// Nothing watches a device's files, so the pane reads its file again when
+/// it is told the checkout changed, and never over what was typed into it.
+#[tokio::test]
+async fn a_file_that_changed_on_the_device_is_read_again() {
+    let device = FixtureDevice::with(&[("notes.md", "# Plan\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    device.put("notes.md", "# Agreed plan\n");
+    let changed = runtime.refresh_changed(card);
+    settle(&mut runtime, changed).await;
+    assert_eq!(text(&runtime), "# Agreed plan\n");
+    assert!(!runtime.is_dirty());
+
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    }));
+    let typed = text(&runtime);
+    device.put("notes.md", "# Another plan\n");
+    let changed = runtime.refresh_changed(card);
+    settle(&mut runtime, changed).await;
+    assert_eq!(text(&runtime), typed);
+    assert!(runtime.is_dirty());
+}
+
 /// A device pane reads and saves its file on the device, and takes none
 /// of what only this computer's files have: no directory lease, no
 /// filesystem watch, no language server and no external editor.

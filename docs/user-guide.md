@@ -402,6 +402,9 @@ is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file*
 first change to the file after or before it. With no file open, `Alt+Down` opens
 the first one there is to review.
 
+An open file or diff follows its checkout as agents change it. On a device, it
+follows while **Source control** or **Files** is open.
+
 What you are reading stays where it is while agents work. If one stages or
 commits the change, its diff goes on as **Staged** or **Committed**, on the line
 you were on, and the next file is still the one that followed it. A file opened

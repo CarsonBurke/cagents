@@ -161,6 +161,33 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
             Some(WorkspaceView::SourceControl)
         );
     }
+
+    // The panel's reads are all that tell a pane its checkout changed, and
+    // an unchanged digest says it did not.
+    app.workspace.resize_viewport(2400.0);
+    let pane = app
+        .cards
+        .iter()
+        .find_map(|(&card, runtime)| matches!(runtime, CardRuntime::Repository(_)).then_some(card))
+        .unwrap();
+    let moved = |digest| {
+        let previous = sidebar::SourceControlModel::ready(key.clone(), &snapshot).built_from(
+            Arc::new(snapshot.clone()),
+            Some(crate::repository::SnapshotDigest::fixture(1)),
+        );
+        source_control_ui::checkout_moved(
+            Some(&previous),
+            &Ok(SourceControlRead::Unchanged {
+                digest: Some(crate::repository::SnapshotDigest::fixture(digest)),
+            }),
+        )
+    };
+    assert!(!moved(1));
+    assert!(moved(2));
+    assert!(app.mark_changed_panes(|changed| *changed == key));
+    drop(app.refresh_changed_panes());
+    assert!(!app.refresh_ui.changed_panes.contains(&pane));
+
     app.cancel_source_read();
     app.refresh_ui.source_reload = Default::default();
     let started = Instant::now();
