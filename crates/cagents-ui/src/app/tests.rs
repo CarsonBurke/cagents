@@ -20115,6 +20115,8 @@ fn cross_view_pull_request_state_syncs_through_app_update_with_distinct_read_tim
                 number: 20,
                 title: github_pr.title.clone(),
                 url: pr_url.parse().unwrap(),
+                author: None,
+                is_draft: false,
                 viewer_latest_review_request: Some(current),
             }],
             next_cursor: None,
