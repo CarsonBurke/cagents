@@ -1101,8 +1101,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The project's name and path, how many worktrees it has and how many
-    /// agents work in its checkouts, and its own actions.
     /// Whether the list has a row for the folder `project` is known by.
     fn lists_folder(&self, project: &SidebarProject) -> bool {
         let folder = project.folder();
@@ -1118,6 +1116,8 @@ impl<'a> View<'a> {
             })
     }
 
+    /// The project's name and path, how many worktrees it has and how many
+    /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
         // An avatar at the icon column's size, like the folder in its
         // place, so the name after it starts where the checkouts' names do.

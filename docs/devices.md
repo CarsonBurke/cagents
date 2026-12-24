@@ -218,7 +218,7 @@ banner says why instead of offering to.
 
 ## Starting a chat on another device
 
-Once more than one device is connected, the one above a new chat's message is
+Once you have saved another device, the one named above a new chat's message is
 the one its window works on. Choose another there and the chat opens in that device's window, which opens if it
 isn't open yet. The message, agent, model and permission mode go with it, and
 the original closes once the other window has saved it. You can keep the chat
@@ -235,7 +235,8 @@ Attached files stay on the device they were attached on, so remove them before
 changing device.
 
 **Connect to a device…** in the same list saves a device, then opens the chat
-on it.
+on it. The first one is saved from the device menu in the status bar, or from
+this list while the status bar is hidden.
 
 ## Updating a device
 
