@@ -2540,7 +2540,7 @@ fn archiving_a_duplicate_keeps_existing_session_resolution() {
 /// An archived account is listed under Archived and comes back as the same
 /// account, unless that would list one login twice.
 #[test]
-fn an_archived_account_is_restored_unless_its_login_is_listed() {
+fn an_archived_duplicate_can_be_restored_and_archived_again() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = context_inspector_test_app(false);
     let accounts = linked_logins(
@@ -2564,31 +2564,14 @@ fn an_archived_account_is_restored_unless_its_login_is_listed() {
     };
     assert_eq!(listed(&app), [archived.clone()]);
 
-    app.status = None;
-    let _ = app.update(Message::AccountUi(Action::Unarchive(archived.clone())));
-    assert!(app.account_ui.registry.is_archived(key));
-    let notice = &app
-        .status
-        .as_ref()
-        .expect("the refusal is explained")
-        .message;
-    assert!(
-        notice.contains("stays archived") && notice.contains("already listed"),
-        "{notice}"
-    );
-
-    // The listed account turns out to hold another login, so nothing is
-    // listed twice.
-    let reply = signed_in_as(&mut app, &accounts[0].1, "other@example.com");
-    let _ = app.update(reply);
+    // Its files are its own, so it comes back though the login is listed, and
+    // the person can then archive the other one instead.
     let _ = app.update(Message::AccountUi(Action::Unarchive(archived.clone())));
     assert!(!app.account_ui.registry.is_archived(key));
     assert!(listed(&app).is_empty());
-    assert!(
-        app.account_ui
-            .of(Provider::Codex)
-            .any(|account| account.id == archived)
-    );
+    let (_, kept) = &accounts[0];
+    let _ = app.update(Message::AccountUi(Action::ArchiveDuplicate(kept.clone())));
+    assert_eq!(listed(&app), [kept.clone()]);
 }
 
 #[test]

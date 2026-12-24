@@ -2491,7 +2491,7 @@ impl Cagents {
                 };
                 if let Some(twin) = state.restored_twin(account) {
                     let message = format!(
-                        "{} stays archived. {} is already listed with the same login.",
+                        "{} stays archived. {} already uses the same files.",
                         state.display_name(account),
                         state.referred_name(twin)
                     );

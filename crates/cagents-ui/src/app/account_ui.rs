@@ -839,7 +839,9 @@ impl State {
         if let Some(conflict) = self.login_conflict(account) {
             let label = conflict.label();
             // The one in use is chosen already.
-            return Some(if self.registry.is_default(&account.account) {
+            let chosen = !self.registry.automatic(account.account.provider)
+                && self.registry.is_default(&account.account);
+            return Some(if chosen {
                 label.to_owned()
             } else {
                 format!("{label}, can't be chosen")
@@ -961,33 +963,14 @@ impl State {
             .filter(|account| !self.listed(account) && self.uses(account.account.provider))
     }
 
-    /// Who an account is signed in as: as last read, or else as recorded
-    /// when it was added.
-    fn known_login(&self, account: &AccountState) -> Option<Identity> {
-        account.usage().identity.clone().or_else(|| {
-            let key = account.account.registry_key()?;
-            Some(self.registry.find(key)?.identity())
-        })
-    }
-
-    /// The listed account that restoring the archived `account` would list
-    /// twice: one that uses its home, or is trusted to be signed in to the
-    /// same login.
+    /// The listed account that uses the home of the archived `account`, which
+    /// restoring would list twice. Another home with the same login can be
+    /// restored: each has its own files, and either can then be archived.
     fn restored_twin(&self, account: &AccountState) -> Option<&AccountState> {
-        let home = resolved_home(&account.account);
-        let login = self
-            .known_login(account)
-            .filter(|_| self.login_trusted(account));
+        let home = resolved_home(&account.account)?;
         self.of(account.account.provider)
             .filter(|other| other.id != account.id && !other.account.is_brokered())
-            .find(|other| {
-                (home.is_some() && resolved_home(&other.account) == home)
-                    || login
-                        .as_ref()
-                        .zip(self.known_login(other))
-                        .is_some_and(|(login, known)| login.same_login(&known))
-                        && self.login_trusted(other)
-            })
+            .find(|other| resolved_home(&other.account).as_ref() == Some(&home))
     }
 
     /// The accounts of `provider`, in list order, whether or not the

@@ -2408,8 +2408,7 @@ credentials, history, or files. Saved conversations keep their original home;
 global and project defaults move to the retained login (preferably the provider's
 own login). Archived accounts are listed under **Archived** at the end of the
 pane, folded until you open it, each with its last known login and its home.
-**Restore** lists one again with its saved conversations, unless a listed
-account already uses the same login. `cagents account list --archived` lists
+**Restore** lists one again with its saved conversations. `cagents account list --archived` lists
 them too.
 New managed sign-ins cannot duplicate a listed system, managed, or linked login.
 The account picker compares weekly allowances consistently; the status bar
