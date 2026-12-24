@@ -656,7 +656,7 @@ mod tests {
         assert!(
             notice.message.contains("two.txt changed"),
             "{}",
-            notice.text
+            notice.message
         );
         assert_eq!(
             std::fs::read_to_string(root.join("two.txt")).unwrap(),
