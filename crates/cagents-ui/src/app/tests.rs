@@ -11567,6 +11567,31 @@ mod repository_clone_navigation {
         assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
         assert!(app.input_focus.reviewed.is_none(), "it returns once");
 
+        // Its last change goes: with the keyboard in it that is back on the
+        // row at once, and from anywhere else it stays where it is.
+        let empty = |app: &mut Cagents| {
+            repository_widget::test_support::finish_comparison(
+                repository_runtime_mut(app, card),
+                "same\n",
+                "same\n",
+            );
+        };
+        for held in [false, true] {
+            let task = app.update(open("current.txt"));
+            settle(&mut app, task).await;
+            if held {
+                repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(
+                    &mut app, card,
+                ));
+            }
+            empty(&mut app);
+            let task = app.settle_emptied_diff();
+            assert_eq!(app.input_focus.reviewed.is_none(), held);
+            if held {
+                assert_eq!(focused_file(&app, task), row("current.txt", unstaged));
+            }
+        }
+
         let task = app.update(open("current.txt"));
         settle(&mut app, task).await;
         stage("current.txt");
@@ -11588,6 +11613,12 @@ mod repository_clone_navigation {
             focused_file(&app, task),
             row("other.txt", ChangeArea::Staged)
         );
+
+        // Opened from no row, it leaves the keyboard with the pane.
+        repository_widget::test_support::hold_diff_keyboard(repository_runtime_mut(&mut app, card));
+        empty(&mut app);
+        let task = app.settle_emptied_diff();
+        assert!(iced::runtime::task::into_stream(task).is_some());
     }
 
     /// A search of the worktree's files from a pane's inspector, a match gone

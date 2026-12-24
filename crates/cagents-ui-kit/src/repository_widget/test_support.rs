@@ -65,6 +65,11 @@ pub fn isolated_test_inner(name: &str, ignored: bool) -> bool {
     true
 }
 
+/// Gives the comparison's text the keyboard, as pressing Tab to it would.
+pub fn hold_diff_keyboard(runtime: &RepositoryRuntime) {
+    crate::text_selection::document::Document::set_keyboard(runtime, true);
+}
+
 /// Answers the comparison `runtime` is waiting on with one of two texts, as
 /// its worker would.
 pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {

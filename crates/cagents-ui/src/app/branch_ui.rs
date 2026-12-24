@@ -692,6 +692,29 @@ impl Cagents {
             .then_some(reviewed.opener)
     }
 
+    /// Moves the keyboard on from a comparison whose last change was just
+    /// staged, unstaged or reverted under it, which leaves no text to hold it:
+    /// to the row its file was opened from, or else to the pane itself.
+    pub(super) fn settle_emptied_diff(&mut self) -> Task<Message> {
+        let Some(card) = self
+            .workspace
+            .focused()
+            .filter(|card| self.card_holds_keyboard(*card))
+        else {
+            return Task::none();
+        };
+        if !matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Repository(runtime)) if runtime.take_emptied_diff()
+        ) {
+            return Task::none();
+        }
+        self.return_to_review_row().unwrap_or_else(|| {
+            workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                .map(cosmic::Action::App)
+        })
+    }
+
     /// Gives the keyboard back to the row the focused comparison was opened
     /// from: the row of the file it shows now, which stepping through the
     /// list may have changed, under **Staged** once it compares what was

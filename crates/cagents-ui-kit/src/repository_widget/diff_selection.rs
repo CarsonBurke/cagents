@@ -715,6 +715,27 @@ impl RepositoryRuntime {
         self.diff_text_visible().then(|| diff_focus_id(card))
     }
 
+    /// Whether the comparison's text had the keyboard when its last change
+    /// went, and the text from the screen with it. True once.
+    pub fn take_emptied_diff(&self) -> bool {
+        if !self.has_keyboard() || self.diff_text_visible() {
+            return false;
+        }
+        let shown = self.source_surface == SourceSurface::Diff;
+        // What is still being read may come back as text.
+        if shown
+            && (self.basis_resolution.is_some()
+                || matches!(
+                    self.displayed_diff_state(),
+                    None | Some(DiffState::Loading { .. })
+                ))
+        {
+            return false;
+        }
+        self.set_keyboard(false);
+        shown && self.diff_model().is_some_and(DiffModel::is_empty)
+    }
+
     /// Brings the caret into view once the comparison is drawn again.
     pub(super) fn reveal_diff_caret(&self) {
         self.diff_text.borrow_mut().reveal = true;
