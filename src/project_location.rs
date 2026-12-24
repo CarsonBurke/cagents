@@ -8,6 +8,7 @@ use std::{
 
 use crate::{git_requirement, model::ProjectKind};
 
+use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
 pub use cagents_repository::project_location::{GitDirectories, git_directories};
 
@@ -173,8 +174,8 @@ fn discover_with_context(
         return Err(DiscoverError::NotADirectory { path: directory });
     }
     let mut command = Command::new("git");
+    command.args(git_read::locating(&directory));
     if !inherit_git_context {
-        command.args(["-c", "core.fsmonitor=false"]);
         for variable in GIT_REPOSITORY_ENVIRONMENT {
             command.env_remove(variable);
         }
@@ -380,21 +381,20 @@ pub fn primary_git_checkout(
     let is_primary = |directories: &GitDirectories| {
         directories.private == repository && directories.common == repository
     };
-    let mut command = CommandSpec::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-        ])
-        .output_limits(64 * 1024, 64 * 1024);
+    let mut command = CommandSpec::new("git").output_limits(64 * 1024, 64 * 1024);
     for variable in GIT_REPOSITORY_ENVIRONMENT {
         command = command.env_remove(variable);
     }
     let verified_root = |from: &Path| {
         let output = SystemProcessExecutor
-            .execute(&command.clone().cwd(from), cancellation)
+            .execute(
+                &command
+                    .clone()
+                    .cwd(from)
+                    .args(git_read::locating(from))
+                    .args(["rev-parse", "--path-format=absolute", "--show-toplevel"]),
+                cancellation,
+            )
             .ok()?;
         if !output.success {
             return None;
@@ -541,6 +541,93 @@ mod tests {
                 .env("GIT_DIR", root.join("ambient/.git"))
                 .env("GIT_WORK_TREE", root.join("ambient")),
         ));
+    }
+
+    /// Git's own trace shows the settings of each way to locate a repository,
+    /// and each still locates a linked worktree and a bare project.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn locating_a_repository_only_reads_it() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_SETTINGS_FIXTURE";
+        if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let (linked, project) = (root.join("linked"), root.join("project.git"));
+            for directory in [&linked, &project] {
+                assert_eq!(discover(directory).unwrap().key, project);
+                assert_eq!(discover_checkout(directory).unwrap().key, project);
+                assert_eq!(crate::control::repository_key(directory).unwrap(), project);
+                assert_eq!(
+                    crate::git_lock::common_dir(directory, &CancellationToken::new()).unwrap(),
+                    project
+                );
+            }
+            // A bare project has no primary checkout to find.
+            assert_eq!(
+                primary_git_checkout(&linked, &project, &CancellationToken::new()),
+                None
+            );
+            assert_eq!(
+                crate::linear::context::resolve_at(&linked)
+                    .unwrap_err()
+                    .kind,
+                "linear_issue_required"
+            );
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let project = root.join("project.git");
+        git(
+            &root,
+            &["init", "--quiet", "--bare", "--template=", "project.git"].map(AsRef::as_ref),
+        );
+        // Written into the bare project without a checkout to commit from.
+        let made = |arguments: &[&str]| {
+            let output = execute_fixture(
+                fixture_command("git")
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=fixture@example.test",
+                    ])
+                    .args(arguments.iter().copied())
+                    .cwd(&project),
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let tree = made(&["mktree"]);
+        let commit = made(&["commit-tree", "-m", "initial", &tree]);
+        made(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "-b",
+            "topic",
+            "../linked",
+            &commit,
+        ]);
+        let trace = root.join("trace");
+        assert!(isolated_git_case_with(
+            concat!(module_path!(), "::locating_a_repository_only_reads_it"),
+            |command| command
+                .env(FIXTURE, root.as_os_str())
+                .env("GIT_TRACE2_EVENT", trace.as_os_str()),
+        ));
+        let started = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+            .filter(|event| event["event"] == "start")
+            .map(|event| event["argv"].to_string())
+            .collect::<Vec<_>>();
+        assert!(started.len() >= 10, "{started:#?}");
+        for arguments in started {
+            assert!(
+                arguments.contains("\"core.fsmonitor=false\""),
+                "{arguments}"
+            );
+            assert!(arguments.contains("\"safe.bareRepository="), "{arguments}");
+        }
     }
 
     #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
