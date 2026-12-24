@@ -648,7 +648,8 @@ with an optional pull request comment and **Comment**, **Approve**, or
 event, comment, and pending count. The app rechecks the repository, signed-in
 account, commit, and pending comment contents before sending. If a request's
 answer is lost, the pane asks you to check GitHub rather than silently posting
-it again. The same controls are available in ceditor's Pull requests panel.
+it again. While the pane hides its files, the question and the review's notices
+are above the description or the file. The same controls are available in ceditor's Pull requests panel.
 
 ### Merge a pull request
 

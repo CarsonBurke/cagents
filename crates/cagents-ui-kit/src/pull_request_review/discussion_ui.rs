@@ -194,7 +194,7 @@ impl From<&Mutation> for Write {
 // What something else has to wait for. Each of these is also said away from
 // the review, whose files can be hidden, and the button it names with them.
 /// Waits for [`Action::Settle`].
-const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
+const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question on the pull request's page.";
 /// What to say when the pull request changed under a draft at `destination`,
 /// and the button that brings the draft up to the latest changes.
 fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
@@ -2633,6 +2633,12 @@ pub mod test_support {
             commit_oid: Some("0".repeat(40)),
         });
         state.adopt(&next);
+    }
+
+    /// Leaves a comment sent without GitHub having confirmed it.
+    pub fn unconfirm(state: &mut State) {
+        state.discussion.sent = Some(cache::Sent::Comment);
+        state.discussion.unknown = Some("The connection was lost.".into());
     }
 }
 
