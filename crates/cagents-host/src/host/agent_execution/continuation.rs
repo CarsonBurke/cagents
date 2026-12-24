@@ -839,11 +839,7 @@ impl Continuations {
             let Some(record) = state.chats.get(&chat) else {
                 return Ok(Verdict::Leave);
             };
-            if record.returning_terminal()
-                || record.paired_terminal.is_some() && !record.owns_execution_console()
-            {
-                // Its provider's own terminal keeps the account it has. An
-                // agent's console only shows the agent, and follows it.
+            if in_a_terminal(record) {
                 return Ok(Verdict::Leave);
             }
             if state.chat_spawning.contains_key(&chat) || state.chat_handoffs.contains_key(&chat) {
@@ -886,13 +882,7 @@ impl Continuations {
         {
             return Ok(Verdict::Leave);
         }
-        if !handle.stops_schedule()
-            && handle
-                .schedule_pending_until()
-                .is_some_and(|until| until > now)
-        {
-            // Its provider keeps the schedule in the process a move closes.
-            // One cagents keeps follows the conversation.
+        if loses_schedule(&handle, now) {
             return Ok(Verdict::Leave);
         }
         Ok(Verdict::GoesOn)
@@ -2297,16 +2287,29 @@ fn room_elsewhere(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let Some(snapshot) = host
-        .chat_presentation()
-        .handle(session.id)
-        .and_then(|handle| handle.snapshot(None))
-    else {
+    let handle = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        match state.chats.get(&session.id) {
+            Some(record) if !in_a_terminal(record) => record.handle(),
+            _ => return Ok(false),
+        }
+    };
+    if loses_schedule(&handle, now()) {
+        return Ok(false);
+    }
+    // Asked on every pass that has mail for it, so without a copy of the
+    // whole conversation where its process is here.
+    let settings = handle.local_model_settings().or_else(|| {
+        let kept = Kept::of(&handle.snapshot(None)?);
+        Some((kept.model, kept.reasoning))
+    });
+    let Some((model, effort)) = settings else {
         return Ok(false);
     };
-    let kept = Kept::of(&snapshot);
-    let model = super::settings::normalize_recorded_model(provider, kept.model);
-    let accounts = AccountSelection::current(host)?.unattended(true);
+    let model = super::settings::normalize_recorded_model(provider, model);
+    // An old reading may place a run that waits already, but its owner is
+    // better told now than once it turns out wrong.
+    let accounts = AccountSelection::current(host)?.unattended(false);
     let Some(current) = accounts
         .running(host, session)
         .or_else(|| accounts.bound(&session.launch))
@@ -2320,7 +2323,7 @@ fn room_elsewhere(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
         session,
         &current.id(),
         model.as_deref(),
-        kept.reasoning.as_deref(),
+        effort.as_deref(),
     )
 }
 
@@ -2355,6 +2358,23 @@ fn others_have_room(
         })
         .is_ok())
 }
+/// Whether the conversation of `record` is open in its provider's own
+/// terminal, which keeps the account it has. An agent's console only shows the
+/// agent, and follows it.
+fn in_a_terminal(record: &crate::host::chat::Record) -> bool {
+    record.returning_terminal()
+        || record.paired_terminal.is_some() && !record.owns_execution_console()
+}
+
+/// Whether the provider keeps a schedule in the process a move closes. One
+/// cagents keeps follows the conversation.
+fn loses_schedule(handle: &runtime::Handle, now: u64) -> bool {
+    !handle.stops_schedule()
+        && handle
+            .schedule_pending_until()
+            .is_some_and(|until| until > now)
+}
+
 
 /// Whether `handle`'s conversation is stopped by an account that has to sign
 /// in again.
@@ -2710,9 +2730,7 @@ fn stays_for(
         let launch = record.current_session().launch;
         if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
             Some("This provider's chats can't change accounts.")
-        } else if record.returning_terminal()
-            || record.paired_terminal.is_some() && !record.owns_execution_console()
-        {
+        } else if in_a_terminal(record) {
             Some(
                 "This chat is also open in a terminal, which keeps its account. Close that terminal, then try again.",
             )
@@ -2735,11 +2753,7 @@ fn stays_for(
             Some("A subagent is still working here. Try again once it has finished, so its work isn't lost.")
         } else if !handle.takes_courier() {
             Some("This chat is working or has a message waiting. Try again once it stops.")
-        } else if !handle.stops_schedule()
-            && handle
-                .schedule_pending_until()
-                .is_some_and(|until| until > now())
-        {
+        } else if loses_schedule(handle, now()) {
             Some("This chat has something scheduled that would be lost on another account. Sign in again or wait for usage to keep it.")
         } else {
             None
