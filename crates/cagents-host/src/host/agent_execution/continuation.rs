@@ -284,6 +284,8 @@ struct Moving {
     wrote: bool,
     /// The person interrupted or closed it.
     stopped: bool,
+    /// The person chose where it goes, rather than cagents.
+    picked: bool,
     done: Arc<Done>,
 }
 
@@ -297,6 +299,7 @@ impl Moving {
             ends: false,
             wrote: false,
             stopped: false,
+            picked: false,
             done: Arc::clone(done),
         }
     }
@@ -892,7 +895,7 @@ impl Continuations {
     }
 
     /// Has a conversation go on, on a thread of its own, or finds out what it
-    /// waits for. False where none could be started.
+    /// waits for. False where none could be started now.
     fn begin(&self, courier: &mailbox::Handle, host: &SharedHost, begin: Begin) -> bool {
         let done = Arc::new(Done::default());
         let chat = begin
@@ -902,6 +905,11 @@ impl Continuations {
         let turn = begin.live.as_ref().map(|(_, turn, _)| *turn);
         {
             let mut state = self.state();
+            // The person's own choice goes first, also one made since this
+            // was looked at.
+            if state.moving.is_some() || state.pressed.contains_key(&chat) {
+                return false;
+            }
             // They can have written since that was looked at.
             let wrote = turn.is_some_and(|turn| {
                 state.wrote_since(chat, &Stop::new(turn, begin.wait.stopped_ms))
@@ -933,9 +941,10 @@ impl Continuations {
         let mut state = self.state();
         // What cagents does by itself with the chat is waited for instead.
         if state.pressed.contains_key(&chat)
-            || state.moving.as_ref().is_some_and(|moving| {
-                moving.carries(chat) && state.pressed.contains_key(&moving.source)
-            })
+            || state
+                .moving
+                .as_ref()
+                .is_some_and(|moving| moving.picked && moving.carries(chat))
         {
             return Err("This chat is already changing accounts.".into());
         }
@@ -970,7 +979,10 @@ impl Continuations {
                         return Err(NOT_OPEN.into());
                     }
                     state.ended.remove(&chat);
-                    state.moving = Some(Moving::of(chat, turn, done));
+                    state.moving = Some(Moving {
+                        picked: true,
+                        ..Moving::of(chat, turn, done)
+                    });
                     return Ok(true);
                 }
             }
