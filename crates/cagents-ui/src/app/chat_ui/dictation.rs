@@ -41,6 +41,9 @@ const LOAD_PATIENCE: Duration = Duration::from_secs(30);
 /// What a pane says when its dictation ended because the helper got stuck.
 const STUCK: &str = "Dictation didn't finish in time, so your last words may be missing.";
 
+/// What a dialog says when dictation failed with a Create waiting for it.
+const NOT_CREATED: &str = "The pull request wasn't created.";
+
 /// A press of the shortcut held at least this long is push-to-talk: letting
 /// it go stops. A shorter one is a tap, which toggles.
 const HOLD: Duration = Duration::from_millis(350);
@@ -185,6 +188,8 @@ pub(super) struct Session {
     end: attachment_draft::Bookmark,
     /// Send the draft this way once the last words are in.
     send: Option<PromptMode>,
+    /// Create the pull request this describes once the last words are in.
+    create: bool,
     level: Level,
     /// Words heard with a capital in the middle of a sentence: names,
     /// which keep it at the start of an utterance too.
@@ -223,6 +228,16 @@ enum Phase {
     Listening,
     /// Stopped listening; the last words are on their way.
     Finishing,
+}
+
+/// `problem`, and that `what`, which waited for the last words, didn't go.
+fn left_waiting(problem: &str, what: &str) -> String {
+    let stop = if problem.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    format!("{problem}{stop} {what}")
 }
 
 /// What the reader is told when dictation could not go on.
@@ -481,6 +496,9 @@ fn dictation_pane_view<'a>(
                 dictation_caption(
                     match session.phase {
                         Phase::Starting => "Opening the microphone…",
+                        Phase::Finishing if session.create => {
+                            "Finishing. The pull request is created once your last words are in."
+                        }
                         Phase::Finishing => "Finishing…",
                         Phase::Listening if session.silent => {
                             "Listening, but the microphone hears nothing. Check that it \
@@ -1056,6 +1074,7 @@ impl Cagents {
                         start: here,
                         end: here,
                         send: None,
+                        create: false,
                         level,
                         names: HashSet::new(),
                     }));
@@ -1170,7 +1189,60 @@ impl Cagents {
             return Task::none();
         };
         let _ = insert_dictated_utterance(&mut dialog.body.0, session, text);
-        self.pull_request_edited()
+        self.save_open_pull_request()
+    }
+
+    /// Whether something is being dictated into the open dialog, its last
+    /// words included.
+    pub(in crate::app) fn pull_request_dictating(&self) -> bool {
+        self.chat_ui
+            .dictation
+            .pull_request
+            .pane
+            .as_ref()
+            .is_some_and(Pane::is_session)
+    }
+
+    /// Create was pressed: while the description is being dictated it stops
+    /// listening, and the pull request is created once the last words are
+    /// in. Whether it waits for them.
+    pub(in crate::app) fn pull_request_waits_for_dictation(&mut self) -> bool {
+        let dictated = &mut self.chat_ui.dictation.pull_request;
+        let Some(Pane::Session(session)) = &mut dictated.pane else {
+            return false;
+        };
+        session.create = true;
+        dictated.note = None;
+        drop(self.pull_request_dictation_stop_active());
+        true
+    }
+
+    /// Gives up a Create that waits for the last words, as the pull request
+    /// changed under it.
+    pub(in crate::app) fn withdraw_dictated_pull_request(&mut self) {
+        let dictated = &mut self.chat_ui.dictation.pull_request;
+        if let Some(Pane::Session(session)) = &mut dictated.pane
+            && std::mem::take(&mut session.create)
+        {
+            dictated.note = Some(
+                "You changed the pull request before it was created. Create it again when it is ready."
+                    .to_owned(),
+            );
+        }
+    }
+
+    /// The dialog is closing while it is dictated into: the words being heard
+    /// are kept as they show, with the rest of what was written.
+    pub(in crate::app) fn pull_request_dictation_keep_heard(&mut self) -> Task<Message> {
+        let Some(Pane::Session(session)) = &mut self.chat_ui.dictation.pull_request.pane else {
+            return Task::none();
+        };
+        let heard = std::mem::take(&mut session.partial);
+        if heard.is_empty() {
+            return Task::none();
+        }
+        let id = session.id;
+        self.pull_request_dictation_insert(id, &heard)
     }
 
     pub(in crate::app) fn pull_request_dictation_control(&self) -> Option<Element<'_, Message>> {
@@ -1861,16 +1933,24 @@ impl Cagents {
                 }
             },
             Event::Stopped { .. } | Event::Cancelled { .. } | Event::Error { .. } => {
-                let send = self
-                    .dictation_session_mut(id)
-                    .and_then(|session| session.send);
+                let (send, create) = self
+                    .dictation_session(id)
+                    .map_or((None, false), |session| (session.send, session.create));
                 if self.dictation_session_mut(id).is_some()
                     && let Some(pane) = self.dictation_pane_mut(target)
                 {
                     *pane = None;
                 }
                 if let Event::Error { kind, message, .. } = &event {
-                    self.dictation_note(target, Some(problem(*kind, message)));
+                    let problem = problem(*kind, message);
+                    self.dictation_note(
+                        target,
+                        Some(if create {
+                            left_waiting(&problem, NOT_CREATED)
+                        } else {
+                            problem
+                        }),
+                    );
                 }
                 self.dictation_ended(id);
                 let idle = self.dictation_idle_later();
@@ -1879,6 +1959,12 @@ impl Cagents {
                         if matches!(event, Event::Stopped { .. }) =>
                     {
                         Task::batch([idle, self.handle_chat_ui(Action::Submit(chat, mode))])
+                    }
+                    (DictationTarget::PullRequestBody, _)
+                        if create && matches!(event, Event::Stopped { .. }) =>
+                    {
+                        let created = self.submit_pull_request(crate::device::is_remote());
+                        Task::batch([idle, created])
                     }
                     _ => idle,
                 };
@@ -1902,18 +1988,22 @@ impl Cagents {
                     {
                         let note = if session.send.is_none() {
                             problem.to_owned()
-                        } else if problem.ends_with(['.', '!', '?']) {
-                            format!("{problem} Your message wasn't sent.")
                         } else {
-                            format!("{problem}. Your message wasn't sent.")
+                            left_waiting(problem, "Your message wasn't sent.")
                         };
                         runtime.dictation = None;
                         runtime.note_attempt(note);
                     }
                 }
                 Some(DictationTarget::PullRequestBody) => {
-                    self.chat_ui.dictation.pull_request.pane = None;
-                    self.chat_ui.dictation.pull_request.note = Some(problem.to_owned());
+                    let dictated = &mut self.chat_ui.dictation.pull_request;
+                    let creating = dictated.session(id).is_some_and(|session| session.create);
+                    dictated.pane = None;
+                    dictated.note = Some(if creating {
+                        left_waiting(problem, NOT_CREATED)
+                    } else {
+                        problem.to_owned()
+                    });
                 }
                 None => {}
             }
@@ -2209,6 +2299,7 @@ mod tests {
             start: attachment_draft::Bookmark::new(here),
             end: attachment_draft::Bookmark::new(here),
             send: None,
+            create: false,
             level: Level::default(),
             names: HashSet::new(),
         }));
@@ -3158,43 +3249,21 @@ mod tests {
         assert!(super::super::tests::chat_runtime(&app, card).dictating());
     }
 
-    #[test]
-    fn pull_request_dialog_dictation_inserts_discards_and_forgets_on_close() {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let project_id = ProjectId::new();
-        app.dialogs.pull_request = Some(crate::app::PullRequestDialog {
-            repository: crate::github::GitHubRepoKey {
-                host: "github.com".into(),
-                port: None,
-                owner: "CarsonBurke".into(),
-                name: "cagents".into(),
-            },
-            project_id,
-            worktree: None,
-            base: "main".into(),
-            head: "feat/dictate".into(),
-            branch: "feat/dictate".into(),
-            title: "Add PR dictation".into(),
-            body: crate::app::PullRequestDescription(text_editor::Content::with_text("Summary:")),
-            draft: false,
-            retry_confirmation: None,
-            candidate: None,
-            edited: false,
-        });
-        // Put the caret at the end of "Summary:".
-        let end = last_position(&app.dialogs.pull_request.as_ref().unwrap().body.0);
+    /// Session `id` listening at the end of the open dialog's description.
+    fn listen_in_dialog(app: &mut Cagents, id: SessionId) {
+        let body = &mut app.dialogs.pull_request.as_mut().unwrap().body.0;
+        let end = last_position(body);
         attachment_draft::move_to(
-            &mut app.dialogs.pull_request.as_mut().unwrap().body.0,
+            body,
             text_editor::Cursor {
                 position: end,
                 selection: None,
             },
         );
-        let here =
-            attachment_draft::Bookmark::capture(&app.dialogs.pull_request.as_ref().unwrap().body.0);
+        let here = attachment_draft::Bookmark::capture(body);
         let level = app.chat_ui.dictation.client.level();
         app.chat_ui.dictation.pull_request.pane = Some(Pane::Session(Session {
-            id: SESSION,
+            id,
             phase: Phase::Listening,
             loaded: true,
             silent: false,
@@ -3202,72 +3271,159 @@ mod tests {
             start: here,
             end: here,
             send: None,
+            create: false,
             level,
             names: HashSet::new(),
         }));
-        app.chat_ui.dictation.active = Some(SESSION);
-        app.chat_ui.dictation.sessions.insert(SESSION);
+        app.chat_ui.dictation.active = Some(id);
+        app.chat_ui.dictation.sessions.insert(id);
+    }
+
+    /// The create pull request dialog, described as "Summary:" with the rest
+    /// being dictated.
+    fn describing() -> Cagents {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let dialog = crate::app::PullRequestDialog {
+            body: "Summary:".into(),
+            ..crate::app::tests::pull_request_test_dialog()
+        };
+        crate::app::tests::authorize_pull_request_test(&mut app, &dialog);
+        app.dialogs.pull_request = Some(dialog);
+        listen_in_dialog(&mut app, SESSION);
+        app
+    }
+
+    /// The open dialog's description.
+    fn description(app: &Cagents) -> Option<String> {
+        let dialog = app.dialogs.pull_request.as_ref()?;
+        Some(dialog.body.0.text().trim_end().to_owned())
+    }
+
+    #[test]
+    fn pull_request_dialog_dictation_inserts_discards_and_forgets_on_close() {
+        let mut app = describing();
 
         // Partial text displays in the strip and Final text lands cleanly spaced in the body.
-        drop(app.dictation_event(Event::Partial {
-            session: SESSION,
-            segment: 1,
-            text: "extends dictation".into(),
-        }));
+        hear(
+            &mut app,
+            Event::Partial {
+                session: SESSION,
+                segment: 1,
+                text: "extends dictation".into(),
+            },
+        );
         assert!(app.pull_request_dictation_view().is_some());
-        drop(app.dictation_event(Event::Final {
-            session: SESSION,
-            segment: 1,
-            text: "Extends dictation to pull requests.".into(),
-        }));
+        hear(&mut app, final_text("Extends dictation to pull requests."));
         assert_eq!(
-            app.dialogs
-                .pull_request
-                .as_ref()
-                .unwrap()
-                .body
-                .0
-                .text()
-                .trim_end(),
-            "Summary: Extends dictation to pull requests."
+            description(&app).as_deref(),
+            Some("Summary: Extends dictation to pull requests.")
         );
 
         // Discard takes back only the dictated span, leaving the prior text intact.
         drop(app.pull_request_dictation_discard());
-        assert_eq!(
-            app.dialogs
-                .pull_request
-                .as_ref()
-                .unwrap()
-                .body
-                .0
-                .text()
-                .trim_end(),
-            "Summary:"
-        );
+        assert_eq!(description(&app).as_deref(), Some("Summary:"));
         assert!(app.chat_ui.dictation.active.is_none());
         assert!(app.chat_ui.dictation.pull_request.pane.is_none());
 
-        // Cancelling the dialog forgets any active PR dictation session.
-        let level = app.chat_ui.dictation.client.level();
-        app.chat_ui.dictation.pull_request.pane = Some(Pane::Session(Session {
-            id: SESSION + 1,
-            phase: Phase::Listening,
-            loaded: true,
-            silent: false,
-            partial: String::new(),
-            start: here,
-            end: here,
-            send: None,
-            level,
-            names: HashSet::new(),
-        }));
-        app.chat_ui.dictation.active = Some(SESSION + 1);
-        app.chat_ui.dictation.sessions.insert(SESSION + 1);
+        // Cancelling the dialog forgets any active PR dictation session, and
+        // keeps the words that showed with the rest of the description.
+        listen_in_dialog(&mut app, SESSION + 1);
+        hear(
+            &mut app,
+            Event::Partial {
+                session: SESSION + 1,
+                segment: 1,
+                text: "Faster start".into(),
+            },
+        );
         drop(app.update(Message::CancelDialog));
         assert!(app.dialogs.pull_request.is_none());
         assert!(app.chat_ui.dictation.active.is_none());
         assert!(app.chat_ui.dictation.pull_request.pane.is_none());
         assert!(app.chat_ui.dictation.forgotten.contains(&(SESSION + 1)));
+        assert_eq!(
+            app.unsent_text().pull_requests[0].body.trim_end(),
+            "Summary: Faster start"
+        );
+    }
+
+    /// Create while the description is being dictated waits for its last
+    /// words, so none of it is missing from the pull request.
+    #[test]
+    fn creating_a_pull_request_while_dictating_waits_for_the_last_words() {
+        let mut app = describing();
+        drop(app.update(Message::SubmitPullRequest));
+        assert_eq!(description(&app).as_deref(), Some("Summary:"));
+        assert!(app.chat_ui.dictation.active.is_none(), "stopped listening");
+        hear(&mut app, final_text("Faster start."));
+        hear(&mut app, stopped(SESSION));
+        assert!(app.dialogs.pull_request.is_none(), "sent");
+        let unsent = app.unsent_text();
+        let sent = &unsent.pull_requests[0];
+        assert_eq!(sent.body.trim_end(), "Summary: Faster start.");
+        assert!(sent.sent);
+
+        // Changed meanwhile, it stays to be created again, and says so.
+        let mut app = describing();
+        drop(app.update(Message::SubmitPullRequest));
+        drop(app.update(Message::PullRequestTitleChanged("Start faster".into())));
+        hear(&mut app, final_text("Faster start."));
+        hear(&mut app, stopped(SESSION));
+        assert_eq!(description(&app).as_deref(), Some("Summary: Faster start."));
+        assert!(app.chat_ui.dictation.pull_request.note.is_some());
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(
+            app.dialogs.pull_request.is_none(),
+            "nothing left to wait for"
+        );
+
+        // Without its last words it isn't created, and says that too.
+        let failed = Event::Error {
+            session: Some(SESSION),
+            kind: ErrorKind::InputLost,
+            message: "gone".to_owned(),
+        };
+        for failure in [Some(failed), None] {
+            let mut app = describing();
+            drop(app.update(Message::SubmitPullRequest));
+            match failure {
+                Some(event) => hear(&mut app, event),
+                None => app.dictation_overdue(0),
+            }
+            assert_eq!(description(&app).as_deref(), Some("Summary:"));
+            let note = &app.chat_ui.dictation.pull_request.note;
+            assert!(
+                note.as_ref()
+                    .is_some_and(|note| note.ends_with(NOT_CREATED)),
+                "{note:?}"
+            );
+        }
+    }
+
+    /// A pull request that exists closes the same dialog opened again, unless
+    /// more is being said into it.
+    #[test]
+    fn a_created_pull_request_leaves_a_dialog_being_dictated_into() {
+        let mut app = describing();
+        drop(app.pull_request_dictation_discard());
+        let dialog = app.dialogs.pull_request.clone().unwrap();
+        drop(app.update(Message::SubmitPullRequest));
+        assert!(app.dialogs.pull_request.is_none());
+        app.dialogs.pull_request = Some(dialog.clone());
+        listen_in_dialog(&mut app, SESSION + 1);
+        let key = crate::github::PullRequestKey::new(dialog.repository.clone(), 1).unwrap();
+        let created = crate::app::tests::pull_request_completion(
+            &app,
+            &dialog,
+            Ok(crate::github::PullRequestCreationOutcome::Created {
+                key,
+                url: url::Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+                pull_request: None,
+                normalization_warning: None,
+            }),
+        );
+        drop(app.update(created));
+        assert_eq!(app.chat_ui.dictation.active, Some(SESSION + 1));
+        assert_eq!(description(&app).as_deref(), Some("Summary:"));
     }
 }

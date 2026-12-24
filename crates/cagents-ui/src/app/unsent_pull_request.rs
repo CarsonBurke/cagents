@@ -61,8 +61,15 @@ impl Cagents {
         iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App)
     }
 
-    /// Saves the open dialog soon, after the person changed it.
+    /// The person changed the open dialog: a Create waiting for the last
+    /// dictated words no longer goes, and the dialog is saved soon.
     pub(super) fn pull_request_edited(&mut self) -> Task<Message> {
+        self.withdraw_dictated_pull_request();
+        self.save_open_pull_request()
+    }
+
+    /// Saves the open dialog soon, after what it holds changed.
+    pub(super) fn save_open_pull_request(&mut self) -> Task<Message> {
         let Some(dialog) = &mut self.dialogs.pull_request else {
             return Task::none();
         };
@@ -87,8 +94,9 @@ impl Cagents {
 
     /// Settles what is kept of `dialog` once its creation answers. Its text
     /// goes once the pull request exists, also from a dialog that was opened
-    /// again meanwhile. What the person has written since stays, and asks to
-    /// check GitHub first only while the outcome is unknown.
+    /// again meanwhile, unless more is being dictated into it. What the person
+    /// has written since stays, and asks to check GitHub first only while the
+    /// outcome is unknown.
     pub(super) fn pull_request_answered(
         &mut self,
         dialog: &PullRequestDialog,
@@ -100,11 +108,12 @@ impl Cagents {
             self.dialogs
                 .unsent_pull_requests
                 .retain(|unsent| *unsent != created);
-            if self
-                .dialogs
-                .pull_request
-                .as_ref()
-                .is_some_and(|open| open.unsent(true) == created)
+            if !self.pull_request_dictating()
+                && self
+                    .dialogs
+                    .pull_request
+                    .as_ref()
+                    .is_some_and(|open| open.unsent(true) == created)
             {
                 self.dialogs.pull_request = None;
                 self.pull_request_dictation_forget();

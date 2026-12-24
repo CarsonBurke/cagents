@@ -270,12 +270,13 @@ impl Cagents {
                 }
                 ModalLayer::Resume => return self.update_resume(resume_ui::Action::Close),
                 ModalLayer::PullRequest => {
+                    let saved = self.pull_request_dictation_keep_heard();
                     if self.dialogs.pull_request.take().is_some() {
                         self.pull_request_dictation_forget();
                         self.dialogs.pull_request_generation =
                             self.dialogs.pull_request_generation.wrapping_add(1);
                     }
-                    return self.focus_after_dialog();
+                    return Task::batch([saved, self.focus_after_dialog()]);
                 }
                 ModalLayer::ChatImageGallery
                 | ModalLayer::TerminalPaste

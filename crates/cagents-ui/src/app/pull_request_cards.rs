@@ -669,6 +669,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        if self.pull_request_waits_for_dictation() {
+            return Task::none();
+        }
         let Some(dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
