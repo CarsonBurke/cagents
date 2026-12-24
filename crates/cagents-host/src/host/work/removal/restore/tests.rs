@@ -308,7 +308,12 @@ fn a_deletion_cagents_has_yet_to_undo_is_finished_first() {
     let error = fixture.restore(&snapshot).unwrap_err();
     assert!(error.contains("still has to finish"), "{error}");
     assert!(error.contains(&hidden), "{error}");
-    assert!(!error.contains("git -C"), "{error}");
+    // Those commands are for a folder that is gone for good alone.
+    let (deleted, unlock) = (
+        error.find("If you deleted that folder"),
+        error.find("worktree unlock"),
+    );
+    assert!(deleted.is_some() && deleted < unlock, "{error}");
     // Now it is, and asking again doesn't wait for the next regular try.
     std::fs::rename(&elsewhere, &aside).unwrap();
     let error = fixture.restore(&snapshot).unwrap_err();
@@ -319,6 +324,24 @@ fn a_deletion_cagents_has_yet_to_undo_is_finished_first() {
         "mine"
     );
     assert!(!admin.join("locked").exists() && !records.join(id).exists());
+}
+
+#[test]
+fn a_worktree_that_is_back_but_not_finished_names_a_next_step() {
+    let fixture = Fixture::new();
+    let snapshot = fixture.remove();
+    let git = |arguments: &[&str]| git(&fixture.repository, arguments);
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a49";
+    let reason = format!("cagents is deleting this worktree ({id})");
+    git(&["worktree", "add", "-q", "../feature tree", "feature"]);
+    git(&["worktree", "lock", "--reason", &reason, "../feature tree"]);
+    let records = fixture.repository.join(".git/cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(id), "damaged").unwrap();
+    let error = fixture.restore(&snapshot).unwrap_err();
+    assert!(error.contains("is a worktree already"), "{error}");
+    assert!(error.ends_with("Try again in a moment"), "{error}");
+    assert!(!error.contains("worktree unlock"), "{error}");
 }
 
 #[test]

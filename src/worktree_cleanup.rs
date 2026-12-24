@@ -547,7 +547,9 @@ fn remove_fenced_checkout(
     let locks = std::iter::once(&head).chain(&branch).collect::<Vec<_>>();
     let mut removal =
         aside::Removal::begin(&target.common_dir, &target.checkout, &target.admin, &locks)
-            .map_err(|error| format!("The removal can't be recorded: {error}"))?;
+            .map_err(|error| {
+                format!("The removal can't be recorded: {error}. Nothing was deleted.")
+            })?;
     let checked = verify()?;
     // The repository-wide locks confirm that no ref packing or config write
     // is in flight as the removal commits, then go: the HEAD and branch locks

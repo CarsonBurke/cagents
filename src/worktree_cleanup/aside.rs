@@ -84,6 +84,10 @@ struct Record {
     made: Made,
     /// Git's locks that the removal holds until it is over.
     locks: Vec<Lock>,
+    /// The device and the directory the worktree lies in, where the file
+    /// system tells directories apart for good; see [`Removal::is_lost`].
+    #[serde(default)]
+    within: Option<(u64, Made)>,
 }
 
 /// Tells a directory from a later one at the same path, which can get the same
@@ -185,6 +189,68 @@ fn try_lock(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether `error` says that the file system has no such call. Network file
+/// systems and those run by a program lack some.
+fn is_unsupported(error: &io::Error) -> bool {
+    // The last two are one number on Linux.
+    error.raw_os_error().is_some_and(|code| {
+        [libc::EINVAL, libc::ENOSYS, libc::ENOTSUP, libc::EOPNOTSUPP].contains(&code)
+    })
+}
+
+/// The result of waiting until something is on the disk. A file system that
+/// can't say so keeps nothing any safer for whoever insists.
+fn synced(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if is_unsupported(&error) => {
+            tracing::debug!(%error, "a file system can't say what would outlast a power loss");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn sync_directory(directory: &Root) -> io::Result<()> {
+    synced(fs_safety::sync_directory(directory))
+}
+
+/// Gives the file `from` in `directory` the name `to`, unless something has it.
+fn take_name(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    match fs_safety::rename_new_within(directory, from, to) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_already_exists() => Err(io::Error::other("it has been locked")),
+        Err(error) => {
+            tracing::debug!(%error, "a file is linked, as it can't be renamed without replacing");
+            link_name(directory, from, to)
+        }
+    }
+}
+
+/// [`take_name`] where a rename can't be told to replace nothing. A link never
+/// does. The file keeps its other name.
+fn link_name(directory: &Root, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let directory = directory.path();
+    fs::hard_link(directory.join(from), directory.join(to)).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other("it has been locked")
+        } else if is_unsupported(&error) || error.raw_os_error() == Some(libc::EPERM) {
+            io::Error::other(
+                "the file system the repository is on has no safe way to lock the worktree for Git",
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// Tells the directory `parent` from any other that is ever at its path, such
+/// as the one a disk is mounted on.
+fn identity(parent: &Root) -> Option<(u64, Made)> {
+    let metadata = fs::symlink_metadata(parent.path()).ok()?;
+    let made = Made::of(&metadata);
+    made.at.is_some().then(|| (metadata.dev(), made))
+}
+
 /// The directory `path` lies in, and its name there.
 fn place(path: &Path) -> io::Result<(Root, OsString)> {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -200,13 +266,13 @@ fn sync_file_system(directory: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     // SAFETY: the descriptor is open for the whole call.
     if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
-        return Err(io::Error::last_os_error());
+        return synced(Err(io::Error::last_os_error()));
     }
     #[cfg(not(target_os = "linux"))]
     {
         // SAFETY: it takes nothing and always succeeds.
         unsafe { libc::sync() };
-        directory.sync_all()?;
+        synced(directory.sync_all())?;
     }
     Ok(())
 }
@@ -230,14 +296,16 @@ impl Removal {
                 .iter()
                 .map(|lock| Lock::of(lock))
                 .collect::<Result<_, _>>()?,
+            within: None,
         };
         Self::write(common, checkout.path(), record, b"")
     }
 
     /// Records `record`, which is about the worktree at `path`. `decision` is
     /// empty or [`UNCHECKED`].
-    fn write(common: &Path, path: &Path, record: Record, decision: &[u8]) -> io::Result<Self> {
+    fn write(common: &Path, path: &Path, mut record: Record, decision: &[u8]) -> io::Result<Self> {
         let (parent, name) = place(path)?;
+        record.within = identity(&parent);
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         let undecided = line.len() as u64;
@@ -270,7 +338,7 @@ impl Removal {
             name,
             keep: false,
         };
-        fs_safety::sync_directory(&Root::open(&directory)?)?;
+        sync_directory(&Root::open(&directory)?)?;
         Ok(removal)
     }
 
@@ -281,11 +349,19 @@ impl Removal {
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        if !try_lock(&file)? {
-            return Err(io::Error::other("its record is in use"));
+        match try_lock(&file) {
+            Ok(true) => {}
+            Ok(false) => return Err(io::Error::other("its record is in use")),
+            // Another daemon would take a running one for one cut short.
+            Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
+                return Err(io::Error::other(
+                    "files can't be locked on the file system the repository is on, so nobody could tell later whether this is still running",
+                ));
+            }
+            Err(error) => return Err(error),
         }
         file.write_all(line)?;
-        file.sync_all()?;
+        synced(file.sync_all())?;
         Ok(file)
     }
 
@@ -303,12 +379,27 @@ impl Removal {
             self.keep = self.let_go().is_err();
             return Err(refused(&error));
         }
-        if let Err(error) = fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id)) {
+        if let Err(error) = self.hide() {
             self.keep = self.let_go().is_err();
             return Err(refused(&error));
         }
         self.keep = true;
         Ok(())
+    }
+
+    fn hide(&self) -> Result<(), fs_safety::ResolveError> {
+        // Nothing can be replaced: the name is this record's own and free.
+        // Some network file systems refuse a rename that is told not to.
+        fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id)).or_else(|error| {
+            // Only the answer got lost, as it can over a network.
+            if fs::symlink_metadata(self.aside()).is_ok()
+                && is_free(&self.parent.path().join(&self.name))
+            {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
     }
 
     /// Puts the folder back, after `reason` stopped the removal.
@@ -325,7 +416,7 @@ impl Removal {
         let undecided = self.undecide();
         let (place, error) = match self.return_folder() {
             // The record has to outlast what it says.
-            Ok(()) => match fs_safety::sync_directory(&self.parent) {
+            Ok(()) => match sync_directory(&self.parent) {
                 Ok(()) => {
                     self.keep = self.let_go().is_err() && undecided.is_ok();
                     return reason.to_owned();
@@ -365,7 +456,22 @@ impl Removal {
     /// Whatever has come to be at its place stays: a folder can't replace a
     /// file, nor a folder with anything in it.
     fn return_folder(&self) -> Result<(), fs_safety::ResolveError> {
-        fs_safety::rename_within(&self.parent, &hidden(self.id), &self.name)
+        fs_safety::rename_within(&self.parent, &hidden(self.id), &self.name).or_else(|error| {
+            // As in [`Self::hide`].
+            if is_free(&self.aside()) && self.is_back(&self.parent.path().join(&self.name)) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        })
+    }
+
+    /// Whether the folder is gone for good, rather than on a disk that is
+    /// away: it isn't in the very directory it was in.
+    fn is_lost(&self) -> bool {
+        let there = || self.record.within.is_some() && identity(&self.parent) == self.record.within;
+        // A disk can come or go between two looks.
+        there() && is_free(&self.aside()) && is_free(&self.stored()) && there()
     }
 
     fn mark(&self) -> PathBuf {
@@ -398,23 +504,16 @@ impl Removal {
             .open(&path)
             .and_then(|mut file| {
                 file.write_all(self.reason().as_bytes())?;
-                file.sync_all()
+                synced(file.sync_all())
             })
-            .and_then(|()| {
-                fs_safety::rename_new_within(&admin, OsStr::new(&unfinished), OsStr::new("locked"))
-                    .map_err(|error| {
-                        if error.is_already_exists() {
-                            io::Error::other("it has been locked")
-                        } else {
-                            io::Error::other(error)
-                        }
-                    })
-            })
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&path);
-            });
-        held?;
-        fs_safety::sync_directory(&admin)
+            .and_then(|()| take_name(&admin, OsStr::new(&unfinished), OsStr::new("locked")));
+        // A rename has taken this name away already.
+        let _ = fs::remove_file(&path);
+        // The answer can get lost over a network, but not whose lock it is.
+        if !self.holds() {
+            held?;
+        }
+        sync_directory(&admin)
     }
 
     /// Takes back [`Self::hold`], and no lock of anyone else. While that
@@ -442,17 +541,17 @@ impl Removal {
 
     fn mark_decided(&mut self) -> io::Result<()> {
         // Where the folder is has to be known for as long as its files go.
-        fs_safety::sync_directory(&self.parent)?;
+        sync_directory(&self.parent)?;
         self.file.seek(io::SeekFrom::Start(self.undecided))?;
         self.file.write_all(DECIDED)?;
-        self.file.sync_all()?;
+        synced(self.file.sync_all())?;
         self.unchecked = false;
         Ok(())
     }
 
     fn undecide(&mut self) -> io::Result<()> {
         self.file.set_len(self.undecided)?;
-        self.file.sync_all()
+        synced(self.file.sync_all())
     }
 
     /// Deletes the files behind the caller's back, one worktree at a time.
@@ -728,6 +827,7 @@ pub fn make_whole(
         admin: Vec::new(),
         made: Made { inode: 0, at: None },
         locks: Vec::new(),
+        within: None,
     };
     // Until it is whole, it is a worktree on its way out.
     let mut removal = Removal::write(&common, path, record, UNCHECKED).map_err(text)?;
@@ -756,7 +856,7 @@ pub fn make_whole(
     if let Err(error) = whole {
         return Err(removal.give_up(path, error));
     }
-    if let Err(error) = fs_safety::sync_directory(&removal.parent) {
+    if let Err(error) = sync_directory(&removal.parent) {
         tracing::warn!(path = %path.display(), %error, "a worktree just made may not outlast a power loss");
     }
     removal.keep = removal.let_go().is_err();
@@ -918,10 +1018,10 @@ impl Removal {
                 let admin = fs::canonicalize(admin)?;
                 // Git doesn't make it last a power loss, after which nothing
                 // else would tell whose this is.
-                File::open(&mark)?.sync_all()?;
-                fs_safety::sync_directory(&Root::open(&admin)?)?;
+                synced(File::open(&mark)?.sync_all())?;
+                sync_directory(&Root::open(&admin)?)?;
                 if let Some(worktrees) = admin.parent() {
-                    fs_safety::sync_directory(&Root::open(worktrees)?)?;
+                    sync_directory(&Root::open(worktrees)?)?;
                 }
                 self.record.made = Made::of(&fs::symlink_metadata(&admin)?);
                 self.record.admin = admin.into_os_string().into_vec();
@@ -939,10 +1039,7 @@ impl Removal {
             if !is_free(&self.stored()) || !self.is_known() || !self.is_back(path) {
                 return Ok(());
             }
-            // Nothing can be replaced: the name is this record's own and free.
-            // Some network file systems refuse a rename that is told not to.
-            fs_safety::rename_within(&self.parent, &self.name, &hidden(self.id))
-                .map_err(io::Error::other)?;
+            self.hide().map_err(io::Error::other)?;
         }
         // Nobody can reach it by its path any more, so this stays true.
         if !is_empty_worktree(&self.aside())? {
@@ -994,11 +1091,12 @@ impl Removal {
         self.release_locks();
         if !is_free(&self.aside()) {
             self.return_folder().map_err(io::Error::other)?;
-            fs_safety::sync_directory(&self.parent)?;
+            sync_directory(&self.parent)?;
             tracing::info!(path = %path.display(), "put back a worktree whose removal was interrupted");
-        } else if !self.is_back(path) && self.is_known() {
+        } else if !self.is_back(path) && (self.is_known() || self.holds()) && !self.is_lost() {
             // The disk it is on may not be there yet. Nothing else than this
-            // record knows its name.
+            // record knows its name. One that is lost leaves nothing to put
+            // back, and what Git keeps of it to the person.
             return Err(io::Error::other(format!(
                 "the worktree is neither at {} nor at {}",
                 path.display(),
@@ -1018,7 +1116,7 @@ impl Removal {
         self.release_locks();
         self.let_go()?;
         if self.is_known() {
-            if self.is_gone() {
+            if self.is_gone() && !self.is_lost() {
                 // Files only go once Git's record has, so they are on a disk
                 // that isn't there yet.
                 return Err(io::Error::other(format!(
@@ -1067,19 +1165,24 @@ impl Removal {
                 let missing = nowhere
                     && (!self.unchecked || is_free(path) && !is_free(&self.admin().join("gitdir")));
                 if missing {
-                    // The disk it is on may not be there yet.
-                    return Err(io::Error::other(format!(
-                        "the folder made for the worktree at {} can't be found",
-                        path.display()
-                    )));
-                }
-                // Git may have stopped before it could remove this itself.
-                fs::rename(self.admin(), self.stored_admin())?;
-                fs_safety::sync_directory(&Root::open(&records(&self.common))?)?;
-                if nowhere {
-                    // It also makes the folder before it writes anything there.
-                    // This only ever removes an empty one.
-                    let _ = fs::remove_dir(path);
+                    if !self.is_lost() {
+                        // The disk it is on may not be there yet.
+                        return Err(io::Error::other(format!(
+                            "the folder made for the worktree at {} can't be found",
+                            path.display()
+                        )));
+                    }
+                    // Whoever moved it away may need what Git keeps of it.
+                    self.let_go()?;
+                } else {
+                    // Git may have stopped before it could remove this itself.
+                    fs::rename(self.admin(), self.stored_admin())?;
+                    sync_directory(&Root::open(&records(&self.common))?)?;
+                    if nowhere {
+                        // It also makes the folder before it writes anything
+                        // there. This only ever removes an empty one.
+                        let _ = fs::remove_dir(path);
+                    }
                 }
             }
         }
