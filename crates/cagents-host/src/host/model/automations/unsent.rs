@@ -5,12 +5,13 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{
-    Registry, decode, encode, keep_channel, open_launch, read_automation, read_definition,
-    read_firing, still_current, write_automation, write_firing,
+    Registry, automation_chat_detached, decode, encode, keep_channel, open_launch, read_automation,
+    read_definition, read_firing, still_current, write_automation, write_firing,
 };
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
     automations::{AWAITING_RETRY, Firing, RunAccount},
+    model::RunId,
 };
 
 /// The run of an active firing that waits for its scheduler to send it.
@@ -41,7 +42,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let Some(mut firing) = firing_of(&tx, run)? else {
+        let Some(mut firing) = firing_of(&tx, run.id)? else {
             return Ok(false);
         };
         let automation = read_automation(&tx, firing.automation)?;
@@ -108,25 +109,29 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
-    /// Moves the agent of the unsent run of `firing` to a new channel where the
-    /// one it was accepted in is gone, as accepting a run now would.
-    pub(crate) fn rehome_unsent_run(
+    /// Moves the agent of `run`, which its automation still has to start or
+    /// carry on, to a new channel where its own is gone, as accepting a run
+    /// now would. Returns the agent where it moved.
+    pub(in crate::host) fn rehome_automation_run(
         &mut self,
-        firing: uuid::Uuid,
-        accepted: Accepted,
-    ) -> Result<Accepted, String> {
+        run: RunId,
+    ) -> Result<Option<Agent>, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let firing = read_firing(&tx, firing)?;
-        if firing.run != Some(accepted.run.id) {
-            return Ok(accepted);
-        }
+        let Some(firing) = firing_of(&tx, run)? else {
+            return Ok(None);
+        };
+        let Some(id) = firing.agent else {
+            return Ok(None);
+        };
         let mut automation = read_automation(&tx, firing.automation)?;
+        if automation.active_firing != Some(firing.id) || automation_chat_detached(&tx, id)? {
+            return Ok(None);
+        }
         let definition = read_definition(&tx, automation.id, firing.revision)?;
         let launch = open_launch(&tx, &mut automation, &definition)?;
-        let id = accepted.agent.id;
         if !super::super::execution::rehome_automation_agent(
             &tx,
             id,
@@ -134,7 +139,7 @@ impl Registry {
             &launch,
             &definition.prompt,
         )? {
-            return Ok(accepted);
+            return Ok(None);
         }
         let agent =
             super::super::execution::read_agent(&tx, id).map_err(|error| error.to_string())?;
@@ -143,7 +148,7 @@ impl Registry {
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(Accepted { agent, ..accepted })
+        Ok(Some(agent))
     }
 
     /// Has the unsent run of `firing` start `on` another account than its
@@ -241,10 +246,10 @@ fn unused_agent(db: &Connection, accepted: &Accepted) -> Result<Option<Agent>, S
         .then_some(agent))
 }
 
-fn firing_of(db: &Connection, run: &Run) -> Result<Option<Firing>, String> {
+fn firing_of(db: &Connection, run: RunId) -> Result<Option<Firing>, String> {
     db.query_row(
         "SELECT record FROM automation_firings WHERE run_id=?1",
-        [run.id.to_string()],
+        [run.to_string()],
         |row| row.get::<_, String>(0),
     )
     .optional()
