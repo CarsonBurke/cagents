@@ -844,10 +844,11 @@ pub(super) fn with_retrieval(
         (!lines.is_empty()).then(|| format!("{heading}{lines}"))
     };
     // The snapshots are on the computer this window shows, which these commands
-    // have to reach from wherever they are run.
+    // have to reach from wherever they are run. A device's name may start with a
+    // dash.
     let program = crate::device::selected().map_or_else(
         || "cagents".to_owned(),
-        |device| format!("cagents --device {}", device.name),
+        |device| format!("cagents --device={}", device.name),
     );
     let details = [
         lines("To bring a worktree back with its work, run:", &|saved| {
