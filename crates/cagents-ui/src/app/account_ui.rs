@@ -1629,7 +1629,7 @@ impl LoginConflict {
                 "Added as {added_as}, but its home is now signed in to {now}. Sign it in to {added_as} again, or remove it."
             ),
             Self::SameHome { with } => {
-                format!("This is the same provider home as {with}, so both rows are one login.")
+                format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
                 "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."

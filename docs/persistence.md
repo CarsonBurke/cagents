@@ -458,7 +458,7 @@ The current recovery source, the installed source and unrestored presentations
 keep their existing protection. An incomplete window read leaves the ledger in
 place.
 
-The [user guide](user-guide.md#keep-and-back-up-conversation-history) describes
+The [user guide](user-guide.md#keep-and-back-up-chat-history) describes
 how to inspect and export the provider history and saved descriptors. A future
 deletion operation needs an exact preview with account homes, affected saved
 sessions and recovery dependencies, a way to export those records before

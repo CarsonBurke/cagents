@@ -581,8 +581,11 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
                     }
                     // The person closed the desktop's chooser: nothing to report.
                     Ok(file_manager::Opened::Dismissed) => {}
@@ -599,12 +602,16 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+                    Ok(file_manager::Opened::WithApplication) => {
                         TransientNotice::warning(
                             Raised::Asked,
                             "Opened in your system browser because the integrated browser wasn't available",
                         )
                         .with_details(reason.to_string())
+                    }
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
+                            .with_details(reason.to_string())
                     }
                     // The chooser the person closed came from the fallback,
                     // so the notice still says why it appeared, without
@@ -2256,13 +2263,8 @@ impl Cagents {
             } => {
                 match result {
                     Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
-                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
-                        in_dialog,
-                        TransientNotice::warning(Raised::Asked, format!(
-                            "{name} can run as a program, so it is shown in your file \
-                             manager instead of opened"
-                        )),
-                    ),
+                    Ok(file_manager::Opened::ShownInFolder(held)) => self
+                        .report_file_open(in_dialog, TransientNotice::warning(Raised::Asked, held.notice(&name))),
                     Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::failure(
@@ -2381,13 +2383,19 @@ impl Cagents {
                 self.browser_download_updated(id, update)
             }
             #[cfg(target_os = "linux")]
-            Message::BrowserDocumentOpened(result) => {
-                if let Err(error) = result {
-                    self.status = Some(TransientNotice::failure(
-                        Raised::Asked,
-                        "Couldn't open that file in its default app.",
-                        error,
-                    ));
+            Message::BrowserDocumentOpened { name, result } => {
+                match result {
+                    Ok(file_manager::Opened::WithApplication | file_manager::Opened::Dismissed) => {}
+                    Ok(file_manager::Opened::ShownInFolder(held)) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice(&name)));
+                    }
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't open that file in its default app.",
+                            error,
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -3289,9 +3297,14 @@ impl Cagents {
                 // while it is away, they wait for it and look again now and
                 // then.
                 let rejoin = self.terminal_daemon_health_changed(answered_again);
-                // And the closed panes' terminals it still owes a release.
+                // And the closed panes' terminals it still owes a release, and
+                // the saved ones it couldn't be asked about.
                 let rejoin = if answered_again {
-                    Task::batch([rejoin, self.release_owed_terminals()])
+                    Task::batch([
+                        rejoin,
+                        self.release_owed_terminals(),
+                        self.recheck_unavailable_saved_terminals(),
+                    ])
                 } else {
                     rejoin
                 };

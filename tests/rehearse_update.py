@@ -1733,7 +1733,7 @@ class ChatViews(unittest.TestCase):
             {'ref':'tooltip','text':'Codex rehearsal - 1 chat','x':40,'y':168}]}
         self.assertEqual(scenario.sidebar_channel_ref(observation,'Codex rehearsal'),'row')
         # OCR may read the provider icon as a letter (#3003): the rest names the row.
-        for icon in ('S','é','B®','@'):
+        for icon in ('S','é','B®','@','ES)'):
             with self.subTest(icon=icon):
                 observation['runs'][1]['text'] = f'{icon} Codex rehearsal'
                 self.assertEqual(scenario.sidebar_channel_ref(observation,'Codex rehearsal'),'row')

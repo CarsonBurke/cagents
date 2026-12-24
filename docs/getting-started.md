@@ -84,10 +84,10 @@ steps below.
 ## Ask an agent for something
 
 1. Select your project on the left, then press `Ctrl+T`, or `Cmd+T` on a Mac, for
-   a new conversation.
+   a new chat.
 2. Look under the message box. It shows the agent's model and what it may do
-   without asking. Click either to change it. For a first try, choose a permission
-   mode that asks before it edits. Oh My Pi has no permission modes to choose from.
+   without asking. Click either to change it. For a first try, choose permissions
+   that ask before it edits. Oh My Pi has none to choose from.
 3. Type something small that you can check, such as:
 
    ```text
@@ -103,17 +103,17 @@ that one through, and **Deny** refuses it. To stop it altogether, press
 while it works.
 
 You can switch to other work, or close the window, and it keeps going. The
-conversation says **Finished** once it is done.
+chat says **Finished** once it is done.
 
 If the agent you want isn't offered, see [If something goes wrong](#if-something-goes-wrong).
 
 ## Check the changes and commit them
 
-1. Find the line in the inspector, the column beside the conversation, that counts
+1. Find the line in the inspector, the column beside the chat, that counts
    what changed, such as **1 file changed**. If you don't see the inspector, press
    `Alt+I`, or `Cmd+Option+I` on a Mac.
 2. Click that line to list the files, then click a file to see what changed in it.
-   If something isn't right, tell the agent in the conversation.
+   If something isn't right, tell the agent in the chat.
 3. Write a line in **Commit subject** and choose the button under it,
    such as **Commit 1 file**.
 
@@ -130,8 +130,8 @@ same place offers to push it.
   the project and choose **New worktree**. When the work is good, open a pull
   request, or ask the agent to merge it into your main branch if you don't use GitHub.
   See [Worktrees](user-guide.md#worktrees).
-- **Bring in a conversation you already had** in a terminal, from
-  [Resume a saved conversation](user-guide.md#resume-a-saved-conversation).
+- **Bring in a chat you already had** in a terminal, from
+  [Resume a saved chat](user-guide.md#resume-a-saved-chat).
 - **Open and review pull requests.** Install [GitHub's `gh`](https://cli.github.com/)
   and run `gh auth login`, then see
   [Pull request review](user-guide.md#pull-request-review).

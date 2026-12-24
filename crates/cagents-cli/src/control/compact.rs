@@ -58,6 +58,7 @@ pub(super) fn execute(arguments: CompactArgs) -> Result<CommandOutput, AppError>
                 }
                 Err(ControlError::Remote { mut message, .. }) => {
                     format::qualify_diagnostic(&mut message);
+                    device_handles::elsewhere(&mut message, &device_handles::others());
                     row.state = Failed(message);
                 }
                 Err(error) => {
