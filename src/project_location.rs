@@ -619,6 +619,8 @@ mod tests {
             .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
             .filter(|event| event["event"] == "start")
             .map(|event| event["argv"].to_string())
+            // Asking Git for its version opens no repository.
+            .filter(|arguments| arguments != r#"["git","version"]"#)
             .collect::<Vec<_>>();
         assert!(started.len() >= 10, "{started:#?}");
         for arguments in started {

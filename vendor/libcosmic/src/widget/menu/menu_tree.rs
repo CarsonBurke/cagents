@@ -42,6 +42,10 @@ pub struct MenuTree<Message> {
     /// Share the widget's owner-thread wrapper contract for native popups.
     /// Custom widgets, disabled items and separators have no implicit action.
     pub(crate) keyboard_action: Option<RcWrapper<Message>>,
+    /// What assistive technologies call the item; a divider has no name.
+    pub(crate) name: Option<Cow<'static, str>>,
+    /// Whether a checkbox item is checked.
+    pub(crate) checked: Option<bool>,
 }
 
 impl<Message: Clone + 'static> MenuTree<Message> {
@@ -54,6 +58,8 @@ impl<Message: Clone + 'static> MenuTree<Message> {
             width: None,
             height: None,
             keyboard_action: None,
+            name: None,
+            checked: None,
         }
     }
 
@@ -69,7 +75,16 @@ impl<Message: Clone + 'static> MenuTree<Message> {
             width: None,
             height: None,
             keyboard_action: None,
+            name: None,
+            checked: None,
         }
+    }
+
+    /// Names the item for assistive technologies. [`menu_items`] names its own.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<Cow<'static, str>>) -> Self {
+        self.name = Some(name.into());
+        self
     }
 
     /// Preferred width used by context-menu placement.
@@ -269,6 +284,7 @@ pub fn menu_items<
                     let key = find_key(&action, key_binds);
                     let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
                         .clamp(240.0, 480.0) as u16;
+                    let name = l.clone();
                     let mut items = vec![
                         widget::text(l)
                             .ellipsize(iced_core::text::Ellipsize::Middle(
@@ -300,8 +316,9 @@ pub fn menu_items<
 
                     let message = action.message();
                     let menu_button = menu_button(items).on_press(message.clone());
-                    let mut tree =
-                        MenuTree::<Message>::from(Element::from(menu_button)).width(width);
+                    let mut tree = MenuTree::<Message>::from(Element::from(menu_button))
+                        .width(width)
+                        .named(name);
                     tree.keyboard_action = Some(RcWrapper::new(message));
                     trees.push(tree);
                 }
@@ -312,6 +329,7 @@ pub fn menu_items<
                     let width = ((l.chars().count() + key.chars().count()) as f32 * 8.5 + 80.0)
                         .clamp(240.0, 480.0) as u16;
 
+                    let name = l.clone();
                     let mut items = vec![
                         widget::text(l)
                             .ellipsize(iced_core::text::Ellipsize::Middle(
@@ -343,9 +361,15 @@ pub fn menu_items<
 
                     let menu_button = menu_button(items);
 
-                    trees.push(MenuTree::<Message>::from(Element::from(menu_button)).width(width));
+                    trees.push(
+                        MenuTree::<Message>::from(Element::from(menu_button))
+                            .width(width)
+                            .named(name),
+                    );
                 }
                 MenuItem::CheckBox(label, icon, value, action) => {
+                    let label: Cow<'static, str> = label.into();
+                    let name = label.clone();
                     let key = find_key(&action, key_binds);
                     let mut items = vec![
                         if value {
@@ -390,14 +414,16 @@ pub fn menu_items<
 
                     let message = action.message();
                     let mut tree =
-                        MenuTree::from(Element::from(menu_button(items).on_press(message.clone())));
+                        MenuTree::from(Element::from(menu_button(items).on_press(message.clone())))
+                            .named(name);
+                    tree.checked = Some(value);
                     tree.keyboard_action = Some(RcWrapper::new(message));
                     trees.push(tree);
                 }
                 MenuItem::Folder(label, children) => {
                     let l: Cow<'static, str> = label.into();
 
-                    trees.push(MenuTree::<Message>::with_children(
+                    let folder = MenuTree::<Message>::with_children(
                         RcElementWrapper::new(crate::Element::from(
                             menu_button::<'static, _>(vec![
                                 // Align folders with the icon slot of adjacent actions.
@@ -426,7 +452,8 @@ pub fn menu_items<
                             ),
                         )),
                         menu_items(key_binds, children),
-                    ));
+                    );
+                    trees.push(folder.named(l));
                 }
                 MenuItem::Divider => {
                     if i != size - 1 {

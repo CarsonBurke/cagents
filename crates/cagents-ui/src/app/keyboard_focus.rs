@@ -1045,7 +1045,10 @@ impl Cagents {
                 )
             }
             None => match (!captured)
-                .then(|| self.type_into_chat_input(&event))
+                .then(|| {
+                    self.type_into_chat_input(&event)
+                        .or_else(|| self.type_into_answer(&event))
+                })
                 .flatten()
             {
                 Some(typed) => (typed, Projection::Full),
@@ -1069,22 +1072,7 @@ impl Cagents {
         &mut self,
         event: &keyboard::Event,
     ) -> Option<Task<Message>> {
-        let keyboard::Event::KeyPressed {
-            text: Some(text),
-            modifiers,
-            ..
-        } = event
-        else {
-            return None;
-        };
-        if modifiers.control()
-            || modifiers.alt()
-            || modifiers.logo()
-            || text.is_empty()
-            || text.chars().any(char::is_control)
-        {
-            return None;
-        }
+        let text = typed(event)?;
         let card = self.composing_card()?;
         if !self.chat_input_drawn(card) || !self.card_holds_keyboard(card) {
             return None;
@@ -1113,6 +1101,38 @@ impl Cagents {
             iced::widget::operation::focus(card_control_id(card, "chat-composer"))
                 .map(cosmic::Action::App),
         );
+        Some(Task::batch(tasks))
+    }
+
+    /// The same for a pull request pane on a description: what is typed there
+    /// goes into the box beneath, which answers it. A space alone begins
+    /// nothing.
+    pub(super) fn type_into_answer(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+        let text = typed(event).filter(|text| !text.trim().is_empty())?;
+        let card = self.workspace.focused()?;
+        if !self.card_holds_keyboard(card) {
+            return None;
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        let answer = pane.review.answer_id()?.clone();
+        let mut tasks: Vec<Task<Message>> = text
+            .chars()
+            .map(|character| {
+                self.apply_pull_request_review(
+                    card,
+                    pull_request_review::Action::Discussion(
+                        pull_request_review::discussion_ui::Action::CommentBox(
+                            iced::widget::text_editor::Action::Edit(
+                                iced::widget::text_editor::Edit::Insert(character),
+                            ),
+                        ),
+                    ),
+                )
+            })
+            .collect();
+        tasks.push(iced::widget::operation::focus(answer).map(cosmic::Action::App));
         Some(Task::batch(tasks))
     }
 
@@ -1194,6 +1214,20 @@ impl Cagents {
             _ => self.card_header_widget_id(card),
         }
     }
+}
+
+/// What a key press types, unless it is part of a chord.
+fn typed(event: &keyboard::Event) -> Option<&str> {
+    let keyboard::Event::KeyPressed {
+        text: Some(text),
+        modifiers,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+    (!chord && !text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_str())
 }
 
 #[cfg(test)]

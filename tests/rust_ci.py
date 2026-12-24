@@ -2,6 +2,7 @@
 """Contracts for scripts/rust-ci and the workflow that runs it; nothing here compiles Rust."""
 import contextlib
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import os
@@ -715,7 +716,33 @@ class Workflow(unittest.TestCase):
         pinned = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]["zig"]
         script = step_script("Install the pinned Zig")
         self.assertEqual(set(re.findall(r"\d+\.\d+\.\d+", script)), {pinned})
-        self.assertRegex(script, r'"[0-9a-f]{64}  \$RUNNER_TEMP/zig\.tar\.xz" \| sha256sum --check --strict\n')
+        # The build output it is kept in only goes where there is no target directory yet.
+        order = list(steps())
+        self.assertLess(order.index("Start from main's build output"), order.index("Install the pinned Zig"))
+        self.assertLess(order.index("Install the pinned Zig"), order.index("Build and lint"))
+        self.assertRegex(script, r'"[0-9a-f]{64}  \$archive" \| sha256sum --check --strict;')
+
+    def test_zig_is_downloaded_only_without_the_one_the_output_kept(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            root = Path(scratch)
+            (root / "bin").mkdir()
+            for name, body in (("curl", 'for path; do :; done; echo "$SENT" > "$path"; echo >> "$RUNNER_TEMP/downloads"'),
+                               ("tar", "exit 0")):
+                (root / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                (root / "bin" / name).chmod(0o755)
+            good = hashlib.sha256(b"zig\n").hexdigest()
+            script = re.sub(r"[0-9a-f]{64}", good, step_script("Install the pinned Zig"))
+
+            def install(sent):
+                (root / "downloads").unlink(missing_ok=True)
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], cwd=root, capture_output=True, text=True,
+                                        env={"PATH": f"{root}/bin:{os.environ['PATH']}", "RUNNER_TEMP": scratch, "SENT": sent,
+                                             "GITHUB_PATH": str(root / "path")})
+                return result.returncode == 0, (root / "downloads").exists()
+
+            self.assertEqual(install("another"), (False, True), "one with another checksum was taken")
+            self.assertEqual(install("zig"), (True, True), "the wrong one it kept was not replaced")
+            self.assertEqual(install("another"), (True, False), "it was downloaded again")
 
     def test_a_download_the_server_refuses_for_a_moment_is_tried_again(self):
         downloads = [line for line in WORKFLOW.splitlines() if line.strip().startswith("curl ")]
@@ -748,7 +775,8 @@ class Workflow(unittest.TestCase):
     def test_a_failed_step_fails_its_lane(self):
         for step, command in (("Build and lint", "build"), ("Test", "test")):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
-            self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
+            self.assertEqual(text, ("        id: build\n" if command == "build" else "") +
+                             "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
         # Without main's output the lane builds everything, and what is kept once
         # the lane is judged may be lost without failing it.
@@ -776,7 +804,7 @@ class Workflow(unittest.TestCase):
         # Only main's own runs leave anything that another run builds on, and only
         # of the sources their commit has.
         self.assertEqual([conditions.pop(name) for name in KEEPING],
-                         [["steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
+                         [["steps.build.outcome != 'skipped' && steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
                           ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
