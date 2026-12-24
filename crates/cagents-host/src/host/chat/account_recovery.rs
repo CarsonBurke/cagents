@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     account::routing::Reach,
-    chat::runtime::IdleCloseOutcome,
+    chat::runtime::{IdleCloseOutcome, idle_close_left_open},
     host::agent_execution::account_selection::{self, AccountSelection},
 };
 
@@ -188,8 +188,15 @@ impl MovingChat {
             .original
             .handle
             .try_close_if_idle_for_resume(generation, detached)
-            .map_err(unavailable)?
-        {
+            .map_err(|failure| {
+                // A turn can begin by itself after the last look, such as
+                // when a background task ends.
+                if idle_close_left_open(&failure) {
+                    retryable_unavailable(failure).not_admitted()
+                } else {
+                    unavailable(failure)
+                }
+            })? {
             IdleCloseOutcome::Granted => {}
             // Unready is still reporting, which changes what it shows.
             IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
