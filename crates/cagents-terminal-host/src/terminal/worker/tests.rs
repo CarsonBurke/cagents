@@ -3281,6 +3281,45 @@ fn an_exited_root_keeps_the_conversation_last_observed() {
     worker.run();
 }
 
+/// An agent closing its conversation is seen in none for a moment, then only
+/// by its command line, which names the one it was started in (#9435).
+#[test]
+fn a_look_that_finds_nothing_does_not_bring_back_the_first_conversation() {
+    let conversation = |id: &str| LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: vec!["--conversation".into(), id.into()],
+        working_directory: "/".into(),
+        environment: BTreeMap::new(),
+    };
+    let hint =
+        |id| crate::model::agent_recovery::observed_hint_from_launch(&conversation(id)).unwrap();
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sleep".into(),
+        arguments: vec!["5".into()],
+        ..conversation("")
+    });
+    let agent = crate::model::agent_recovery::AgentProcessIdentity { pid: 7, start: 5 };
+    let (first, later) = (
+        hint("45b36806-695e-4c11-a704-bccc3406e757"),
+        hint("5f0f4c3e-0b0b-4b7e-9d1c-3a0f7d1f7a55"),
+    );
+    let source = |shown| {
+        Some(crate::model::agent_recovery::HintSource {
+            process: agent,
+            shown,
+        })
+    };
+    worker.adopt_resume_hint(Some(first.clone()), source(false), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&first));
+    worker.adopt_resume_hint(Some(later.clone()), source(true), false);
+    assert_eq!(worker.resume_hint.as_ref(), Some(&later));
+    worker.adopt_resume_hint(None, None, false);
+    assert_eq!(worker.resume_hint, None);
+    worker.adopt_resume_hint(Some(first), source(false), false);
+    assert_eq!(worker.resume_hint, Some(later));
+}
+
 /// A dying root can hold its terminal's foreground after its command line is
 /// gone. This one is never recognized as an agent, and only whether it is
 /// exiting changes.
