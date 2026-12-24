@@ -149,6 +149,9 @@ enum Request {
     /// its version did not change during the read, and keeps the helper alive
     /// for subsequent [`Request::ReadChunk`] calls.
     Digest,
+    /// [`Request::Digest`] with the opened file's revision, for a digest a
+    /// save is later fenced on: any change since the open refuses it.
+    DigestVersioned,
     /// Reads an exact chunk at `offset` (verifying the opened version on both
     /// ends), reports the byte count on `control`, then writes the bytes on
     /// `stdout`, keeping the helper alive for further chunks.
@@ -333,6 +336,14 @@ impl Reader {
         receive::<Result<String, FileError>>(&mut self.control)?.map_err(Into::into)
     }
 
+    /// Computes the opened file's digest as [`Self::digest`] does, with the
+    /// revision it was read at.
+    #[cfg(feature = "host")]
+    pub(crate) fn digest_versioned(&mut self) -> io::Result<(String, FileRevision)> {
+        send(&mut self.control, &Request::DigestVersioned)?;
+        receive::<Result<(String, FileRevision), FileError>>(&mut self.control)?.map_err(Into::into)
+    }
+
     /// Reads exactly `bytes` starting at `offset` from the opened descriptor,
     /// failing with [`io::ErrorKind::WouldBlock`] if the underlying inode was
     /// modified in place since open. Keeps the reader open for further chunks.
@@ -493,6 +504,12 @@ fn serve() -> io::Result<()> {
             }
             Request::Digest => {
                 let result = digest_versioned(&mut file, info.bytes, &check_content_unchanged)
+                    .map_err(FileError::from);
+                send(&mut control, &result)?;
+            }
+            Request::DigestVersioned => {
+                let result = digest_versioned(&mut file, info.bytes, &check_opened_version)
+                    .map(|digest| (digest, opened_revision))
                     .map_err(FileError::from);
                 send(&mut control, &result)?;
             }
