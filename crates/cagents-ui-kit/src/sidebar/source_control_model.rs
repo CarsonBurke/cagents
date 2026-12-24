@@ -471,11 +471,36 @@ pub struct ReviewFile {
     pub old_path: Option<RepoPath>,
 }
 
-impl From<&crate::repository::DiffEntry> for ReviewFile {
-    fn from(entry: &crate::repository::DiffEntry) -> Self {
+/// A [`ReviewFile`] as its list names it, whichever kind of list that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewEntry<'a> {
+    pub path: &'a RepoPath,
+    pub old_path: Option<&'a RepoPath>,
+}
+
+impl<'a> From<&'a crate::repository::DiffEntry> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::DiffEntry) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl<'a> From<&'a crate::repository::ChangedPath> for ReviewEntry<'a> {
+    fn from(entry: &'a crate::repository::ChangedPath) -> Self {
+        Self {
+            path: &entry.path,
+            old_path: entry.old_path.as_ref(),
+        }
+    }
+}
+
+impl From<ReviewEntry<'_>> for ReviewFile {
+    fn from(entry: ReviewEntry<'_>) -> Self {
         Self {
             path: entry.path.clone(),
-            old_path: entry.old_path.clone(),
+            old_path: entry.old_path.cloned(),
         }
     }
 }
@@ -484,7 +509,7 @@ impl From<&crate::repository::DiffEntry> for ReviewFile {
 /// borrows the list: a diff's header asks for it whenever it is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewPosition<'a> {
-    pub files: Vec<&'a crate::repository::DiffEntry>,
+    pub files: Vec<ReviewEntry<'a>>,
     /// `Ok` with the file's index while the list holds it; once it has left,
     /// as a staged file leaves Unstaged, `Err` with where it would be, so
     /// the files on either side of it are still its neighbours.
@@ -494,14 +519,14 @@ pub struct ReviewPosition<'a> {
 impl<'a> ReviewPosition<'a> {
     /// The pane's file while the list holds it, or the one that took its
     /// place; the last one once it has left the end.
-    pub fn current(&self) -> Option<&'a crate::repository::DiffEntry> {
+    pub fn current(&self) -> Option<ReviewEntry<'a>> {
         let (Ok(index) | Err(index)) = self.at;
         self.files.get(index).or_else(|| self.files.last()).copied()
     }
 
     /// The file before or after this one. Neither end wraps around: the
     /// last file is where a review of the list ends.
-    pub fn neighbor(&self, forward: bool) -> Option<&'a crate::repository::DiffEntry> {
+    pub fn neighbor(&self, forward: bool) -> Option<ReviewEntry<'a>> {
         let index = match (self.at, forward) {
             (Ok(index), true) => index.checked_add(1)?,
             (Ok(index) | Err(index), false) => index.checked_sub(1)?,

@@ -10743,6 +10743,25 @@ mod repository_clone_navigation {
                 .message
                 .is_some()
         );
+
+        // After the last changed file come the new ones. Held down, the
+        // chord goes through none of them.
+        std::fs::write(fixture.root.join("new.txt"), "new\n").unwrap();
+        read(&mut app);
+        let mut chord = KeyPress::character("S")
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        chord.repeat = true;
+        let task = app.update(chord.message(false));
+        finish(&mut app, task).await;
+        assert!(!staged().contains("a.txt"));
+        app.review_advanced = None;
+        let task = app.update(Message::ReviewFinishFile { card });
+        finish(&mut app, task).await;
+        assert!(staged().contains("a.txt"));
+        assert_shows(&app, card, "new.txt", &unstaged);
+        read(&mut app);
+        let stepper = app.diff_review(card, &chords).stepper.unwrap();
+        assert_eq!(stepper.position, "1 of 1 untracked");
     }
 
     /// Four panes, none of them a repository browser, with the first focused
