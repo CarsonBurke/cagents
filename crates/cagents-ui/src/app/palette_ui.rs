@@ -644,7 +644,7 @@ impl RecentRanks {
     }
 }
 
-mod matching;
+pub(super) mod matching;
 
 #[cfg(test)]
 thread_local! {
