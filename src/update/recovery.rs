@@ -312,14 +312,19 @@ impl Census {
         census.validate()?;
         Ok(census)
     }
-    pub fn save(&self, path: &Path) -> Result<(), UpdateError> {
+    /// The census as its file holds it, with room for a closing newline.
+    fn encoded(&self) -> Result<Vec<u8>, UpdateError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self)?;
-        if bytes.len() as u64 > JOB_STATE_LIMIT {
+        if bytes.len() as u64 >= JOB_STATE_LIMIT {
             return Err(invalid(
                 "The terminal census exceeds its private size limit; keep the service running and close some terminals before retrying",
             ));
         }
+        Ok(bytes)
+    }
+    pub fn save(&self, path: &Path) -> Result<(), UpdateError> {
+        let bytes = self.encoded()?;
         let mut file = private_create(path)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
@@ -329,6 +334,12 @@ impl Census {
         )?
         .sync_all()?;
         Ok(())
+    }
+    /// Saves this as `job`'s census, in place of one from an earlier
+    /// confirmation: only the inventory the update last read is acted on.
+    pub(super) fn save_for(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
+        self.encoded()?;
+        write_state_file(state, &census_name(job), self)
     }
     fn receipt(&self, outcome: Outcome) -> Result<Receipt, UpdateError> {
         Ok(Receipt {
@@ -2103,13 +2114,16 @@ impl Context {
 
     pub fn capture(&mut self, state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
         let census = Census::capture(job.id.clone(), BusyPatience::for_one_run())?;
-        census.save(&census_path(state, &job.id))?;
+        census.save_for(state, &job.id)?;
         self.census = Some(census);
         Ok(())
     }
 }
+fn census_name(job: &str) -> String {
+    format!("{job}.census.json")
+}
 pub(super) fn census_path(state: &Path, job: &str) -> PathBuf {
-    state.join(format!("{job}.census.json"))
+    state.join(census_name(job))
 }
 pub(super) fn outcome_path(state: &Path, job: &str) -> PathBuf {
     state.join(format!("{job}.recovery.json"))

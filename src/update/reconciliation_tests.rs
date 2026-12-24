@@ -931,6 +931,23 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
         }
     }
 
+    let census = {
+        let transaction = job_id.clone();
+        move |generation: usize| -> recovery::Census {
+            let mut source = proof.clone();
+            source.host_incarnation =
+                crate::model::HostIncarnation::new(format!("inc-{generation}"));
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "transaction": transaction,
+                "source": source,
+                "terminals": [],
+                "chats": [],
+            }))
+            .unwrap()
+        }
+    };
+    let last_census = census(2);
     let state_dir = state.path().to_path_buf();
     let released_for_worker = released_guards.clone();
     let worker = std::thread::spawn(move || {
@@ -945,6 +962,8 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
             |_, _, _| Ok(current.borrow().clone()),
             |_, job, _confirmed, _drain| {
                 attempt += 1;
+                // Each confirmation reads the running work afresh.
+                census(attempt).save_for(&state_dir, &job.id)?;
                 set_phase(
                     &state_dir,
                     job,
@@ -1021,4 +1040,9 @@ fn widening_session_during_pane_inspection_returns_to_review_naming_the_session(
     let confirmed = result.expect("renewed review should succeed even when Beta retires");
     assert_eq!(attempts, 2);
     assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
+    let saved = recovery::Census::load(&recovery::census_path(state.path(), &job_id)).unwrap();
+    assert_eq!(
+        saved.source, last_census.source,
+        "the update must act on the inventory it read last"
+    );
 }
