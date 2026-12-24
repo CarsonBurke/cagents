@@ -375,12 +375,36 @@ impl Limited {
 
     /// Waits until an attempt at it has failed, and will be made again.
     fn failed_once(&self) {
+        self.failed_times(1);
+    }
+
+    /// As [`Self::failed_once`], after as many attempts in a row.
+    fn failed_times(&self, times: u8) {
         let courier = self.continuations();
         eventually("an attempt failing", || {
             self.scan();
             let state = courier.continuations().state();
-            state.moving.is_none() && state.waits.values().any(|wait| wait.failures() == 1)
+            state.moving.is_none() && state.waits.values().any(|wait| wait.failures() == times)
         });
+    }
+
+    /// How often a provider was started under `account`.
+    fn starts(&self, account: &Account) -> usize {
+        let home = account.resolved_home().unwrap();
+        std::fs::read_to_string(self.root.join("spawn-accounts"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|started| Path::new(started) == home)
+            .count()
+    }
+
+    /// Runs out with the stopped message in its history, as Claude has it. A
+    /// process opened after a failed move is found at the stop by that.
+    fn run_out_with_history(&self) {
+        self.hold(true);
+        self.run_out();
+        self.keep_history(&[]);
+        self.hold(false);
     }
 
     /// The stop is followed, and longer ago than one is acted on unannounced.
@@ -2057,7 +2081,7 @@ fn a_follow_up_no_window_has_after_the_move_keeps_the_old_task_only_briefly() {
         chat.scan();
         chat.prompts().len() == 2
     });
-    assert!(chat.prompts()[1].contains(chat::CONTINUE_PAST_LIMIT));
+    assert!(chat.prompts()[1].contains("Continued on Work. Personal is out until "));
     eventually("the wait ending", || {
         chat.scan();
         chat.wait().is_none()
@@ -2422,7 +2446,13 @@ fn a_move_never_admitted_reopens_nothing() {
         eventually("the original ending", || closing.is_completed());
     })));
     let outcome = attempt
-        .recover(&source, &original, replacement, &Kept::of(&snapshot))
+        .recover(
+            &source,
+            &original,
+            replacement,
+            &chat.accounts.other,
+            &Kept::of(&snapshot),
+        )
         .expect_err("the person came first");
     REACHED.set(None);
     assert!(
@@ -2880,18 +2910,18 @@ fn a_move_that_fails_reopens_the_conversation_where_it_was() {
         let home = accounts.other.resolved_home().unwrap();
         std::fs::write(home.join("refuse-start"), "").unwrap();
     });
-    chat.run_out();
+    chat.run_out_with_history();
     chat.fails_for_good();
     let home = chat.accounts.default.resolved_home().unwrap();
     let running = chat.running();
     assert_eq!(running.len(), 1, "{running:?}");
     assert_eq!(running[0].1, home.to_str().unwrap());
     assert_eq!(chat.prompts().len(), 1);
-    let spawns = std::fs::read_to_string(chat.root.join("spawns")).unwrap();
+    let Accounts { default, other, .. } = &chat.accounts;
     assert_eq!(
-        spawns.lines().count(),
-        5,
-        "the original, and twice the other account's and the reopened one"
+        (chat.starts(default), chat.starts(other)),
+        (3, 2),
+        "no account but the failed one has room, so it is tried again"
     );
 }
 
@@ -2910,7 +2940,7 @@ fn a_move_that_failed_is_made_again() {
     let chat = Limited::held("1", |accounts, _| {
         std::fs::write(refusal(accounts), "").unwrap();
     });
-    chat.run_out();
+    chat.run_out_with_history();
     chat.failed_once();
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
     chat.look_now();
@@ -2921,6 +2951,65 @@ fn a_move_that_failed_is_made_again() {
     assert!(chat.prompts()[1].contains("Continued on Work. Personal is out until "));
     chat.assert_moved();
     assert_eq!(chat.prompts().len(), 2, "it is asked once");
+}
+
+/// A message the person writes while a move fails comes instead of what was
+/// stopped, so no other attempt goes on over it.
+#[test]
+fn a_message_written_while_a_move_fails_leaves_the_next_word_to_the_person() {
+    if isolated("host::agent_execution::continuation::tests::a_message_written_while_a_move_fails_leaves_the_next_word_to_the_person").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("hold-initialize"), "").unwrap();
+        std::fs::write(home.join("end-at-mode"), "").unwrap();
+    });
+    chat.choose_mode(chat.chat.id, "plan");
+    chat.run_out_with_history();
+    let original = chat.handle(chat.chat.id);
+    eventually("the original ending", || {
+        chat.scan_unless_moving();
+        original.is_completed()
+    });
+    chat.window_holds(true);
+    chat.arrive();
+    eventually("the move ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.wait(), None, "it is not tried again");
+    assert_eq!(chat.starts(&chat.accounts.other), 1);
+    assert_eq!(chat.prompts().len(), 1);
+}
+
+/// Someone can choose another account for the project while one is found for
+/// its conversation, which then stays with theirs.
+#[test]
+fn an_account_chosen_for_the_project_during_the_choice_keeps_the_conversation() {
+    if isolated("host::agent_execution::continuation::tests::an_account_chosen_for_the_project_during_the_choice_keeps_the_conversation").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    chat.hold(true);
+    chat.run_out();
+    let reservations = Arc::clone(chat.host.account_reservations());
+    let routing = account_selection::Routing::lock(&reservations);
+    let unused = Arc::strong_count(&reservations);
+    let courier = chat.release_while_nothing_is_admitted();
+    eventually("an account being chosen", || {
+        Arc::strong_count(&reservations) > unused
+    });
+    chat.accounts.edit(|registry| {
+        registry.set_project_default(&chat.root.join("project"), &chat.accounts.default);
+    });
+    drop(routing);
+    chat.settled();
+    let waits_for = chat.wait().unwrap().waits_for.unwrap();
+    assert!(waits_for.own, "{waits_for:?}");
+    chat.assert_stays(1);
+    assert_eq!(chat.starts(&chat.accounts.other), 0);
+    let state = courier.continuations().state();
+    assert!(state.waits.values().all(|wait| wait.failures() == 0));
 }
 
 /// A process that can't be given the permission mode the conversation had
@@ -2987,7 +3076,7 @@ fn a_conversation_reopened_after_a_failed_move_has_the_mode_it_had() {
     chat.choose_mode(chat.chat.id, "plan");
     let refusal = refuse_modes(&chat.accounts.default);
     let left = Turn::of(&chat.host, chat.chat.id).unwrap();
-    chat.run_out();
+    chat.run_out_with_history();
     chat.fails_for_good();
     let running = chat.running();
     let [(reopened, _)] = running.as_slice() else {
@@ -3254,6 +3343,35 @@ impl LimitedAgent {
             .expect("the agent is listed")
             .expect("a limit stops it")
             .resets_at
+    }
+
+    /// Whether a held run can be sent on, as where the disk is full it can't.
+    fn takes_prompts(&self, takes: bool) {
+        let change = if takes {
+            "DROP TRIGGER full"
+        } else {
+            "CREATE TRIGGER full BEFORE UPDATE OF prompt ON agent_run_limits
+             WHEN NEW.prompt IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+        };
+        let database = rusqlite::Connection::open(self.chat.root.join("registry.sqlite3")).unwrap();
+        database.execute_batch(change).unwrap();
+    }
+
+    /// The run ended well under the other account, asked once and told why it
+    /// went there.
+    fn assert_said_it_moved(&self, run: RunId) {
+        let ended = run_ended(&self.chat.host, run);
+        assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+        self.chat.assert_moved();
+        let prompts = self.chat.prompts();
+        let [_, _, on] = prompts.as_slice() else {
+            panic!("it is asked once: {prompts:?}");
+        };
+        assert!(
+            on.contains("Continued on Work. Personal is out until "),
+            "{on}"
+        );
     }
 
     fn is_held(&self, run: RunId) -> bool {
@@ -3879,10 +3997,169 @@ fn an_agents_run_outlasts_a_move_that_failed() {
     assert_eq!(agent.chat.prompts().len(), 2);
     std::fs::remove_file(refusal(&agent.chat.accounts)).unwrap();
     agent.chat.look_now();
+    agent.chat.scan();
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     agent.chat.assert_moved();
     assert_eq!(agent.chat.prompts().len(), 3, "it is asked once");
+}
+
+/// What kept one account from running it says nothing of the next, which has
+/// less left and is tried before the first is again.
+#[test]
+fn an_agents_run_goes_on_past_an_account_that_cannot_start_it() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_goes_on_past_an_account_that_cannot_start_it").is_some() {
+        return;
+    }
+    let mut third = None;
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+        let another = accounts.another();
+        accounts.keep(&another, UsageStatus::Ok, 0.8);
+        third = Some(another);
+    });
+    let third = third.unwrap();
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    assert_eq!(agent.chat.starts(&third), 0);
+    agent.chat.look_now();
+    agent.chat.scan();
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    agent.chat.settled();
+    let running = agent.chat.running();
+    let [(_, at)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    assert_eq!(at, third.resolved_home().unwrap().to_str().unwrap());
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.other), 1);
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[2].contains("Personal is out until "), "{prompts:?}");
+}
+
+/// The account it moved to may start it once and never again. It is tried there
+/// a few times, not for the day that usage is waited for.
+#[test]
+fn an_agents_run_ends_where_the_account_it_moved_to_no_longer_starts() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_ends_where_the_account_it_moved_to_no_longer_starts").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("end-at-mode"), "").unwrap();
+    });
+    // The window's own command would take the agent over.
+    agent.chat.choose_mode_unadmitted("plan");
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    let wait = agent.chat.wait().unwrap();
+    let other = agent.chat.accounts.other.id();
+    assert!(wait.unsaid_on(Some(&other)).is_some(), "{wait:?}");
+    assert!(agent.is_held(run));
+    agent.chat.fails_for_good();
+    agent.assert_failed_at_the_limit(run);
+}
+
+/// Every attempt to ask it says where it went on and why, until one is taken,
+/// and none starts it anywhere else.
+#[test]
+fn a_prompt_refused_after_a_move_still_says_where_the_run_went() {
+    if isolated("host::agent_execution::continuation::tests::a_prompt_refused_after_a_move_still_says_where_the_run_went").is_some() {
+        return;
+    }
+    let mut third = None;
+    let agent = LimitedAgent::new(|accounts, _| {
+        let another = accounts.another();
+        accounts.keep(&another, UsageStatus::Ok, 0.8);
+        third = Some(another);
+    });
+    let third = third.unwrap();
+    agent.takes_prompts(false);
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    agent.chat.look_now();
+    agent.chat.failed_times(2);
+    agent.takes_prompts(true);
+    agent.chat.look_now();
+    agent.chat.scan();
+    agent.assert_said_it_moved(run);
+    let other = &agent.chat.accounts.other;
+    assert_eq!(
+        (agent.chat.starts(other), agent.chat.starts(&third)),
+        (1, 0)
+    );
+}
+
+/// A daemon that ends between the move and the prompt leaves the next one to say
+/// where the run went on and why.
+#[test]
+fn a_daemon_that_ends_before_it_asks_leaves_what_to_say_to_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_daemon_that_ends_before_it_asks_leaves_what_to_say_to_the_next").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    agent.takes_prompts(false);
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    agent.takes_prompts(true);
+    agent.chat.reboot();
+    agent.chat.look_now();
+    agent.chat.scan();
+    agent.assert_said_it_moved(run);
+}
+
+/// As after the computer slept between two attempts, though a failed move has
+/// opened the conversation again since the limit.
+#[test]
+fn an_agents_run_left_alone_between_attempts_ends_at_the_limit() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_left_alone_between_attempts_ends_at_the_limit").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    let run = agent.submit("USAGE_LIMIT");
+    agent.chat.failed_once();
+    let courier = agent.chat.continuations();
+    for followed in courier.continuations().state().waits.values_mut() {
+        followed.left_alone_for(2 * RECENT);
+    }
+    agent.chat.look_now();
+    agent.chat.scan();
+    agent.assert_failed_at_the_limit(run);
+    assert_eq!(agent.chat.starts(&agent.chat.accounts.other), 1);
+}
+
+/// Its owner is told at once where the work would only be refused: what another
+/// account had long ago may be gone, and a wakeup its provider keeps would end
+/// with the process a move closes.
+#[test]
+fn a_limited_agent_has_room_only_where_its_work_could_move_now() {
+    if isolated("host::agent_execution::continuation::tests::a_limited_agent_has_room_only_where_its_work_could_move_now").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let chat = &agent.chat;
+    let has_room = || {
+        let record = agent.registry(|registry| registry.agent(agent.agent).unwrap());
+        has_room_elsewhere(&chat.host, &record)
+    };
+    assert!(has_room());
+    chat.read_long_ago(now() + 5 * 3_600_000);
+    assert!(!has_room());
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.1);
+    assert!(has_room());
+
+    chat.hold(true);
+    agent.submit("USAGE_LIMIT LIMIT_BEFORE_WAKEUP");
+    let handle = chat.handle(chat.chat.id);
+    eventually("the account running out", || ran_out(&handle));
+    assert!(loses_schedule(&handle, now()));
+    assert!(!has_room());
 }
 
 /// Something else can keep it from moving for long, as a subagent does. Only
@@ -3901,6 +4178,7 @@ fn an_agents_run_goes_on_after_a_long_wait_for_its_turn() {
     assert!(agent.is_held(run));
     chat.hold(false);
     chat.look_now();
+    chat.scan();
     let ended = run_ended(&chat.host, run);
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
     chat.assert_moved();

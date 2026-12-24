@@ -110,6 +110,19 @@ pub(in crate::host) struct LimitWait {
     /// Set for an automation's run, which waits as long as it takes.
     #[serde(default)]
     pub automation: Option<AutomationWait>,
+    /// What it is still to be told of its last move. An older daemon ignores
+    /// this, and asks it to go on without.
+    #[serde(default)]
+    pub unsaid: Option<Unsaid>,
+}
+
+/// The prompt that says where a conversation went on and why, until it is
+/// sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct Unsaid {
+    /// The account it moved to. Under any other, the prompt isn't true.
+    pub account: AccountId,
+    pub prompt: String,
 }
 
 /// What an automation's run waits for, which can be more than usage.
@@ -143,7 +156,21 @@ impl LimitWait {
             run,
             waits_for: None,
             automation: None,
+            unsaid: None,
         }
+    }
+
+    /// What it is still to be told of its move to `account`, if it just moved
+    /// there.
+    pub(in crate::host) fn unsaid_on(&self, account: Option<&AccountId>) -> Option<&Unsaid> {
+        self.unsaid
+            .as_ref()
+            .filter(|unsaid| Some(&unsaid.account) == account)
+    }
+
+    /// Whether it is to go on and no window says that it will.
+    pub(in crate::host) fn unannounced(&self) -> bool {
+        self.phase == WaitPhase::Waiting && self.waits_for.is_none() && self.automation.is_none()
     }
 
     /// Whether usage is what it waits for.

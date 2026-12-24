@@ -308,7 +308,9 @@ or is closed there; a message sent in that moment is refused and stays in the
 composer. The chat does not return to an account before that account's usage
 does. If the other account can't run it just then, the chat is opened again where
 it was and the move is tried again up to four times, or ten for an agent's run,
-with a longer pause after each.
+with a longer pause after each. Each time, an account that hasn't failed yet goes
+first while one has usage left. A message you write while a move fails ends the
+attempts.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or
@@ -324,7 +326,8 @@ signed in again in cagents, the chat stays where it is. If you signed in
 elsewhere, that holds from when cagents next reads the account.
 
 With no account left to move to, the chat waits for the first that is back and
-then goes on by itself, moving there if it isn't the one it has. The line above
+then goes on by itself, moving there if it isn't the one it has. One that is
+signed out, or lacks a model that another has, isn't waited for. The line above
 the composer says when: "Every Claude account is out of usage. Continues by
 itself today at 17:00, when Work resets." A chat whose account was chosen waits
 for that one alone. Where no reset is known, the line says so, and cagents

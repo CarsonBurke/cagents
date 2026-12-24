@@ -84,6 +84,44 @@ fn a_wait_changes_only_as_it_was_last_read() {
     assert_eq!(registry.limit_waits().unwrap(), []);
 }
 
+/// What a move is still to say is kept with the wait. An earlier daemon wrote
+/// rows without it, and one of its own reads those as nothing to say.
+#[test]
+fn a_wait_keeps_what_its_move_is_to_say() {
+    let (mut registry, _directory) = registry();
+    let work = Account::system(Provider::Claude).id();
+    let elsewhere = Account::system(Provider::Codex).id();
+    let mut wait = stopped(HOUR);
+    wait.unsaid = Some(Unsaid {
+        account: work.clone(),
+        prompt: "Continued on Work.".into(),
+    });
+    let wait = registry.follow_limit_stop(wait).unwrap();
+    let saved = registry.limit_wait(wait.lineage).unwrap().unwrap();
+    assert_eq!(saved, wait);
+    let said = saved.unsaid_on(Some(&work)).map(|unsaid| &*unsaid.prompt);
+    assert_eq!(said, Some("Continued on Work."));
+    assert_eq!(saved.unsaid_on(Some(&elsewhere)), None);
+    assert_eq!(saved.unsaid_on(None), None);
+
+    let mut earlier = serde_json::to_value(&wait).unwrap();
+    assert!(earlier.as_object_mut().unwrap().remove("unsaid").is_some());
+    let earlier: LimitWait = serde_json::from_value(earlier).unwrap();
+    assert_eq!(earlier.unsaid, None);
+}
+
+/// A window shows only a wait that has something to wait for.
+#[test]
+fn a_wait_is_unannounced_until_it_says_what_it_waits_for() {
+    let mut wait = stopped(HOUR);
+    assert!(wait.unannounced());
+    wait.waits_for = until(None);
+    assert!(!wait.unannounced());
+    wait.waits_for = None;
+    wait.phase = WaitPhase::Ended;
+    assert!(!wait.unannounced());
+}
+
 /// What is about to go on comes first, then what goes on first.
 #[test]
 fn waits_are_listed_in_the_order_they_go_on() {
