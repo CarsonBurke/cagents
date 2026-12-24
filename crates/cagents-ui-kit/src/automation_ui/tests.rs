@@ -1365,7 +1365,7 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
         let summary = outline.last("Every day at 09:00 · /fixture");
         let disclosure = outline.last("Show instructions and launch settings");
         let runs = outline.last("Run history");
-        let lifecycle = outline.last("Lifecycle");
+        let lifecycle = outline.last("Changes");
         assert!(outline.last("Daily review").y < actions.y);
         assert!(actions.y < summary.y && summary.y < disclosure.y);
         assert!(disclosure.y < runs.y && runs.y < lifecycle.y);
@@ -3893,7 +3893,8 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         Outline::of(state, 900.0, 700.0)
             .texts
             .iter()
-            .find(|(text, _)| text.starts_with("Paused ·"))
+            // The list's row says "Paused" too, before the open automation.
+            .rfind(|(text, _)| text.starts_with("Paused"))
             .map(|(text, _)| text.clone())
     };
     let received = |state: &mut State, sequence, response: Result<Response, String>| {
@@ -3939,7 +3940,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         }
     );
     assert!(state.pending.unwrap().1.background_read());
-    assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+    assert_eq!(header(&state).as_deref(), Some("Paused"));
     // An edit since doesn't hide the pause before it.
     received(
         &mut state,
@@ -3955,10 +3956,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         })),
     );
     assert!(state.pending.is_none(), "read once");
-    assert_eq!(
-        header(&state).as_deref(),
-        Some("Paused · project closed · Next: —")
-    );
+    assert_eq!(header(&state).as_deref(), Some("Paused · project closed"));
     assert!(
         state.lifecycle.is_none(),
         "the Lifecycle list stays as the user left it"
@@ -3970,7 +3968,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
 
     // Paused again since: the new pause is read.
     state.selected.as_mut().unwrap().updated_ms = 400;
-    assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+    assert_eq!(header(&state).as_deref(), Some("Paused"));
     let Some(Effect::Request { sequence, .. }) = state.read_pause_cause() else {
         panic!("the new pause is read");
     };
@@ -3986,10 +3984,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
             earlier_events_unavailable: false,
         })),
     );
-    assert_eq!(
-        header(&state).as_deref(),
-        Some("Paused · run interrupted · Next: —")
-    );
+    assert_eq!(header(&state).as_deref(), Some("Paused · run interrupted"));
 
     // A pause the user made needs no reason given, and Lifecycle
     // receipts the user loaded that reach it are read from directly.
@@ -4002,7 +3997,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         next: None,
         earlier_events_unavailable: false,
     });
-    assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+    assert_eq!(header(&state).as_deref(), Some("Paused"));
     assert!(state.read_pause_cause().is_none(), "already loaded");
 
     // A read that fails leaves the header as it was, and isn't repeated
@@ -4021,7 +4016,7 @@ fn a_paused_automation_says_why_the_system_paused_it() {
         state.error.is_none(),
         "a reason it couldn't give is no error"
     );
-    assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+    assert_eq!(header(&state).as_deref(), Some("Paused"));
     assert!(state.read_pause_cause().is_none());
 }
 
@@ -4320,7 +4315,7 @@ fn shown_lifecycle_receipts_stay_current_until_hidden() {
         "a new receipt joins the top; older ones read stay"
     );
     assert_eq!(page.next, Some(2), "older receipts go on where they did");
-    Outline::of(&state, 900.0, 4000.0).last("Hide lifecycle receipts");
+    Outline::of(&state, 900.0, 4000.0).last("Hide changes");
 
     assert!(
         state.update(Action::Lifecycle).is_none(),
@@ -4333,7 +4328,7 @@ fn shown_lifecycle_receipts_stay_current_until_hidden() {
             .any(|request| matches!(request, Request::Audit { .. })),
         "hidden receipts aren't polled: {requests:?}"
     );
-    Outline::of(&state, 900.0, 4000.0).last("Show lifecycle receipts");
+    Outline::of(&state, 900.0, 4000.0).last("Show changes");
 }
 
 #[test]
