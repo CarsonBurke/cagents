@@ -1753,6 +1753,9 @@ pub(super) fn start_publishing(
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
+            // A phone that watched the paused provider is not attached to
+            // this one, and attaches again when told.
+            state.mobile_chat_ended(id);
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
