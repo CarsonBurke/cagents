@@ -352,7 +352,14 @@ pub(super) fn view_inner<'a>(
     let bar = state.decision_bar();
     let list_region: Element<'a, SidebarAction> = if bar.shown() {
         widget::column::with_children(vec![
-            decision_strip(state.decisions, bar, compact, modal_open),
+            // Down goes on to the rows, as it does from the search field.
+            crate::interaction::focused_unclaimed_key(
+                decision_strip(state.decisions, bar, compact, modal_open),
+                |event| {
+                    crate::interaction::is_plain_down(event)
+                        .then_some(SidebarAction::FocusFirstSearchResult)
+                },
+            ),
             project_area,
         ])
         .width(Length::Fill)

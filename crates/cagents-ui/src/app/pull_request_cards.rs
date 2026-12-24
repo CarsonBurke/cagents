@@ -38,6 +38,12 @@ impl Cagents {
                     card,
                 }))
             }
+            GlobalShortcut::ReviewNextFile
+                if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+                    if runtime.selected_path().is_none()) =>
+            {
+                self.open_first_review_file(card)
+            }
             GlobalShortcut::ReviewNextFile => self.step_review_file(card, true),
             GlobalShortcut::ReviewPreviousFile => self.step_review_file(card, false),
             _ => Task::none(),

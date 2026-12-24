@@ -1043,6 +1043,11 @@ pub(super) fn carry_terminals(
             carried.push(terminal);
             continue;
         }
+        let paired = checkpoint.chats.iter().find(|chat| {
+            chat.source.id == id
+                && chat.launch.provider == crate::agent::Provider::Codex
+                && chat.source.terminal.is_some()
+        });
         let fallback = handle
             .prepare_upgrade()
             .map_err(|error| error.to_string())
@@ -1050,14 +1055,28 @@ pub(super) fn carry_terminals(
                 let mut source = terminal.source.clone();
                 source.resume_hint.clone_from(&snapshot.hint);
                 let mut relaunches = terminal.relaunches.clone();
-                Ok(upgrade_recipe(
+                let recipe = upgrade_recipe(
                     &source,
                     &handle,
                     &snapshot,
                     &mut relaunches,
                     relaunch_agents,
-                )?
-                .map(|recipe| (source, relaunches, recipe, snapshot)))
+                )?;
+                Ok(recipe.map(|recipe| {
+                    // The view of a chat runs without its permission options.
+                    // As in `paired_upgrade_recipe`, the checkpoint names the
+                    // launch as recorded, with the descriptor the chat holds.
+                    let recorded = paired
+                        .filter(|chat| chat.launch.resumes_in_terminal(&recipe))
+                        .and_then(|chat| chat.launch.terminal_recipe());
+                    match recorded {
+                        Some(recorded) => {
+                            source.resume_hint.clone_from(&terminal.source.resume_hint);
+                            (source, relaunches, recorded, snapshot)
+                        }
+                        None => (source, relaunches, recipe, snapshot),
+                    }
+                }))
             });
         match fallback {
             Ok(Some((source, relaunches, recipe, snapshot))) => {

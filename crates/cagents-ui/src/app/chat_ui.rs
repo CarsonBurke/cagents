@@ -3471,8 +3471,6 @@ impl FinishedStamp {
     }
 }
 
-/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin
-/// and a choice to be reported.
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -3482,6 +3480,8 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     }
 }
 
+/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin
+/// and a choice to be reported.
 fn commands_due(target: Target) -> Task<Message> {
     cosmic::task::future(async move {
         tokio::time::sleep(commands::TURN_PATIENCE.max(commands::CHOICE_PATIENCE)).await;

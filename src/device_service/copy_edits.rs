@@ -1,10 +1,12 @@
 //! A device file opened in this computer's app that saves back to the device.
 //!
-//! [`super::file_download`] keeps the copy. When the device file is text the
-//! device's editor can save, [`prepare`] makes the copy writable from the
-//! revision the device read it at, its [`Base`], and the window watches it:
-//! each save there goes to the device through the editor's fenced write,
-//! which the device refuses when its file no longer is that base.
+//! [`super::file_download`] keeps the copy. [`prepare`] makes it writable from
+//! the version of the file the device has, its [`Base`], and the window
+//! watches it: each save there goes to the device, which refuses it when its
+//! file no longer is that base. Text the device's editor can save goes
+//! through the editor's fenced write, which every device with fenced saves
+//! has; anything else is known by its digest, and goes through
+//! [`super::file_replace`].
 //!
 //! A writable copy's folder keeps a [`Record`] of the device file and its
 //! base from the moment it becomes writable, so a save made where no window
@@ -21,12 +23,103 @@ use super::editor::Loaded;
 use crate::fs_safety::FileRevision;
 use crate::repository::editor_file::FileFingerprint;
 
-/// The device file a copy derives from: its text when the copy was taken or
-/// last saved, and that file's revision, which a save must still find.
+/// What a file holds: text the device's editor saves, itself, or anything
+/// else, by its lowercase SHA-256.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Content {
+    #[serde(rename = "text")]
+    Text(String),
+    #[serde(rename = "sha256")]
+    File(String),
+}
+
+impl Content {
+    /// The lowercase SHA-256 of what this stands for.
+    pub fn digest(&self) -> String {
+        match self {
+            Self::Text(text) => digest(text),
+            Self::File(sha256) => sha256.clone(),
+        }
+    }
+
+    /// What `bytes` hold.
+    pub fn of(bytes: Vec<u8>) -> Self {
+        // Taken first, since reading them as text gives them up.
+        let sha256 = sha256_hex(&bytes);
+        super::decode_editor_text(bytes).map_or(Self::File(sha256), Self::Text)
+    }
+
+    /// What the file at `path` holds, never holding a large one in memory.
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        use crate::digest::{DigestWriter, hex};
+        use sha2::Digest as _;
+        use std::io::Read as _;
+        let mut file = std::fs::File::open(path)?;
+        let mut start = Vec::new();
+        (&mut file)
+            .take(super::MAX_TEXT_BYTES + 1)
+            .read_to_end(&mut start)?;
+        if start.len() as u64 <= super::MAX_TEXT_BYTES {
+            return Ok(Self::of(start));
+        }
+        let mut hasher = DigestWriter(sha2::Sha256::new_with_prefix(&start));
+        drop(start);
+        std::io::copy(&mut file, &mut hasher)?;
+        Ok(Self::File(hex(&hasher.0.finalize())))
+    }
+}
+
+/// The same content, however each side knows it.
+impl PartialEq for Content {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(one), Self::Text(other)) => one == other,
+            (one, other) => one.digest() == other.digest(),
+        }
+    }
+}
+
+impl Eq for Content {}
+
+impl From<String> for Content {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Content {
+    fn from(text: &str) -> Self {
+        Self::Text(text.into())
+    }
+}
+
+/// The device file a copy derives from: what it held when the copy was taken
+/// or last saved, and that file's revision, which a save must still find.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Base {
-    pub text: String,
+    /// Beside the revision, as `text` or `sha256`: a window from before
+    /// `sha256` reads the former as ever, and leaves copies with the latter
+    /// alone.
+    #[serde(flatten)]
+    pub content: Content,
     pub revision: FileRevision,
+}
+
+/// The device file as it is now. One from a device too old to fence a save
+/// has no revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub content: Content,
+    pub revision: Option<FileRevision>,
+}
+
+impl From<Loaded> for Observed {
+    fn from(loaded: Loaded) -> Self {
+        Self {
+            content: loaded.text.into(),
+            revision: loaded.revision,
+        }
+    }
 }
 
 /// What a writable copy's folder records of the device file it saves to.
@@ -39,15 +132,20 @@ pub struct Record {
     pub root: PathBuf,
     pub path: PathBuf,
     pub base: Base,
-    /// The [`digest`]s of texts sent from this base whose answer hasn't come:
+    /// The [`digest`]s of contents sent from this base whose answer hasn't come:
     /// the device may hold one of them, after a window that sent it closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submitted: Vec<String>,
-    /// The [`digest`] of the text the person set aside for the device's
+    /// The [`digest`] of the content the person set aside for the device's
     /// version: an app still holding it may save it back, which asks again
     /// rather than sending it over the version kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_aside: Option<String>,
+    /// The copy file as it was made writable, holding the base: one still
+    /// this needs no reading to know it has no edit. Kept only for a copy
+    /// that may be large.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unedited: Option<FileFingerprint>,
 }
 
 /// What [`Record::submitted`] keeps of a text sent to the device.
@@ -61,7 +159,8 @@ const RECORD: &str = ".cagents-device-file.json";
 /// Why a copy stays read-only, for the person who opened it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadOnly {
-    /// Not text the device's editor saves: binary, not UTF-8, or too large.
+    /// Not text the device's editor saves, being binary, not UTF-8, or too
+    /// large, and the device runs a cagents that saves nothing else.
     NotText,
     /// The device runs a cagents that can't fence a save.
     Outdated,
@@ -93,49 +192,54 @@ pub fn editor_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Makes `copy` of the device file `path` on `device` writable when the
-/// device's editor can save that file. `read` reads it as the device's
-/// editor does, with its revision. A file that changed since the copy was
-/// taken is what the copy then holds, since nothing has opened it yet.
+/// device can save that file. `read` says what it holds now, with its
+/// revision. Text that changed since the copy was taken is what the copy
+/// then holds, since nothing has opened it yet.
 pub fn prepare(
     copy: &Path,
     device: &str,
     path: &Path,
-    read: impl FnOnce(&Path, &Path) -> Result<Loaded, String>,
+    read: impl FnOnce(&Path, &Path) -> Result<Observed, ReadOnly>,
 ) -> Result<Editable, ReadOnly> {
     use std::os::unix::fs::PermissionsExt;
     let local = |error: std::io::Error| ReadOnly::Local(error.to_string());
-    let length = std::fs::metadata(copy).map_err(local)?.len();
-    if length > super::MAX_TEXT_BYTES {
-        return Err(ReadOnly::NotText);
-    }
-    let bytes = std::fs::read(copy).map_err(local)?;
-    if super::decode_editor_text(bytes.clone()).is_err() {
-        return Err(ReadOnly::NotText);
-    }
+    let held = Content::read(copy).map_err(local)?;
     let (root, name) = editor_path(path).ok_or_else(|| {
         ReadOnly::Unreadable("its path has `.` or `..` in it, so open it from its folder".into())
     })?;
-    let loaded = read(&root, &name).map_err(ReadOnly::Unreadable)?;
-    let revision = loaded.revision.ok_or(ReadOnly::Outdated)?;
+    let observed = read(&root, &name)?;
+    let revision = observed.revision.ok_or(ReadOnly::Outdated)?;
+    if observed.content != held && matches!(observed.content, Content::File(_)) {
+        return Err(ReadOnly::Unreadable(
+            "it changed while it was opened, so open it again".into(),
+        ));
+    }
     let folder = copy
         .parent()
         .ok_or_else(|| ReadOnly::Local("the copy has no folder".into()))?;
     let hold = hold(folder).map_err(local)?;
+    if let Content::Text(text) = &observed.content
+        && observed.content != held
+    {
+        replace(copy, text.as_bytes()).map_err(local)?;
+    }
+    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).map_err(local)?;
+    let unedited = match observed.content {
+        Content::File(_) => fingerprint(copy),
+        Content::Text(_) => None,
+    };
     let record = Record {
         device: device.to_owned(),
         root,
         path: name,
         base: Base {
-            text: loaded.text,
+            content: observed.content,
             revision,
         },
         submitted: Vec::new(),
         set_aside: None,
+        unedited,
     };
-    if record.base.text.as_bytes() != bytes {
-        replace(copy, record.base.text.as_bytes()).map_err(local)?;
-    }
-    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).map_err(local)?;
     // Until the refreshed copy is writable, an interrupted preparation
     // must never make the downloaded bytes look like an unsent edit.
     if let Err(error) = save_record(folder, &record) {
@@ -234,9 +338,40 @@ fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
 pub fn replace_holding(
     copy: &Path,
     bytes: &[u8],
-    holds: impl Fn(&[u8]) -> bool,
-) -> std::io::Result<Result<(), Vec<u8>>> {
-    let staged = stage(copy, bytes)?;
+    holds: impl Fn(&Content) -> bool,
+) -> std::io::Result<Result<(), Content>> {
+    swap_holding(copy, stage(copy, bytes)?, holds)
+}
+
+/// [`replace_holding`] with what the file `fetched` holds, which this takes:
+/// it is on the copy's file system, and nothing else names it.
+pub fn replace_holding_with(
+    copy: &Path,
+    fetched: &Path,
+    holds: impl Fn(&Content) -> bool,
+) -> std::io::Result<Result<(), Content>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = copy.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let staged = folder.join(format!(".cagents-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::set_permissions(fetched, std::fs::Permissions::from_mode(0o600))?;
+    std::fs::rename(fetched, &staged)?;
+    swap_holding(copy, staged, holds)
+}
+
+/// Puts the file `staged`, beside `copy`, in its place as
+/// [`replace_holding`] says.
+fn swap_holding(
+    copy: &Path,
+    staged: PathBuf,
+    holds: impl Fn(&Content) -> bool,
+) -> std::io::Result<Result<(), Content>> {
+    let new = match Content::read(&staged) {
+        Ok(new) => new,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
+        }
+    };
     let discard = |answer| {
         let _ = std::fs::remove_file(&staged);
         answer
@@ -250,7 +385,7 @@ pub fn replace_holding(
                 std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
             ) =>
         {
-            let now = match std::fs::read(copy) {
+            let now = match Content::read(copy) {
                 Ok(now) => now,
                 Err(error) => return discard(Err(error)),
             };
@@ -275,15 +410,15 @@ pub fn replace_holding(
             ),
         )
     };
-    let displaced = std::fs::read(&staged).map_err(kept)?;
+    let displaced = Content::read(&staged).map_err(kept)?;
     if holds(&displaced) {
         return discard(Ok(Ok(())));
     }
     exchange(&staged, copy).map_err(kept)?;
-    // `staged` now holds what the copy held after the first swap: `bytes`,
+    // `staged` now holds what the copy held after the first swap: `new`,
     // or a save made since, which is newer than `displaced` and goes back.
-    let since = std::fs::read(&staged).map_err(kept)?;
-    if since == bytes {
+    let since = Content::read(&staged).map_err(kept)?;
+    if since == new {
         return discard(Ok(Err(displaced)));
     }
     exchange(&staged, copy).map_err(kept)?;
@@ -320,8 +455,10 @@ fn copy_in(folder: &Path, record: &Record) -> PathBuf {
     folder.join(super::file_download::local_name(&record.path))
 }
 
-/// Checks for edits without reading an unbounded file on each scan.
-fn unsent(copy: &Path, base: &str) -> Option<bool> {
+/// Whether `copy` holds something other than the base `record` gives it. Text
+/// is compared without reading an unbounded file; anything else is read whole
+/// unless it's still the file that was made writable.
+fn unsent(copy: &Path, record: &Record) -> Option<bool> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -334,6 +471,13 @@ fn unsent(copy: &Path, base: &str) -> Option<bool> {
     if !metadata.is_file() {
         return None;
     }
+    let base = match &record.base.content {
+        Content::Text(text) => text,
+        Content::File(_) if record.unedited == Some(FileFingerprint::of(&metadata)) => {
+            return Some(false);
+        }
+        content @ Content::File(_) => return Some(Content::read(copy).ok()? != *content),
+    };
     let len = base.len() as u64;
     if metadata.len() != len {
         return Some(true);
@@ -460,7 +604,7 @@ impl Recovery {
                     let _ = hold.unlock();
                     continue;
                 };
-                match unsent(&copy, &record.base.text) {
+                match unsent(&copy, &record) {
                     Some(true) => left.push(Left { copy, record, hold }),
                     Some(false) => {
                         let _ = hold.unlock();
@@ -511,10 +655,42 @@ pub enum Sent {
     },
     Resend(Base),
     Failed(String),
+    /// Not sent: it isn't text the device's editor saves, and the device's
+    /// cagents saves nothing else.
+    Outdated,
     /// Refused, and the device file is no longer where the copy was
     /// taken from.
     Gone(Gone),
     Conflict(Base),
+}
+
+/// A save of a copy, as its device takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Save {
+    /// Text over text, which the device's editor saves.
+    Text(super::editor::Request),
+    /// What the copy holds, which has the digest `sha256`, over the version
+    /// `expected` of `path` in `root`.
+    File {
+        root: PathBuf,
+        path: PathBuf,
+        expected: super::file_replace::Looked,
+        sha256: String,
+    },
+}
+
+/// Why a [`Save`] gave no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveFailure {
+    /// See [`Sent::Outdated`].
+    Outdated,
+    Failed(String),
+}
+
+impl From<String> for SaveFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
 }
 
 /// Records the submission before the write and reconciles an incomplete or
@@ -522,9 +698,9 @@ pub enum Sent {
 pub fn send(
     copy: &Path,
     record: &Record,
-    content: &str,
-    write: impl FnOnce(super::editor::Request) -> Result<super::editor::Saved, String>,
-    read: impl FnOnce(PathBuf, PathBuf) -> Result<Loaded, String>,
+    content: &Content,
+    write: impl FnOnce(Save) -> Result<super::editor::Saved, SaveFailure>,
+    read: impl FnOnce(&Path, &Path) -> Result<Observed, ReadOnly>,
     listed: impl FnMut(&Path) -> Option<Vec<String>>,
 ) -> Sent {
     let folder = copy.parent().unwrap_or(copy);
@@ -541,17 +717,32 @@ pub fn send(
             ..record.clone()
         });
     };
-    let (failure, durability) = match write(super::editor::Request::Write {
-        root: record.root.clone(),
-        path: record.path.clone(),
-        expected: record.base.text.clone(),
-        revision: record.base.revision,
-        content: content.to_owned(),
-    }) {
+    let (root, path) = (record.root.clone(), record.path.clone());
+    let save = match (&record.base.content, content) {
+        (Content::Text(expected), Content::Text(content)) => {
+            Save::Text(super::editor::Request::Write {
+                root,
+                path,
+                expected: expected.clone(),
+                revision: record.base.revision,
+                content: content.clone(),
+            })
+        }
+        (base, content) => Save::File {
+            root,
+            path,
+            expected: super::file_replace::Looked {
+                sha256: base.digest(),
+                revision: record.base.revision,
+            },
+            sha256: content.digest(),
+        },
+    };
+    let (failure, durability) = match write(save) {
         Ok(saved) => {
             if let Some(revision) = saved.revision {
                 let base = Base {
-                    text: content.to_owned(),
+                    content: content.clone(),
                     revision,
                 };
                 rebase(&base);
@@ -565,13 +756,14 @@ pub fn send(
             });
             (failure, saved.durability_error)
         }
-        Err(failure) => (failure, None),
+        Err(SaveFailure::Outdated) => return Sent::Outdated,
+        Err(SaveFailure::Failed(failure)) => (failure, None),
     };
-    let observed = match read(record.root.clone(), record.path.clone()) {
-        Ok(Loaded {
-            text,
+    let observed = match read(&record.root, &record.path) {
+        Ok(Observed {
+            content,
             revision: Some(revision),
-        }) => Base { text, revision },
+        }) => Base { content, revision },
         Ok(_) => return Sent::Failed(failure),
         // Told apart from a refusal only once the file can't be read back.
         Err(_) => {
@@ -584,7 +776,7 @@ pub fn send(
     match reconcile(
         &record.base,
         content,
-        |text| record.submitted.contains(&digest(text)),
+        |content| record.submitted.contains(&content.digest()),
         observed,
     ) {
         Outcome::Saved(base) => {
@@ -632,7 +824,7 @@ fn gone(file: &Path, mut listed: impl FnMut(&Path) -> Option<Vec<String>>) -> Op
 }
 
 /// What a save the device refused, or didn't answer, came to, judged by the
-/// device file as the device's editor reads it afterwards.
+/// device file as the device reads it afterwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     /// The device file holds what was sent: the save happened.
@@ -648,23 +840,23 @@ pub enum Outcome {
 }
 
 /// Judges a save of `sent` from `base` by `observed`, the device file read
-/// after it. `submitted` says whether a text is one this copy sent earlier
+/// after it. `submitted` says whether a content is one this copy sent earlier
 /// without hearing back since its last confirmed save.
 pub fn reconcile(
     base: &Base,
-    sent: &str,
-    submitted: impl Fn(&str) -> bool,
+    sent: &Content,
+    submitted: impl Fn(&Content) -> bool,
     observed: Base,
 ) -> Outcome {
-    if observed.text == sent {
+    if observed.content == *sent {
         Outcome::Saved(observed)
-    } else if observed.text == base.text {
+    } else if observed.content == base.content {
         if observed.revision == base.revision {
             Outcome::Unsaved
         } else {
             Outcome::Resend(observed)
         }
-    } else if submitted(&observed.text) {
+    } else if submitted(&observed.content) {
         Outcome::Resend(observed)
     } else {
         Outcome::Conflict(observed)
@@ -689,9 +881,9 @@ mod tests {
         copy
     }
 
-    fn loaded(text: &str, revision: Option<FileRevision>) -> Loaded {
-        Loaded {
-            text: text.into(),
+    fn loaded(text: &str, revision: Option<FileRevision>) -> Observed {
+        Observed {
+            content: text.into(),
             revision,
         }
     }
@@ -707,7 +899,7 @@ mod tests {
             Ok(loaded("changed since", Some(at)))
         })
         .unwrap();
-        assert_eq!(editable.record.base.text, "changed since");
+        assert_eq!(editable.record.base.content, "changed since".into());
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed since");
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -762,16 +954,14 @@ mod tests {
         let directory = tempfile::tempdir_in("/var/tmp").unwrap();
         let device = Path::new("/w/notes.md");
         let binary = copy_in_new_folder(directory.path(), "a\0b");
-        let unread = |_: &Path, _: &Path| -> Result<Loaded, String> { panic!("not read") };
-        assert_eq!(
-            prepare(&binary, "fw16", device, unread).unwrap_err(),
-            ReadOnly::NotText
-        );
+        let unread = |_: &Path, _: &Path| -> Result<Observed, ReadOnly> { panic!("not read") };
+        let unsaved = prepare(&binary, "fw16", device, |_, _| Err(ReadOnly::NotText));
+        assert_eq!(unsaved.unwrap_err(), ReadOnly::NotText);
         let text = copy_in_new_folder(directory.path(), "text");
         let old = prepare(&text, "fw16", device, |_, _| Ok(loaded("text", None)));
         assert_eq!(old.unwrap_err(), ReadOnly::Outdated);
         let refused = prepare(&text, "fw16", device, |_, _| {
-            Err("not a regular file".into())
+            Err(ReadOnly::Unreadable("not a regular file".into()))
         });
         assert_eq!(
             refused.unwrap_err(),
@@ -810,7 +1000,7 @@ mod tests {
         });
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].copy, copy);
-        assert_eq!(left[0].record.base.text, "original");
+        assert_eq!(left[0].record.base.content, "original".into());
         assert!(left_in(directory.path(), "fw16").is_empty());
     }
 
@@ -834,7 +1024,7 @@ mod tests {
         let copy = copy_in_new_folder(directory.path(), "mine");
         let folder = copy.parent().unwrap();
         assert_eq!(
-            replace_holding(&copy, b"theirs", |held| held == b"mine").unwrap(),
+            replace_holding(&copy, b"theirs", |held| *held == "mine".into()).unwrap(),
             Ok(())
         );
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "theirs");
@@ -842,21 +1032,21 @@ mod tests {
 
         std::fs::write(&copy, "saved since").unwrap();
         assert_eq!(
-            replace_holding(&copy, b"newer", |held| held == b"theirs").unwrap(),
-            Err(b"saved since".to_vec())
+            replace_holding(&copy, b"newer", |held| *held == "theirs".into()).unwrap(),
+            Err("saved since".into())
         );
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved since");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
 
         // A save landing while the device's version is in place, the
         // newest, is what the copy keeps.
-        let saved_during = |_: &[u8]| {
+        let saved_during = |_: &Content| {
             std::fs::write(&copy, "saved during").unwrap();
             false
         };
         assert_eq!(
             replace_holding(&copy, b"newest", saved_during).unwrap(),
-            Err(b"saved during".to_vec())
+            Err("saved during".into())
         );
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved during");
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
@@ -989,19 +1179,21 @@ mod tests {
     }
 
     #[cfg(feature = "host")]
-    fn read_device(root: PathBuf, path: PathBuf) -> Result<Loaded, String> {
+    fn read_device(root: &Path, path: &Path) -> Result<Observed, ReadOnly> {
         use super::super::editor::{Reply, Request, execute};
-        let Reply::Read(loaded) = execute(Request::Read { root, path })? else {
-            panic!("expected an editor read reply");
-        };
-        Ok(loaded)
+        let (root, path) = (root.to_owned(), path.to_owned());
+        match execute(Request::Read { root, path }).map_err(ReadOnly::Unreadable)? {
+            Reply::Read(loaded) => Ok(loaded.into()),
+            Reply::Saved(_) => panic!("expected an editor read reply"),
+        }
     }
 
     #[cfg(feature = "host")]
-    fn write_device(
-        request: super::super::editor::Request,
-    ) -> Result<super::super::editor::Saved, String> {
+    fn write_device(save: Save) -> Result<super::super::editor::Saved, SaveFailure> {
         use super::super::editor::{Reply, execute};
+        let Save::Text(request) = save else {
+            panic!("text goes through the editor");
+        };
         let Reply::Saved(saved) = execute(request)? else {
             panic!("expected an editor save reply");
         };
@@ -1034,10 +1226,7 @@ mod tests {
             let Editable {
                 mut record,
                 hold: _hold,
-            } = prepare(&copy, "fixture", &path, |root, path| {
-                read_device(root.to_owned(), path.to_owned())
-            })
-            .unwrap();
+            } = prepare(&copy, "fixture", &path, read_device).unwrap();
             let folder = copy.parent().unwrap();
             let failure = "the device did not answer the save";
             let warning = "the parent directory did not sync";
@@ -1047,15 +1236,15 @@ mod tests {
             let outcome = send(
                 &copy,
                 &record,
-                content,
-                |request| {
+                &content.into(),
+                |save| {
                     assert_eq!(read_record(folder).unwrap(), record, "{case:?}");
                     match case {
                         ReplyCase::LostAfterSave => {
-                            write_device(request)?;
+                            write_device(save)?;
                         }
                         ReplyCase::PublishedWithoutRevision => {
-                            let mut saved = write_device(request)?;
+                            let mut saved = write_device(save)?;
                             saved.revision = None;
                             saved.durability_error = Some(warning.into());
                             return Ok(saved);
@@ -1066,14 +1255,14 @@ mod tests {
                         ReplyCase::Unsaved => {}
                         ReplyCase::Conflict => std::fs::write(&path, "other editor").unwrap(),
                     }
-                    Err(failure.into())
+                    Err(SaveFailure::Failed(failure.into()))
                 },
                 read_device,
                 |_| None,
             );
 
             let observed = |text: &str| Base {
-                text: text.into(),
+                content: text.into(),
                 revision: revision(&path),
             };
             let expected = match case {
@@ -1108,10 +1297,7 @@ mod tests {
         std::fs::write(&path, "original").unwrap();
         let cache = tempfile::tempdir_in("/var/tmp").unwrap();
         let copy = copy_in_new_folder(cache.path(), "original");
-        let owner = prepare(&copy, "fixture", &path, |root, path| {
-            read_device(root.to_owned(), path.to_owned())
-        })
-        .unwrap();
+        let owner = prepare(&copy, "fixture", &path, read_device).unwrap();
         drop(owner);
         std::fs::write(&copy, "draft from the closed window").unwrap();
 
@@ -1127,7 +1313,7 @@ mod tests {
         let result = send(
             &claimed.copy,
             &claimed.record,
-            &content,
+            &content.as_str().into(),
             write_device,
             read_device,
             |_| None,
@@ -1145,7 +1331,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         let folder = copy.parent().unwrap();
         let persisted = read_record(folder).unwrap();
-        assert_eq!(persisted.base.text, content);
+        assert_eq!(persisted.base.content, content.into());
         assert!(persisted.submitted.is_empty());
         drop(claimed);
         settled(|| hold(folder).ok());
@@ -1164,40 +1350,177 @@ mod tests {
         std::fs::write(&second, "").unwrap();
         let (at, later) = (revision(&first), revision(&second));
         let base = Base {
-            text: "base".into(),
+            content: "base".into(),
             revision: at,
         };
         let observed = |text: &str, revision| Base {
-            text: text.into(),
+            content: text.into(),
             revision,
         };
-        let never = |_: &str| false;
+        let never = |_: &Content| false;
         assert_eq!(
-            reconcile(&base, "edit", never, observed("edit", later)),
+            reconcile(&base, &"edit".into(), never, observed("edit", later)),
             Outcome::Saved(observed("edit", later))
         );
         assert_eq!(
-            reconcile(&base, "edit", never, observed("base", at)),
+            reconcile(&base, &"edit".into(), never, observed("base", at)),
             Outcome::Unsaved
         );
         assert_eq!(
-            reconcile(&base, "edit", never, observed("base", later)),
+            reconcile(&base, &"edit".into(), never, observed("base", later)),
             Outcome::Resend(observed("base", later)),
             "a change to its revision alone loses nothing"
         );
         assert_eq!(
             reconcile(
                 &base,
-                "edit 2",
-                |text| text == "edit",
+                &"edit 2".into(),
+                |content| *content == "edit".into(),
                 observed("edit", later)
             ),
             Outcome::Resend(observed("edit", later)),
             "an earlier save whose answer was lost"
         );
         assert_eq!(
-            reconcile(&base, "edit", never, observed("theirs", later)),
+            reconcile(&base, &"edit".into(), never, observed("theirs", later)),
             Outcome::Conflict(observed("theirs", later))
+        );
+    }
+
+    /// Anything the device's editor doesn't save is known by its digest, and
+    /// its record says so in a field windows from before that don't read.
+    #[test]
+    fn a_copy_that_is_not_text_becomes_writable_and_is_known_by_its_digest() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "\0image");
+        let folder = copy.parent().unwrap().to_owned();
+        let at = revision(&copy);
+        let device = |held: &str| {
+            let content = Content::File(sha256_hex(held));
+            move |_: &Path, _: &Path| -> Result<Observed, ReadOnly> {
+                Ok(Observed {
+                    content,
+                    revision: Some(at),
+                })
+            }
+        };
+        let changed = prepare(&copy, "fw16", Path::new("/w/notes.md"), device("\0newer"));
+        assert!(matches!(changed, Err(ReadOnly::Unreadable(_))));
+        assert!(!folder.join(RECORD).exists(), "it stays read-only");
+
+        let editable = prepare(&copy, "fw16", Path::new("/w/notes.md"), device("\0image")).unwrap();
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join(RECORD)).unwrap()).unwrap();
+        assert_eq!(stored["base"]["sha256"], sha256_hex("\0image"));
+        assert!(stored["base"].get("text").is_none());
+        assert_eq!(read_record(&folder).unwrap(), editable.record);
+
+        assert_eq!(unsent(&copy, &editable.record), Some(false));
+        // Written again with the same content, it's read to know that.
+        std::fs::write(&copy, "\0image").unwrap();
+        assert_eq!(unsent(&copy, &editable.record), Some(false));
+        std::fs::write(&copy, "\0drawn").unwrap();
+        assert_eq!(unsent(&copy, &editable.record), Some(true));
+    }
+
+    #[test]
+    fn content_past_the_text_limit_is_its_digest() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = directory.path().join("notes.md");
+        let most = vec![b'a'; super::super::MAX_TEXT_BYTES as usize];
+        std::fs::write(&path, &most).unwrap();
+        assert!(matches!(Content::read(&path).unwrap(), Content::Text(_)));
+        let more = [most.as_slice(), b"and more"].concat();
+        std::fs::write(&path, &more).unwrap();
+        let Content::File(sha256) = Content::read(&path).unwrap() else {
+            panic!("the editor saves no text this long");
+        };
+        assert_eq!(sha256, sha256_hex(&more));
+    }
+
+    /// Content that isn't text on either side goes over the exact version it
+    /// was taken from; a device that can't take it says so without a save.
+    #[test]
+    fn a_save_to_or_from_content_that_is_not_text_goes_by_digest() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let at = revision(&copy);
+        let Editable { record, hold } = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+        let drawn = Content::File(sha256_hex("\0drawn"));
+        let sent = send(
+            &copy,
+            &record,
+            &drawn,
+            |save| {
+                assert_eq!(
+                    save,
+                    Save::File {
+                        root: "/w".into(),
+                        path: "notes.md".into(),
+                        expected: super::super::file_replace::Looked {
+                            sha256: sha256_hex("original"),
+                            revision: at,
+                        },
+                        sha256: sha256_hex("\0drawn"),
+                    }
+                );
+                Ok(super::super::editor::Saved {
+                    revision: Some(at),
+                    durability_error: None,
+                })
+            },
+            |_, _| panic!("an answered save needs no look"),
+            |_| None,
+        );
+        let base = Base {
+            content: drawn,
+            revision: at,
+        };
+        assert_eq!(
+            sent,
+            Sent::Saved {
+                base: base.clone(),
+                durability: None
+            }
+        );
+        let folder = copy.parent().unwrap();
+        assert_eq!(read_record(folder).unwrap().base, base);
+
+        let outdated = send(
+            &copy,
+            &Record { base, ..record },
+            &"text again".into(),
+            |save| {
+                assert!(matches!(save, Save::File { .. }));
+                Err(SaveFailure::Outdated)
+            },
+            |_, _| panic!("nothing was sent"),
+            |_| None,
+        );
+        assert_eq!(outdated, Sent::Outdated);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_fetched_version_takes_the_copys_place() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "\0mine");
+        let fetched = copy_in_new_folder(directory.path(), "\0theirs");
+        let mine = Content::File(sha256_hex("\0mine"));
+        let swapped = replace_holding_with(&copy, &fetched, |held| *held == mine);
+        assert_eq!(swapped.unwrap(), Ok(()));
+        assert_eq!(std::fs::read(&copy).unwrap(), b"\0theirs");
+        assert!(!fetched.exists());
+        assert!(std::fs::OpenOptions::new().write(true).open(&copy).is_ok());
+        assert_eq!(
+            std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
+            1
         );
     }
 }
