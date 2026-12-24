@@ -1204,13 +1204,18 @@ impl Cagents {
             .into_iter()
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
+        // One that appeared or changed branch is read without a rest.
+        let mut unread = false;
         project.worktrees = records
             .iter()
             .map(|record| {
-                let mut row = shown
-                    .remove(&record.id)
-                    .unwrap_or_else(|| SidebarWorktree::from_repository(record, None));
+                let Some(mut row) = shown.remove(&record.id) else {
+                    unread = true;
+                    return SidebarWorktree::from_repository(record, None);
+                };
+                let was_on = row.branch.clone();
                 row.apply_repository(record, None, None);
+                unread |= row.branch != was_on;
                 row
             })
             .collect();
@@ -1245,6 +1250,9 @@ impl Cagents {
         // is removed: the device's Git records, not this computer's, say.
         self.remember_worktree_branches(project_id);
         let github = self.device_checkouts_listed(project_id, records, asked);
+        if unread {
+            self.device_ui.statuses.wake(project_id);
+        }
         let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device

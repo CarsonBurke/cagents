@@ -15,6 +15,9 @@ const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 #[derive(Default)]
 pub(super) struct State {
     projects: HashMap<ProjectId, Read>,
+    /// The checkouts a project's last read didn't get to. The next begins
+    /// with them, so no checkout of a large project is always left out.
+    left_out: HashMap<ProjectId, HashSet<PathBuf>>,
     outdated: Option<Instant>,
 }
 
@@ -30,6 +33,22 @@ impl State {
     /// Drops what a project that left the window was asked for.
     pub(super) fn forget(&mut self, project_id: ProjectId) {
         self.projects.remove(&project_id);
+        self.left_out.remove(&project_id);
+    }
+
+    /// Ends a project's rest, since what it holds is known to have changed.
+    pub(super) fn wake(&mut self, project_id: ProjectId) {
+        if let Some(Read::Rests(_)) = self.projects.get(&project_id) {
+            self.projects.remove(&project_id);
+        }
+    }
+
+    /// `checkouts` in the order they are to be read.
+    fn ordered(&self, project_id: ProjectId, mut checkouts: Vec<PathBuf>) -> Vec<PathBuf> {
+        if let Some(left_out) = self.left_out.get(&project_id) {
+            checkouts.sort_by_key(|checkout| !left_out.contains(checkout));
+        }
+        checkouts
     }
 
     /// Whether a project's checkouts are read now, and remembers that they
@@ -77,11 +96,14 @@ impl Cagents {
         }
         let request = RepositoryRequest::Statuses {
             worktree: project.primary_worktree().to_path_buf(),
-            checkouts: project
-                .worktrees
-                .iter()
-                .map(|row| row.path.clone())
-                .collect(),
+            checkouts: self.device_ui.statuses.ordered(
+                project_id,
+                project
+                    .worktrees
+                    .iter()
+                    .map(|row| row.path.clone())
+                    .collect(),
+            ),
         };
         if !self
             .device_ui
@@ -139,6 +161,18 @@ impl Cagents {
         else {
             return;
         };
+        let mut left_out: HashSet<PathBuf> = self.sidebar_model.projects[index]
+            .worktrees
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        for (path, _) in &statuses {
+            left_out.remove(path);
+        }
+        self.device_ui
+            .statuses
+            .left_out
+            .insert(project_id, left_out);
         for (path, status) in statuses {
             if panel.as_ref() == Some(&path) {
                 continue;
@@ -173,6 +207,34 @@ mod tests {
         assert!(state.starts(project, true, after(3)));
         state.finished(project, false, after(4));
         assert!(state.starts(project, false, after(24)));
+    }
+
+    #[test]
+    fn a_checkout_the_last_read_did_not_get_to_is_read_first() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let checkouts = || ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
+        assert_eq!(state.ordered(project, checkouts()), checkouts());
+        state
+            .left_out
+            .insert(project, HashSet::from([PathBuf::from("/c")]));
+        assert_eq!(
+            state.ordered(project, checkouts()),
+            ["/c", "/a", "/b"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_checkout_that_changed_branch_ends_the_rest_but_not_a_read() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        assert!(state.starts(project, false, start));
+        state.wake(project);
+        assert!(!state.starts(project, false, start), "still being read");
+        state.finished(project, false, start + Duration::from_secs(5));
+        state.wake(project);
+        assert!(state.starts(project, false, start + Duration::from_secs(6)));
     }
 
     #[test]

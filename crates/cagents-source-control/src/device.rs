@@ -134,6 +134,8 @@ fn repository(
         RepositoryRequest::WriteFile(write) => Some(mutation_lock(worktree.join(&write.path))),
         _ => selected.as_ref().map(|_| mutation_lock(worktree)),
     };
+    // The window's wait began before this one's, so its limits do too.
+    let limits = DeadlineExecutor::for_request(&request);
     let _guard = lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
@@ -146,7 +148,7 @@ fn repository(
     let reply = if let Some(peer) = output_peer.filter(|_| mention) {
         let service = RepositoryService::new("git", std::sync::Arc::new(MentionExecutor(peer)));
         run(request, &service, selected.as_ref(), &cancellation)
-    } else if let Some(executor) = DeadlineExecutor::for_request(&request) {
+    } else if let Some(executor) = limits {
         let service = RepositoryService::new("git", std::sync::Arc::new(executor));
         run(request, &service, selected.as_ref(), &cancellation)
     } else {

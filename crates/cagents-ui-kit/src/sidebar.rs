@@ -2175,6 +2175,9 @@ impl SidebarWorktree {
         });
         if self.branch != branch || self.detached != record.detached {
             self.clear_pull_request();
+            // They were counted for the branch it was on.
+            self.ahead = None;
+            self.behind = None;
             self.branch = branch;
             self.detached = record.detached;
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
