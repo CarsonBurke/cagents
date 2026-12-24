@@ -1519,8 +1519,9 @@ pub struct StartOffer {
     /// conversation in: the one chosen for this provider's new chats, or the
     /// nearest stricter one where that isn't offered. One only used last, not
     /// set as the default, is left out where it lets the agent edit or run
-    /// commands without asking. Absent leaves it to the provider, unless
-    /// `must_choose_permission_mode`.
+    /// commands without asking. With none chosen, Codex's read-only mode
+    /// where it is known to start in that. Absent leaves it to the provider,
+    /// unless `must_choose_permission_mode`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
     /// Why `default_permission_mode` isn't the one chosen, as a sentence to

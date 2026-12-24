@@ -112,7 +112,6 @@ pub(super) fn fresh_session_inner(
 /// not override. Antigravity's terminal has no spelling for its default, so a
 /// native launch names that one as `--mode default` (see
 /// [`apply_native_permission_mode`]).
-#[cfg(any(feature = "host", feature = "ui"))]
 pub fn antigravity_names_permissions(recipe: &LaunchRecipe) -> bool {
     antigravity_bypasses(recipe)
         || antigravity_mode(recipe).is_some()
@@ -176,7 +175,6 @@ pub fn antigravity_account_settings(
     ))
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub fn claude_configured_default_mode(recipe: &LaunchRecipe) -> Option<String> {
     if crate::device::is_remote()
         || launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some()
@@ -596,7 +594,6 @@ pub(super) fn claude_settings_sandbox_in(
     }
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 pub(super) fn claude_configured_default_mode_in(
     recipe: &LaunchRecipe,
     homes: Option<&crate::account::home::Homes>,
@@ -605,7 +602,6 @@ pub(super) fn claude_configured_default_mode_in(
     claude_default_mode_in(recipe, homes, system_home, false)
 }
 
-#[cfg(any(feature = "host", feature = "ui"))]
 fn claude_default_mode_in(
     recipe: &LaunchRecipe,
     homes: Option<&crate::account::home::Homes>,

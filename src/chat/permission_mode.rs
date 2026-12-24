@@ -215,7 +215,6 @@ fn generic_description(mode: &str) -> &str {
 
 /// Whether `mode` is an approval policy and sandbox pair, as a Codex launch
 /// spells it.
-#[cfg(any(feature = "ui", feature = "host"))]
 pub fn is_codex_pair(mode: &str) -> bool {
     codex_pair(mode).is_some()
 }

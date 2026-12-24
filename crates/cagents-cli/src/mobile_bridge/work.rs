@@ -27,7 +27,7 @@ use cagents::{
         Accepted, Agent, Authority, Destination, Operation, Placement, Reply, Spec, Submit,
         Submitted, Target, valid_reasoning_effort,
     },
-    chat::{draft_model, permission_mode},
+    chat::{draft_model, draft_permission, permission_mode},
     control::{ControlClient, ControlError},
     device_service,
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
@@ -885,6 +885,9 @@ impl Accounts {
     }
 }
 
+/// Codex's mode that reads files without changing them.
+const CODEX_READ_ONLY: &str = "readOnly";
+
 /// Who a new agent runs as.
 enum RunsAs {
     /// This account, settled before it launches, which the start names.
@@ -919,6 +922,19 @@ impl RunsAs {
         let mut recipe = new_agents::policy_recipe(provider, directory);
         self.first()?.bind_home(&mut recipe).ok()?;
         draft_model::configured(&recipe, provider)
+    }
+
+    /// Whether a Codex agent in `directory` that is given no permission mode
+    /// is known to start read-only, whichever of the accounts it runs as.
+    fn starts_codex_read_only(&self, directory: &std::path::Path) -> bool {
+        self.first().is_some()
+            && self
+                .recipes(Provider::Codex, directory)
+                .iter()
+                .all(|recipe| {
+                    draft_permission::draft(recipe, Provider::Codex).as_deref()
+                        == Some(CODEX_READ_ONLY)
+                })
     }
 
     /// The launches of `provider` in `directory` whose policy applies: one
@@ -1042,6 +1058,15 @@ fn offer(
     let permission = defaults.permission_mode(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
     let gone = |replaced: Replaced| replaced.sentence();
+    // Codex's own default is said by its name where it is known, so nobody
+    // starts an agent that can't edit files without having seen that.
+    let default_permission_mode = permission.mode.or_else(|| {
+        (provider == Provider::Codex
+            && !permission.must_choose()
+            && modes.iter().any(|mode| mode == CODEX_READ_ONLY)
+            && runs_as.starts_codex_read_only(directory))
+        .then_some(CODEX_READ_ONLY)
+    });
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
             provider,
@@ -1072,7 +1097,7 @@ fn offer(
             .or_else(|| Some("default").filter(lists)),
     };
     api::StartOffer {
-        default_permission_mode: permission.mode.map(str::to_owned),
+        default_permission_mode: default_permission_mode.map(str::to_owned),
         permission_mode_replaced,
         must_choose_permission_mode: permission.must_choose(),
         model_replaced,
