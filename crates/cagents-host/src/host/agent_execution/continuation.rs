@@ -99,8 +99,9 @@ const SETTLING: Duration = Duration::from_secs(1);
 const CLOSE_WAIT: Duration = Duration::from_secs(60);
 /// How long the person's own choice waits for another conversation's move.
 const TURN_TO_MOVE: Duration = Duration::from_secs(30);
-/// How often the person's own choice is tried again where the conversation
-/// changed while it was carried out, as one just opened again does.
+/// How often the person's own choice is tried where the conversation changed
+/// while it was carried out, as one does that was just opened again, or whose
+/// subagents were stopped for the move.
 const TRIES: u8 = 3;
 
 /// What the person is told where they chose an account for a conversation.
@@ -930,11 +931,11 @@ impl Continuations {
     /// is dropped. What they do about it from now on comes instead.
     fn press(&self, chat: TerminalId) -> Result<Press<'_>, String> {
         let mut state = self.state();
+        // What cagents does by itself with the chat is waited for instead.
         if state.pressed.contains_key(&chat)
-            || state
-                .moving
-                .as_ref()
-                .is_some_and(|moving| moving.carries(chat))
+            || state.moving.as_ref().is_some_and(|moving| {
+                moving.carries(chat) && state.pressed.contains_key(&moving.source)
+            })
         {
             return Err("This chat is already changing accounts.".into());
         }
@@ -946,9 +947,10 @@ impl Continuations {
     }
 
     /// Reserves the move of `chat`, stopped in `turn`, that the person asks
-    /// for with `press`, once no other conversation is moving. False where
-    /// they did something else about it since. What they ended of it before
-    /// no longer counts, nor what its owner was told of a run they took over.
+    /// for with `press`, once nothing else is moving, which can be cagents'
+    /// own look at this one. False where they did something else about it
+    /// since. What they ended of it before no longer counts, nor what its
+    /// owner was told of a run they took over.
     fn reserve(
         &self,
         press: &Press<'_>,
@@ -963,16 +965,13 @@ impl Continuations {
                 if state.withdrawn(press.chat) {
                     return Ok(false);
                 }
-                match &state.moving {
-                    None => {
-                        state.ended.remove(&chat);
-                        state.moving = Some(Moving::of(chat, turn, done));
-                        return Ok(true);
+                if state.moving.is_none() {
+                    if state.arrived.contains_key(&chat) {
+                        return Err(NOT_OPEN.into());
                     }
-                    Some(moving) if moving.carries(chat) => {
-                        return Err("This chat is already changing accounts.".into());
-                    }
-                    Some(_) => {}
+                    state.ended.remove(&chat);
+                    state.moving = Some(Moving::of(chat, turn, done));
+                    return Ok(true);
                 }
             }
             if Instant::now() >= until {
@@ -2293,7 +2292,7 @@ fn carry_picked(
             _ if outcome.moved => Err(
                 "The chat is on that account now, but it couldn't be asked to go on. Send it a message to continue.".into(),
             ),
-            After::Look if tries < TRIES => {
+            After::Look | After::Refused if tries < TRIES => {
                 if let Some(successor) = &outcome.successor {
                     chat = successor.id;
                 }
@@ -2571,7 +2570,8 @@ fn begin_picked(
             )
         }
     };
-    if live.is_some() && Turn::of(host, chat) != Some(turn) {
+    // Also where it was paused, which something else may have opened.
+    if Turn::of(host, chat) != Some(turn) {
         return Err("it went on meanwhile".into());
     }
     Ok(Begin {
