@@ -1147,6 +1147,9 @@ pub(super) struct State {
     /// How such a move ended, for as long as the chat may still get another
     /// process because of it, whose pane then says so again.
     move_notes: HashMap<CardId, continue_on::MoveNote>,
+    /// The chats whose person had the stopped turn finished, until it goes on.
+    /// Kept by card, as the chat may get another process and pane first.
+    start_first: HashMap<CardId, limit_wait::StartFirst>,
     /// The stopped chats whose list of accounts to continue on is open.
     choosing_continue: HashSet<CardId>,
     /// Drafts whose Send waits for the daemon to choose their account.
@@ -1329,6 +1332,7 @@ impl Default for State {
             continuing_on: HashMap::new(),
             kept_messages: HashMap::new(),
             move_notes: HashMap::new(),
+            start_first: HashMap::new(),
             choosing_continue: HashSet::new(),
             capacity_routes: HashMap::new(),
             admission_holds: HashSet::new(),
@@ -1462,6 +1466,7 @@ impl State {
             restorable_accounts,
             kept_messages,
             move_notes,
+            start_first,
             choosing_continue,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
@@ -1542,6 +1547,7 @@ impl State {
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);
+        start_first.remove(&card);
         choosing_continue.remove(&card);
     }
 

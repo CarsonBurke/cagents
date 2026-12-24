@@ -2399,6 +2399,7 @@ impl Cagents {
                     // What the provider holds has waited longer: the turn it
                     // starts sends these when it ends.
                     if !runtime.snapshot.send_now_askable() {
+                        self.chat_ui.start_first.remove(&target.card);
                         let sent = self.dispatch_queued(target);
                         return Task::batch([sent, self.follow_sent_message(target)]);
                     }
@@ -3935,7 +3936,16 @@ impl Cagents {
                 }
             }
             Action::ContinueOn(target, account) => return self.continue_chat_on(target, account),
-            Action::ContinuedOn(card, result) => self.chat_continued_on(card, result),
+            Action::ContinuedOn(card, result) => {
+                let goes_on = matches!(
+                    result,
+                    Ok(crate::terminal_ipc::named::ChatContinueOnReply::Continued)
+                );
+                self.chat_continued_on(card, result);
+                if !goes_on {
+                    return self.start_was_refused(card);
+                }
+            }
             Action::ToggleContinueOn(target) => self.toggle_continue_on(target),
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);

@@ -1949,6 +1949,11 @@ impl Cagents {
             // holds them: a turn that runs long is no reason to give up.
             runtime.restored_wait = None;
         }
+        // What the person has finished first begins before what waits here.
+        let chat = runtime.session.id;
+        if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
+            return looks_again;
+        }
         if self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
         {

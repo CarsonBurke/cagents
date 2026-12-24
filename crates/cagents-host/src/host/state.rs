@@ -144,33 +144,102 @@ impl SharedUpgradeEvidence {
 /// Lock order: `HostMutex<HostState>` -> `SharedHeldFollowups`. Never acquire
 /// `HostMutex<HostState>` while holding this lock.
 #[derive(Clone)]
-pub(in crate::host) struct SharedHeldFollowups(
-    Arc<super::lock::LeafMutex<BTreeMap<TerminalId, BTreeSet<ClientId>>>>,
-);
+pub(in crate::host) struct SharedHeldFollowups(Arc<super::lock::LeafMutex<HeldFollowups>>);
+
+#[derive(Default)]
+struct HeldFollowups {
+    holders: BTreeMap<TerminalId, BTreeSet<ClientId>>,
+    /// The conversations no window may hold anything for now, whose follow-ups
+    /// are still on their way.
+    coming: BTreeMap<TerminalId, Coming>,
+}
+
+struct Coming {
+    until: Instant,
+    /// Whether the conversation moved here with them, so that its windows have
+    /// yet to say again that they hold them.
+    moved: bool,
+}
+
+/// What a person has lined up in their windows for one conversation. What the
+/// daemon itself holds mail back with is none of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum LinedUp {
+    No,
+    Held,
+    /// No window holds it now, but it may arrive for this much longer.
+    Coming(Duration),
+}
+
+impl HeldFollowups {
+    fn comes(&mut self, chat_id: TerminalId, within: Duration, moved: bool) {
+        let now = Instant::now();
+        self.coming.retain(|_, coming| coming.until > now);
+        let until = now + within;
+        self.coming.insert(chat_id, Coming { until, moved });
+    }
+}
 
 impl SharedHeldFollowups {
+    /// How soon after a window lets go of follow-ups the prompt with them
+    /// arrives, which it can send just after.
+    const SENDING: Duration = Duration::from_secs(1);
+
     pub(in crate::host) fn new(leaf_watch: Arc<super::lock::LeafWatchSet>) -> Self {
         Self(Arc::new(super::lock::LeafMutex::watched(
             "held_followups",
             super::lock::rank::HELD_FOLLOWUPS,
             leaf_watch,
-            BTreeMap::new(),
+            HeldFollowups::default(),
         )))
     }
 
     pub(in crate::host) fn is_held(&self, chat_id: TerminalId) -> bool {
-        self.0.lock().contains_key(&chat_id)
+        self.0.lock().holders.contains_key(&chat_id)
     }
 
     pub(in crate::host) fn has_client(&self, client: ClientId) -> bool {
         self.0
             .lock()
+            .holders
             .values()
             .any(|holders| holders.contains(&client))
     }
 
     pub(in crate::host) fn held_chats(&self) -> Vec<TerminalId> {
-        self.0.lock().keys().copied().collect()
+        self.0.lock().holders.keys().copied().collect()
+    }
+
+    pub(in crate::host) fn lined_up(&self, chat_id: TerminalId) -> LinedUp {
+        let held = self.0.lock();
+        if held.holders.get(&chat_id).is_some_and(|holders| {
+            holders
+                .iter()
+                .any(|client| *client != super::agent_execution::EXECUTION_CLIENT)
+        }) {
+            return LinedUp::Held;
+        }
+        held.coming
+            .get(&chat_id)
+            .map(|coming| coming.until.saturating_duration_since(Instant::now()))
+            .filter(|left| !left.is_zero())
+            .map_or(LinedUp::No, LinedUp::Coming)
+    }
+
+    /// The conversation goes on in `chat_id`, whose windows say `within` that
+    /// they hold the follow-ups they held before.
+    pub(in crate::host) fn expect(&self, chat_id: TerminalId, within: Duration) {
+        self.0.lock().comes(chat_id, within, true);
+    }
+
+    /// Whether a window that says now that it holds follow-ups for `chat_id`
+    /// can mean those it held before the conversation moved there.
+    pub(in crate::host) fn expects(&self, chat_id: TerminalId) -> bool {
+        self.0
+            .lock()
+            .coming
+            .get(&chat_id)
+            .is_some_and(|coming| coming.moved && coming.until > Instant::now())
     }
 
     pub(in crate::host) fn set_held(
@@ -181,31 +250,42 @@ impl SharedHeldFollowups {
     ) -> bool {
         let mut map = self.0.lock();
         if held {
-            map.entry(chat_id).or_default().insert(client)
-        } else {
-            let changed = map
-                .get_mut(&chat_id)
-                .is_some_and(|holders| holders.remove(&client));
-            if map.get(&chat_id).is_some_and(BTreeSet::is_empty) {
-                map.remove(&chat_id);
-            }
-            changed
+            return map.holders.entry(chat_id).or_default().insert(client);
         }
+        let Some(holders) = map.holders.get_mut(&chat_id) else {
+            return false;
+        };
+        let released = holders.remove(&client);
+        if holders.is_empty() {
+            map.holders.remove(&chat_id);
+        }
+        if released && client != super::agent_execution::EXECUTION_CLIENT {
+            map.comes(chat_id, Self::SENDING, false);
+        }
+        released
     }
 
     pub(in crate::host) fn release_client(&self, client: ClientId) -> bool {
         let mut map = self.0.lock();
-        let mut released = false;
-        map.retain(|_, holders| {
-            released |= holders.remove(&client);
+        let mut released = Vec::new();
+        map.holders.retain(|chat_id, holders| {
+            if holders.remove(&client) {
+                released.push(*chat_id);
+            }
             !holders.is_empty()
         });
-        released
+        for chat_id in &released {
+            // What it sent last can still be on its way in.
+            map.comes(*chat_id, Self::SENDING, false);
+        }
+        !released.is_empty()
     }
 
     #[cfg(test)]
     pub(in crate::host) fn clear_chat(&self, chat_id: TerminalId) {
-        self.0.lock().remove(&chat_id);
+        let mut map = self.0.lock();
+        map.holders.remove(&chat_id);
+        map.coming.remove(&chat_id);
     }
 }
 
