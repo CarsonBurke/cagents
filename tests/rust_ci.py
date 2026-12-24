@@ -300,10 +300,13 @@ class Running(unittest.TestCase):
             with self.subTest(lane=lane):
                 command = ci.shipped_command(ROOT, lane)
                 self.assertEqual(command[:5], [str(ROOT / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked"])
-                _, package, _, executable = command[5:]
+                # This workspace's code without what only debug assertions keep, and other packages' as the tests built it.
+                self.assertEqual(command[5:9], ["--config", "profile.dev.debug-assertions=false",
+                                                "--config", 'profile.dev.package."*".debug-assertions=true'])
+                _, package, _, executable = command[9:]
                 # With the features a release gives it, the defaults, and no test target, which would add others.
                 self.assertRegex(release, rf"\$\(build_target {executable} (-p|--package) {package} --bin {executable}\)")
-                self.assertEqual(command[5::2], ["--package", "--bin"])
+                self.assertEqual(command[9::2], ["--package", "--bin"])
                 self.assertIn(package, ci.lane_manifest.load_lanes(ROOT)[lane].packages)
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
                 mock.patch.object(ci, "lane_environment", lambda lane: {"LANE": lane}), \
@@ -543,6 +546,8 @@ class Verdicts(unittest.TestCase):
 
     def test_a_lane_that_does_not_compile_names_the_errors(self):
         self.assertEqual(self.judged(101, None, BROKEN), ("failed", "build"))
+        # The build allows warnings, so whatever ended this with 1 was not the code.
+        self.assertEqual(self.judged(1, None, WARNED + CLOSING), ("none", "build"))
         for quoted in ("No space left on device", "signal: 9"):
             for sign in "|~+-":
                 self.assertEqual(self.judged(101, None, BROKEN + f'7 {sign}     fail("{quoted}");\n'), ("failed", "build"))
@@ -553,8 +558,10 @@ class Verdicts(unittest.TestCase):
         broken = {"shipped": 101, "shipped_log": BROKEN}
         self.assertEqual(self.judged(0, 0, **broken), ("failed", "shipped"))
         self.assertEqual(self.judged(0, 0, shipped=1, shipped_log=WARNED + CLOSING), ("failed", "shipped"))
-        # Whatever kept the tests from an answer.
+        # Whatever kept the tests from an answer, or if they only warned.
         self.assertEqual(self.judged(0, None, **broken), ("failed", "shipped"))
+        self.assertEqual(self.judged(0, 1, "", WARNED + CLOSING, **broken), ("failed", "shipped"))
+        self.assertEqual(self.judged(0, 1, "", WARNED + CLOSING, shipped=1, shipped_log=WARNED + CLOSING), ("failed", "lint"))
         for status, log in ((None, ""), (2, ""), (101, BROKEN + "  (signal: 9, SIGKILL: kill)\n")):
             with self.subTest(status=status):
                 self.assertEqual(self.judged(0, 0, shipped=status, shipped_log=log), ("none", "shipped"))

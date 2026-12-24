@@ -309,12 +309,18 @@ def lane_command(root, lane, *options):
     return [*gate, "--no-fail-fast", *selection, "--all-targets", *features]
 
 
+# A release compiles without debug assertions, and so without the items only they
+# keep. Other packages' stay on, so that what the tests built of them is reused.
+RELEASE_CODE = ("--config", "profile.dev.debug-assertions=false", "--config", 'profile.dev.package."*".debug-assertions=true')
+
+
 def shipped_command(root, lane):
-    """Checks the lane's executable as a release builds it: without tests, whose
-    dev-dependencies turn on features in the packages it is made of, and with the
-    product's own identity."""
+    """Checks the lane's executable as a release selects it: without tests, whose
+    dev-dependencies turn on features in the packages it is made of, with the
+    product's own identity, and with this workspace's code as a release has it."""
     package, executable = lane_manifest.PRODUCTS[lane]
-    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", "--package", package, "--bin", executable]
+    return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
+            "--package", package, "--bin", executable]
 
 
 def lane_environment(lane):
@@ -517,8 +523,8 @@ def missed_scripts(hidden, log):
 
 
 def rejected(status, log):
-    """Whether a compile that ended with STATUS and left LOG failed for the code."""
-    return status == CARGO_FAILED and not EXHAUSTED.search(log) or status == 1 and bool(WARNED.search(log))
+    """Whether a compile that ended with STATUS and left LOG failed for code that does not compile."""
+    return status == CARGO_FAILED and not EXHAUSTED.search(log)
 
 
 def verdict(sha, lane, out):
@@ -540,8 +546,11 @@ def verdict(sha, lane, out):
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
     shipped, shipped_log = ended(out, "shipped"), read(out / "shipped.log")
-    if build == 0 and shipped != 0 and result != "failed":
-        if rejected(shipped, shipped_log):
+    if build == 0 and shipped != 0:
+        # An error outranks the tests' warnings, and nothing outranks a failed test.
+        if rejected(shipped, shipped_log) and (result != "failed" or step == "lint"):
+            result, step = "failed", "shipped"
+        elif shipped == 1 and WARNED.search(shipped_log) and result != "failed":
             result, step = "failed", "shipped"
         elif result == "passed":
             result, step = "none", "shipped"

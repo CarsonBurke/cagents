@@ -421,10 +421,10 @@ library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
-contracts also require the standalone editor check above. It is the lane that
-lints the kit as it ships: the application's tests enable the kit's
-`test-support` feature, and Cargo unifies it into every build `check:ui`
-makes. The workspace defaults select the shared library and CLI. Select the
+contracts also require the standalone editor check above. The application's
+tests enable the kit's `test-support` feature for the whole of the first build
+`check:ui` makes, so that build can't lint the kit as it ships; the second,
+of `--lib --bins`, does. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
@@ -1098,8 +1098,10 @@ GitHub's lanes check all targets at once, and test targets turn on features
 such as the shared library's `test-support` for the whole build. Code that only
 those features have, or a warning in it, shows only in a build without them. So
 each lane on GitHub also checks its executable with `cargo check --package
-PACKAGE --bin EXECUTABLE`, as a release selects it, and fw16 does the same for the
-libraries. The `daemon` lane therefore checks `--lib --bins` for the host packages, and
+PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
+code without debug assertions, as a release does, so code that needs an item
+under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
+targets too, but with debug assertions. The `daemon` lane therefore checks `--lib --bins` for the host packages, and
 `mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
 checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`

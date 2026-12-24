@@ -246,6 +246,23 @@ class Lane(unittest.TestCase):
         gate = self.root / "scripts/cargo-gate"
         gate.write_text(gate.read_text().replace('sys.exit(int(', 'sys.exit(101 if "--bin" in sys.argv else int('))
         self.assertEqual(self.lane("--gate", own, "--then", then, "check", "--all-targets").returncode, 101)
+        # Also after messages the caller reads.
+        self.calls.unlink()
+        self.assertEqual(self.lane("--gate", own, "--then", then, "check", "--message-format=json").returncode, 101)
+        self.assertEqual(self.recorded(), [["check", "--message-format=json"], second])
+
+    def test_a_signal_the_first_command_outlived_leaves_the_second_unstarted(self):
+        import signal
+        # Passes all the same, its work done before the signal came.
+        gate = self.root / "scripts/passing-gate"
+        gate.write_text("#!/usr/bin/python3\nimport os, signal, sys\n"
+                        "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                        "print(*sys.argv[1:], file=open(os.environ['LANE_CALLS'], 'a'), flush=True)\n"
+                        "os.kill(os.getppid(), signal.SIGTERM)\nsignal.pause()\n")
+        gate.chmod(0o755)
+        result = self.lane("--gate", str(gate), "--then", "check --bins", "check", "--all-targets")
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.assertEqual(self.calls.read_text(), "check --message-format=json --all-targets\n")
 
     def test_the_workspace_is_the_one_cargo_uses_from_the_current_directory(self):
         # Another checkout, as native-evidence builds a side with this one's tools.

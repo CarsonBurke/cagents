@@ -55,6 +55,8 @@ LOCATIONS_SHOWN = 10
 FORWARDED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # The human formats this reads as JSON in their place.
 HUMAN = {"human", "short"}
+# The signals received so far, which leave a later command unstarted.
+cancelled = []
 
 
 def split_format(arguments):
@@ -81,12 +83,14 @@ def plural(count, noun):
 
 
 def run(command, warnings, show_vendored):
-    """Runs the gate, relaying its output; returns its exit status."""
+    """Runs the gate, relaying its output; returns its exit status. Without
+    WARNINGS to read from it, the output goes straight out."""
     started = []
 
     def forward(number, _frame):
         # The gate cancels its build and exits; its output is still read.
         # One that has not started yet is not started.
+        cancelled.append(number)
         if not started:
             raise SystemExit(128 + number)
         if started[0].poll() is None:
@@ -94,8 +98,14 @@ def run(command, warnings, show_vendored):
 
     for number in FORWARDED:
         signal.signal(number, forward)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE)
+    # The last command may have passed before a signal could stop it.
+    if cancelled:
+        raise SystemExit(128 + cancelled[0])
+    process = subprocess.Popen(command, stdout=subprocess.PIPE if warnings else None)
     started.append(process)
+    if not warnings:
+        status = process.wait()
+        return 128 - status if status < 0 else status
     # Cargo's standard error, with its progress and its own errors, passes
     # straight through; its standard output carries the messages, and any
     # line that is not one, such as a test's, goes out byte for byte.
@@ -120,7 +130,7 @@ def lane(gate, arguments, allow_warnings):
     parts = [part.strip() for value in formats for part in (value or "").split(",")]
     if None in formats or not set(parts) <= HUMAN:
         # JSON the caller reads, or a format Cargo is to refuse.
-        os.execv(gate[0], [*gate, *arguments[1:]])
+        return run([*gate, *arguments[1:]], None, False)
     chosen = ["json"]
     if "short" in parts:
         chosen.append("json-diagnostic-short")
