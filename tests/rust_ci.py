@@ -481,7 +481,7 @@ print("said by", os.path.basename(sys.argv[0]))
     def test_the_tests_files_are_where_the_job_put_them_in_memory(self):
         prepares = steps()["Keep the tests' files in memory"]
         self.assertIn(f"install -d -m 700 {ci.TEMPORARY}\n", prepares)
-        self.assertIn(f"sudo mount -o loop \"$image\" {ci.TEMPORARY.parent}\n", prepares)
+        self.assertIn(f"sudo mount -o loop,discard \"$image\" {ci.TEMPORARY.parent}\n", prepares)
         self.assertIn("image=/dev/shm/", prepares)
         names = list(steps())
         self.assertLess(names.index("Keep the tests' files in memory"), names.index("Build and lint"))
