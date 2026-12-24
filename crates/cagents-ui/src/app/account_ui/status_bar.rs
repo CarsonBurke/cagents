@@ -863,7 +863,9 @@ impl Cagents {
             ));
         }
         let mut under: Vec<Element<'a, Message>> = vec![
+            // A limit's long name gives way, keeping when it resets.
             crate::ui_controls::FadeText::caption(figure)
+                .edge(crate::ui_controls::FadeEdge::Middle)
                 .class(tone.alert_class())
                 .width(Length::Fill)
                 .into(),
