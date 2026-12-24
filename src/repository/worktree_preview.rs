@@ -233,6 +233,7 @@ mod tests {
         let from = |base: &str| Some(WorktreeStart::NewBranch { base: base.into() });
 
         assert_eq!(start("new", ""), from("origin/main"));
+        assert_eq!(start("two words", ""), from("origin/main"));
         assert_eq!(start("new", "origin/main"), from("origin/main"));
         assert_eq!(
             start("new", "refs/remotes/origin/main"),
@@ -260,7 +261,7 @@ mod tests {
         // Refused, or known only once it is asked for.
         for (branch, base) in [
             ("", ""),
-            ("a b", ""),
+            ("a..b", ""),
             ("mine", "main"),
             ("new", "nowhere"),
             ("new", "origin/nowhere"),

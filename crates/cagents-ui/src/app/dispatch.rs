@@ -642,8 +642,18 @@ impl Cagents {
             }
             Message::OpenRepository => {
                 self.chat_ui.awaiting_folder = None;
+                // Projects tend to sit side by side; the first one opened
+                // comes from somewhere under home.
+                let beside = (!crate::device::is_remote())
+                    .then(|| self.sidebar_model.projects.last())
+                    .flatten()
+                    .and_then(|project| project.folder().parent())
+                    .map(std::path::Path::to_owned);
                 cosmic::task::future(async {
-                let dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                let mut dialog = file_chooser::open::Dialog::new().title("Open project folder");
+                if let Some(start) = beside.filter(|path| path.is_dir()).or_else(|| directories::UserDirs::new().map(|dirs| dirs.home_dir().to_owned())) {
+                    dialog = dialog.directory(start);
+                }
                 let result = match dialog.open_folder().await {
                     Ok(response) => response
                         .url()

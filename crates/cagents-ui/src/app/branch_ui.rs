@@ -306,6 +306,13 @@ impl Cagents {
         })
     }
 
+    /// Shows Changes in place of a Branch view that turned out to be empty.
+    pub(super) fn leave_empty_branch(&mut self) {
+        if let Some(source) = self.sidebar_model.source_control.as_ref() {
+            self.sidebar_state.leave_empty_branch(source);
+        }
+    }
+
     pub(super) fn update_branch_ui(&mut self, action: Action) -> Task<Message> {
         let Action::Loaded {
             generation,
@@ -339,6 +346,7 @@ impl Cagents {
                 let model = Arc::new(BranchChangesModel::new(comparison));
                 source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
                 self.branch_ui.cached = Some((identity, model));
+                self.leave_empty_branch();
                 Task::none()
             }
             Ok(_) => {
