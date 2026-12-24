@@ -219,7 +219,9 @@ impl Runtime {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
             Some("This chat is read-only, so it can't answer a side question.".into())
-        } else if (self.provider_stopped() && !self.silently_parked()) || self.disconnected {
+        } else if (self.provider_stopped() && !self.can_send_after_idle_resume())
+            || self.disconnected
+        {
             let why = if self.provider_stopped() {
                 format!("{label} isn't running, so it can't answer a side question.")
             } else {
@@ -230,7 +232,7 @@ impl Runtime {
                 Some(step) => format!("{why} {step}"),
                 None => format!("{why} The steps above say how to go on."),
             })
-        } else if !self.snapshot.ready && !self.silently_parked() {
+        } else if !self.snapshot.ready && !self.can_send_after_idle_resume() {
             Some(format!("{label} is still starting. Ask again in a moment."))
         } else if !self.snapshot.capabilities.side_questions {
             Some(chat::SideQuestion::unavailable(provider))

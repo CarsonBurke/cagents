@@ -439,6 +439,9 @@ pub enum ScrollViewport {
     Delta(isize),
     /// To this row from the oldest scrollback.
     Row(usize),
+    /// By this many shell prompts from the top row, as far as there are any;
+    /// up is negative. Only a shell that marks its prompts (OSC 133) has some.
+    Prompts(isize),
 }
 
 impl From<ScrollViewport> for ffi::TerminalScrollViewport {
@@ -454,6 +457,10 @@ impl From<ScrollViewport> for ffi::TerminalScrollViewport {
             ScrollViewport::Row(row) => {
                 raw.tag = ffi::TerminalScrollViewportTag::ROW;
                 raw.value.row = row;
+            }
+            ScrollViewport::Prompts(prompts) => {
+                raw.tag = ffi::TerminalScrollViewportTag::DELTA_PROMPT;
+                raw.value.delta_prompt = prompts;
             }
         }
         raw

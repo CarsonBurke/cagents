@@ -79,6 +79,20 @@ impl<'a> ResolveRoot<'a> for WorktreeRoots<'a> {
     }
 }
 
+/// The window's worktree roots, hashed at the first lookup.
+pub(super) struct LazyWorktreeRoots<'a> {
+    app: &'a Cagents,
+    roots: std::cell::OnceCell<WorktreeRoots<'a>>,
+}
+
+impl<'a> ResolveRoot<'a> for LazyWorktreeRoots<'a> {
+    fn resolve(&self, directory: &Path) -> Option<&'a Path> {
+        self.roots
+            .get_or_init(|| self.app.indexed_worktree_roots())
+            .resolve(directory)
+    }
+}
+
 /// Every worktree root this window has known, each with its canonical form.
 ///
 /// Pane ownership compares a pane's directory with these roots once
@@ -2202,25 +2216,42 @@ impl Cagents {
             return Some(scope.as_path());
         }
         let directory = card_directory(card)?;
-        Some(
-            worktree_root(
-                directory,
-                self.known_worktree_roots
-                    .iter()
-                    .map(PathBuf::as_path)
-                    .chain(self.sidebar_model.projects.iter().flat_map(|project| {
-                        project
-                            .worktrees
-                            .iter()
-                            .map(|worktree| worktree.path.as_path())
-                    })),
-            )
-            .unwrap_or(directory),
-        )
+        Some(self.nearest_worktree_root(directory).unwrap_or(directory))
+    }
+
+    /// The worktree root holding `directory`, for a single lookup. The known
+    /// roots, which can be thousands of deleted checkouts, are looked up by
+    /// `directory`'s ancestors; only the rows listed now are compared with it.
+    pub(super) fn nearest_worktree_root<'a>(&'a self, directory: &'a Path) -> Option<&'a Path> {
+        let known = nearest_root(directory, |ancestor| {
+            self.known_worktree_roots
+                .roots
+                .get(ancestor)
+                .map(PathBuf::as_path)
+        });
+        worktree_root(directory, known.into_iter().chain(self.listed_worktrees()))
     }
 
     pub(super) fn indexed_worktree_roots(&self) -> WorktreeRoots<'_> {
         WorktreeRoots::new(self.worktree_root_candidates())
+    }
+
+    /// [`Self::indexed_worktree_roots`], indexed once something is resolved.
+    /// Panes with a recorded owner resolve nothing.
+    pub(super) fn lazy_worktree_roots(&self) -> LazyWorktreeRoots<'_> {
+        LazyWorktreeRoots {
+            app: self,
+            roots: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn listed_worktrees(&self) -> impl Iterator<Item = &Path> {
+        self.sidebar_model.projects.iter().flat_map(|project| {
+            project
+                .worktrees
+                .iter()
+                .map(|worktree| worktree.path.as_path())
+        })
     }
 
     /// The roots `indexed_worktree_roots` indexes, owned, for an index that
@@ -2235,12 +2266,7 @@ impl Cagents {
         self.known_worktree_roots
             .iter()
             .map(PathBuf::as_path)
-            .chain(self.sidebar_model.projects.iter().flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .map(|worktree| worktree.path.as_path())
-            }))
+            .chain(self.listed_worktrees())
     }
 
     pub(super) fn unchanneled_card_worktree_indexed<'a>(
