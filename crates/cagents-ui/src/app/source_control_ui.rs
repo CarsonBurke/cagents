@@ -507,6 +507,7 @@ impl Cagents {
             | MutationKind::Unstage
             | MutationKind::Discard
             | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip
@@ -517,6 +518,14 @@ impl Cagents {
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {
             self.sidebar_state.clear_submitted_commit(&key, revision);
+        }
+        let moved_on = report.is_none()
+            && matches!(
+                kind,
+                MutationKind::Abort | MutationKind::Continue | MutationKind::Skip
+            );
+        if committed || moved_on {
+            self.sidebar_state.forget_resolved_conflicts(&key);
         }
         let mut refreshes = vec![self.save_unsent_text_soon()];
         for (&card, runtime) in &mut self.cards {

@@ -2319,6 +2319,37 @@ impl Editor {
         })
     }
 
+    pub(super) fn resolve_conflict(
+        &mut self,
+        id: CardId,
+        shown: &cagents::repository::ShownConflict,
+        keep: cagents::repository::ConflictSide,
+    ) -> Task<Message> {
+        let Some(request) = self
+            .tab(id)
+            .and_then(|tab| tab.runtime.conflict_resolution(shown, keep))
+        else {
+            return Task::none();
+        };
+        if self
+            .begin_mutation(id, MutationKind::ResolveConflict)
+            .is_none()
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let paths = vec![request.path.clone()];
+            let result = tokio::task::spawn_blocking(move || {
+                Index::new(&RepositoryService::system("git"))
+                    .resolve_conflict(&request, &CancellationToken::default())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            Message::Discarded(id, paths, result)
+        })
+    }
+
     /// A worktree may have several file tabs. Guard and refresh all of them,
     /// including unsaved buffers that are not currently visible.
     pub(super) fn begin_mutation(&mut self, id: CardId, kind: MutationKind) -> Option<PathBuf> {

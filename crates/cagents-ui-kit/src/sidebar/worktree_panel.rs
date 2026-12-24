@@ -763,16 +763,21 @@ fn discard_undo_offer<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
+    let (done, undoes) = if undo.conflict {
+        ("Resolved", "Undo resolving the conflict")
+    } else {
+        ("Discarded", "Undo discard")
+    };
     let said = match undo.paths.as_slice() {
         [] => "Some files were discarded.".to_owned(),
         [path] => format!(
-            "Discarded {}.",
+            "{done} {}.",
             path.as_path()
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
         ),
-        paths => format!("Discarded {} files.", paths.len()),
+        paths => format!("{done} {} files.", paths.len()),
     };
     // Each offer has controls of its own, though they share their IDs, so the
     // keyboard doesn't go on to the offer behind this one.
@@ -785,7 +790,7 @@ fn discard_undo_offer<'a>(
         passing_control(
             crate::ui_controls::button::secondary("Undo")
                 .compact()
-                .name("Undo discard")
+                .name(undoes)
                 .id(discard_undo_id(scope, key))
                 .focus_stop(!modal_open)
                 .on_press_maybe(
