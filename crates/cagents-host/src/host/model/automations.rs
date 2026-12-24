@@ -629,7 +629,7 @@ impl Registry {
         id: crate::model::AgentId,
         source: &crate::agent_execution::HostedSession,
     ) -> Result<crate::workspace_model::views::Pane, String> {
-        use crate::agent_execution::{HostedSession, Origin};
+        use crate::agent_execution::{HostedSession, Origin, Surface};
 
         let tx = self
             .db
@@ -649,18 +649,29 @@ impl Registry {
             return Err("The automation agent no longer owns the selected conversation".into());
         };
         let (pane, published) = ensure_automation_pane(&tx, &agent, automation, &owned)?;
-        let detached = if matches!(pane.kind, crate::model::CardKind::Chat(_)) {
-            detach_automation_chat(&tx, &agent)?
-        } else {
+        let shows_chat = matches!(pane.kind, crate::model::CardKind::Chat(_));
+        let detached = shows_chat && detach_automation_chat(&tx, &agent)?;
+        // An agent that works in a terminal is never detached, though a run
+        // that waited shows its conversation. The pane is the person's all
+        // the same, so its release must not take it away.
+        if !shows_chat || agent.spec.surface != Surface::Chat {
             forget_automatic_pane(&tx, id)?;
-            false
-        };
+        }
         if published || detached {
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(pane)
+    }
+
+    /// Whether `agent`'s conversation is in the workspace only because its
+    /// background run waited for the person, and is still the automation's.
+    pub(in crate::host) fn automation_shown_while_waiting(
+        &self,
+        agent: &crate::agent_execution::Agent,
+    ) -> Result<bool, String> {
+        shown_while_waiting(&self.db, agent)
     }
 
     pub(in crate::host) fn automation_chat_detached(

@@ -2155,10 +2155,15 @@ fn a_background_run_is_shown_only_while_it_needs_the_person() {
 }
 
 #[test]
-fn a_waiting_background_run_the_person_closed_or_opened_stays_that_way() {
+fn a_waiting_background_run_the_person_ended_or_opened_stays_that_way() {
     use crate::{agent_execution::Update, model::CardId, workspace_model::views::Change};
-    for opened in [false, true] {
-        let (mut registry, _directory, definition) = fixture();
+    for (surface, opened) in [
+        (Surface::Chat, false),
+        (Surface::Chat, true),
+        (Surface::Terminal, true),
+    ] {
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.agent.surface = surface;
         let automation = registry
             .create_automation(definition, 100, test_identity())
             .unwrap();
@@ -2173,6 +2178,7 @@ fn a_waiting_background_run_the_person_closed_or_opened_stays_that_way() {
                 .open_automation_pane(agent.id, agent.session.as_ref().unwrap())
                 .unwrap();
         } else {
+            // End chat; closing the tab changes nothing here.
             let view = registry.pane_view(card).unwrap().unwrap();
             registry
                 .apply(&ModelEdit::ChangeView {

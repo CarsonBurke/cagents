@@ -1277,11 +1277,14 @@ directory the automation works in is removed or replaced, it pauses for your
 review.
 
 A run kept in the background is shown in that channel once it waits for you, so
-its row has the usual mark and **Next decision** reaches it. If you leave it
-alone, for example because the question lapsed, the row goes when the run ends
+its row has the usual mark and **Next decision** reaches it. Reading the chat and
+answering what it asks leave the conversation with the automation: the row goes
+when the run ends, or once you leave the chat if you are still reading it then,
 and the next run continues the same conversation if the automation reuses one.
-Opening it makes the conversation yours: it stays, and the next run starts a new
-one. If you close the row, it does not come back for that conversation.
+Writing a message of your own in it, or opening the run from **Run history**,
+makes the conversation yours: it stays, and the next run starts a new one.
+Closing the tab while the run waits only puts the tab away, and the row stays.
+**End chat** ends the conversation.
 
 ### When runs start, wait or are skipped
 
