@@ -5670,15 +5670,12 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         } else {
             ModelUpdate::Read(model.clone())
         };
-        assert!(
-            app.shared_views.baseline[&deleted_scope]
-                .iter()
-                .any(|held| held.id == pane.id)
-        );
+        assert!(app.shared_views.holds_as_shared(&deleted_scope, pane.id));
         drop(app.apply_workspace_model_update(removed));
         assert!(app.card_state(pane.id).is_none());
         assert!(!app.cards.contains_key(&pane.id));
         assert!(!app.shared_views.closed.contains(&pane.id));
+        assert!(!app.shared_views.holds_as_shared(&deleted_scope, pane.id));
 
         let published = intercept_publishes(&mut app);
         model.sequence += 1;

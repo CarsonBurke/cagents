@@ -171,4 +171,13 @@ for cause in usage sign-in; do
             "$("$ne" env sh -c 'grep -rhF -- "$1" "$HOME/.codex/sessions" 2>/dev/null | grep -c "\"user_message\"\|\"UserMessage\"\|\"role\": *\"user\""' sh "$said" || :) messages" >&2
     done
 done
+# The app keeps them there when it opens again.
+"$ne" relaunch &
+"$ne" drive wait Projects --timeout 60 >/dev/null
+sleep 5
+"$ne" drive observe >"$notes/relaunched.txt" 2>&1 || :
+for cause in usage sign-in; do
+    grep -q "Open channel Stopped for $cause, 1 chat," "$notes/relaunched.txt" ||
+        fail "Stopped for $cause: its channel doesn't show its chat once the app opens again"
+done
 exit "$failed"

@@ -26,19 +26,19 @@ skipped() { # how many missed runs the history has, several of them in one row
         jq '[.data | .. | objects | select(.skip? == "missed_deadline")
             | .skipped_occurrences.count // 1] | add // 0'
 }
-miss() { # automation ID: its next run was due two hours ago
+miss() { # automation ID, N: its next run was due N minutes later than two hours ago
     local before until=$((SECONDS + 90))
     before=$(skipped)
     "$ne" env python3 -I -c '
 import json, os, pathlib, sqlite3, sys, time
 model = next(pathlib.Path(os.environ["XDG_DATA_HOME"]).rglob("workspace-model.sqlite3"))
-due = (int(time.time()) // 60 * 60 - 7200) * 1000 + int(sys.argv[2])
+due = int(time.time()) // 60 * 60 - 7200 + int(sys.argv[2]) * 60
 with sqlite3.connect(model, timeout=30) as db:
     record, = db.execute("SELECT record FROM automations WHERE id = ?", (sys.argv[1],)).fetchone()
     record = json.loads(record)
-    record["next"]["due_ms"] = due
+    record["next"] = {"due_ms": due * 1000, "local": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(due))}
     db.execute("UPDATE automations SET record = ?, next_due_ms = ? WHERE id = ?",
-               (json.dumps(record), due, sys.argv[1]))
+               (json.dumps(record), due * 1000, sys.argv[1]))
 ' "$1" "$2"
     # The scheduler looks at the clock once a minute.
     while [ "$(skipped)" -le "$before" ]; do
