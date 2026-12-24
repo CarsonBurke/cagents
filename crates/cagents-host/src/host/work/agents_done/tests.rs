@@ -591,7 +591,10 @@ fn a_question_is_told_of_but_not_an_approval_it_may_not_give() {
     fixture.look(62);
     assert_eq!(
         fixture.news(fixture.parent),
-        [line(&login, "Fix the login", "asks something", "requests")]
+        [
+            line(&login, "Fix the login", "asks something", "requests"),
+            "2 more have not finished.".into(),
+        ]
     );
     fixture.look(63);
     assert!(fixture.reads(fixture.parent).is_empty());
