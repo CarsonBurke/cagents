@@ -1481,7 +1481,7 @@ impl Application for Editor {
                                     cagents::repository::selection_pathspecs(&request.tracked);
                                 paths.extend(request.untracked.iter().cloned());
                                 let result = tokio::task::spawn_blocking(move || {
-                                    Index::new(&RepositoryService::system("git"))
+                                    Index::new(&changing_git())
                                         .discard_undoably(&request, &CancellationToken::default())
                                 })
                                 .await
@@ -1574,7 +1574,7 @@ impl Application for Editor {
                             cosmic::task::future(async move {
                                 let submitted = message.clone();
                                 let result = tokio::task::spawn_blocking(move || {
-                                    let service = RepositoryService::system("git");
+                                    let service = changing_git();
                                     HistoryMutations::new(&service).commit_shown(
                                         &CommitRequest { worktree, message },
                                         amend,
@@ -1621,7 +1621,7 @@ impl Application for Editor {
                             };
                             cosmic::task::future(async move {
                                 let result = tokio::task::spawn_blocking(move || {
-                                    RepositoryService::system("git").push(
+                                    changing_git().push(
                                         &PushRequest {
                                             worktree,
                                             branch,

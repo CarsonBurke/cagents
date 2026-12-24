@@ -279,6 +279,8 @@ impl Cagents {
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // The checkout may run a hook or a filter such as Git LFS.
+                crate::account::probe::ask_shell();
                 let mut report = pull_request_review::checkout::create_with_progress(
                     store.as_ref(),
                     &request,

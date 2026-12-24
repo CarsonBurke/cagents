@@ -20,7 +20,7 @@ impl RepositoryService<SystemProcessExecutor> {
     pub fn system(git: impl Into<PathBuf>) -> Self {
         Self {
             indexes: PrivateIndexes::enabled(),
-            ..Self::new(git, Arc::new(SystemProcessExecutor))
+            ..Self::new(git, Arc::new(SystemProcessExecutor)).with_shell_tools()
         }
     }
 
@@ -111,6 +111,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor,
             indexes: None,
             waits_for_hooks: false,
+            tool_path: || None,
             accepts_git_directories: true,
         }
     }
@@ -122,6 +123,31 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Self {
             waits_for_hooks: true,
             ..self
+        }
+    }
+
+    /// Runs changes with the `PATH` a terminal has, once the person's shell
+    /// has said it: hooks and filters name tools that only its startup files
+    /// add. Only for a service whose Git runs on this computer.
+    pub fn with_shell_tools(self) -> Self {
+        #[cfg(any(feature = "ui", feature = "host"))]
+        {
+            Self {
+                tool_path: crate::account::probe::shell_tool_path,
+                ..self
+            }
+        }
+        // The command line has its terminal's already.
+        #[cfg(not(any(feature = "ui", feature = "host")))]
+        {
+            self
+        }
+    }
+
+    fn with_tools(&self, command: CommandSpec) -> CommandSpec {
+        match (self.tool_path)() {
+            Some(path) => command.env("PATH", path),
+            None => command,
         }
     }
 
@@ -657,6 +683,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             executor: Arc::clone(&self.executor),
             indexes: self.indexes.clone(),
             waits_for_hooks: self.waits_for_hooks,
+            tool_path: self.tool_path,
             accepts_git_directories: folder.file_name() == Some(OsStr::new(".git")),
         }
         .discover_worktree_root(folder, cancellation)
@@ -3843,7 +3870,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, false).args(arguments)
+        self.with_tools(self.git_base(repository, false))
+            .args(arguments)
     }
 
     /// A mutation that receives a [`RepoPath`].
@@ -3853,7 +3881,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         I: IntoIterator<Item = S>,
         S: Into<OsString>,
     {
-        self.git_base(repository, true).args(arguments)
+        self.with_tools(self.git_base(repository, true))
+            .args(arguments)
     }
 
     /// `command`, a mutation that runs the repository's hooks. They may print

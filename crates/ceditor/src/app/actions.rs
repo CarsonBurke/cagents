@@ -2213,7 +2213,7 @@ impl Editor {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                Index::new(&RepositoryService::system("git"))
+                Index::new(&changing_git())
                     .apply_index_patch(&request, &CancellationToken::default())
             })
             .await
@@ -2336,7 +2336,7 @@ impl Editor {
         cosmic::task::future(async move {
             let refused = selection.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
+                let service = changing_git();
                 let token = CancellationToken::default();
                 if stage {
                     Index::new(&service).stage(
@@ -2447,11 +2447,10 @@ impl Editor {
             return Task::none();
         };
         cosmic::task::future(async move {
-            let result =
-                tokio::task::spawn_blocking(move || run(&RepositoryService::system("git"), &root))
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result.map_err(|error| error.to_string()));
+            let result = tokio::task::spawn_blocking(move || run(&changing_git(), &root))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.map_err(|error| error.to_string()));
             report(result)
         })
     }
