@@ -1128,16 +1128,11 @@ impl Runtime {
             _ if self.queue_held() => queued("waiting for you"),
             _ if self.provider_stopped()
                 && !self.silently_parked()
-                && !self.limit_wait_continues()
                 && !self.followups.is_empty() =>
             {
                 queued("waiting for the agent to run again")
             }
-            _ if self.followups_wait_for_usage(&self.snapshot)
-                || self.limit_wait_continues() && !self.followups.is_empty() =>
-            {
-                queued("waiting for usage")
-            }
+            _ if self.followups_wait_for_usage(&self.snapshot) => queued("waiting for usage"),
             _ if self.provider_stopped() && !self.followups.is_empty() => {
                 queued("waiting for the agent to run again")
             }

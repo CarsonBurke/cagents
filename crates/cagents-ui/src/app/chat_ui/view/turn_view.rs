@@ -1776,8 +1776,6 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
-                } else if self.limit_wait_continues() {
-                    QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
                     QueueTiming::OnceRunning
                 } else if self.followups_wait_for_usage(&self.snapshot) {

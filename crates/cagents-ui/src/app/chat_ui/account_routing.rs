@@ -1753,7 +1753,7 @@ impl Cagents {
 
     /// Whether `runtime`'s conversation stays on its account while that
     /// account is out.
-    fn chat_holds_account(&self, runtime: &Runtime) -> bool {
+    pub(super) fn chat_holds_account(&self, runtime: &Runtime) -> bool {
         let launch = &runtime.session.launch;
         self.account_reach(launch.provider, &launch.recipe) == Reach::Stays
     }
