@@ -6,6 +6,8 @@ use iced_accessibility::accesskit::Live;
 mod composer_view;
 mod default_footer;
 mod find_bar;
+mod find_list;
+pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
 mod request_plan;
@@ -1100,6 +1102,7 @@ struct MainTranscriptKey {
     history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
+    history_covered_bits: u32,
     scroll_memory_revision: u64,
     selection_catalog: Option<ArcIdentity<selection::Catalog>>,
     selection_document: find_navigation::DocumentEpoch,

@@ -1,5 +1,7 @@
 //! Find's bar above the transcript: the text, which match the reader is at
 //! of how many, and, where a search leaves something out, a line saying so.
+//! The matches are listed under it, newest first, so that down is always to
+//! an older one.
 use super::*;
 use find_navigation::whole::{Held, Missing};
 
@@ -10,31 +12,34 @@ impl Runtime {
         // Enter and Escape are answered by the field that holds the keyboard,
         // however it got there: a click, Ctrl+F or the Previous and Next
         // buttons handing it back.
-        let field = crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in chat", query)
-                .id(card_control_id(target.card, "chat-find"))
-                .on_input(move |query| action(Action::Find(target, query)))
-                .width(Length::Fill),
-            move |event| {
-                let keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(key),
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    return None;
-                };
-                match key {
-                    keyboard::key::Named::Escape => Some(action(Action::CloseFind(target))),
-                    keyboard::key::Named::Enter
-                        if !modifiers.control() && !modifiers.alt() && !modifiers.logo() =>
-                    {
-                        Some(action(Action::FindNext(target, !modifiers.shift())))
-                    }
-                    _ => None,
-                }
-            },
-        );
+        let mut field = crate::ui_controls::field::search("Find in chat", query)
+            .id(card_control_id(target.card, "chat-find"))
+            .on_input(move |query| action(Action::Find(target, query)))
+            .width(Length::Fill);
+        if self.find_list().is_some() {
+            field = field.combobox(find_list::list_id(target.card), self.find_active_row());
+        }
+        let field = crate::interaction::focused_key(field, move |event| {
+            let keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modifiers,
+                ..
+            } = event
+            else {
+                return None;
+            };
+            let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+            Some(action(match key {
+                keyboard::key::Named::Escape => Action::LeaveFind(target),
+                _ if chord => return None,
+                keyboard::key::Named::Enter if modifiers.shift() => Action::FindNext(target, true),
+                keyboard::key::Named::Enter => Action::FindEnter(target),
+                _ if modifiers.shift() => return None,
+                keyboard::key::Named::ArrowUp => Action::FindArrow(target, true),
+                keyboard::key::Named::ArrowDown => Action::FindArrow(target, false),
+                _ => return None,
+            }))
+        });
         let count = self.find_count();
         // Wide enough for most counts, so the buttons stay put as it changes.
         let width = design::caption_width_bound("000 of 000").max(if count.is_empty() {
@@ -46,24 +51,29 @@ impl Runtime {
             design::caption(count)
                 .width(Length::Fixed(width))
                 .align_x(Alignment::End),
-            "Messages and steps that contain this text",
+            match self.find_navigation.whole.apart() {
+                (_, 0) => "Messages that contain this text".to_owned(),
+                (said, steps) => {
+                    format!("{said} in messages, {steps} in commands and their output")
+                }
+            },
         );
         let bar = widget::row::with_children(vec![
             field,
             count,
             small_icon(
                 Icon::ChevronUp,
-                crate::interaction::find_tips::previous(),
-                Action::FindNext(target, false),
-            ),
-            small_icon(
-                Icon::ChevronDown,
-                crate::interaction::find_tips::next(),
+                crate::interaction::find_tips::newer(),
                 Action::FindNext(target, true),
             ),
             small_icon(
+                Icon::ChevronDown,
+                crate::interaction::find_tips::older(),
+                Action::FindNext(target, false),
+            ),
+            small_icon(
                 Icon::Close,
-                crate::interaction::find_tips::close(),
+                crate::interaction::find_tips::close_here(),
                 Action::CloseFind(target),
             ),
         ])
@@ -96,6 +106,7 @@ impl Runtime {
         }
         match whole.count() {
             None => "Searching…".to_owned(),
+            Some((_, 0)) if whole.more().is_some() => "No messages".to_owned(),
             Some((_, 0)) => "No matches".to_owned(),
             Some((Some(rank), len)) => format!("{rank} of {len}"),
             Some((None, 1)) => "1 match".to_owned(),
@@ -128,8 +139,10 @@ impl Runtime {
         }
         if let Some(held) = whole.held() {
             let says = match held {
-                Held::Next => "This is the last match. Reading earlier messages to find the first…",
-                Held::Previous => "Reading earlier messages to find the match before this…",
+                Held::Next => {
+                    "This is the newest match. Reading earlier messages to find the oldest…"
+                }
+                Held::Previous => "Reading earlier messages to find an older match…",
             };
             return Some((says.to_owned(), None));
         }
@@ -176,7 +189,7 @@ impl Runtime {
         });
         missing.or_else(|| {
             (whole.settled()
-                && whole.len() == 0
+                && whole.apart() == (0, 0)
                 && self.selected_subagent.is_none()
                 && !self.snapshot.subagents.is_empty())
             .then(|| {

@@ -1,6 +1,6 @@
 //! Owned selectable rich text: selection uses the same shaped paragraph as prose.
 use super::*;
-use crate::text_selection::{hit, keyboard_owner, paint_ranges};
+use crate::text_selection::{hit, keyboard_owner, paint_find_marks, paint_ranges};
 use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
@@ -509,6 +509,9 @@ pub(super) struct Logical {
     /// physical lines need it for word/paragraph boundaries and final carets
     /// before the selection catalog is ready.
     pub block: Option<Arc<str>>,
+    /// Which message or step the text belongs to; see
+    /// [`find_navigation::owner`].
+    owner: Option<u64>,
 }
 
 impl Logical {
@@ -517,7 +520,14 @@ impl Logical {
             identity,
             start,
             block: None,
+            owner: None,
         }
+    }
+    /// Text of `item`, whose matches read as the current one while Find is
+    /// at it.
+    pub(super) fn of(mut self, item: &str) -> Self {
+        self.owner = Some(find_navigation::owner(item));
+        self
     }
 }
 
@@ -1000,7 +1010,7 @@ impl Selectable {
                         background: if selected {
                             design::selection_wash(&cosmic::theme::active())
                         } else {
-                            design::accent_wash(&cosmic::theme::active())
+                            design::find_match_wash(&cosmic::theme::active())
                         }
                         .into(),
                         border: iced::Border::default(),
@@ -1017,6 +1027,34 @@ impl Selectable {
         state.hit(position)
     }
 
+    /// Those of `matches` to draw, and which of them Find is at. Read as they
+    /// are painted, so stepping to another match rebuilds nothing.
+    fn marks<'a>(&self, matches: &'a [std::ops::Range<usize>]) -> Matches<'a> {
+        let all = Matches {
+            ranges: matches,
+            current: 0..0,
+        };
+        let logical = self.logical.as_ref();
+        let Some((logical, owner)) = logical
+            .and_then(|logical| Some((logical, logical.owner?)))
+            .filter(|_| self.find_enabled && !matches.is_empty())
+        else {
+            return all;
+        };
+        match find_navigation::marking(self.target, owner) {
+            None => Matches::default(),
+            Some(false) => all,
+            Some(true) => Matches {
+                current: find_navigation::quoted(
+                    self.target,
+                    (logical.identity, logical.start),
+                    matches,
+                ),
+                ..all
+            },
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_prepared(
         &self,
@@ -1031,6 +1069,7 @@ impl Selectable {
         selection: std::ops::Range<usize>,
         clip_to_bounds: bool,
     ) {
+        let matches = self.marks(matches);
         let clip = if clip_to_bounds
             && (prepared.bounds.width > layout.bounds().width + 0.5
                 || prepared.bounds.height > layout.bounds().height + 0.5)
@@ -1075,7 +1114,7 @@ impl Selectable {
                     state
                         .shape
                         .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                    matches,
+                    &matches,
                     selection,
                     self.size,
                     layout.position(),
@@ -1090,6 +1129,22 @@ impl Selectable {
                 paint(renderer);
             }
         }
+    }
+}
+
+/// The matches to paint in a text, in order, and which of them Find is at.
+#[derive(Clone, Default)]
+pub(super) struct Matches<'a> {
+    pub ranges: &'a [std::ops::Range<usize>],
+    pub current: std::ops::Range<usize>,
+}
+impl<'a> Matches<'a> {
+    /// The matches in the runs that are painted alike, and whether Find is at
+    /// those.
+    pub(super) fn apart(&self) -> [(&'a [std::ops::Range<usize>], bool); 3] {
+        let (before, rest) = self.ranges.split_at(self.current.start);
+        let (current, after) = rest.split_at(self.current.len());
+        [(before, false), (current, true), (after, false)]
     }
 }
 
@@ -1163,7 +1218,7 @@ fn paint_shaped(
     paragraph: &ParagraphBuffer,
     spans: &[Span<'static, markdown::Uri>],
     inlines: Option<&markdown::Inlines>,
-    matches: &[std::ops::Range<usize>],
+    matches: &Matches<'_>,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
     shape: Option<Shape>,
@@ -1193,13 +1248,16 @@ fn paint_shaped(
         }
     }
     let formulas = formula_bytes(spans, inlines);
-    paint_ranges(
-        renderer,
-        paragraph,
-        &whole_formulas(matches, &formulas),
-        translation,
-        design::accent_wash(theme),
-    );
+    for (ranges, current) in matches.apart() {
+        paint_find_marks(
+            renderer,
+            theme,
+            paragraph,
+            &whole_formulas(ranges, &formulas),
+            translation,
+            current,
+        );
+    }
     if !selection.is_empty() {
         paint_ranges(
             renderer,
@@ -1631,7 +1689,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         paragraph,
                         spans,
                         inlines.as_deref(),
-                        &[],
+                        &Matches::default(),
                         0..0,
                         self.size,
                         state.shape,
@@ -1682,6 +1740,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
+        let matches = self.marks(&self.matches);
         paint_shaped(
             renderer,
             theme,
@@ -1691,7 +1750,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             paragraph,
             &self.spans,
             self.inlines.as_deref(),
-            &self.matches,
+            &matches,
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
             state.shape,
