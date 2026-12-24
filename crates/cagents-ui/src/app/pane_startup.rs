@@ -1039,6 +1039,16 @@ impl Cagents {
     }
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
+        if let CardKind::Terminal(session) = &source.kind
+            && crate::account::install::installs(&session.launch).is_some()
+        {
+            // It would download and run the installer's script once more.
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "An install can't be duplicated. Try again from its own tab.",
+            ));
+            return Task::none();
+        }
         let owner = self.card_worktree(&source).map(Path::to_path_buf);
         // A repository browser keeps its current file in window-local
         // navigation, not in the shared pane recipe. Snapshot the live view
@@ -1297,6 +1307,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         let mut review = pull_request_review::State::with_git(api, git)
             .with_merging()
             .with_descriptions(self.settings.expand_description_sections)
@@ -1321,6 +1332,7 @@ impl Cagents {
             read: None,
             attended: false,
             from_candidates: None,
+            asking_about: Vec::new(),
         }
     }
 

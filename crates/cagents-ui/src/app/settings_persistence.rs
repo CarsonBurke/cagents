@@ -1011,6 +1011,7 @@ impl Cagents {
             tasks.push(self.save_settings_task(false));
             self.refresh_settings_feedback();
         }
+        tasks.push(self.settle_project_trust(None));
         Task::batch(tasks)
     }
 
@@ -1185,6 +1186,9 @@ impl Cagents {
                     runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged),
                 ));
             }
+        }
+        if previous.diff_ignore_whitespace != self.settings.diff_ignore_whitespace {
+            tasks.extend(self.update_diff_ignore_whitespace());
         }
         if previous.expand_description_sections != self.settings.expand_description_sections {
             self.synchronize_descriptions();

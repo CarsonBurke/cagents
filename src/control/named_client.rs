@@ -46,6 +46,19 @@ impl ControlClient {
         )
     }
 
+    /// Checks one of the device's accounts; see
+    /// [`crate::terminal_ipc::named::AccountCheck`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn account_check(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountCheck,
+    ) -> Result<Option<crate::terminal_ipc::named::AccountChecked>, ControlError> {
+        let deadline = Instant::now() + super::DEVICE_OPERATION_DEADLINE;
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -92,6 +105,51 @@ impl ControlClient {
             })
         })
         .transpose()
+    }
+
+    /// Offers a device's daemon this computer's desktop for its notices; see
+    /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
+    /// daemon that predates it, which shows them on its own desktop.
+    pub fn present_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::PresentNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::PresentNoticesReply>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::IO_TIMEOUT)
+    }
+
+    /// Asks this computer's daemon to show a device's notices on this desktop;
+    /// see [`crate::terminal_ipc::named::ShowDeviceNotices`]. `Ok(None)` from
+    /// a daemon that predates it.
+    pub fn show_device_notices(
+        &mut self,
+        request: crate::terminal_ipc::named::ShowDeviceNotices,
+    ) -> Result<Option<crate::terminal_ipc::named::ShowDeviceNoticesReply>, ControlError> {
+        // The daemon waits as long as a test notification for its desktop.
+        self.request_named_until(
+            request,
+            Instant::now() + crate::notifications::TEST_TIMEOUT + super::IO_TIMEOUT,
+        )
+    }
+
+    /// Whose windows are in use; see
+    /// [`crate::terminal_ipc::named::AttendedSide`]. `None` also from a daemon
+    /// that predates it, whose notices no other computer shows. `used` names
+    /// the window someone came back to, and when they pressed something there.
+    pub fn attended_side(
+        &mut self,
+        used: Option<(&str, Instant)>,
+    ) -> Result<Option<crate::notifications::Side>, ControlError> {
+        Ok(self
+            .request_named_until(
+                crate::terminal_ipc::named::AttendedSide {
+                    used: used.map(|(window, at)| crate::terminal_ipc::named::WindowUsed {
+                        window: window.into(),
+                        ms_ago: u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    }),
+                },
+                Instant::now() + super::IO_TIMEOUT,
+            )?
+            .and_then(|reply| reply.side))
     }
 
     /// Removes the name an agent gave a pane or channel, as the person; see
@@ -558,6 +616,33 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Reads account usage with why each usage reset can't be used, archived
+    /// accounts included when `archived`.
+    /// `Ok(None)` from a daemon that predates it, which is sent nothing.
+    pub fn account_report(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        query: crate::account::info::Query,
+        archived: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::account::info::Report>, ControlError> {
+        use crate::terminal_ipc::named::AccountReport;
+        if !self.supports(AccountReport::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let request = AccountReport {
+            authority,
+            query,
+            archived,
+        };
+        let reply = match deadline {
+            Some(deadline) => self.request_named_until(request, deadline)?,
+            None => self.request_named(request)?,
+        };
+        Ok(reply.map(|reply| reply.0.with_resets_explained()))
+    }
+
     /// `authority` as the selected device knows it: a hosted session's
     /// capability there, proved as an agent request's is.
     fn device_authority(
@@ -929,6 +1014,17 @@ mod tests {
         assert_eq!(
             client
                 .account_models(vec!["codex/system".parse().unwrap()])
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .account_check(crate::terminal_ipc::named::AccountCheck {
+                    id: "claude/system".parse().unwrap(),
+                    home: None,
+                    force: true,
+                    sign_in: crate::terminal_ipc::named::SignIn::Finished,
+                })
                 .unwrap(),
             None
         );

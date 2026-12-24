@@ -9,7 +9,7 @@ use crate::model::{ConfirmedQueueSource, ExitedQueueKey};
 use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
     self as history, catalog, scan,
-    search::{Keys, Query},
+    search::{Fit, Keys, LEAD, Query, said},
 };
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
@@ -230,6 +230,8 @@ struct Row {
     account: String,
     updated_at_unix_ms: i64,
     open: bool,
+    /// Whether it is open in another window, which this one can't go to.
+    elsewhere: bool,
     /// Whether a process outside this window holds the conversation now, by
     /// its agent's lock on it.
     held: bool,
@@ -276,6 +278,7 @@ impl Row {
             account,
             updated_at_unix_ms: entry.updated_at_unix_ms,
             open: entry.open,
+            elsewhere: false,
             held: false,
             place,
             summary: None,
@@ -297,6 +300,7 @@ impl Row {
             account,
             updated_at_unix_ms: found.updated_at_unix_ms,
             open: false,
+            elsewhere: false,
             held: false,
             place,
             summary: Some(found.summary.clone()),
@@ -328,6 +332,7 @@ impl Row {
             account,
             updated_at_unix_ms: listed.updated_at_unix_ms.unwrap_or(0),
             open: false,
+            elsewhere: false,
             held: false,
             place,
             summary: None,
@@ -1942,7 +1947,9 @@ impl Cagents {
                     let account = self.resume_account_label(&entry.session);
                     let place =
                         self.resume_place(&entry.session.launch.recipe.working_directory, None);
+                    let elsewhere = self.open_outside_window(&entry);
                     let mut row = Row::saved(entry, account, place);
+                    row.elsewhere = elsewhere;
                     // The store keeps the conversation's own title; show the
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
@@ -2388,6 +2395,27 @@ impl Cagents {
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
         state.counts = counts;
+    }
+
+    /// Whether `entry` is open where this window can't go to it, so that
+    /// resuming it here is refused.
+    fn open_outside_window(&self, entry: &SavedConversation) -> bool {
+        entry.open
+            && self
+                .existing_conversation_card(&entry.session, None)
+                .is_none()
+            && self.refused_close_of(&entry.session).is_none()
+            && !self.pending_here(entry)
+            // Its own closed pane, kept out of sight while it goes, is not
+            // the conversation open elsewhere.
+            && !self.returned_close_is_hidden(entry.card)
+    }
+
+    /// Whether this window has a pane for `entry` that awaits its admission.
+    fn pending_here(&self, entry: &SavedConversation) -> bool {
+        self.chat_awaiting_admission(entry.card)
+            && matches!(self.card_state(entry.card).map(|card| &card.kind),
+                Some(CardKind::Chat(session)) if session == &entry.session)
     }
 
     /// The open pane, other than `except`, that already holds the
@@ -2870,9 +2898,7 @@ impl Cagents {
         }) {
             return self.reveal_resume_card(card, &entry.session);
         }
-        let local_pending = self.chat_awaiting_admission(entry.card)
-            && matches!(self.card_state(entry.card).map(|card| &card.kind),
-                Some(CardKind::Chat(session)) if session == &entry.session);
+        let local_pending = self.pending_here(&entry);
         // Its own closed pane, kept out of sight while it goes, is not the
         // conversation open elsewhere.
         let returned = self.returned_close_is_hidden(entry.card);
@@ -3960,10 +3986,10 @@ fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usiz
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let score = query.score(&row.keys)?;
+            let fit = query.fit(&row.keys)?;
             let Some(scope) = scope else {
                 counts[Reach::Everywhere.index()] += 1;
-                return Some((score, index));
+                return Some((fit, index));
             };
             for reach in Reach::ALL {
                 if scope.admits(reach, &row.directory) {
@@ -3972,11 +3998,11 @@ fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usiz
             }
             scope
                 .admits(scope.reach, &row.directory)
-                .then_some((score, index))
+                .then_some((fit, index))
         })
         .collect::<Vec<_>>();
     // Stable, so equally good matches stay newest first.
-    ranked.sort_by_key(|(score, _)| *score);
+    ranked.sort_by_key(|(fit, _)| *fit);
     (ranked.into_iter().map(|(_, index)| index).collect(), counts)
 }
 

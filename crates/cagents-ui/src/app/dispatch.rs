@@ -78,10 +78,9 @@ impl Cagents {
         }
         if crate::device::is_remote() {
             match &message {
-                Message::GitUi(_)
-                | Message::ProjectUi(
-                    project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
-                ) => return ControlFlow::Break(Task::none()),
+                Message::GitUi(_) | Message::ProjectUi(project_ui::Action::AvatarLoaded { .. }) => {
+                    return ControlFlow::Break(Task::none());
+                }
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
                 Message::OpenRepository => {
                     self.chat_ui.awaiting_folder = None;
@@ -853,6 +852,9 @@ impl Cagents {
                 Task::none()
             }
             Message::Repository(RepositoryAction::OpenExternal { card, editor_id }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
                 let target = match self.cards.get(&card) {
                     Some(CardRuntime::Repository(runtime)) if runtime.can_open_external() => {
                         runtime.selected_path().map(|path| {
@@ -865,7 +867,11 @@ impl Cagents {
                     _ => None,
                 };
                 target.map_or_else(Task::none, |(path, caret)| {
-                    self.open_file_in_editor(path, caret, editor_id)
+                    self.open_file_in_editor(
+                        path,
+                        crate::external_editor::Item::File(caret),
+                        editor_id,
+                    )
                 })
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
@@ -1287,6 +1293,7 @@ impl Cagents {
             Message::UpdateUi(action) => self.update_update_ui(action),
             Message::UpdateResume(action) => self.update_update_resume(action),
             Message::MovedPane(action) => self.update_pane_follow(action),
+            Message::WorktreeRestore(action) => self.update_worktree_restore(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -1413,6 +1420,7 @@ impl Cagents {
             Message::SettingsCopyKept(kept) => self.settings_copy_kept(kept),
             Message::SettingsFileReady(ready) => self.settings_file_ready(ready),
             Message::SettingsSaved { generation, result } => {
+                let saved = result.is_ok();
                 let mut effects = Task::none();
                 let mut failure = None;
                 match result {
@@ -1468,7 +1476,8 @@ impl Cagents {
                     self.status = Some(notice);
                 }
                 self.refresh_settings_feedback();
-                effects
+                let trust = self.project_trust_saved(generation, saved);
+                Task::batch([effects, trust])
             }
             #[cfg(target_os = "linux")]
             Message::UiUpdateRechecked(request, settings, saved) => {
@@ -2205,6 +2214,7 @@ impl Cagents {
                     activation,
                 ])
             }
+            Message::ActivateNotice { notice, token } => self.open_device_notice(notice, token),
             Message::OpenBrowserFromPage(url) => self.add_browser(url),
             #[cfg(target_os = "linux")]
             Message::OpenPageWindow {
@@ -2968,6 +2978,10 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
+            Message::TrustProject { project, trusted } => {
+                self.settings.project_trust.insert(project, trusted);
+                self.save_settings_task(false)
+            }
             Message::SettingsDraftChanged { field, value } => {
                 self.queue_setting_input(field, value)
             }
@@ -3006,6 +3020,13 @@ impl Cagents {
             Message::AgentAsked { card, ask, workers } => {
                 self.put_in_agents_chat(card, *ask, &workers)
             }
+            Message::LinesAsked {
+                card,
+                focused,
+                quote,
+                target,
+                workers,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
             Message::ReviewStepFile { card, forward } => {
                 if self.modal_is_open() {
                     return Task::none();
@@ -3454,6 +3475,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3464,7 +3486,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondarySourceControlLoaded {
                 key,
@@ -3473,6 +3500,7 @@ impl Cagents {
             } => {
                 let read = key.clone();
                 let answered = result.is_ok();
+                let changed = matches!(result, Ok(SourceControlRead::Changed(_)));
                 let loaded = self.secondary_source_control_loaded(key, request, result);
                 if loaded.is_break() {
                     self.drop_unread_review(&read);
@@ -3483,7 +3511,12 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([loaded, found, self.review_read_changes(&read)])
+                let stashes = if changed {
+                    self.load_stashes(&read)
+                } else {
+                    Task::none()
+                };
+                Task::batch([loaded, found, stashes, self.review_read_changes(&read)])
             }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
@@ -3821,6 +3854,7 @@ impl Cagents {
         let sign_in_return = self.settle_sign_in_return();
         let settled_sign_ins = self.tidy_settled_sign_ins();
         projection_stage!("automation_accounts", self.sync_automation_accounts());
+        let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
@@ -3842,6 +3876,7 @@ impl Cagents {
             sign_in_return,
             settled_sign_ins,
             saved_views,
+            installs,
             start_page,
         ])
     }

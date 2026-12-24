@@ -17,6 +17,7 @@ mod end_codex;
 pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
+mod trust;
 use publish::*;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]

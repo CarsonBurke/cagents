@@ -520,6 +520,10 @@ pub enum Message {
         session: TerminalId,
         token: Option<String>,
     },
+    ActivateNotice {
+        notice: uuid::Uuid,
+        token: Option<String>,
+    },
     OpenBrowserFromPage(Url),
     /// Opens what the page in pane `opener` asked for beside it: the window
     /// it has open at that address, or a pane that opens the address afresh.
@@ -797,6 +801,12 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    /// Changes the person's answer about trusting a project, named as the
+    /// settings keep it.
+    TrustProject {
+        project: String,
+        trusted: bool,
+    },
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,
@@ -830,11 +840,21 @@ pub enum Message {
         ask: Box<pull_request_review::AgentAsk>,
         workers: Vec<TerminalId>,
     },
+    /// The same for `quote`, lines of that pull request selected on `card`
+    /// while the keyboard was in `focused`.
+    LinesAsked {
+        card: CardId,
+        focused: Option<CardId>,
+        quote: String,
+        target: Box<pull_request_review::ReviewTarget>,
+        workers: Vec<TerminalId>,
+    },
     NativeWindowAction(cosmic::app::Action),
     ChatUi(chat_ui::Action),
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),

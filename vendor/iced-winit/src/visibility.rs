@@ -75,11 +75,12 @@ impl Visibility {
 
     /// Whether an application update leaves rebuilding the window's interface
     /// to the frame that shows it, so that however many updates arrive between
-    /// two frames, the window is built and laid out once. A window that has
-    /// yet to present, or whose surface `fits_content` and so takes its size
-    /// from its interface, is rebuilt with the update.
+    /// two frames, the window is built and laid out once. That holds before the
+    /// first frame too, when a starting application is sent the most. Only a
+    /// window whose surface `fits_content`, and so takes its size from its
+    /// interface, is rebuilt with the update.
     pub fn defers_interface(&self, fits_content: bool) -> bool {
-        self.skips_frames() || (self.presented && !fits_content)
+        self.skips_frames() || !fits_content
     }
 }
 

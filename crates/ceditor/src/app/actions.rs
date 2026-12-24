@@ -445,6 +445,7 @@ impl Editor {
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
+        runtime.set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
         // Only the file this tab opens: an untitled tab shares its root with
         // every other note, and a note's choice must not reach its siblings.
         if let (Some(file), Some(language)) = (&opened.file, opened.language) {
@@ -2035,7 +2036,7 @@ impl Editor {
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            Message::Snapshot(id, result)
+            Message::Snapshot(id, Box::new(result))
         })
     }
 

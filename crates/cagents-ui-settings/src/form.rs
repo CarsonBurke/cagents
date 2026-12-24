@@ -129,6 +129,7 @@ pub enum SettingsField {
     EditorWrapLines,
     EditorWrapProse,
     DiffHideUnchanged,
+    DiffIgnoreWhitespace,
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
@@ -151,6 +152,7 @@ pub enum SettingsField {
     ResumeSessionsAfterReboot,
     CreditCagentsInCommits,
     SendProblemsBack,
+    TrustProjectsInChats,
     CheckForUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
@@ -394,6 +396,7 @@ impl SettingsField {
             Self::EditorWrapLines => "Wrap long lines",
             Self::EditorWrapProse => "Wrap Markdown and text",
             Self::DiffHideUnchanged => "Hide unchanged lines in diffs",
+            Self::DiffIgnoreWhitespace => "Ignore whitespace in diffs",
             Self::EditorFontFamily => "Font",
             Self::EditorFontSize => "Font size",
             Self::BrowserSearchUrl => "Search with",
@@ -475,6 +478,7 @@ impl SettingsField {
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
             Self::SendProblemsBack => "Send problems back to the agent",
+            Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
@@ -550,7 +554,8 @@ impl SettingsField {
             | Self::DefaultWorktreePane
             | Self::DefaultChannelPane
             | Self::CreditCagentsInCommits
-            | Self::SendProblemsBack => SettingsCategory::Projects,
+            | Self::SendProblemsBack
+            | Self::TrustProjectsInChats => SettingsCategory::Projects,
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
@@ -571,7 +576,8 @@ impl SettingsField {
             | Self::EditorSyntaxTheme
             | Self::EditorFontFamily
             | Self::EditorFontSize
-            | Self::DiffHideUnchanged => SettingsCategory::Editor,
+            | Self::DiffHideUnchanged
+            | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
             Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
@@ -854,6 +860,7 @@ pub struct SettingsDraft {
     pub(crate) editor_wrap_lines: bool,
     pub(crate) editor_wrap_prose: bool,
     pub(crate) diff_hide_unchanged: bool,
+    pub(crate) diff_ignore_whitespace: bool,
     pub(crate) editor_syntax_theme: settings::EditorSyntaxTheme,
     /// Whether each routine question is asked, as `AppSettings::asks` reads it.
     pub(crate) confirmations: BTreeMap<settings::Confirmation, bool>,
@@ -882,6 +889,7 @@ pub struct SettingsDraft {
     pub(crate) resume_sessions_after_reboot: bool,
     pub(crate) credit_cagents_in_commits: bool,
     pub(crate) send_problems_back: bool,
+    pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
@@ -1028,6 +1036,7 @@ impl SettingsDraft {
             editor_wrap_lines: settings.editor_wrap_lines,
             editor_wrap_prose: settings.editor_wrap_prose,
             diff_hide_unchanged: settings.diff_hide_unchanged,
+            diff_ignore_whitespace: settings.diff_ignore_whitespace,
             confirmations: settings::Confirmation::ALL
                 .into_iter()
                 .map(|kind| (kind, settings.asks(kind)))
@@ -1060,6 +1069,7 @@ impl SettingsDraft {
             resume_sessions_after_reboot: settings.resume_sessions_after_reboot,
             credit_cagents_in_commits: settings.credit_cagents_in_commits,
             send_problems_back: settings.send_problems_back,
+            trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
@@ -1125,6 +1135,7 @@ impl SettingsDraft {
             SettingsField::EditorWrapLines => self.editor_wrap_lines = value == "true",
             SettingsField::EditorWrapProse => self.editor_wrap_prose = value == "true",
             SettingsField::DiffHideUnchanged => self.diff_hide_unchanged = value == "true",
+            SettingsField::DiffIgnoreWhitespace => self.diff_ignore_whitespace = value == "true",
             SettingsField::Confirm(kind) => {
                 self.confirmations.insert(kind, value == "true");
             }
@@ -1185,6 +1196,7 @@ impl SettingsDraft {
                 self.resume_sessions_after_reboot = value == "true"
             }
             SettingsField::SendProblemsBack => self.send_problems_back = value == "true",
+            SettingsField::TrustProjectsInChats => self.trust_projects_in_chats = value == "true",
             SettingsField::CreditCagentsInCommits => {
                 self.credit_cagents_in_commits = value == "true"
             }
@@ -1708,6 +1720,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
             .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+        SettingsField::TrustProjectsInChats => value
+            .parse::<bool>()
+            .map(|enabled| next.trust_projects_in_chats = enabled)
+            .map_err(|_| "Choose whether chats trust your projects.".to_owned()),
         SettingsField::SendProblemsBack => value
             .parse::<bool>()
             .map(|enabled| next.send_problems_back = enabled)
@@ -1787,6 +1803,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.diff_hide_unchanged = enabled)
             .map_err(|_| "Choose whether unchanged diff lines are folded.".to_owned()),
+        SettingsField::DiffIgnoreWhitespace => value
+            .parse::<bool>()
+            .map(|enabled| next.diff_ignore_whitespace = enabled)
+            .map_err(|_| "Choose whether diffs ignore whitespace.".to_owned()),
         SettingsField::AppTheme => AppTheme::from_key(value)
             .map(|theme| next.app_theme = theme)
             .ok_or_else(|| "Choose one of the listed app themes.".to_owned()),

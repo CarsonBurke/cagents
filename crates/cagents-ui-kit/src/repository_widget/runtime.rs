@@ -30,8 +30,8 @@ impl RepositoryRuntime {
     }
 
     /// Whether this pane's files are on another computer, a device window's
-    /// device, so that what only this computer has (a language server, an
-    /// external editor, crash-recovery custody) does not apply to them.
+    /// device, so that what only this computer has (a language server,
+    /// crash-recovery custody) does not apply to them.
     pub fn files_on_device(&self) -> bool {
         !self.host.is_local()
     }
@@ -73,6 +73,7 @@ impl RepositoryRuntime {
             disk_comparison: None,
             diff_presentation: 0,
             diff_hide_unchanged: true,
+            diff_ignore_whitespace: false,
             files: FileListState::Loading,
             selected: None,
             search_mode: false,
@@ -146,6 +147,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_page_shown: Cell::new(false),
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -391,6 +393,35 @@ impl RepositoryRuntime {
         self.apply_diff_viewport(anchor);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
+    }
+
+    pub fn diff_ignore_whitespace(&self) -> bool {
+        self.diff_ignore_whitespace
+    }
+
+    /// Sets the choice without asking for the comparisons it drops, which a
+    /// pane that is still opening does itself.
+    pub fn set_diff_ignore_whitespace(&mut self, ignore: bool) {
+        if self.diff_ignore_whitespace == ignore {
+            return;
+        }
+        self.diff_ignore_whitespace = ignore;
+        // The other layout's place names a row that is about to be another.
+        let other = 1 - self.diff_mode_index();
+        self.viewports.diff[other] = None;
+        self.discard_rendered_diffs();
+    }
+
+    pub fn update_diff_ignore_whitespace(
+        &mut self,
+        card: CardId,
+        ignore: bool,
+    ) -> Task<RepositoryAction> {
+        if self.diff_ignore_whitespace == ignore {
+            return Task::none();
+        }
+        self.set_diff_ignore_whitespace(ignore);
+        self.refresh_diff_presentation(card)
     }
 
     /// Re-renders the open document page for `theme`.
@@ -708,6 +739,7 @@ impl RepositoryRuntime {
             } else {
                 u64::MAX
             },
+            basis: None,
             snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("B\n")
                 .text_snapshot(),
             snapshot: "B\n".into(),
@@ -1138,7 +1170,6 @@ impl RepositoryRuntime {
         {
             document.history.clear();
             document.saved_history_revision = document.history.revision();
-            document.reload_undo = None;
         }
     }
 
@@ -3730,12 +3761,26 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
+    /// Why no single change can be taken from the comparison on screen: it
+    /// ignores whitespace, and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+        self.diff_model()
+            .is_some_and(|model| !model.has_exact_hunks())
+            .then_some("Show whitespace to stage, revert or copy one change")
+    }
+
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert && self.hunks_current() && !self.is_saving()
+        self.hunk_offers().revert
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.is_saving()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some() && self.hunks_current() && !self.blocks_navigation()
+        self.hunk_offers().stage.is_some()
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.blocks_navigation()
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on
@@ -4377,6 +4422,7 @@ impl RepositoryRuntime {
         let cancellation = CancellationToken::new();
         let syntax_theme = self.syntax_theme;
         let font = self.editor_font;
+        let ignore_whitespace = self.diff_ignore_whitespace;
         let mode = self.wanted_working_diff_mode();
         self.working_diff.active = Some(WorkingDiffJob {
             identity: identity.clone(),
@@ -4398,8 +4444,16 @@ impl RepositoryRuntime {
                 }
                 WorkingDiffMode::Full => {
                     let after = snapshot.without_cached_text().text();
-                    build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
-                        .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                    build_working_diff(
+                        baseline,
+                        after,
+                        &source,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    )
+                    .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
                 }
             })
             .await
@@ -4653,7 +4707,7 @@ impl RepositoryRuntime {
     }
 
     pub fn can_open_external(&self) -> bool {
-        !self.standalone && self.selected.is_some() && !self.is_saving() && self.host.is_local()
+        !self.standalone && self.selected.is_some() && !self.is_saving()
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or
@@ -4868,21 +4922,41 @@ impl RepositoryRuntime {
         true
     }
 
-    /// Puts `text` over the file just opened at `path`, as unsaved edits:
+    /// Takes the unsaved text out of the buffer, for
+    /// [`RepositoryRuntime::carry_unsaved_text`] to put back once the file
+    /// is open again.
+    pub fn take_unsaved_text(&mut self) -> Option<UnsavedText> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.dirty {
+            return None;
+        }
+        let unsaved = UnsavedText {
+            text: document.content.text(),
+            base: document.edited_version(),
+            recovered: document.older_than_file() == Some(DiskVersionOrigin::Recovered),
+        };
+        self.abandon_unsaved_changes().then_some(unsaved)
+    }
+
+    /// Puts `unsaved` over the file just opened at `path`, as unsaved edits:
     /// the buffer a file held before it was renamed, carried to the name it
     /// was renamed to. Undo takes it back to the file's saved text. The
-    /// caret and scroll stay on the same text where the lines allow.
+    /// caret and scroll stay on the same text where the lines allow. If the
+    /// file has changed since the text was made, the reader is asked which
+    /// to keep.
     ///
     /// Refused, answering `false`, unless `path` is open, editable and
     /// clean, so nothing typed since it opened is replaced.
-    pub fn carry_unsaved_text(&mut self, path: &Path, text: &str) -> bool {
+    pub fn carry_unsaved_text(&mut self, path: &Path, unsaved: &UnsavedText) -> bool {
         let DocumentState::Editable(document) = &mut self.document else {
             return false;
         };
         if document.path != path || document.dirty || document.active_save.is_some() {
             return false;
         }
-        let edits = document.carry_text(text);
+        let edits = document.carry_unsaved(unsaved);
         self.push_lsp_edits(edits);
         true
     }

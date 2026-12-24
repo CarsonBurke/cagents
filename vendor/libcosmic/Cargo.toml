@@ -137,7 +137,8 @@ i18n-embed = { version = "0.16.0", features = [
     "desktop-requester",
 ] }
 i18n-embed-fl = "0.10"
-rust-embed = "8.11.0"
+# Without these a debug build names the checkout it was made in; see PATCH.md.
+rust-embed = { version = "8.11.0", features = ["debug-embed", "deterministic-timestamps"] }
 css-color = "0.2.8"
 derive_setters = "0.1.9"
 futures = "0.3"

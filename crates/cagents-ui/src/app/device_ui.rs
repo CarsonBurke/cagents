@@ -14,9 +14,7 @@ use diagnostics_and_launch::*;
 pub(super) use diagnostics_and_launch::{cli_json, diagnose, open_counterpart};
 use types::*;
 pub use types::{Action, OpenFailure, OpenedSwitch, Panel, SwitchPlacement};
-pub(super) use types::{
-    EXTERNAL_EDITORS_ARE_LOCAL, MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route,
-};
+pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_route};
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
@@ -1764,7 +1762,14 @@ impl Cagents {
                     return Task::none();
                 };
                 match row.pull_request() {
-                    Some(pr) => self.open_clicked_link(pr.url.clone()),
+                    Some(pr) => {
+                        let (number, url) = (pr.number, pr.url.clone());
+                        self.dispatch(Message::Sidebar(SidebarAction::OpenPullRequest {
+                            project_id,
+                            number,
+                            url,
+                        }))
+                    }
                     None => {
                         let worktree = Some(row.path.clone());
                         self.dispatch(Message::Sidebar(SidebarAction::CreatePullRequest {

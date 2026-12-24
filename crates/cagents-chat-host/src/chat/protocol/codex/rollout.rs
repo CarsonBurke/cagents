@@ -27,6 +27,7 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::recorded_agents;
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::turn_work::TurnWork;
 use crate::chat::{
@@ -1243,6 +1244,13 @@ fn parse_from(
                     represented: false,
                     finished: false,
                     opaque_exec: payload["type"] == "custom_tool_call" && payload["name"] == "exec",
+                    // Codex offers its own under these names, or under none,
+                    // which it also calls "functions".
+                    own: matches!(
+                        payload["namespace"].as_str().unwrap_or_default(),
+                        "" | "functions" | "multi_agent_v1" | "collaboration"
+                    ),
+                    returned: None,
                 });
             }
             RecordKind::RawOutput => turn.output(payload),
@@ -1380,6 +1388,11 @@ struct RawCall {
     represented: bool,
     finished: bool,
     opaque_exec: bool,
+    /// Whether the call may have been one of Codex's own to another agent,
+    /// rather than an MCP server's of the same name.
+    own: bool,
+    /// What it answered, whole, where it was such a call.
+    returned: Option<String>,
 }
 
 impl RawCall {
@@ -1388,12 +1401,43 @@ impl RawCall {
             return false;
         };
         superseded_by(name) == Some(kind)
-            || (name == "spawn_agent" && kind == Recorded::SubAgentActivity)
+            || (kind == Recorded::SubAgentActivity
+                && match item["kind"].as_str() {
+                    Some("started") => name == "spawn_agent",
+                    Some("interacted") => {
+                        matches!(name.as_str(), "send_message" | "followup_task")
+                    }
+                    Some("interrupted") => {
+                        matches!(name.as_str(), "interrupt_agent" | "stop_agent")
+                    }
+                    _ => false,
+                })
             || (kind == Recorded::McpToolCall
                 && item["tool"].as_str().is_some_and(|tool| {
                     name.strip_suffix(tool)
                         .is_some_and(|prefix| prefix.ends_with("__"))
                 }))
+    }
+}
+
+impl RawCall {
+    /// The call as the chat shows it, with its place: one to another agent
+    /// says what it did, as it did live.
+    fn shown(mut self) -> (usize, Item) {
+        if self.own
+            && let ItemContent::Tool {
+                name,
+                input,
+                status: ToolStatus::Succeeded,
+                ..
+            } = &self.item.content
+            && let Some((role, content)) =
+                recorded_agents::call(name, input, self.returned.as_deref())
+        {
+            self.item.role = role;
+            self.item.content = content;
+        }
+        (self.at, self.item)
     }
 }
 
@@ -1414,12 +1458,15 @@ impl RawTurn {
         call.finished = true;
         if let ItemContent::Tool {
             name,
+            input,
             output,
             status,
-            ..
         } = &mut call.item.content
         {
             let text = value_text(&payload["output"]);
+            if call.own && recorded_agents::call(name, input, None).is_some() {
+                call.returned = Some(text.clone());
+            }
             // Codex's reply to a model that named a tool it doesn't have,
             // which nothing ran: a failure, said in the reader's words.
             if ["unsupported call: ", "unsupported custom tool call: "]
@@ -1441,7 +1488,7 @@ impl RawTurn {
             Some("ImageView") => Recorded::ImageView,
             Some("WebSearch") => Recorded::WebSearch,
             Some("CollabAgentToolCall") => Recorded::CollabAgentToolCall,
-            Some("SubAgentActivity") if item["kind"] == "started" => Recorded::SubAgentActivity,
+            Some("SubAgentActivity") => Recorded::SubAgentActivity,
             Some("McpToolCall") => Recorded::McpToolCall,
             _ => return,
         };
@@ -1482,7 +1529,7 @@ impl RawTurn {
                 // running more work. Only the wrapper's own output lets
                 // its attributed children replace it.
                 .filter(|call| !call.represented || (call.opaque_exec && !call.finished))
-                .map(|call| (call.at, call.item)),
+                .map(RawCall::shown),
         );
     }
 }
@@ -1565,12 +1612,14 @@ fn agent_message(payload: &Value) -> Option<(Role, ItemContent)> {
 /// - CollabAgentToolCall: spawn_agent, send_input, wait, wait_agent,
 ///   close_agent, resume_agent.
 ///
-/// A SubAgentActivity item with kind "started" also supersedes spawn_agent.
+/// A SubAgentActivity item also supersedes the call it records: spawn_agent
+/// for one of kind "started", send_message or followup_task for "interacted"
+/// and interrupt_agent or stop_agent for "interrupted".
 /// An McpToolCall supersedes raw names ending in "__" + its tool name,
 /// with or without an mcp__ prefix. RawTurn handles these additional rules.
-/// Every other name, including update_plan, send_message, followup_task and
-/// sleep, has no superseding kind. Keeping an unknown call twice is safer
-/// than hiding work that no item describes.
+/// Every other name, including update_plan and sleep, has no superseding
+/// kind. Keeping an unknown call twice is safer than hiding work that no
+/// item describes.
 fn superseded_by(raw_name: &str) -> Option<Recorded> {
     match raw_name {
         "shell" | "container.exec" | "local_shell" | "shell_command" | "exec_command" | "exec"
@@ -1711,19 +1760,7 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
                 status()
             },
         },
-        "CollabAgentToolCall" => ItemContent::Tool {
-            name: "Agent".into(),
-            input: item["tool"].as_str().unwrap_or_default().into(),
-            output: String::new(),
-            status: status(),
-        },
-        "SubAgentActivity" if item["kind"] == "started" => ItemContent::Tool {
-            name: "Agent".into(),
-            input: item["agent_path"].as_str().unwrap_or_default().into(),
-            output: String::new(),
-            status: ToolStatus::Succeeded,
-        },
-        "SubAgentActivity" => return None,
+        "CollabAgentToolCall" | "SubAgentActivity" => return recorded_agents::item(item),
         "WebSearch" => ItemContent::WebSearch {
             query: item["query"].as_str().unwrap_or_default().into(),
             results: Vec::new(),
@@ -2530,7 +2567,7 @@ mod tests {
                 "command cargo test",
                 "command cargo clippy",
                 "tool exec",
-                "tool spawn_agent",
+                "tool spawnAgent",
                 "New checks pass.",
                 "Tidy up",
                 "tool plan",
@@ -2771,9 +2808,9 @@ mod tests {
         assert_eq!(
             tool_summary(&rollout),
             [
-                "tool spawn_agent",
+                "tool spawnAgent",
                 "command cargo test",
-                "tool wait_agent",
+                "tool wait",
                 "command cargo clippy",
                 "tool update_plan",
             ]
@@ -2799,11 +2836,75 @@ mod tests {
         assert_eq!(
             tool_summary(&rollout),
             [
-                "tool Agent",
-                "tool send_message",
+                "tool spawnAgent",
+                "tool sendMessage",
                 "command cargo test",
-                "tool followup_task",
+                "tool followupTask",
                 "tool sleep",
+            ]
+        );
+    }
+
+    /// A message and a stop leave one row each, and one Codex did not carry
+    /// out keeps the call that says why.
+    #[test]
+    fn each_step_with_another_agent_shows_once() {
+        let call = |id: &str, name: &str, arguments: &str| json!({"type":"response_item","payload":{"type":"function_call","call_id":id,"namespace":"collaboration","name":name,"arguments":arguments}});
+        let returned = |id: &str, output: &str| json!({"type":"response_item","payload":{"type":"function_call_output","call_id":id,"output":output}});
+        let activity = |id: &str, kind: &str| {
+            completed(
+                json!({"type":"SubAgentActivity","id":id,"kind":kind,"agent_thread_id":"thread-a","agent_path":"/root/review"}),
+            )
+        };
+        let rollout = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            call(
+                "a",
+                "send_message",
+                r#"{"target":"review","message":"gAAAA"}"#,
+            ),
+            activity("a", "interacted"),
+            returned("a", ""),
+            call("b", "wait_agent", "{}"),
+            returned("b", r#"{"message":"Wait completed.","timed_out":false}"#),
+            activity("turn-completed:1", "completed"),
+            call("c", "interrupt_agent", r#"{"target":"review"}"#),
+            activity("c", "interrupted"),
+            returned("c", r#"{"previous_status":"running"}"#),
+            call(
+                "d",
+                "followup_task",
+                r#"{"target":"gone","message":"gAAAA"}"#,
+            ),
+            returned("d", "agent with id gone not found"),
+            call("e", "stop_agent", r#"{"target":"review"}"#),
+            activity("e", "interrupted"),
+            returned("e", ""),
+            // Another server's tool of the same name is not Codex's.
+            json!({"type":"response_item","payload":{"type":"function_call","namespace":"mcp__mail","name":"send_message","arguments":"{}"}}),
+        ]);
+        let steps = parse(rollout.as_bytes())
+            .into_iter()
+            .map(|item| match item.content {
+                ItemContent::Tool {
+                    name,
+                    input,
+                    status,
+                    ..
+                } => (name, input, status),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        let step = |name: &str, input: &str, status| (name.into(), input.into(), status);
+        assert_eq!(
+            steps,
+            [
+                step("sendMessage", "", ToolStatus::Succeeded),
+                step("wait", "", ToolStatus::Succeeded),
+                step("interruptAgent", "", ToolStatus::Succeeded),
+                step("followupTask", "", ToolStatus::Failed),
+                step("interruptAgent", "", ToolStatus::Succeeded),
+                step("send_message", "{}", ToolStatus::Succeeded),
             ]
         );
     }
@@ -2818,7 +2919,7 @@ mod tests {
                 json!({"type":"SubAgentActivity","id":"agent-finished","kind":"finished","agent_path":"/root/review"}),
             ),
         ]);
-        assert_eq!(tool_summary(&rollout), ["tool spawn_agent"]);
+        assert_eq!(tool_summary(&rollout), ["tool spawnAgent"]);
     }
 
     #[test]

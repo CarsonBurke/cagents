@@ -522,8 +522,8 @@ async fn run(task: Task<Message>) {
     }
 }
 
-/// A checkout that has a pull request opens it on GitHub rather than
-/// offering to create another.
+/// A checkout that has a pull request opens it, in the app or on GitHub as the
+/// setting says, rather than offering to create another.
 #[tokio::test]
 async fn a_device_checkout_with_a_pull_request_opens_it() {
     let mut device = Device::new();
@@ -538,13 +538,32 @@ async fn a_device_checkout_with_a_pull_request_opens_it() {
         .and_then(|row| row.pull_request())
         .map(|pr| pr.url.clone())
         .expect("the checkout's pull request");
-    let task = device
+    let open = |device: &mut Device| {
+        let worktree_id = Some(device.worktree_id(&linked));
+        device
+            .app
+            .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
+                project_id: device.project_id,
+                worktree_id,
+            })
+    };
+
+    drop(open(&mut device));
+    let reviewed: Vec<_> = device
         .app
-        .route_device_sidebar_action(device_ui::SidebarRoute::PullRequest {
-            project_id: device.project_id,
-            worktree_id: Some(device.worktree_id(&linked)),
-        });
-    run(task).await;
+        .cards
+        .values()
+        .filter_map(|card| match card {
+            CardRuntime::PullRequests(pane) => pane.review.target(),
+            _ => None,
+        })
+        .map(|target| target.pull_request.number)
+        .collect();
+    assert_eq!(reviewed, [7]);
+    assert!(opened.lock().unwrap().is_empty());
+
+    device.app.settings.pull_request_open_target = crate::settings::PullRequestOpenTarget::Link;
+    run(open(&mut device)).await;
     assert_eq!(*opened.lock().unwrap(), vec![url]);
     assert!(device.app.dialogs.pull_request.is_none());
 }

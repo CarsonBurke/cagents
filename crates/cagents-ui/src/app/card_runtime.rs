@@ -405,6 +405,8 @@ pub(super) struct PullRequestPane {
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
+    /// Lines of it on their way to the chat of whoever made it.
+    pub(super) asking_about: Vec<String>,
 }
 
 impl PullRequestPane {

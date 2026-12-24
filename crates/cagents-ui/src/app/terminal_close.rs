@@ -1684,6 +1684,12 @@ impl Cagents {
             (!replacing || kept)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
+                // Reopened, an install would download and run its script again.
+                && !matches!(
+                    &card.kind,
+                    CardKind::Terminal(session)
+                        if crate::account::install::installs(&session.launch).is_some()
+                )
                 && self.conversation_open_elsewhere(card).is_none()
         }) {
             // A pane closed again holding the same conversation, as one a

@@ -1,6 +1,6 @@
 //! Lines of code a message is about, folded to one chip each.
 //!
-//! A quote is part of the message's text, as `Ask an agent` writes it: where
+//! A quote is part of the message's text, as `Ask about these lines` writes it: where
 //! the lines are, then the lines in a fence. That text is what is saved,
 //! queued and sent, so an agent reads it whole and a phone or an older window
 //! shows it. Only the message box and the message as shown take it apart, and

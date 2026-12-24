@@ -15,6 +15,9 @@ pub struct History<Editor> {
     checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
     recovery_source: RecoverySource,
     browse: Option<Browse<Editor>>,
+    /// Drafts that edited prompts took the place of, oldest first. A walk
+    /// meets them between the sent prompts and the recoverable submissions.
+    set_aside: Vec<Prompt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -66,6 +69,7 @@ impl<Editor> Default for History<Editor> {
             checkpointed: BTreeMap::new(),
             recovery_source: RecoverySource::Unscoped(None),
             browse: None,
+            set_aside: Vec::new(),
         }
     }
 }
@@ -84,7 +88,9 @@ impl<Editor> History<Editor> {
     pub fn navigation(&self, on_first_line: bool) -> (bool, bool) {
         let browsing = self.is_browsing();
         (
-            (!self.entries.is_empty() || !self.current_recoverable().is_empty())
+            (!self.entries.is_empty()
+                || !self.set_aside.is_empty()
+                || !self.current_recoverable().is_empty())
                 && (browsing || on_first_line),
             browsing,
         )
@@ -100,6 +106,51 @@ impl<Editor> History<Editor> {
 
     pub fn take_draft_attachments(&mut self) -> Option<Vec<Attachment>> {
         self.take_draft().map(|draft| draft.attachments)
+    }
+
+    /// Makes the recalled prompt the draft, as editing it does. The draft it
+    /// replaces joins those that wait; one recalled from among them waits no
+    /// longer.
+    pub fn adopt_recalled(&mut self, text: impl FnOnce(&Editor) -> String) {
+        let Some(Browse { index, draft }) = self.browse.take() else {
+            return;
+        };
+        if let Some(waiting) = index
+            .checked_sub(self.entries.len())
+            .filter(|waiting| *waiting < self.set_aside.len())
+        {
+            self.set_aside.remove(waiting);
+        }
+        let prompt = Prompt {
+            text: text(&draft.editor),
+            attachments: draft.attachments,
+        };
+        // Files alone went along with the recalled prompt.
+        if !prompt.text.trim().is_empty()
+            || prompt
+                .attachments
+                .iter()
+                .any(|attachment| attachment.reference.is_some())
+        {
+            self.set_aside.push(prompt);
+        }
+    }
+
+    /// Drafts that wait for the prompts edited in their place to be sent,
+    /// oldest first.
+    pub fn set_aside(&self) -> &[Prompt] {
+        &self.set_aside
+    }
+
+    /// Takes back the draft set aside last, unless its files were all it had
+    /// left and have been sent since.
+    pub fn take_set_aside(&mut self) -> Option<Prompt> {
+        while let Some(prompt) = self.set_aside.pop() {
+            if !prompt.text.trim().is_empty() || !prompt.attachments.is_empty() {
+                return Some(prompt);
+            }
+        }
+        None
     }
 
     /// Consecutive sends of the same text and files form one history entry.
@@ -150,7 +201,7 @@ impl<Editor> History<Editor> {
             prompt.attachments,
         );
         self.browse = Some(Browse {
-            index: self.entries.len() + index,
+            index: self.first_recoverable() + index,
             draft,
         });
     }
@@ -192,15 +243,16 @@ impl<Editor> History<Editor> {
     ) -> Option<Draft<Editor>> {
         let source = RecoverySource::Named(scope.clone());
         let mut restore = None;
+        let first = self.first_recoverable();
         if self.recovery_source == source
             && let Some(browse) = &mut self.browse
-            && let Some(index) = browse.index.checked_sub(self.entries.len())
+            && let Some(index) = browse.index.checked_sub(first)
         {
             let current = self.recoverable.get(&source).and_then(|old| old.get(index));
             if let Some(index) =
                 current.and_then(|current| prompts.iter().position(|prompt| prompt == current))
             {
-                browse.index = self.entries.len() + index;
+                browse.index = first + index;
             } else {
                 restore = self.take_draft();
             }
@@ -238,17 +290,22 @@ impl<Editor> History<Editor> {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Where a walk meets the recoverable submissions.
+    fn first_recoverable(&self) -> usize {
+        self.entries.len() + self.set_aside.len()
+    }
+
     pub fn recalling_recoverable(&self) -> bool {
         self.browse
             .as_ref()
-            .is_some_and(|browse| browse.index >= self.entries.len())
+            .is_some_and(|browse| browse.index >= self.first_recoverable())
     }
 
     pub fn update_recalled_submission(&mut self, text: String, attachments: Vec<Attachment>) {
         let Some(index) = self
             .browse
             .as_ref()
-            .and_then(|browse| browse.index.checked_sub(self.entries.len()))
+            .and_then(|browse| browse.index.checked_sub(self.first_recoverable()))
         else {
             return;
         };
@@ -261,25 +318,39 @@ impl<Editor> History<Editor> {
         }
     }
 
-    /// Files submitted with a recalled prompt are consumed from the draft.
-    /// Its inline images still belong to its own text.
+    /// Files submitted with a recalled or edited prompt are consumed from
+    /// the drafts that wait. Their inline images still belong to their text.
     pub fn finish_send(&mut self, sent: &[Attachment]) -> Option<Draft<Editor>> {
-        let Browse { index, mut draft } = self.browse.take()?;
-        if let Some(recovered) = index.checked_sub(self.entries.len()) {
-            // The newly submitted prompt owns the recovered entry, including
-            // any edits. Its files have no claim on the parked draft's files.
-            if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
-                prompts.remove(recovered);
+        let first_recoverable = self.first_recoverable();
+        let mut draft = None;
+        if let Some(browse) = self.browse.take() {
+            if let Some(recovered) = browse.index.checked_sub(first_recoverable) {
+                // The newly submitted prompt owns the recovered entry, including
+                // any edits. Its files have no claim on the parked draft's files.
+                if let Some(prompts) = self.recoverable.get_mut(&self.recovery_source) {
+                    prompts.remove(recovered);
+                }
+                return Some(browse.draft);
             }
-            return Some(draft);
+            if let Some(waiting) = browse.index.checked_sub(self.entries.len()) {
+                self.set_aside.remove(waiting);
+            }
+            draft = Some(browse.draft);
         }
-        draft.attachments.retain(|attachment| {
-            attachment.reference.is_some()
-                || !sent
-                    .iter()
-                    .any(|gone| gone.reference.is_none() && gone.path == attachment.path)
-        });
-        Some(draft)
+        for attachments in self
+            .set_aside
+            .iter_mut()
+            .map(|prompt| &mut prompt.attachments)
+            .chain(draft.iter_mut().map(|draft| &mut draft.attachments))
+        {
+            attachments.retain(|attachment| {
+                attachment.reference.is_some()
+                    || !sent
+                        .iter()
+                        .any(|gone| gone.reference.is_none() && gone.path == attachment.path)
+            });
+        }
+        draft
     }
 
     /// Capture the live draft only when entering history and return it
@@ -289,7 +360,7 @@ impl<Editor> History<Editor> {
         older: bool,
         capture: impl FnOnce() -> Draft<Editor>,
     ) -> Step<'_, Editor> {
-        let available = self.entries.len() + self.current_recoverable().len();
+        let available = self.first_recoverable() + self.current_recoverable().len();
         match (&mut self.browse, older) {
             (None, true) => {
                 let Some(index) = available.checked_sub(1) else {
@@ -310,10 +381,14 @@ impl<Editor> History<Editor> {
         }
         let browse = self.browse.as_ref().expect("active history walk");
         let Some(prompt) = self.entries.get(browse.index) else {
-            let recovered = &self.current_recoverable()[browse.index - self.entries.len()];
+            let unsent = browse.index - self.entries.len();
+            let held = self
+                .set_aside
+                .get(unsent)
+                .unwrap_or_else(|| &self.current_recoverable()[unsent - self.set_aside.len()]);
             return Step::Recall {
-                text: &recovered.text,
-                attachments: recovered.attachments.clone(),
+                text: &held.text,
+                attachments: held.attachments.clone(),
             };
         };
         Step::Recall {
@@ -436,6 +511,19 @@ impl<Editor> History<Editor> {
     }
 }
 
+/// Whether `later`, the reader's item right after `earlier`, is another part of
+/// the same message. Where their IDs don't say, a file goes with what it
+/// follows: an agent that speaks ACP shows a message's words, then its files.
+pub fn one_message(provider: Provider, earlier: &chat::Item, later: &chat::Item) -> bool {
+    match (
+        message_key(provider, &earlier.id),
+        message_key(provider, &later.id),
+    ) {
+        (None, None) => matches!(later.content, ItemContent::Image { .. }),
+        (earlier, later) => earlier == later,
+    }
+}
+
 /// The last message the reader sent, as the composer would send it again.
 /// `None` when the conversation no longer has all of it, such as a document
 /// kept only by its title: what is left would be another message.
@@ -444,12 +532,13 @@ pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt
         item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
     };
     let last = items.iter().rposition(|item| typed(item))?;
-    let key = |item: &chat::Item| message_key(provider, &item.id).map(str::to_owned);
-    let carrier = key(&items[last]);
-    let first = items[..last]
-        .iter()
-        .rposition(|item| carrier.is_none() || !typed(item) || key(item) != carrier)
-        .map_or(0, |before| before + 1);
+    let mut first = last;
+    while first > 0
+        && typed(&items[first - 1])
+        && one_message(provider, &items[first - 1], &items[first])
+    {
+        first -= 1;
+    }
     let mut text = None;
     let mut attachments = Vec::new();
     for item in &items[first..=last] {
@@ -535,6 +624,26 @@ mod tests {
             items.insert(5, item("c:3", user, file("", None)));
             assert_eq!(last_sent(Provider::Claude, &items), None);
             assert_eq!(last_sent(Provider::Claude, &[]), None);
+
+            // IDs that don't group a message leave its files with its words.
+            let picture = || {
+                file(
+                    &sent_image.path.to_string_lossy(),
+                    sent_image.reference.clone(),
+                )
+            };
+            let items = [
+                item("acp-1", user, said("Earlier")),
+                item("acp-2", user, said("Look at this")),
+                item("acp-3", user, picture()),
+            ];
+            assert_eq!(
+                last_sent(Provider::Antigravity, &items),
+                Some(Prompt {
+                    text: "Look at this".into(),
+                    attachments: vec![sent_image.clone()],
+                })
+            );
         });
     }
 
@@ -598,6 +707,72 @@ mod tests {
             assert_eq!(draft.attachments, [draft_image, kept_file]);
             assert!(!history.is_browsing());
         });
+    }
+
+    #[test]
+    fn replaced_drafts_wait_until_the_edited_prompts_are_sent() {
+        let notes = Attachment::file("/fixture/notes.txt");
+        let mut history = History::<String>::default();
+        history.remember("sent".into(), Vec::new());
+        // Recalls the newest prompt or waiting draft, `steps` times.
+        let recall = |history: &mut History<String>, draft: &str, steps: usize| {
+            let mut shown = String::new();
+            for _ in 0..steps {
+                let Step::Recall { text, .. } = history.step(true, || Draft {
+                    editor: draft.to_owned(),
+                    attachments: vec![notes.clone()],
+                }) else {
+                    panic!("something older to recall")
+                };
+                shown = text.to_owned();
+            }
+            shown
+        };
+        // Nothing but files, which went with the recalled prompt.
+        assert_eq!(recall(&mut history, " ", 1), "sent");
+        history.adopt_recalled(String::clone);
+        assert!(history.set_aside().is_empty());
+
+        assert_eq!(recall(&mut history, "first", 1), "sent");
+        history.adopt_recalled(String::clone);
+        assert_eq!(recall(&mut history, "second", 2), "sent");
+        history.adopt_recalled(String::clone);
+        let waiting = |history: &History<String>| {
+            let prompts = history.set_aside().iter();
+            prompts
+                .map(|prompt| prompt.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waiting(&history), ["first", "second"]);
+
+        // Writing on in one makes it the draft, and the other one waits.
+        assert_eq!(recall(&mut history, "third", 2), "first");
+        history.adopt_recalled(String::clone);
+        assert_eq!(waiting(&history), ["second", "third"]);
+        assert!(!history.is_browsing());
+
+        // A refused submission stands apart, however many drafts wait.
+        history.remember_recoverable("refused".into(), Vec::new());
+        assert_eq!(recall(&mut history, "fourth", 1), "refused");
+        assert!(history.recalling_recoverable());
+        assert_eq!(history.finish_send(&[]).unwrap().editor, "fourth");
+        assert_eq!(waiting(&history), ["second", "third"]);
+
+        // One sent as it stands is not given back as well, and files sent
+        // leave every draft that waits.
+        assert_eq!(recall(&mut history, "fourth", 1), "third");
+        assert!(!history.recalling_recoverable());
+        let sent = history.finish_send(std::slice::from_ref(&notes)).unwrap();
+        assert_eq!(
+            (sent.editor.as_str(), sent.attachments.len()),
+            ("fourth", 0)
+        );
+        let second = history.take_set_aside().unwrap();
+        assert_eq!(
+            (second.text.as_str(), second.attachments.len()),
+            ("second", 0)
+        );
+        assert!(history.take_set_aside().is_none());
     }
 
     #[test]

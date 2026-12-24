@@ -1622,7 +1622,13 @@ impl Cagents {
         self.set_residency(card, Residency::Hibernated);
         // A Codex ended for chat was asked to, and its conversation opens next.
         let intentional = intentional || self.codex_ending_for_chat(card);
-        if !already_ended && !intentional && (exit_code != 0 || signal.is_some()) {
+        // An install says how it went once its agent has been looked for.
+        let installs = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::account::install::installs(&session.launch).is_some()
+        );
+        if !already_ended && !intentional && !installs && (exit_code != 0 || signal.is_some()) {
             match self.card_signs_in_to(card) {
                 // In view, it says so itself, with the way to start it over.
                 Some(_) if self.workspace.visibility(card) == Some(VisibilityClass::Visible) => {}

@@ -4,9 +4,9 @@ use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "ui")]
-use super::ssh_diagnostics::network_failure;
 use super::ssh_diagnostics::ssh_remedy;
+#[cfg(feature = "ui")]
+use super::ssh_diagnostics::{hung_up_before_login, network_failure};
 use super::{Device, Reached, answer_wait, ssh_command_hint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +80,18 @@ pub fn may_be_asleep(reachability: Option<Reachability>, message: &str) -> bool 
         && (network_failure(message)
             || message.contains(&UnreachableReason::TimedOut.to_string())
             || message.contains(&UnreachableReason::PeerOffline.to_string()))
+}
+
+/// Whether `message`, with which a device that was just found awake couldn't
+/// be used, fits one still getting ready: its SSH server hung up before any
+/// login, or nothing there answered yet.
+#[cfg(feature = "ui")]
+pub fn may_be_waking(reachability: Option<Reachability>, message: &str) -> bool {
+    match reachability {
+        Some(Reachability::Unresponsive) => true,
+        Some(Reachability::Unreachable) => hung_up_before_login(message),
+        None => false,
+    }
 }
 
 pub fn reachability_kind(error: &io::Error) -> Option<Reachability> {

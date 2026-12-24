@@ -646,6 +646,10 @@ pub(super) fn notice_device_copy_id(id: u64, choice: &str) -> String {
     format!("chrome.notices.device-copy.{choice}.{id}")
 }
 
+pub(super) fn notice_restore_id(id: u64) -> String {
+    format!("chrome.notices.restore.{id}")
+}
+
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
@@ -2102,7 +2106,7 @@ impl Cagents {
                     entry.id,
                     self.refresh_ui.focused && unread && !self.modal_is_open(),
                 )
-            } else if entry.notice.key == Some(super::NoticeKey::DiskFull) {
+            } else if entry.notice.key == Some(super::NoticeKey::DiskNearlyFull) {
                 notice_visibility::observe(
                     body,
                     entry.id,
