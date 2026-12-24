@@ -694,6 +694,10 @@ impl Cagents {
             Message::DeviceGitHubRead { project_id, result } => {
                 self.device_github_read(project_id, result)
             }
+            Message::DeviceStatusesRead { project_id, result } => {
+                self.device_statuses_read(project_id, result);
+                Task::none()
+            }
             Message::RepositoryIdentified {
                 project_id,
                 repository,
@@ -879,21 +883,15 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                let Some(key) = self.staging_worktree(card, stage) else {
                     return Task::none();
                 };
-                let Some(source) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                else {
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
                 let Some(selection) = runtime.selected_staging_selection(stage) else {
                     return Task::none();
                 };
-                let key = source.key.clone();
                 self.dispatch(Message::Sidebar(if stage {
                     SidebarAction::Stage {
                         key,
@@ -910,16 +908,10 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+                let Some(key) = self.staging_worktree(card, stage) else {
                     return Task::none();
                 };
-                let Some(key) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
-                    .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-                    .map(|source| source.key.clone())
-                else {
+                let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
                     return Task::none();
                 };
                 match runtime.hunk_staging(&hunk, stage) {

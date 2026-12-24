@@ -40,7 +40,10 @@ const PERMISSION_MODES: [(&str, &str); 6] = [
     ),
     ("Auto", "Claude checks each action and blocks risky ones"),
     ("Plan", "Explore and plan before making changes"),
-    ("Don't ask", "Block actions that are not already allowed"),
+    (
+        "Allowed actions only",
+        "Block actions that are not already allowed",
+    ),
     ("YOLO", "Skip approval checks"),
 ];
 const MODEL_OPTIONS: [(&str, Option<&str>, Option<&str>); 6] = [

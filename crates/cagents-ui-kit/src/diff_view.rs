@@ -2683,7 +2683,7 @@ pub(crate) fn diff_request(
 ) -> Result<DiffRequest, String> {
     Ok(DiffRequest {
         worktree: worktree.to_path_buf(),
-        basis: basis.clone(),
+        basis: basis.to_read(),
         path: RepoPath::parse(relative_path).map_err(|error| error.to_string())?,
         old_path: previous_path
             .map(RepoPath::parse)

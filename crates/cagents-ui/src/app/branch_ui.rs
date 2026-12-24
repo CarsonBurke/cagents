@@ -627,7 +627,7 @@ impl Cagents {
                 let position = branch.review_position(&path);
                 return Some((source.key.clone(), ReviewScope::Branch, position));
             }
-            DiffBasis::PullRequest { .. } => return None,
+            DiffBasis::PullRequest { .. } | DiffBasis::PullRequestSince { .. } => return None,
         };
         let position = source.review_position(&scope, &path)?;
         Some((source.key.clone(), scope, position))

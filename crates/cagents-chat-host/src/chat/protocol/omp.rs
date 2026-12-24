@@ -2045,7 +2045,7 @@ impl Omp {
                         Choice {
                             id: "submit".into(),
                             label: if method == "confirm" {
-                                "Confirm"
+                                crate::chat::CONFIRM
                             } else {
                                 "Submit"
                             }
