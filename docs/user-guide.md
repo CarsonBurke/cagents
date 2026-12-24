@@ -1312,6 +1312,17 @@ worktree. When those are present, only `--discard` removes it. `--discard`
 deletes everything the worktree alone holds, including commits that no branch
 or tag holds. `--snapshot` makes no snapshot when nothing is unsaved.
 
+Commits you made in the worktree and then moved away from, by a `git reset`, a
+rebase or leaving a detached HEAD, are kept as well, unless you `--discard`. If
+nothing else holds them, the removal takes a snapshot for them, whether or not
+you asked for one. When the branch stays, its own reflog holds what it moved away
+from, and Git drops that in time, as always. Changes you staged but never
+committed, and then unstaged or replaced, are not kept.
+
+If those commits can't be read, the worktree stays. `--discard` removes it
+without them and without anything unsaved in it, so commit what you want to keep
+on a branch first.
+
 ```sh
 cagents work rm fix/login --dry-run          # the plan; removes nothing
 cagents work rm fix/login --yes              # remove when nothing would be lost
@@ -1337,7 +1348,7 @@ cagents work rm --landed --yes                   # remove them, keeping their br
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
 
-It never saves or discards anything. A worktree stays if:
+It never discards unsaved work. A worktree stays if:
 
 - removing it would lose something, including ignored files outside folders
   that tools recreate, such as `node_modules` and `target`
@@ -1352,8 +1363,8 @@ It never saves or discards anything. A worktree stays if:
 Each worktree is removed on its own plan, so one that changes in the meantime
 is left alone. If any can't be removed, the others still are, and the command
 names those and fails. Remove a worktree that stays by naming its branch.
-Commits only its own reflog still reaches, such as those a `git reset --hard`
-left behind, go with a worktree, as they do when Git removes one.
+Commits only its own reflog still reaches, such as those left behind on a
+detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays.
 
 ### Delete finished worktrees by themselves
 
@@ -1374,7 +1385,9 @@ A worktree goes only if all of this holds:
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files or ignored files outside folders that tools recreate
 
-Its branch always stays, so `git worktree add` brings the worktree back. Files
+Its branch always stays, so `git worktree add` brings the worktree back. Commits
+you had moved away from there are kept in a snapshot if nothing else holds them;
+`cagents work snapshots` lists it. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
 not kept.
 
@@ -1415,7 +1428,9 @@ Only you can restore a worktree, not an agent.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
-on the device it was taken on.
+on the device it was taken on. If it also keeps commits the worktree had moved
+away from, restoring says so, and `git log 'REF^2^@' --not HEAD` in the restored
+worktree lists them.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress

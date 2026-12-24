@@ -111,7 +111,7 @@ fn human(restored: &Restored) -> String {
     if let Some(branch) = &restored.branch {
         text.push_str(&format!(" on {}", super::super::format::plain(branch)));
     }
-    text.push_str(" with its unsaved work. Ignored files such as .env were not kept.");
+    text.push_str(" with what its snapshot kept. Ignored files such as .env were not kept.");
     if let Some(note) = &restored.note {
         text.push_str(&format!("\n{}.", super::super::format::plain(note)));
     }
@@ -156,13 +156,13 @@ mod tests {
         };
         assert_eq!(
             human(&restored),
-            "Restored /project/wt on feature with its unsaved work. Ignored files such as .env were not kept."
+            "Restored /project/wt on feature with what its snapshot kept. Ignored files such as .env were not kept."
         );
         restored.branch = None;
         restored.note = Some("feature has moved on".into());
         assert_eq!(
             human(&restored),
-            "Restored /project/wt with its unsaved work. Ignored files such as .env were not kept.\nfeature has moved on."
+            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nfeature has moved on."
         );
     }
 }

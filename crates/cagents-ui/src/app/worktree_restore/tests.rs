@@ -203,4 +203,12 @@ fn the_report_says_what_came_back_and_what_did_not() {
 
     let moved = report(&[(deleted("a"), Ok(restored(Some("a has moved on"))))]);
     assert_eq!(moved.details.as_deref(), Some("a: a has moved on."));
+
+    let worktree_deletion::Answer::Reviewed(clean) = worktree_deletion::Answer::clean() else {
+        unreachable!()
+    };
+    let mut nothing_unsaved = deleted("a");
+    nothing_unsaved.saved = Saved::from_review(&clean, Some("refs/snapshot".into())).unwrap();
+    let back = report(&[(nothing_unsaved, Ok(restored(None)))]);
+    assert_eq!(back.message.to_string(), "Restored a.");
 }

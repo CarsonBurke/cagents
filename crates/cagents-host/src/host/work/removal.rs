@@ -27,6 +27,11 @@ const CHANGED: &str = "The worktree changed since its removal plan; review the n
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
 
+/// What the way out costs when the commits a worktree moved away from can't be
+/// kept.
+const DISCARDING: &str = "removes it without them and without anything unsaved in it. To keep \
+     that, commit it on a branch first.";
+
 /// A card's worktree, with what its content is judged against.
 pub(super) struct Subject {
     pub(super) item: Item,
@@ -134,12 +139,21 @@ impl Handle {
                         return Err(WRITTEN_MEANWHILE.into());
                     }
                     checked = Ok(found);
-                    let save = keep == Keep::Snapshot;
-                    confirm_content(request, &removal.token, save, &mut snapshot, cancellation)
-                        .map_err(|error| match error {
-                            ContentError::Changed => CHANGED.into(),
-                            error => error.to_string(),
-                        })
+                    confirm_content(
+                        request,
+                        &removal.token,
+                        keep,
+                        !removal.delete_branch,
+                        &mut snapshot,
+                        cancellation,
+                    )
+                    .map_err(|error| match error {
+                        ContentError::Changed => CHANGED.into(),
+                        ContentError::Abandoned(_) if matches!(care, Care::Accepted) => {
+                            format!("{error}. `--discard` {DISCARDING}")
+                        }
+                        error => error.to_string(),
+                    })
                 })?;
                 // From here it goes on to the end, so this is the last moment
                 // to stop it.
@@ -152,9 +166,14 @@ impl Handle {
             matches!(care, Care::Accepted),
         );
         if let Err(error) = removed {
+            // What stopped it may be that the daemon is about to stop.
+            let cancellation = &CancellationToken::new();
+            let snapshot = snapshot.filter(|snapshot| {
+                keep == Keep::Snapshot || !forget_in(&request.path, snapshot, cancellation)
+            });
             return Err(match snapshot {
                 Some(snapshot) => format!(
-                    "{}. Its unsaved work is also saved in {}",
+                    "{}. What it held is also saved in {}",
                     error.trim_end_matches('.'),
                     snapshot.refname
                 ),
@@ -314,24 +333,60 @@ impl Handle {
 }
 
 /// Confirms under the removal's locks that the worktree still matches
-/// `token`, saving its unsaved content in `taken` as it does when `save` asks,
+/// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
+/// Commits only the worktree's own log still reaches are saved too, unless
+/// they are to be discarded, since no plan names them.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
-    save: bool,
+    keep: Keep,
+    branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
-    if save && taken.is_none() {
-        *taken = Some(analysis::snapshot(request, token, cancellation)?);
-        return Ok(());
+    if taken.is_none() && keep != Keep::Discard {
+        let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
+        if keep == Keep::Snapshot || !abandoned.is_empty() {
+            *taken = Some(analysis::snapshot(
+                request,
+                token,
+                &abandoned,
+                cancellation,
+            )?);
+            return Ok(());
+        }
     }
     let inspection = analysis::inspect_again(request, taken.as_ref(), cancellation)?;
     if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
     Ok(())
+}
+
+/// [`analysis::abandoned`] for the worktree at `path`.
+fn abandoned_in(
+    path: &Path,
+    branch_stays: bool,
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>, ContentError> {
+    let git = crate::project_location::git_directories(path)
+        .ok_or_else(|| ContentError::Abandoned("its Git directory can't be read".into()))?;
+    analysis::abandoned(path, &git.common, &git.private, branch_stays, cancellation)
+}
+
+/// [`analysis::forget`] for the worktree at `path`, if it is still there with
+/// Git's record of it.
+fn forget_in(
+    path: &Path,
+    snapshot: &worktree_content::Snapshot,
+    cancellation: &CancellationToken,
+) -> bool {
+    crate::project_location::git_directories(path).is_some_and(|git| {
+        crate::workspace_model::registered_linked_worktree(&git.common, path)
+            .is_some_and(|admin| admin == git.private)
+            && analysis::forget(path, &git.private, snapshot, cancellation)
+    })
 }
 
 fn compact_removed_view(host: &SharedHost, repository: &Path, path: &Path) -> Result<(), String> {

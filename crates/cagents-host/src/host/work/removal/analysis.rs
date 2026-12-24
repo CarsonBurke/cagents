@@ -20,8 +20,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod abandoned;
 #[cfg(test)]
 mod tests;
+
+pub(super) use abandoned::{abandoned, forget};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ContentError {
@@ -41,6 +44,8 @@ pub(super) enum ContentError {
     Cancelled,
     #[error("the worktree holds too much to check what removing it would lose")]
     TooMuchToRead,
+    #[error("the commits the worktree moved away from can't be kept: {0}")]
+    Abandoned(String),
 }
 
 impl From<ProcessFailure> for ContentError {
@@ -130,22 +135,68 @@ pub(super) fn inspect_again(
     Ok(analyze(request, Objects::Quarantine, taken, cancellation)?.inspection)
 }
 
-/// Stores the worktree's uncommitted content as a [`Snapshot`], provided it
-/// still matches the inspection that issued `token`.
+/// [`inspect`] for a worktree that a snapshot is taken of whatever it finds,
+/// with the content to [`store`](Content::store) unless removal is blocked.
+pub(super) fn inspect_to_store(
+    request: &Request,
+    cancellation: &CancellationToken,
+) -> Result<(Inspection, Option<Content>), ContentError> {
+    let analysis = analyze(request, Objects::Repository, None, cancellation)?;
+    Ok((analysis.inspection, analysis.content))
+}
+
+/// Stores the worktree's uncommitted content and the commits in `abandoned` as
+/// a [`Snapshot`], provided it still matches the inspection that issued
+/// `token`.
 pub(super) fn snapshot(
     request: &Request,
     token: &str,
+    abandoned: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
-    let analysis = analyze(request, Objects::Repository, None, cancellation)?;
-    if let Verdict::Blocked(blocker) = analysis.inspection.verdict {
+    let (inspection, content) = inspect_to_store(request, cancellation)?;
+    if let Verdict::Blocked(blocker) = inspection.verdict {
         return Err(ContentError::Blocked(blocker));
     }
-    if analysis.inspection.token.as_deref() != Some(token) {
+    if inspection.token.as_deref() != Some(token) {
         return Err(ContentError::Changed);
     }
-    let content = analysis.content.expect("an unblocked analysis has content");
-    content.store(analysis.inspection.branch.as_deref())
+    let content = content.expect("an unblocked analysis has content");
+    content.store(inspection.branch.as_deref(), abandoned)
+}
+
+/// A [`Snapshot`] of a worktree whose folder is gone, for the commits in
+/// `abandoned`. [`record_loss`] found nothing staged, so its content is HEAD's.
+pub(super) fn snapshot_missing(
+    repository: &Path,
+    common: &Path,
+    path: &Path,
+    head: &str,
+    branch: Option<&str>,
+    abandoned: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
+    let git = Git {
+        worktree: repository,
+        index: None,
+        quarantine: None,
+        cancellation,
+    };
+    let tree = git.tree_of(head)?;
+    let content = Content {
+        scratch: tempfile::Builder::new()
+            .prefix(SCRATCH_PREFIX)
+            .tempdir_in(common)?,
+        repository: repository.to_owned(),
+        worktree: path.to_owned(),
+        head: head.to_owned(),
+        index: tree.clone(),
+        work: tree.clone(),
+        full: tree,
+        untracked: Vec::new(),
+        cancellation: cancellation.clone(),
+    };
+    content.store(branch, abandoned)
 }
 
 /// Where the trees' objects go. An inspection quarantines them; a snapshot
@@ -163,8 +214,10 @@ struct Analysis {
 
 /// The trees an unblocked analysis computed, with the scratch directory that
 /// holds its index copy and, for an inspection, its quarantined objects.
-struct Content {
+pub(super) struct Content {
     scratch: tempfile::TempDir,
+    /// Where Git runs.
+    repository: PathBuf,
     worktree: PathBuf,
     head: String,
     index: String,
@@ -1099,6 +1152,18 @@ pub(super) fn record_loss(
     };
     let mut directory = OsString::from("--git-dir=");
     directory.push(admin);
+    // As for a worktree that is still there, whose inspection blocks it.
+    if git
+        .answer([
+            directory.as_os_str(),
+            OsStr::new("config"),
+            OsStr::new("--get"),
+            OsStr::new("extensions.refStorage"),
+        ])?
+        .is_some_and(|storage| storage.as_slice() != b"files\n")
+    {
+        return Ok(Some("reflogs that cagents can't read".into()));
+    }
     let own_ref = git.read([
         directory.as_os_str(),
         OsStr::new("for-each-ref"),
@@ -1595,6 +1660,7 @@ fn analyze_with(
         },
         content: Some(Content {
             scratch,
+            repository: path.to_owned(),
             worktree: path.to_owned(),
             head,
             index: index_tree,
@@ -1610,9 +1676,17 @@ impl Content {
     /// Writes the stash-shaped commits and a ref that keeps them. Their trees
     /// are already in the repository: a snapshot's analysis wrote no
     /// quarantine.
-    fn store(self, branch: Option<&str>) -> Result<Snapshot, ContentError> {
+    ///
+    /// The `abandoned` commits become further parents of the index's commit,
+    /// where Git looks for nothing. A third parent of the snapshot itself
+    /// would be taken for its untracked files.
+    pub(super) fn store(
+        self,
+        branch: Option<&str>,
+        abandoned: &[String],
+    ) -> Result<Snapshot, ContentError> {
         let git = Git {
-            worktree: &self.worktree,
+            worktree: &self.repository,
             index: None,
             quarantine: None,
             cancellation: &self.cancellation,
@@ -1629,13 +1703,16 @@ impl Content {
             }
             Ok::<_, ContentError>(oid(git.checked(&command.args(["-m", message]))?))
         };
-        let index = commit(&self.index, &[&self.head], &format!("index on {subject}"))?;
+        let parents = std::iter::once(self.head.as_str())
+            .chain(abandoned.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        let index = commit(&self.index, &parents, &format!("index on {subject}"))?;
         let untracked = if self.untracked.is_empty() {
             None
         } else {
             let index_path = self.scratch.path().join("untracked-index");
             let only = Git {
-                worktree: &self.worktree,
+                worktree: &self.repository,
                 index: Some(&index_path),
                 quarantine: None,
                 cancellation: &self.cancellation,

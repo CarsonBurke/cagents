@@ -43,6 +43,10 @@ impl Fixture {
 
     /// Keeps the worktree's work as a removal does, and removes it.
     fn remove(&self) -> String {
+        self.remove_keeping(&[])
+    }
+
+    fn remove_keeping(&self, abandoned: &[String]) -> String {
         let cancellation = CancellationToken::new();
         let request = Request {
             path: self.worktree.clone(),
@@ -53,7 +57,7 @@ impl Fixture {
             .unwrap()
             .token
             .unwrap();
-        let snapshot = analysis::snapshot(&request, &token, &cancellation).unwrap();
+        let snapshot = analysis::snapshot(&request, &token, abandoned, &cancellation).unwrap();
         git(
             &self.repository,
             &["worktree", "remove", "--force", "../feature tree"],
@@ -108,6 +112,51 @@ fn a_removed_worktree_comes_back_as_it_was() {
             .contains("is a worktree already")
     );
     assert_eq!(text("kept"), "four\n");
+}
+
+/// Beside new files, without them and with nothing unsaved at all.
+#[test]
+fn commits_it_moved_away_from_change_nothing_else_and_can_be_found() {
+    let fixture = Fixture::new();
+    let ask = |arguments: &[&str]| {
+        read(&fixture.repository, arguments, &CancellationToken::new()).unwrap()
+    };
+    let moved_away_from = ["one", "two"].map(|message| {
+        git(
+            &fixture.repository,
+            &["commit", "-q", "--allow-empty", "-m", message],
+        );
+        let commit = ask(&["rev-parse", "HEAD"]);
+        git(&fixture.repository, &["reset", "-q", "--hard", "HEAD~1"]);
+        commit
+    });
+    let change: [&dyn Fn(); 3] = [
+        &|| {},
+        &|| std::fs::remove_dir_all(fixture.worktree.join("new")).unwrap(),
+        &|| git(&fixture.worktree, &["reset", "-q", "--hard"]),
+    ];
+    for change in change {
+        change();
+        let before = fixture.status();
+        let snapshot = fixture.remove_keeping(&moved_away_from);
+        let restored = fixture.restore(&snapshot).unwrap();
+        assert_eq!(restored.branch.as_deref(), Some("feature"));
+        assert_eq!(fixture.status(), before);
+        let kept = format!("{snapshot}^2^@");
+        let note = restored.note.unwrap();
+        assert!(note.contains(&format!("log '{kept}' --not HEAD")), "{note}");
+        let listed = read(
+            &fixture.worktree,
+            &["log", "--format=%H", &kept, "--not", "HEAD"],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let mut listed = listed.lines().collect::<Vec<_>>();
+        listed.sort_unstable();
+        let mut expected = moved_away_from.each_ref().map(String::as_str);
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+    }
 }
 
 /// Repositories set up new worktrees from this hook, and what it makes would

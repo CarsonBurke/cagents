@@ -576,7 +576,16 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
         .token
         .unwrap();
     let mut taken = None;
-    let mut confirm = || confirm_content(&request, &reviewed, true, &mut taken, &cancellation);
+    let mut confirm = || {
+        confirm_content(
+            &request,
+            &reviewed,
+            Keep::Snapshot,
+            true,
+            &mut taken,
+            &cancellation,
+        )
+    };
     confirm().unwrap();
     std::fs::write(feature.join("late"), "written since\n").unwrap();
     assert!(matches!(confirm(), Err(ContentError::Changed)));
@@ -637,6 +646,63 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     assert_eq!(snapshots[0].worktree.as_deref(), Some(feature.as_path()));
     assert!(snapshots[0].subject.starts_with("WIP on feature: "));
     assert!(snapshots[0].created_at_unix_ms.is_some());
+}
+
+/// No plan names them, so they are kept unasked unless all is to be discarded.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn commits_a_landed_worktree_moved_away_from_are_kept_unless_discarded() {
+    let Some(root) =
+        isolated("commits_a_landed_worktree_moved_away_from_are_kept_unless_discarded")
+    else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    for keep in [Keep::Nothing, Keep::Discard] {
+        git(&landed, &["checkout", "-q", "--detach"]);
+        let message = format!("{keep:?}");
+        git(
+            &landed,
+            &["commit", "-q", "--allow-empty", "-m", message.as_str()],
+        );
+        let detached = git(&landed, &["rev-parse", "HEAD"]);
+        git(&landed, &["checkout", "-q", "landed"]);
+        fixture.refresh();
+        let plan = fixture.plan("landed");
+        assert_eq!(plan.inspection.verdict, Verdict::Landed);
+        let token = plan.inspection.token.unwrap();
+        if keep == Keep::Nothing {
+            // One that fails leaves no snapshot of what is still there.
+            let lock = fixture.repository.join(".git/config.lock");
+            std::fs::write(&lock, "").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::remove_file(&lock).unwrap();
+            assert!(error.contains("Another Git operation"), "{error}");
+            assert!(!error.contains(SNAPSHOT_REFS), "{error}");
+            assert_eq!(git(&landed, &["for-each-ref", SNAPSHOT_REFS]), "");
+
+            let log = fixture.repository.join(".git/worktrees/landed/logs/HEAD");
+            let whole = std::fs::read(&log).unwrap();
+            std::fs::write(&log, "damaged\n").unwrap();
+            let error = fixture.remove("landed", &token, keep, false).unwrap_err();
+            std::fs::write(&log, whole).unwrap();
+            assert!(error.contains("without anything unsaved in it"), "{error}");
+        }
+        let removed = fixture.remove("landed", &token, keep, false).unwrap();
+        assert!(!landed.exists());
+        if keep == Keep::Discard {
+            assert_eq!(removed.snapshot, None);
+            continue;
+        }
+        let kept = format!("{}^2^@", removed.snapshot.unwrap().refname);
+        let kept = git(&fixture.repository, &["rev-parse", &kept]);
+        assert!(kept.lines().any(|commit| commit == detached), "{kept}");
+        git(
+            &fixture.repository,
+            &["worktree", "add", "-q", ".worktrees/landed", "landed"],
+        );
+    }
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.

@@ -131,6 +131,25 @@ fn parse_origin(shown: &str) -> Option<Origin> {
     })
 }
 
+/// How to find the commits the worktree had moved away from, which the index's
+/// commit has as parents beside the worktree's own.
+fn moved_away_from(
+    repository: &Path,
+    origin: &Origin,
+    snapshot: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<String>, String> {
+    let parents = format!("{snapshot}^2^@");
+    let kept = read(repository, &["rev-parse", &parents], cancellation)
+        .map_err(|error| format!("The snapshot {snapshot} could not be read: {error}"))?;
+    Ok((kept.lines().count() > 1).then(|| {
+        format!(
+            "Commits it had moved away from are kept: `git -C {} log '{parents}' --not HEAD`",
+            shell_word(&origin.path)
+        )
+    }))
+}
+
 fn shell_word(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
 }
@@ -335,6 +354,7 @@ pub(in crate::host) fn restore(
     let origin = origin(repository, &request.snapshot, cancellation)?;
     ensure_free(repository, &origin.path, &request.snapshot, cancellation)?;
     let checkout = checkout(repository, &origin, cancellation)?;
+    let kept = moved_away_from(repository, &origin, &request.snapshot, cancellation)?;
     crate::worktree_cleanup::make_whole(
         repository,
         &origin.path,
@@ -386,6 +406,10 @@ pub(in crate::host) fn restore(
         Checkout::Branch(branch) | Checkout::NewBranch(branch) => (Some(branch), None),
         Checkout::Detached(note) => (None, note),
     };
+    let note = [note, kept]
+        .into_iter()
+        .flatten()
+        .reduce(|note, kept| format!("{note}. {kept}"));
     Ok(Restored {
         path: origin.path,
         branch,
