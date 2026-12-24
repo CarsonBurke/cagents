@@ -423,15 +423,17 @@ impl Cagents {
     }
 
     fn first_content(&self) -> Vec<Element<'_, Message>> {
-        let unread = self
-            .save_health
-            .as_ref()
-            .is_some_and(SaveHealthState::writer_is_unavailable);
+        // Saving can also stop later, in a window whose layout was read.
+        let unread = self.session.is_none()
+            && self
+                .save_health
+                .as_ref()
+                .is_some_and(SaveHealthState::writer_is_unavailable);
         let mut content = vec![
             if unread {
                 introduction(
                     "This window’s saved layout couldn’t be opened",
-                    "Your chats are still on this computer. Restart cagents to try again, or open a project folder to keep working.",
+                    "Your chats are still on this computer. Restart cagents to try again. You can open a project folder now, but this window won’t remember it.",
                 )
             } else {
                 introduction(

@@ -955,8 +955,12 @@ impl State {
             match &usage.snapshot {
                 Some(snapshot) => Some(snapshot.status),
                 // A home nobody ever created has never been signed in to, as
-                // the first screen says of it.
-                None => usage.absent_since.map(|_| UsageStatus::NeedsLogin),
+                // the first screen says of it. A CLI without a sign-in of its
+                // own needs none, there or here.
+                None => usage
+                    .absent_since
+                    .filter(|_| login_arguments(provider, false).is_some())
+                    .map(|_| UsageStatus::NeedsLogin),
             }
         };
         let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
