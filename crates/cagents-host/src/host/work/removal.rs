@@ -127,7 +127,8 @@ impl Handle {
                 // The reservation, not control admission, keeps sessions out,
                 // and holds off a daemon upgrade or shutdown until it is over.
                 reservation.read_undisturbed(|| {
-                    let found = survey_unless(&request.path, cancellation)?;
+                    let found =
+                        survey_unless(&request.path, std::time::SystemTime::now(), cancellation)?;
                     // The token doesn't bind what is in ignored folders.
                     if allowed.is_some_and(|allowed| allowed != found) {
                         return Err(WRITTEN_MEANWHILE.into());

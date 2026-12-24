@@ -12,7 +12,7 @@
 //! [`make_whole`] makes a worktree the same way backwards: until all of its
 //! files are there, it is one on its way out.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, Write},
@@ -575,8 +575,8 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 /// What a folder holds, told from its entries alone. Two equal ones mean that
 /// nothing in it was written, added or taken away in between: the system
 /// changes an entry's change time by itself, and no program can set it back.
-/// A file with other hard links goes without that time, as whoever adds or
-/// removes one of those, elsewhere, changes it too.
+/// A file with hard links outside the folder goes without that time, as whoever
+/// adds or removes one of those changes it too.
 #[derive(Debug, Clone, Copy)]
 pub struct Survey {
     sum: u128,
@@ -611,16 +611,21 @@ impl Survey {
 ///
 /// Returns what stands in the way, for a person.
 pub fn survey(path: &Path) -> Result<Survey, String> {
-    survey_unless(path, &CancellationToken::new())
+    survey_unless(path, SystemTime::now(), &CancellationToken::new())
 }
 
 /// [`survey`], given up once `cancellation` says so: a large folder takes a
-/// while.
+/// while. A modification time after `now` is one that a program made up, so it
+/// doesn't count as the newest if the change time can tell.
 ///
 /// # Errors
 ///
 /// As [`survey`], and when it was given up.
-pub fn survey_unless(path: &Path, cancellation: &CancellationToken) -> Result<Survey, String> {
+pub fn survey_unless(
+    path: &Path,
+    now: SystemTime,
+    cancellation: &CancellationToken,
+) -> Result<Survey, String> {
     let unreadable = |path: &Path, error: io::Error| {
         format!(
             "{} can't be read: {error}. Nothing was deleted.",
@@ -632,6 +637,19 @@ pub fn survey_unless(path: &Path, cancellation: &CancellationToken) -> Result<Su
     // Moving the folder itself changes its change time, so that one is left
     // out, and the folder is no part of the sum.
     let mut newest = (root.mtime(), root.mtime_nsec());
+    let now = now.duration_since(UNIX_EPOCH).map_or((0, 0), |now| {
+        (now.as_secs().cast_signed(), now.subsec_nanos().into())
+    });
+    let latest = |modified: (i64, i64), changed: (i64, i64)| {
+        if modified > now && changed != (0, 0) {
+            changed
+        } else {
+            modified.max(changed)
+        }
+    };
+    // Each file with several links: how many of them are in here and in all,
+    // and its times.
+    let mut linked = HashMap::new();
     let mut sum = 0u128;
     let mut directories = vec![(path.to_owned(), root.ino(), root.uid())];
     while let Some((directory, inode, owner)) = directories.pop() {
@@ -654,14 +672,17 @@ pub fn survey_unless(path: &Path, cancellation: &CancellationToken) -> Result<Su
                 }
                 directories.push((entry.path(), metadata.ino(), metadata.uid()));
             }
-            let changed = if metadata.is_file() && metadata.nlink() > 1 {
-                (0, 0)
+            let modified = (metadata.mtime(), metadata.mtime_nsec());
+            let mut changed = (metadata.ctime(), metadata.ctime_nsec());
+            if metadata.is_file() && metadata.nlink() > 1 {
+                linked
+                    .entry((metadata.dev(), metadata.ino()))
+                    .or_insert((0, metadata.nlink(), modified, changed))
+                    .0 += 1;
+                changed = (0, 0);
             } else {
-                (metadata.ctime(), metadata.ctime_nsec())
-            };
-            newest = newest
-                .max((metadata.mtime(), metadata.mtime_nsec()))
-                .max(changed);
+                newest = newest.max(latest(modified, changed));
+            }
             let mut hash = Sha256::new();
             hash.update(inode.to_le_bytes());
             for number in [
@@ -688,6 +709,18 @@ pub fn survey_unless(path: &Path, cancellation: &CancellationToken) -> Result<Su
                 directory.display()
             ));
         }
+    }
+    for ((_, inode), (seen, links, modified, changed)) in linked {
+        let changed = if seen == links { changed } else { (0, 0) };
+        newest = newest.max(latest(modified, changed));
+        let mut hash = Sha256::new();
+        for number in [inode, changed.0.cast_unsigned(), changed.1.cast_unsigned()] {
+            hash.update(number.to_le_bytes());
+        }
+        let hash: [u8; 32] = hash.finalize().into();
+        sum = sum.wrapping_add(u128::from_le_bytes(
+            *hash.first_chunk().expect("a digest is longer"),
+        ));
     }
     Ok(Survey { sum, newest })
 }

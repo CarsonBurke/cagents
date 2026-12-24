@@ -108,32 +108,40 @@ type Stayed = HashMap<PathBuf, Rest>;
 struct Rest {
     /// The commit and the last activity it had. Others end the rest.
     facts: Facts,
-    since: Instant,
+    /// By the clock on the wall, which goes on while the computer sleeps.
+    since: SystemTime,
     length: Duration,
+    /// Whether it stayed for a [`Stays::Lasting`] reason.
+    lasting: bool,
 }
 
 type Facts = (Option<String>, Option<u64>);
 
 impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
-    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: Instant) -> Self {
+    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: SystemTime) -> Self {
         let length = match stays {
             Stays::Passing(_) => USED,
             // Until then, reading all of it again would find the same.
             Stays::Until(rest) => (*rest).clamp(USED, UNTOUCHED),
             Stays::Lasting(_) => before
-                .filter(|before| before.facts == facts && before.length >= STAYS)
+                .filter(|before| before.facts == facts && before.lasting)
                 .map_or(STAYS, |before| (before.length * 2).min(STAYS_LONGEST)),
         };
         Self {
             facts,
             since: now,
             length,
+            lasting: matches!(stays, Stays::Lasting(_)),
         }
     }
 
-    fn lasts(&self, facts: &Facts, now: Instant) -> bool {
-        self.facts == *facts && now.duration_since(self.since) < self.length
+    fn lasts(&self, facts: &Facts, now: SystemTime) -> bool {
+        // A clock set back ends it, rather than draw it out.
+        self.facts == *facts
+            && now
+                .duration_since(self.since)
+                .is_ok_and(|rested| rested < self.length)
     }
 }
 
@@ -205,7 +213,7 @@ impl Inner {
             let started = Instant::now();
             if stayed
                 .get(&path)
-                .is_some_and(|rest| rest.lasts(&facts, started))
+                .is_some_and(|rest| rest.lasts(&facts, SystemTime::now()))
             {
                 continue;
             }
@@ -231,7 +239,7 @@ impl Inner {
                 Err(_) if cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
-                    let rest = Rest::after(&reason, facts, stayed.get(&path), Instant::now());
+                    let rest = Rest::after(&reason, facts, stayed.get(&path), SystemTime::now());
                     stayed.insert(path, rest);
                 }
             }
@@ -312,7 +320,7 @@ fn quiet(
     let used = last_git_use(admin)
         .map_err(|error| Stays::Lasting(format!("Git's record of it can't be read: {error}")))?;
     untouched_since(used)?;
-    let survey = survey_unless(path, cancellation).map_err(Stays::Lasting)?;
+    let survey = survey_unless(path, now, cancellation).map_err(Stays::Lasting)?;
     untouched_since(survey.newest())?;
     Ok(survey)
 }
@@ -414,8 +422,8 @@ impl Handle {
         // Whatever runs in it may run for days, so this comes before anything
         // that reads all of the worktree.
         ensure_removable_now(host, path)?;
-        untouched()?;
         let subject = self.subject_of(item)?;
+        untouched()?;
         let (plan, stays) = self
             .clearing_plan_of(host, &subject, cancellation)
             .map_err(Stays::Lasting)?;
@@ -424,9 +432,11 @@ impl Handle {
         }
         let inspection = plan.inspection;
         if inspection.branch.is_none() || inspection.branch != subject.item.branch {
-            return Err("another branch is checked out in it".into());
+            return Err(Stays::Lasting("another branch is checked out in it".into()));
         }
-        let token = inspection.token.ok_or("it can't be inspected")?;
+        let token = inspection
+            .token
+            .ok_or_else(|| Stays::Lasting("it can't be inspected".into()))?;
         self.remove_judged(
             host,
             &subject,
@@ -441,7 +451,12 @@ impl Handle {
                 allows: &|| {
                     current()?;
                     ensure_unnamed()?;
-                    untouched().map_err(|stays| stays.to_string())
+                    let found = untouched().map_err(|stays| stays.to_string())?;
+                    // Reading it can take long enough for a person to pin it
+                    // or to save an automation that opens there.
+                    current()?;
+                    ensure_unnamed()?;
+                    Ok(found)
                 },
                 cancellation,
             },

@@ -217,12 +217,15 @@ fn a_file_changed_deep_down_keeps_it() {
         idle.change(&path, UNTOUCHED);
         idle.quiet().unwrap();
     }
-    // A clock set back is no proof of age.
+    // A time to come was made up, and the change time tells when.
     let file = idle.worktree.join("build/deep/output");
-    fs::File::open(file)
+    fs::File::open(&file)
         .unwrap()
         .set_modified(idle.now + HOUR)
         .unwrap();
+    idle.quiet().unwrap();
+    // It can't for a file that has a link elsewhere.
+    fs::hard_link(&file, idle.admin.join("link")).unwrap();
     assert_eq!(idle.quiet().unwrap_err(), Stays::Until(UNTOUCHED));
     fs::remove_dir_all(&idle.worktree).unwrap();
     assert!(matches!(idle.quiet(), Err(Stays::Lasting(_))));
@@ -267,17 +270,26 @@ fn gc_rewriting_the_log_is_no_activity() {
 
 #[test]
 fn a_worktree_changed_lately_is_not_read_again_until_its_day_is_up() {
-    let now = Instant::now();
+    let now = SystemTime::now();
     let rest = |left| Rest::after(&Stays::Until(left), (None, None), None, now).length;
     assert_eq!(rest(UNTOUCHED - HOUR), UNTOUCHED - HOUR);
     assert_eq!(rest(Duration::ZERO), USED);
     assert_eq!(rest(2 * UNTOUCHED), UNTOUCHED);
+
+    // It says nothing about how long the next reason lasts.
+    let changed = Rest::after(&Stays::Until(20 * HOUR), (None, None), None, now);
+    let clash = Stays::Lasting("another Git operation is running".into());
+    let after = Rest::after(&clash, (None, None), Some(&changed), now);
+    assert_eq!(after.length, STAYS);
+    // A clock set back doesn't draw a rest out.
+    assert!(changed.lasts(&(None, None), now + 19 * HOUR));
+    assert!(!changed.lasts(&(None, None), now - HOUR));
 }
 
 #[test]
 fn a_worktree_that_holds_work_is_read_ever_less_often() {
     let facts = |oid: &str| (Some(oid.to_owned()), Some(1));
-    let now = Instant::now();
+    let now = SystemTime::now();
     let holds = Stays::Lasting("it holds ignored files".into());
     let after = |stays: &Stays, oid: &str, before: Option<&Rest>| {
         Rest::after(stays, facts(oid), before, now)

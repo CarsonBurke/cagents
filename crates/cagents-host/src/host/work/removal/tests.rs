@@ -316,7 +316,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         error
     };
 
-    let error = stays(2, "changed within the last day");
+    let error = stays(3, "changed within the last day");
     assert!(matches!(error, Stays::Until(_)));
     passed.set(std::time::Duration::from_secs(48 * 60 * 60));
     stays(0, "no longer allowed");
@@ -324,10 +324,13 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let error = stays(1, "no longer allowed");
     assert!(matches!(error, Stays::Lasting(_)));
     assert_eq!(judged.get(), 2);
+    // Pinned while it was read once more, right before it would go.
+    stays(2, "no longer allowed");
+    assert_eq!(judged.get(), 3);
     // The daemon stops before the worktree is read, and after.
-    for judgement in [1, 2] {
+    for judgement in [1, 2, 3] {
         stops_at.set(Some(judgement));
-        stays(2, "");
+        stays(3, "");
         assert_eq!(judged.get(), judgement);
     }
     stops_at.set(None);
@@ -340,17 +343,17 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         [landed.to_str().unwrap()],
     )
     .unwrap();
-    stays(2, "an agent");
+    stays(3, "an agent");
     db.execute("DELETE FROM agents WHERE id='fixture'", [])
         .unwrap();
 
     let note = landed.join("note");
     std::fs::write(&note, "a person's\n").unwrap();
-    let error = stays(2, "would lose");
+    let error = stays(3, "would lose");
     assert!(matches!(error, Stays::Lasting(_)));
     std::fs::remove_file(&note).unwrap();
 
-    let removed = remove(2).unwrap();
+    let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());

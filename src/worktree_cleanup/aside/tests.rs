@@ -319,12 +319,40 @@ fn a_link_made_elsewhere_is_no_recent_change() {
 }
 
 #[test]
+fn a_write_to_a_file_linked_only_in_the_folder_shows() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("folder");
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    let file = folder.join("file");
+    fs::write(&file, "one").unwrap();
+    fs::hard_link(&file, folder.join("deep/link")).unwrap();
+    // As `cp -p` does, which keeps the time of what it copies.
+    let write = |text: &str| {
+        std::thread::sleep(Duration::from_millis(50));
+        let mut file = File::options().write(true).open(&file).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    };
+    write("two");
+    let before = survey(&folder).unwrap();
+    write("six");
+    let after = survey(&folder).unwrap();
+    assert!(after.newest() > before.newest());
+    assert_ne!(after, before);
+    // With a link outside, whoever has that one may have changed the time.
+    fs::hard_link(&file, root.path().join("outside")).unwrap();
+    let shared = survey(&folder).unwrap();
+    assert!(shared.newest() < after.newest());
+}
+
+#[test]
 fn a_survey_can_be_given_up() {
     let folder = tempfile::tempdir().unwrap();
     let cancellation = CancellationToken::new();
-    survey_unless(folder.path(), &cancellation).unwrap();
+    let survey = || survey_unless(folder.path(), SystemTime::now(), &cancellation);
+    survey().unwrap();
     cancellation.cancel();
-    survey_unless(folder.path(), &cancellation).unwrap_err();
+    survey().unwrap_err();
 }
 
 #[test]
