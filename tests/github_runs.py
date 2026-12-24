@@ -618,6 +618,37 @@ test a::two ... ok
         self.assertEqual(github_runs.log_searches(log.partition("test ")[0], True), [github_runs.on_path("src/w.rs")])
 
 
+    def test_what_failed_is_the_same_wherever_it_is_seen_again(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=self.verdict(errors=["src/a.rs", "src/a.rs", "src/tests.rs"], tests=["it_breaks"]))
+        before = self.read()[0][RUST]["found"]
+        self.assertEqual(list(before), ["src/a.rs: error: said (1)", "src/a.rs: error: said (2)", "src/tests.rs: error: said (1)", "test it_breaks"])
+        # In another run, in another lane, further down the file.
+        self.run_at(4, "failure")
+        self.job(4, name="Rust ui", log=self.verdict(lane="ui", errors=["src/tests.rs", "src/a.rs"]).replace('"line": 1', '"line": 9'))
+        after = self.read()[0][RUST]["found"]
+        self.assertLess(set(after), set(before))
+        self.assertEqual(after["src/a.rs: error: said (1)"]["says"], "src/a.rs:9: error: said")
+
+    def test_a_comment_says_what_failed_and_the_commits_likely_to_have_broken_it(self):
+        self.run_at(0, "success")
+        self.read()
+        self.run_at(4, "failure")
+        self.job(4, name="Rust host", log=self.verdict(errors=["src/tests.rs"], tests=["never_there"]))
+        found = self.read()[0][RUST]["found"]
+        short = self.git("-C", str(self.repo), "rev-parse", "--short", self.commits[2])
+        run = f"New in GitHub's [Rust run 4](https://github.example/runs/104) at `{self.commits[4]}`:"
+        self.assertEqual(github_runs.remark(self.repo, found),
+                         f"{run}\n\n```text\nsrc/tests.rs:1: error: said\ntest never_there\nLikely: {short} add a test\n```")
+        # No list is too long for a comment, and none ends its block.
+        many = {str(index): found["test never_there"] | {"says": f"test ```{index}"} for index in range(github_runs.LINES_SHOWN + 2)}
+        said = github_runs.remark(self.repo, many)
+        self.assertTrue(said.endswith("\nand 2 more\n```"), said[-60:])
+        self.assertEqual(said.count("```"), 2)
+
+
 class UnderWay(GitHub):
     """A Rust run on main whose lanes end one after another."""
     def lanes(self, number, etag=None, prefix="Rust ", **ended):
@@ -676,6 +707,7 @@ class UnderWay(GitHub):
         entry = self.read()[0][RUST]
         self.assertEqual(entry["failed_at"], {"cli": self.commits[0], "host": self.commits[1]})
         self.assertIn("test a::one", entry["detail"])
+        self.assertEqual(list(entry["found"]), ["test a::one", "test b::two"])
         self.assertLess(entry["detail"].index("test b::two"), entry["detail"].index("test a::one"))
         self.run_at(1, "failure")
         self.assertEqual(self.read()[0][RUST]["failed_at"], {"host": self.commits[1]})
@@ -742,12 +774,16 @@ class UnderWay(GitHub):
         self.read()
         path = self.state / "github-runs.json"
         state = json.loads(path.read_text())
-        del state["under_way"], state["workflows"][RUST]["failed_at"], state["workflows"][RUST]["sha"]
+        for name in ("failed_at", "sha", "found"):
+            del state["workflows"][RUST][name]
+        del state["under_way"]
         path.write_text(json.dumps(state))
         self.run_at(1, None, status="in_progress")
         self.lanes(1, host=self.failed("host", "b::two"))
         entry = self.read()[0][RUST]
         self.assertEqual(entry["failed_at"], {"cli": None, "host": self.commits[1]})
+        # What it had found is not known, so nothing can be called new.
+        self.assertIsNone(entry["found"])
         # An earlier sentinel, which knows only `workflows`, judges the run once it ends.
         self.assertEqual(json.loads(path.read_text())["workflows"][RUST]["number"], 0)
 

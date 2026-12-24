@@ -1211,7 +1211,11 @@ that begin with `Likely:` come first: up to five of those commits that changed a
 file the compiler names or a line with a failed test's name, counted for each
 lane from the last commit that lane passed at. The issues on fw16's own checks
 and tests have them too. There are none when no commit did, as when a change
-elsewhere broke the test. For
+elsewhere broke the test. Editing an issue notifies nobody, so an error or a
+failed test that turns up while the issue is open also gets one comment, with
+the commits likely to have caused it. A failure the issue has had before gets
+none, whichever run, lane or line it is in now; nor does one in a log without a
+verdict, unless it is a Python test. For
 Rust and Rust compile, whose lanes end up to half an hour apart, it does so once
 the first job fails, says that the run hasn't finished, and updates the issue as
 more jobs fail and when the run ends. What a run says before its end clears no

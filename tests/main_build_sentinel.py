@@ -172,6 +172,8 @@ if Path('broken-' + lane).exists():
 import json, os, sys
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps(sys.argv[1:]) + '\\n')
+if os.environ.get('SENTINEL_COMMENT_FAIL') and sys.argv[2] == 'comment':
+    sys.exit(1)
 if os.environ.get('SENTINEL_RATE_LIMIT'):
     if sys.argv[1:3] == ['api', 'rate_limit']:
         print(json.dumps({'resources': {'core': {'remaining': 0, 'reset': 9999999999}}}))
@@ -2062,6 +2064,48 @@ cat {answer}
         self.assertEqual([entry[1] for entry in closed], ["edit", "comment", "close"])
         self.assertIn("GitHub's Rust run 8 passed.", closed[1])
         self.assertEqual(issues({rust: passed}), [])
+
+    def test_an_open_issue_gets_one_comment_on_each_new_failure(self):
+        rust, state = ".github/workflows/rust.yml", self.state / "github-run-rust.json"
+
+        def issues(number, *failing, known=True, **more):
+            """The calls once run NUMBER failed with the tests FAILING, whether or not what is `known` says which."""
+            found = {f"test {test}": {"says": f"test {test}", "search": ["-G", test, "--"], "passed": None, "sha": self.first,
+                                      "run": f"Rust run {number}"} for test in failing}
+            self.github_runs = {rust: {"opening": "Failed.", "detail": f"Run {number}"} | ({"found": found} if known else {}) | more}
+            before = len(self.recorded()) if self.calls.exists() else 0
+            self.now += 120
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        def said(calls):
+            return [entry[1] for entry in calls]
+
+        self.assertEqual(said(issues(1, "a", "b")), ["list", "create"])
+        # A later run or a retry that fails with the same, in another order or in part.
+        self.assertEqual(said(issues(2, "b", "a")), ["edit", "reopen"])
+        self.assertEqual(said(issues(3, "a")), ["edit", "reopen"])
+        self.assertEqual(said(issues(4, "a", "b")), ["edit", "reopen"])
+        # A comment that fails is tried again, alone.
+        with patch.dict(os.environ, SENTINEL_COMMENT_FAIL="1"):
+            self.assertEqual(said(issues(5, "a", "c", "d")), ["edit", "reopen", "comment"])
+        [comment] = issues(5, "a", "c", "d")
+        self.assertEqual(comment[:3], ["issue", "comment", "42"])
+        self.assertEqual(comment[comment.index("--body") + 1], "New in GitHub's Rust run 5:\n\n```text\ntest c\ntest d\n```")
+        self.assertEqual(issues(5, "a", "c", "d"), [])
+        # Once it closes, the next failure opens it anew with all it has to say.
+        self.assertEqual(said(issues(6, detail=None, recovery="Passed.")), ["edit", "comment", "close"])
+        self.assertNotIn("seen", json.loads(state.read_text()))
+        self.assertEqual(said(issues(7, "e")), ["edit", "reopen"])
+        self.assertEqual(said(issues(8, "a", "e")), ["edit", "reopen", "comment"])
+        # What an earlier sentinel had posted is not news, nor is what it doesn't say.
+        incident = json.loads(state.read_text())
+        del incident["seen"]
+        state.write_text(json.dumps(incident))
+        self.assertEqual(issues(8, "a", known=False), [])
+        self.assertEqual(issues(8, "a"), [])
+        self.assertEqual(said(issues(9, "a", "f")), ["edit", "reopen", "comment"])
 
     def test_a_long_tick_reads_github_again_after_each_lane(self):
         failed = {".github/workflows/rust.yml": {"opening": "Failed.", "detail": "Run 9"}}

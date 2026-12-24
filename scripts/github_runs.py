@@ -11,6 +11,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
   failed_at        the commit each of those lanes last failed at
+  found            each thing that failed, by what makes it the same in another
+                   run, with what `remark` says of it
   recovery         what to say of the run that passed
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
@@ -155,6 +157,8 @@ def rust_verdict(log):
 class Finding(NamedTuple):
     """One thing that failed."""
     says: str
+    # What makes it the same in another run, or in another lane.
+    same: str
     # What `git log` takes to list the commits that may have broken it.
     search: tuple = ()
 
@@ -172,13 +176,18 @@ def on_test(test):
 
 def verdict_findings(verdict):
     """What failed by VERDICT, whose lane its code failed or let a test skip its purpose."""
-    found = [Finding(f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}", on_path(entry["path"]))
-             for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
-    found += [Finding(f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else ""), on_test(entry["test"]))
+    found, counted = [], collections.Counter()
+    for entry in verdict["diagnostics"]:
+        if entry["level"] == "error" or verdict["step"] in ("lint", "shipped"):
+            said = f"{entry['level']}: {entry['message']}"
+            # Its line moves with any edit above it, and a file can have the same error twice.
+            counted[same := f"{entry['path']}: {said}"] += 1
+            found.append(Finding(f"{entry['path']}:{entry['line']}: {said}", f"{same} ({counted[same]})", on_path(entry["path"])))
+    found += [Finding(f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else ""), f"test {entry['test']}", on_test(entry["test"]))
               for entry in verdict["failed_tests"]]
     named = {entry["target"] for entry in verdict["failed_tests"]}
-    found += [Finding(f"harness {target}") for target in verdict["failed_targets"] if target not in named]
-    return found + [Finding(f"test {entry['test']} skipped what it is for: {entry['says']}", on_test(entry["test"]))
+    found += [Finding(f"harness {target}", f"harness {target}") for target in verdict["failed_targets"] if target not in named]
+    return found + [Finding(f"test {entry['test']} skipped what it is for: {entry['says']}", f"skipped {entry['test']}", on_test(entry["test"]))
                     for entry in verdict["skipped_tests"]]
 
 
@@ -286,7 +295,7 @@ PYTHON_TEST = re.compile(r" *(?:FAIL|ERROR): (\w+) \(")
 def findings(verdict, lines):
     """What failed in a job by its VERDICT, or without one by the Python tests its failure's LINES name."""
     if not verdict:
-        return [Finding(line.strip(), on_test(test[1])) for line in lines if (test := PYTHON_TEST.match(line))]
+        return [Finding(line.strip(), f"test {test[1]}", on_test(test[1])) for line in lines if (test := PYTHON_TEST.match(line))]
     with contextlib.suppress(KeyError, TypeError):
         if verdict["result"] != "none":
             return verdict_findings(verdict)
@@ -380,6 +389,20 @@ def suspects(checkout, failed, searches):
     return [*(f"Likely: {commit[:LINE_CHARACTERS]}" for commit, _ in counted.most_common(SUSPECTS_SHOWN)), *more]
 
 
+def remark(checkout, found):
+    """What to say of the things FOUND failing that an issue on them didn't have."""
+    said = []
+    for run in dict.fromkeys(entry["run"] for entry in found.values()):
+        entries = [entry for entry in found.values() if entry["run"] == run]
+        lines = [entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN]]
+        if len(entries) > LINES_SHOWN:
+            lines.append(f"and {len(entries) - LINES_SHOWN} more")
+        lines += suspects(checkout, entries[0]["sha"], [(entry["passed"], tuple(entry["search"])) for entry in entries])
+        text = "\n".join(lines).replace("```", "'''")
+        said.append(f"New in GitHub's {run}:\n\n```text\n{text}\n```")
+    return "\n\n".join(said)
+
+
 def commits_since(checkout, passed, failed):
     """The commits of main after PASSED up to FAILED, newest first."""
     if not passed:
@@ -409,12 +432,14 @@ def failure(checkout, repository, run, jobs, before):
     failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in green} | dict.fromkeys(lanes, sha)
     lane_passed = before.get("lane_passed") or {}
     bring(checkout, sha)
+    named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
+                            "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
     likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
     return {"sha": sha, "detail": "\n".join(detail), "lanes": list(failed_at), "failed_at": failed_at,
-            "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
+            "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
             "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                        f"{compare} This closes once a later run passes."}
 
@@ -576,7 +601,10 @@ def standing(known, noted):
         before, said = stands.get(path, {}), entry["said"]
         fails = bool(before.get("detail"))
         failed_at = (last_failures(before) if fails else {}) | last_failures(said)
+        # Not known of what an earlier sentinel wrote.
+        parts = [before.get("found") if fails else {}, said.get("found")]
         stands[path] = before | said | {"lanes": list(failed_at), "failed_at": failed_at,
+                                        "found": None if None in parts else parts[0] | parts[1],
                                         "detail": said["detail"] + (f"\n\n{before['detail']}" if fails else "")}
     return stands
 
