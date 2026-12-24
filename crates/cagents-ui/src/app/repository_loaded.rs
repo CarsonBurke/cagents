@@ -560,6 +560,15 @@ impl Cagents {
                 )
                 .with_kind(loaded.project.kind);
                 sidebar_project.github_ready = loaded.github.repository_key().is_some();
+                sidebar_project.github_refusal = match &loaded.github {
+                    // GitHub hasn't answered this load yet, so the last
+                    // reason stands rather than flickering away.
+                    GitHubAvailability::Loading { .. } => self
+                        .sidebar_model
+                        .project(project_id)
+                        .and_then(|project| project.github_refusal),
+                    answered => answered.refusal(),
+                };
                 if let GitHubAvailability::Ready { read, .. } = &loaded.github {
                     apply_attached_worktree_prs(&mut sidebar_project, &loaded.worktrees, &[]);
                     self.refresh_ui.listed_at_time(

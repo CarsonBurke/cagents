@@ -460,7 +460,8 @@ pub struct Failure<'a> {
     pub action: &'static str,
     pub reset: Option<String>,
     /// The provider's own reason, where the summary stands in for words the
-    /// reader needs to see as well: why a login has no allowance.
+    /// reader needs to see as well: why a login has no allowance, or what a
+    /// failure known only by its code is about.
     pub reason: Option<&'a str>,
     pub details: &'a str,
 }
@@ -478,13 +479,17 @@ impl<'a> Failure<'a> {
         // An adapter's report is classified by what it repeats, as the item
         // carrying the same text is, so the two read as one failure. Its code
         // decides only what the text leaves open.
-        let (code, text) = match claude_error_parts(message) {
-            Some((code, body)) if !body.trim().is_empty() => (Some(code), body),
+        let codex = (provider == Provider::Codex)
+            .then(|| codex_error_parts(message))
+            .flatten();
+        let (reported_kind, text) = match (codex, claude_error_parts(message)) {
+            (Some((code, body)), _) => (Some(code.kind()), body),
+            (None, Some((code, body))) if !body.trim().is_empty() => (
+                (code == "rate_limit").then_some(FailureKind::AccountLimit),
+                body,
+            ),
             _ => (None, message),
         };
-        let reported_kind = code
-            .filter(|code| *code == "rate_limit")
-            .map(|_| FailureKind::AccountLimit);
         // The runtime's words carry on with what the connection failed with,
         // which is no failure of the reader's network.
         if text.starts_with(CONNECTION_LOST) {
@@ -707,9 +712,14 @@ impl<'a> Failure<'a> {
             // are one failure.
             None => Cow::Borrowed(text),
         };
-        let reason = (kind == FailureKind::NoAllowance)
-            .then(|| super::no_allowance_reason(provider, text.trim_start()))
-            .flatten();
+        let reason = if codex.is_some() {
+            // Words that didn't tell the kind say something it doesn't.
+            Some(text.trim())
+        } else {
+            (kind == FailureKind::NoAllowance)
+                .then(|| super::no_allowance_reason(provider, text.trim_start()))
+                .flatten()
+        };
         Some(Self {
             kind,
             key,
@@ -760,10 +770,64 @@ pub fn claude_error_parts(message: &str) -> Option<(&str, &str)> {
     .then_some((code, body))
 }
 
+/// What the code of a Codex error says for certain, whatever its words do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexErrorCode {
+    /// The account's allowance is spent.
+    UsageLimit,
+    Overloaded,
+    /// Codex's own sign-in was refused.
+    Unauthorized,
+}
+
+impl CodexErrorCode {
+    const ALL: [Self; 3] = [Self::UsageLimit, Self::Overloaded, Self::Unauthorized];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UsageLimit => "usage_limit",
+            Self::Overloaded => "overloaded",
+            Self::Unauthorized => "unauthorized",
+        }
+    }
+
+    fn kind(self) -> FailureKind {
+        match self {
+            Self::UsageLimit => FailureKind::AccountLimit,
+            Self::Overloaded => FailureKind::Capacity,
+            Self::Unauthorized => FailureKind::Authentication,
+        }
+    }
+}
+
+/// How the Codex adapter reports an error whose words leave its kind open: its
+/// code, then `body`. Words that say it already are the whole report, so a
+/// code never speaks over them.
+pub fn codex_error_report(code: CodexErrorCode, body: String) -> String {
+    if body.trim().is_empty() || Failure::parse(Provider::Codex, &body).is_some() {
+        body
+    } else {
+        format!("Codex: {}\n{body}", code.as_str())
+    }
+}
+
+/// The code and words of a [`codex_error_report`].
+pub fn codex_error_parts(message: &str) -> Option<(CodexErrorCode, &str)> {
+    let (name, body) = message.strip_prefix("Codex: ")?.split_once('\n')?;
+    let code = CodexErrorCode::ALL
+        .into_iter()
+        .find(|code| code.as_str() == name)?;
+    (!body.trim().is_empty()).then_some((code, body))
+}
+
 /// What a failure says in the provider's own words, without the envelope a
-/// [`claude_error_report`] adds around them. The report and the transcript
-/// item it repeats are one failure, so this is what identifies it.
+/// [`claude_error_report`] or a [`codex_error_report`] adds around them. The
+/// report and the transcript item it repeats are one failure, so this is what
+/// identifies it.
 pub fn reported_text(message: &str) -> &str {
+    if let Some((_, body)) = codex_error_parts(message) {
+        return body;
+    }
     match claude_error_parts(message) {
         Some((_, body)) if !body.trim().is_empty() => body,
         _ => message,
@@ -2487,6 +2551,58 @@ mod tests {
         assert_eq!(
             Failure::parse(Provider::Claude, &truncated).map(|failure| failure.kind),
             Some(FailureKind::AccountLimit)
+        );
+    }
+
+    #[test]
+    fn a_codex_code_decides_only_what_the_words_leave_open() {
+        for (code, words, kind) in [
+            (
+                CodexErrorCode::UsageLimit,
+                "Your workspace is out of credits. Add credits to continue.",
+                FailureKind::AccountLimit,
+            ),
+            (
+                CodexErrorCode::Overloaded,
+                "Flex capacity unavailable.",
+                FailureKind::Capacity,
+            ),
+            (
+                CodexErrorCode::Unauthorized,
+                "Your session has ended.",
+                FailureKind::Authentication,
+            ),
+        ] {
+            assert!(Failure::parse(Provider::Codex, words).is_none(), "{words}");
+            let report = codex_error_report(code, words.into());
+            let failure = Failure::parse(Provider::Codex, &report).unwrap();
+            assert_eq!(failure.kind, kind);
+            assert_eq!(failure.reason, Some(words));
+            assert_eq!(failure.key, words);
+            assert_eq!(reported_text(&report), words);
+            assert_eq!(headline(&report), headline(words));
+            assert_eq!(
+                super::super::requires_sign_in(Provider::Codex, &report),
+                code == CodexErrorCode::Unauthorized
+            );
+            // Only Codex's adapter writes these.
+            assert!(Failure::parse(Provider::Claude, &report).is_none());
+        }
+        // Clear words stand, whatever the code.
+        for words in [
+            "Selected model is at capacity. Please try a different model.",
+            "You've hit your usage limit. Try again later.",
+            "",
+        ] {
+            assert_eq!(
+                codex_error_report(CodexErrorCode::Unauthorized, words.into()),
+                words
+            );
+        }
+        // Prose that opens the same way is no report.
+        assert_eq!(
+            reported_text("Codex: something\nelse"),
+            "Codex: something\nelse"
         );
     }
 }

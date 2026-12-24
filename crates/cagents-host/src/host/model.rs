@@ -92,6 +92,7 @@ pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
+pub(in crate::host) use views::may_hold_agent;
 pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;

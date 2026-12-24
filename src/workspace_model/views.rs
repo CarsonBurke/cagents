@@ -665,23 +665,41 @@ impl View {
             .map(|pane| pane.id)
     }
 
-    /// Whether `card` may name this view's channel: its first chat or, while
-    /// it holds none, any of its terminals.
+    /// Whether `card` may name this view's channel: its first chat or a
+    /// terminal that leads it. The daemon decides which of them does.
     pub fn may_name_channel(&self, card: CardId) -> bool {
-        match self.primary_chat() {
-            Some(chat) => chat == card,
-            None => self.terminals().any(|(pane, _)| pane == card),
-        }
+        self.primary_chat() == Some(card) || self.leading_terminals().any(|(pane, _)| pane == card)
+    }
+
+    /// The open terminals left of the first chat, or all of them without one,
+    /// in pane order. An agent in one names the channel before that chat does.
+    pub fn leading_terminals(
+        &self,
+    ) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        let chat = self.primary_chat();
+        self.panes
+            .iter()
+            .take_while(move |pane| Some(pane.id) != chat)
+            .filter_map(move |pane| self.open_terminal(pane))
     }
 
     /// The open terminals, in pane order.
     pub fn terminals(&self) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
-        self.panes.iter().filter_map(|pane| match &pane.kind {
+        self.panes
+            .iter()
+            .filter_map(move |pane| self.open_terminal(pane))
+    }
+
+    fn open_terminal<'a>(
+        &self,
+        pane: &'a Pane,
+    ) -> Option<(CardId, &'a crate::model::TerminalSession)> {
+        match &pane.kind {
             CardKind::Terminal(session) if !self.retired.contains(&pane.id) => {
                 Some((pane.id, session))
             }
             _ => None,
-        })
+        }
     }
 
     pub fn empty(scope: impl Into<Scope>) -> Self {

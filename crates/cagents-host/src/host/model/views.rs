@@ -151,6 +151,22 @@ fn ended_terminal(session: &crate::model::TerminalSession) -> bool {
     }
 }
 
+/// Whether a saved terminal had an agent in it that may still be there.
+pub(in crate::host) fn may_hold_agent(session: &crate::model::TerminalSession) -> bool {
+    !ended_terminal(session)
+        && (session.resume_hint.is_some()
+            || crate::agent::Provider::recognize_launch(&session.launch).is_some())
+}
+
+/// The first chat of a channel, as a title suggestion found it.
+pub(in crate::host) struct TitleConversation {
+    pub chat: crate::chat::Session,
+    /// The terminals left of it, whose agents name the channel first.
+    pub leading: Vec<crate::model::TerminalSession>,
+    /// Whether the channel shows a name.
+    pub titled: bool,
+}
+
 fn terminal_source(
     db: &Connection,
     id: crate::model::CardId,
@@ -1230,29 +1246,49 @@ impl Registry {
         revision: u64,
     ) -> Result<crate::chat::Session, String> {
         Self::title_conversation_at(&self.db, id, card, revision)
+            .map(|conversation| conversation.chat)
     }
 
     /// The chat source a title suggestion is still allowed to name, read from
     /// the transaction that will commit that suggestion.  Workspace writes use
     /// this through their independent connection so waiting for SQLite never
     /// holds the daemon's global host lock.
-    pub(crate) fn title_conversation_at(
+    pub(in crate::host) fn title_conversation_at(
         db: &rusqlite::Connection,
         id: crate::model::ChannelId,
         card: crate::model::CardId,
         revision: u64,
-    ) -> Result<crate::chat::Session, String> {
+    ) -> Result<TitleConversation, String> {
         let view = read(db, &Scope::Channel(id))?;
         if view.revision != revision || view.primary_chat() != Some(card) {
             return Err("The channel's primary conversation changed".into());
         }
-        view.panes
+        let leading = view
+            .leading_terminals()
+            .map(|(_, session)| session.clone())
+            .collect();
+        let chat = view
+            .panes
             .into_iter()
             .find_map(|pane| match pane.kind {
                 crate::model::CardKind::Chat(session) if pane.id == card => Some(session),
                 _ => None,
             })
-            .ok_or_else(|| "The primary chat is unavailable".into())
+            .ok_or("The primary chat is unavailable")?;
+        let titled = db
+            .query_row(
+                "SELECT title <> '' FROM channels WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .unwrap_or(false);
+        Ok(TitleConversation {
+            chat,
+            leading,
+            titled,
+        })
     }
 
     pub(crate) const VIEW_REVISION_CONFLICT: &'static str = "workspace view revision conflict";
@@ -1972,9 +2008,15 @@ pub(super) fn write_from(
             (Some(previous), Some(current)) => previous.continues_as(current),
             (None, None) => true,
             // A pane switched between chat and terminal goes on with its
-            // conversation, so the name stays.
+            // conversation, so the name stays. So does the one an agent in a
+            // terminal gave, when a chat joins right of it.
             (Some(chat), None) => holds_terminal(view, chat.pane),
-            (None, Some(chat)) => holds_terminal(before, chat.pane),
+            (None, Some(chat)) => {
+                holds_terminal(before, chat.pane)
+                    || view.leading_terminals().any(|(pane, session)| {
+                        may_hold_agent(session) && holds_terminal(before, pane)
+                    })
+            }
         };
         if !continued {
             // A new primary conversation starts a new automatic naming choice.

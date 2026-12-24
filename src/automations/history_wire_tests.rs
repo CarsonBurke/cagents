@@ -29,6 +29,7 @@ fn counted_wire_firing() -> Firing {
         }),
         account: None,
         said: None,
+        stopped_by: None,
     }
 }
 #[test]
@@ -80,6 +81,7 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         let firing = Firing {
             account: Some(used),
             said: Some("Labelled 4 issues.".into()),
+            stopped_by: Some(StartProblem::Folder),
             ..without.clone()
         };
         let described = firing.describe_account(|_| "Spare".into());
@@ -90,6 +92,14 @@ fn the_account_a_run_went_to_is_saved_but_leaves_the_positional_layout_alone() {
         assert_eq!(sent, postcard::to_allocvec(&without).unwrap());
         assert_eq!(postcard::from_bytes::<Firing>(&sent).unwrap(), without);
     }
+}
+
+#[test]
+fn what_stopped_a_run_in_a_newer_version_still_reads() {
+    let mut saved = serde_json::to_value(counted_wire_firing()).unwrap();
+    saved["stopped_by"] = "something_newer".into();
+    let firing: Firing = serde_json::from_value(saved).unwrap();
+    assert_eq!(firing.stopped_by, Some(StartProblem::Other));
 }
 
 #[test]
