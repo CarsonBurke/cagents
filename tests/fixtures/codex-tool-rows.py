@@ -79,7 +79,8 @@ app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
 the client that file's MCP form, its "message" and "requestedSchema", as
 Codex relays an MCP server's elicitation, and the turn answers with the reply
-once the client gives it.
+once the client gives it. An optional "serverName" and "_meta" go with it, as
+Codex sends them to ask whether an MCP tool may run.
 With CODEX_HOME/fixture-unnamed-child present, the collaboration calls and the
 thread listing report the child without a nickname, as Codex can before it has
 named one; only the child's own thread read reports it as Quinn.
@@ -278,7 +279,11 @@ def elicitation(codex_home):
     form = json.loads(path.read_text())
     if not (isinstance(form.get("message"), str) and isinstance(form.get("requestedSchema"), dict)):
         raise ValueError('fixture-elicitation.json needs a "message" and a "requestedSchema" object')
-    return {"message": form["message"], "requestedSchema": form["requestedSchema"]}
+    asked = {"message": form["message"], "requestedSchema": form["requestedSchema"]}
+    for optional in ("serverName", "_meta"):
+        if optional in form:
+            asked[optional] = form[optional]
+    return asked
 
 
 def echoes(codex_home):

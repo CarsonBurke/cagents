@@ -81,7 +81,7 @@ pub fn pending_snapshot(
             }
             let id = comment.id.clone().ok_or_else(|| {
                 Outcome::Refused(
-                    "A pending comment has no verified identity yet, so nothing was submitted. Check the updated review, then submit again.".into(),
+                    "GitHub hasn't confirmed a pending comment yet, so nothing was submitted. Check the updated review, then submit again.".into(),
                 )
             })?;
             comments.push(PendingComment {
@@ -168,7 +168,7 @@ fn mutation_authority(
     match mutation {
         Mutation::Submit { .. } => same_authority(expected, current),
         Mutation::Comment { .. } | Mutation::FileComment { .. } if expected.head_oid != current.head_oid => {
-            Err(Outcome::Refused("The pull request head changed. Your draft is kept; re-anchor it to the current head before posting.".into()))
+            Err(Outcome::Refused("The pull request changed. Your draft is kept; bring it up to the latest changes before posting.".into()))
         }
         _ => Ok(()),
     }
@@ -255,7 +255,7 @@ fn verify_anchor_base(
             .as_ref()
             .is_none_or(|expected| expected.as_str() != merge_base)
         {
-            return Err(Outcome::Refused("The diff's merge base changed. Your draft is kept; re-anchor it on the updated review, then post it.".into()));
+            return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
         }
     }
     Ok(())
@@ -1004,7 +1004,7 @@ fn map_range(old: &str, new: &str, start: u64, end: u64) -> Result<(u64, u64), S
     let first = usize::try_from(start.saturating_sub(1)).map_err(|_| "Invalid draft range")?;
     let last = usize::try_from(end).map_err(|_| "Invalid draft range")?;
     if start == 0 || first >= last || last > old_lines.len() {
-        return Err("The original anchor is unavailable. Pick its new line in the gutter; your draft text is kept.".into());
+        return Err("The original line can't be found. Pick the new line beside the code; your draft text is kept.".into());
     }
     let from = first.saturating_sub(3);
     let to = last.saturating_add(3).min(old_lines.len());
@@ -1017,7 +1017,7 @@ fn map_range(old: &str, new: &str, start: u64, end: u64) -> Result<(u64, u64), S
         .take(2)
         .collect();
     if matches.len() != 1 {
-        return Err("The anchor changed or is ambiguous. Pick its new line in the gutter; your draft text is kept.".into());
+        return Err("The line has changed, or matches several places. Pick the new line beside the code; your draft is kept.".into());
     }
     let mapped = matches[0] + first - from + 1;
     Ok((mapped as u64, (mapped + last - first - 1) as u64))
@@ -1051,12 +1051,10 @@ pub(super) fn reanchor(
                     new
                 };
                 side.text().map(str::to_owned).ok_or_else(|| {
-                    "The anchor is not a text file. Pick its new line in the gutter.".to_owned()
+                    "The file was deleted or isn't text any more, so its line can't be found. Pick a new line beside the code.".to_owned()
                 })
             }
-            _ => Err(
-                "The anchor cannot be mapped in this diff. Pick its new line in the gutter.".into(),
-            ),
+            _ => Err("Its line isn't in these changes. Pick a new line beside the code.".into()),
         }
     };
     let (start_line, line) = map_range(

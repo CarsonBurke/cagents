@@ -265,7 +265,7 @@ impl Cagents {
             // A failed check is retried by itself, backing off; this is for
             // the reader who has fixed what failed and wants it now.
             if !checking {
-                footer.push(retry_failed_check(account, now));
+                footer.push(retry_failed_check(account, now).compact().outdent().into());
             } else if account.usage().snapshot.is_none() {
                 // With no figures there is no "Updated" line to say so.
                 footer.push(design::caption("Checking again…").into());

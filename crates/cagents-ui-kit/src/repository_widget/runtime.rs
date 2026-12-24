@@ -2091,6 +2091,13 @@ impl RepositoryRuntime {
         self.find_open
     }
 
+    /// Whether the find strip is on screen: open over text it can search, or
+    /// over a review's next file while that is read. Over a binary file it is
+    /// open but not shown, for the file after it.
+    pub fn find_is_shown(&self) -> bool {
+        self.find_open && (self.committed_diff_loading() || self.find_available())
+    }
+
     /// Current selected match (zero based) and total, after the current
     /// query and buffer revision have settled. Pending or closed Find has
     /// no current result; a settled query without matches returns `(0, 0)`.
@@ -2118,7 +2125,7 @@ impl RepositoryRuntime {
     /// spanning lines seeds nothing: this search is a substring search, and
     /// a paragraph is not a term anyone meant to look for.
     pub(super) fn open_find(&mut self, card: CardId) -> Task<RepositoryAction> {
-        if !self.find_available() {
+        if !self.find_available() && !self.find_is_shown() {
             return Task::none();
         }
         self.last_editor_input = EditorInput::Find;

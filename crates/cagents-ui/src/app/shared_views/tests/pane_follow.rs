@@ -192,6 +192,181 @@ fn a_window_follows_the_pane_it_was_showing_and_can_go_back() {
     assert_eq!(notice(&app), None);
 }
 
+/// A terminal and a browser in "Drafts", the terminal shown by this window
+/// alone in a pane it named, with `focus` focused.
+fn a_terminal_of_this_windows_own(focus: usize) -> (Cagents, ChannelId, ChannelId, [Pane; 2]) {
+    let (mut app, source, destination, [mut own, stays]) = two_panes(1);
+    own.kind = moving_terminal_kind();
+    let CardKind::Terminal(session) = &own.kind else {
+        unreachable!("a terminal");
+    };
+    let terminal = session.id;
+    app.workspace_model.views[0].panes[0] = own.clone();
+    app.workspace_model.views[0].revision += 1;
+    drop(app.reconcile_shared_views());
+    if app.terminal_start_in_flight(own.id) {
+        drop(app.update(Message::TerminalStarted {
+            intent: TerminalStartIntent::Background,
+            card: own.id,
+            terminal,
+            result: Err("fixture terminal attach was intentionally not executed".into()),
+        }));
+    }
+    app.workspace_model.views[0].panes.remove(0);
+    app.workspace_model.views[0].revision += 1;
+    app.retain_local_pane(own.id);
+    app.chrome_ui
+        .user_titles
+        .insert(own.id, "Build watch".into());
+    drop(app.reconcile_shared_views());
+    assert!(holds(&app, source, own.id));
+    let panes = [own, stays];
+    drop(app.focus_workspace_card(panes[focus].id));
+    assert_eq!(app.durable.active_channel, Some(source));
+    assert_eq!(app.workspace.focused(), Some(panes[focus].id));
+    (app, source, destination, panes)
+}
+
+/// The edge that gives `own`'s terminal a shared pane in `channel`, as moving
+/// it from the command line does, and that pane.
+fn insert_edge(app: &Cagents, own: &Pane, channel: ChannelId) -> (ModelUpdate, Pane) {
+    let shared = Pane {
+        id: CardId::new(),
+        title: "repo".into(),
+        user_title: None,
+        ..own.clone()
+    };
+    let sequence = app.workspace_model.sequence + 1;
+    let mut view = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == Scope::Channel(channel))
+        .unwrap()
+        .clone();
+    let before = view.revision;
+    view.revision += 1;
+    view.panes.push(shared.clone());
+    let edge = ModelUpdate::Changed {
+        sequence,
+        edit: ModelEdit::ChangeView {
+            scope: view.scope.clone(),
+            expected_revision: before,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Insert {
+                pane: shared.clone(),
+                before: None,
+            },
+        },
+        changes: EdgeChanges {
+            identity: Some(app.workspace_model.identity),
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope: view.scope.clone(),
+                    before: Some(before),
+                    after: Some(view.revision),
+                }],
+                ..Default::default()
+            },
+            views: ViewChanges {
+                sequence,
+                views: vec![view],
+                ..Default::default()
+            },
+        },
+    };
+    (edge, shared)
+}
+
+/// A terminal started from the command line is a pane of each window's own.
+/// Moved from the command line, it becomes one shared pane, which this window
+/// follows and which keeps the name the person gave it (#5705).
+#[test]
+fn a_window_follows_its_own_pane_into_the_shared_one_that_takes_its_place() {
+    let (mut app, source, destination, [own, _]) = a_terminal_of_this_windows_own(0);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let (edge, shared) = insert_edge(&app, &own, destination);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+
+    assert!(holds(&app, destination, shared.id));
+    assert!(!holds(&app, source, own.id));
+    assert_eq!(app.durable.active_channel, Some(destination));
+    assert_eq!(app.workspace.focused(), Some(shared.id));
+    assert_eq!(notice(&app), Some("Moved to Release notes"));
+    assert_eq!(
+        app.chrome_ui
+            .user_titles
+            .get(&shared.id)
+            .map(String::as_str),
+        Some("Build watch")
+    );
+    let named = std::iter::from_fn(|| rx.try_recv().ok()).any(|edit| {
+        matches!(
+            edit,
+            ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+                if pane.id == shared.id && pane.user_title.as_deref() == Some("Build watch")
+        )
+    });
+    assert!(named, "the other windows hear the name too");
+}
+
+#[test]
+fn a_window_reading_another_pane_hears_where_its_own_went() {
+    let (mut app, source, destination, [own, stays]) = a_terminal_of_this_windows_own(1);
+    let (edge, shared) = insert_edge(&app, &own, destination);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+
+    assert!(holds(&app, destination, shared.id));
+    assert_eq!(app.durable.active_channel, Some(source));
+    assert_eq!(app.workspace.focused(), Some(stays.id));
+    assert_eq!(notice(&app), Some("Build watch moved to Release notes"));
+}
+
+/// In the workspace view the slot goes on showing the terminal, focused.
+#[test]
+fn a_slot_keeps_a_pane_that_became_shared() {
+    for moves in [true, false] {
+        slot_keeps_shared_pane(moves);
+    }
+}
+
+fn slot_keeps_shared_pane(moves: bool) {
+    let (mut app, source, destination, [own, stays]) = a_terminal_of_this_windows_own(0);
+    let destination = if moves { destination } else { source };
+    app.settings
+        .set_experiment(crate::settings::Experiment::WorkspaceView, true);
+    app.slots_ui.ready = true;
+    drop(app.update(Message::Slots(crate::app::slots::Action::Toggle)));
+    assert!(app.slots_shown());
+    let shown = |app: &Cagents| app.workspace.order().collect::<HashSet<_>>();
+    assert_eq!(shown(&app), HashSet::from([own.id, stays.id]));
+
+    let (edge, shared) = insert_edge(&app, &own, destination);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+
+    assert!(app.slots_shown());
+    assert_eq!(shown(&app), HashSet::from([shared.id, stays.id]));
+    assert_eq!(app.workspace.focused(), Some(shared.id));
+    if !moves {
+        assert_eq!(notice(&app), None);
+    }
+}
+
+/// Shared in the channel it is already in, nothing moved: the keyboard stays
+/// with it.
+#[test]
+fn a_pane_shared_where_it_is_keeps_the_keyboard() {
+    let (mut app, source, _, [own, _]) = a_terminal_of_this_windows_own(0);
+    let (edge, shared) = insert_edge(&app, &own, source);
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(edge))));
+
+    assert!(holds(&app, source, shared.id));
+    assert!(!holds(&app, source, own.id));
+    assert_eq!(app.workspace.focused(), Some(shared.id));
+    assert_eq!(notice(&app), None);
+}
+
 #[test]
 fn a_window_reading_another_pane_stays_and_offers_the_moved_one() {
     let (mut app, source, destination, [moved, stays]) = two_panes(1);

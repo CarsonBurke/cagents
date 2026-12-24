@@ -394,6 +394,11 @@ pub(super) struct PullRequestPane {
     pub(super) pending_number: Option<u64>,
     pub(super) file_panel_width: f32,
     pub(super) file_panel_collapsed: Option<bool>,
+    /// The address and commit of the pull request last noted as read.
+    pub(super) read: Option<(String, String)>,
+    /// The person opened or acted on what is shown since it was last noted.
+    /// What a refresh brings under a pane left open waits for that.
+    pub(super) attended: bool,
 }
 
 impl PullRequestPane {

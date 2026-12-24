@@ -195,6 +195,21 @@ impl From<&Mutation> for Write {
 // the review, whose files can be hidden, and the button it names with them.
 /// Waits for [`Action::Settle`].
 const UNCONFIRMED: &str = "GitHub didn't confirm your last review change. Look for it there, then answer the question above the review's files. If they're hidden, press Show review files first.";
+/// What to say when the pull request changed under a draft at `destination`,
+/// and the button that brings the draft up to the latest changes.
+fn moved_draft(destination: &Destination) -> (&'static str, &'static str) {
+    match destination {
+        Destination::File(_) => (
+            "Your draft is kept, but the pull request has changed. Choose Use the latest changes before posting it.",
+            "Use the latest changes",
+        ),
+        _ => (
+            "Your draft is kept, but the changes under it have moved. Choose Find its line again, or pick the new line beside the code.",
+            "Find its line again",
+        ),
+    }
+}
+
 /// Waits for a draft that couldn't be saved. Trying again doesn't always
 /// help, and the reason, which is beside the button, says what does.
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are above the review's files. If they're hidden, press Show review files first.";
@@ -976,7 +991,10 @@ impl State {
                             composer.range = self.range.clone();
                             self.cache_dirty = true;
                             self.discussion.drafts_saved = false;
-                            self.notice = Some("Draft re-anchored to the current head. Check its line before posting.".into());
+                            self.notice = Some(
+                                "Found its line in the latest changes. Check it before posting."
+                                    .into(),
+                            );
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -1130,7 +1148,7 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(old, new)| old.merge_base != new.merge_base))
                 {
-                    self.notice = Some("The draft's diff changed. Re-anchor it to the current head, or select its new line in the gutter.".into());
+                    self.notice = Some(moved_draft(&composer.destination).0.into());
                     return ActionTask::none();
                 }
                 if !single
@@ -2376,9 +2394,10 @@ impl State {
                         .is_none_or(|(a, b)| a.merge_base != b.merge_base)
             });
             if stale {
-                rows.push(design::caption("The draft is kept, but its diff changed. Re-anchor it automatically, or pick a new line in the gutter.").into());
+                let (explanation, update) = moved_draft(&composer.destination);
+                rows.push(design::caption(explanation).into());
                 rows.push(
-                    crate::ui_controls::button::secondary("Re-anchor to current head")
+                    crate::ui_controls::button::secondary(update)
                         .on_press_maybe(enabled.then_some(Action::Reanchor))
                         .into(),
                 );
