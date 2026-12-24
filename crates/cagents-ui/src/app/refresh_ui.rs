@@ -789,7 +789,7 @@ impl Cagents {
                 self.workspace.visibility(card) == Some(VisibilityClass::Visible)
                     && matches!(runtime, CardRuntime::Repository(_))
             })
-            || (self.workspace_view_shown().is_some()
+            || (self.workspace_shown()
                 && self.refresh_ui.source_cancel.is_none()
                 && self
                     .sidebar_model
@@ -1228,7 +1228,7 @@ impl Cagents {
                 tasks.push(repository_task(runtime.refresh_visible(card)));
             }
         }
-        if self.workspace_view_shown().is_some()
+        if self.workspace_shown()
             && self.refresh_ui.source_cancel.is_none()
             && let Some(key) = self
                 .sidebar_model

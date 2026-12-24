@@ -316,9 +316,15 @@ impl Sections {
     /// saved before the summary still holds for the Files tree; the Git view
     /// opens on its summary.
     pub fn workspace_open_in(self, view: WorkspaceView) -> bool {
-        self.workspace.unwrap_or(
-            view == WorkspaceView::SourceControl || self.legacy_workspace.unwrap_or(true),
-        )
+        self.workspace_open_with(|| view)
+    }
+
+    /// [`Self::workspace_open_in`] for a view that takes work to find, asked
+    /// for only when the answer depends on it.
+    fn workspace_open_with(self, view: impl FnOnce() -> WorkspaceView) -> bool {
+        self.workspace.unwrap_or_else(|| {
+            self.legacy_workspace.unwrap_or(true) || view() == WorkspaceView::SourceControl
+        })
     }
 
     pub fn set_open(&mut self, section: Section, open: bool) {
@@ -476,7 +482,7 @@ impl Cagents {
             !self.pane_inspectors.workspace_folded(card)
         } else {
             self.context_sections
-                .workspace_open_in(self.workspace_view_for(card))
+                .workspace_open_with(|| self.workspace_view_for(card))
         }
     }
 
@@ -550,17 +556,29 @@ impl Cagents {
     /// The workspace section's view while any open inspector has it expanded.
     /// Prefers the primary inspector's view when it is open.
     pub(super) fn workspace_view_shown(&self) -> Option<WorkspaceView> {
-        if let Some(card) = self
-            .pane_inspectors
+        self.workspace_card_shown()
+            .map(|card| self.workspace_view_for(card))
+    }
+
+    /// Whether any open inspector has its workspace section expanded, without
+    /// finding which view it shows: that looks its folder up among every
+    /// worktree, and this is asked after every message.
+    pub(super) fn workspace_shown(&self) -> bool {
+        self.workspace_card_shown().is_some()
+    }
+
+    fn workspace_card_shown(&self) -> Option<CardId> {
+        self.pane_inspectors
             .source_control()
             .filter(|&card| self.workspace_open(card))
-        {
-            return Some(self.workspace_view_for(card));
-        }
-        self.workspace.mounted_visibility().find_map(|(card, _)| {
-            (self.pane_inspectors.is_visible(card) && self.workspace_open(card))
-                .then(|| self.workspace_view_for(card))
-        })
+            .or_else(|| {
+                self.workspace
+                    .mounted_visibility()
+                    .map(|(card, _)| card)
+                    .find(|&card| {
+                        self.pane_inspectors.is_visible(card) && self.workspace_open(card)
+                    })
+            })
     }
 
     pub(super) fn workspace_view(&self) -> WorkspaceView {
