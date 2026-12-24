@@ -763,7 +763,7 @@ fn transmit(
     request: ClientRequest,
 ) -> Result<(), String> {
     let mut wire = wire.lock().unwrap_or_else(|p| p.into_inner());
-    write_request(&mut wire, proof, id, request)
+    write_request(&mut wire, proof, id, request).map_err(|error| error.to_string())
 }
 /// The connection's presentation reads. At most one is on the wire, sent by
 /// the reader when the daemon announces a change, or by the visibility worker
@@ -915,6 +915,7 @@ impl Reads {
                 after_generation,
             },
         )
+        .map_err(|error| error.to_string())
     }
 }
 /// A presentation read on the wire: its request id, and how many hidden
@@ -944,7 +945,7 @@ fn write_request(
     proof: &HostSessionProof,
     id: u64,
     request: ClientRequest,
-) -> Result<(), String> {
+) -> Result<(), ipc::FrameError> {
     let visibility = match &request {
         ClientRequest::ChatVisibility { visible, .. } => Some(*visible),
         _ => None,
@@ -955,15 +956,13 @@ fn write_request(
         request_id: id,
         proof: Some(proof.clone()),
         request,
-    })
-    .map_err(|e| e.to_string())?;
+    })?;
     if let Some(visible) = visibility {
         wire.announced = visible;
         let waiting_finds = std::mem::take(&mut wire.waiting_finds);
         if visible {
             for find in waiting_finds {
-                wire.write_frame(&find.frame.wire())
-                    .map_err(|e| e.to_string())?;
+                wire.write_frame(&find.frame.wire())?;
             }
         } else {
             for find in waiting_finds {
@@ -3367,7 +3366,8 @@ impl ClientHandle {
             }
         );
         self.await_reply(place, uncertain, prompt, |id| {
-            transmit(&self.inner.wire, &self.inner.proof, id, request)
+            let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
+            write_request(&mut wire, &self.inner.proof, id, request)
         })
     }
 
@@ -3379,7 +3379,7 @@ impl ClientHandle {
         place: Option<Place>,
         uncertain: bool,
         prompt: bool,
-        send: impl FnOnce(u64) -> Result<(), String>,
+        send: impl FnOnce(u64) -> Result<(), ipc::FrameError>,
     ) -> Result<Answer, StartFailure> {
         let disconnected = "Chat is disconnected; exact reattachment is required";
         if let Some(place) = &place {
@@ -3407,12 +3407,14 @@ impl ClientHandle {
         let sent = send(id);
         drop(place);
         let result = sent
-            .map_err(|error| {
-                if uncertain {
+            .map_err(|error| match error {
+                ipc::FrameError::Io(_) if uncertain => {
                     super::failure::delivery::LOST_DELIVERY_OUTCOME.into()
-                } else {
-                    StartFailure::from(error)
                 }
+                ipc::FrameError::InvalidLength { .. } if uncertain || prompt => {
+                    super::failure::delivery::OVERSIZED_MESSAGE.into()
+                }
+                error => StartFailure::from(error.to_string()),
             })
             .and_then(|()| {
                 response
@@ -3727,11 +3729,9 @@ impl ClientHandle {
                     chat: self.inner.id,
                     seen,
                 },
-            )
-            .map_err(|error| error.to_string())?;
+            )?;
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             wire.write_frame(&frame.wire())
-                .map_err(|error| error.to_string())
         })
         .map(|answer| answer == Answer::StopCameLate)
     }

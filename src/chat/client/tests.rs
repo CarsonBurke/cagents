@@ -8254,6 +8254,48 @@ fn an_older_daemon_is_not_asked_to_find() {
     peer.join().unwrap();
 }
 
+/// None of it is written, so it is refused for its size rather than left
+/// unconfirmed, and the connection carries the next request.
+#[test]
+fn a_message_too_large_to_send_is_refused_with_its_reason() {
+    let (client, peer) = attached_for_find(true, |server, codec| {
+        let next: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(
+            next.request,
+            ClientRequest::ChatCommand {
+                command: Command::Interrupt,
+                ..
+            }
+        ));
+        handoff_reply(
+            server,
+            codec,
+            Some(next.request_id),
+            &handoff_proof(),
+            ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            },
+        );
+    });
+    let refused = client
+        .send_from(
+            client.place(),
+            Command::Prompt {
+                text: "x".repeat(ipc::MAX_CLIENT_FRAME_BYTES),
+                attachments: vec![],
+                mode: super::super::PromptMode::Send,
+            },
+            Some(uuid::Uuid::new_v4()),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.message,
+        crate::chat::failure::delivery::OVERSIZED_MESSAGE
+    );
+    client.send(Command::Interrupt).unwrap();
+    peer.join().unwrap();
+}
+
 #[test]
 fn a_stop_says_what_was_on_screen() {
     use ipc::named::{ChatStop, ChatStopReply, Frame, NamedEnvelope};

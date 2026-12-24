@@ -1327,6 +1327,10 @@ delivery_outcomes! {
     /// An input too large for one protocol frame.
     refused send OVERSIZED_INPUT: "This is too large to send to Claude, so it was not sent.",
         "Shorten it or split it into smaller messages.";
+    /// A message too large for one request to the daemon, refused before any
+    /// of it was written.
+    refused send OVERSIZED_MESSAGE: "This message is too large to send, so it was not sent.",
+        "Shorten it or split it into smaller messages.";
     /// A request from a window the conversation stopped serving, as when it
     /// restarted and the window has not reconnected to the new one yet.
     refused send DETACHED_REQUEST: "This window isn't connected to the conversation right now, so this was not sent.",
@@ -1556,6 +1560,7 @@ mod tests {
             CROWDED_INPUT,
             RETIRING_INPUT,
             OVERSIZED_INPUT,
+            OVERSIZED_MESSAGE,
             HANDOVER_INPUT,
             DAMAGED_INPUT,
             UNSETTLEABLE_INPUT,
