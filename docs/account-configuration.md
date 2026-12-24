@@ -232,8 +232,9 @@ homes link one skills folder; for other providers a skill of the same name is
 enough. A device window's chats are placed the same way, among the device's
 accounts, by the device's daemon. A Claude or Codex chat that names a skill or
 is in a device window stays on the account its draft shows, while that account
-has usage left, if the permissions it starts with aren't known. A chat sent to a
-daemon that predates this routing starts on the account its draft shows.
+has usage left, if the permissions it starts with aren't known or the other
+account can't keep them. A chat sent to a daemon that predates this routing
+starts on the account its draft shows.
 
 Agents and commands arrive many at a time and nobody watches them, so they also
 spread. An account whose agents, with the subagents they run, will use up its

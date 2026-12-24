@@ -101,8 +101,13 @@ impl Runtime {
             self.session.launch.provider,
             Provider::Claude | Provider::Codex
         ) && self.chosen_permission_mode().is_none()
-            && (crate::device::is_remote()
-                || names_skill(&self.composer.text(), &self.snapshot.skills))
+            && self.prefers_shown_account()
+    }
+
+    /// Whether this draft goes to another account only where that one starts
+    /// it with the same permissions: it is in a device window or names a skill.
+    fn prefers_shown_account(&self) -> bool {
+        crate::device::is_remote() || names_skill(&self.composer.text(), &self.snapshot.skills)
     }
 
     /// Why Send starts this draft on another account than the reader's
@@ -1860,6 +1865,20 @@ impl Cagents {
             && self.routing_account_available(account)
     }
 
+    /// Whether `target`'s draft starts on the account it shows when the one
+    /// chosen for it can't keep its permissions. Once its own account is out,
+    /// its message is kept instead.
+    pub(super) fn draft_can_stay(&self, target: Target) -> bool {
+        self.chat_runtime(target).is_some_and(|runtime| {
+            let launch = &runtime.session.launch;
+            runtime.prefers_shown_account()
+                && !self
+                    .chat_account(launch.provider, &launch.recipe)
+                    .and_then(|shown| self.known_account(&shown))
+                    .is_some_and(|shown| self.routing_account_blocked(&shown))
+        })
+    }
+
     /// What to ask the daemon to route `target`'s draft by, or `None` when
     /// the draft starts on the account it shows.
     fn capacity_route_request(
@@ -2081,7 +2100,7 @@ impl Cagents {
 
     /// Starts `target`'s draft as `chat`. Once a start has begun under that
     /// identity, the next Send needs one of its own, so it routes afresh.
-    fn start_routed_draft(
+    pub(super) fn start_routed_draft(
         &mut self,
         target: Target,
         account: Option<Account>,

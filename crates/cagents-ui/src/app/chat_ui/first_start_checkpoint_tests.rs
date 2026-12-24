@@ -469,6 +469,67 @@ fn a_device_draft_starts_on_the_checked_account_while_its_own_has_usage() {
     assert_eq!(pending.expected_permission, Some(shown));
 }
 
+/// A draft that names a skill starts on the account it shows when the one
+/// chosen for it can't keep its permissions. Once its own is out, the message
+/// is kept.
+#[test]
+fn a_skill_draft_stays_where_the_chosen_account_cannot_keep_its_permissions() {
+    for (on_device, has_usage) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut app, _directory, card, target) = fixture();
+        let draft = app.chat_card_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut draft.snapshot).skills = vec![chat::Skill {
+            name: "review".into(),
+            description: String::new(),
+            invocation: "/review".into(),
+        }];
+        draft.replace_draft(text_editor::Content::with_text("/review the layout"));
+        let checked = check_device_account(&mut app, target);
+        let candidate = checked.checkpoint.candidate.id;
+        let shown = Account::system(Provider::Codex).id();
+        if has_usage {
+            report_codex_quota(&mut app, &shown, true);
+        }
+        let action = if on_device {
+            Action::DeviceDraftStartPermissionChecked(
+                Box::new(checked),
+                Ok(DraftPermissionResolution {
+                    mode: None,
+                    apply_remembered: false,
+                }),
+            )
+        } else {
+            Action::LocalDraftStartPermissionChecked(
+                Box::new(LocalDraftStartPermission {
+                    checkpoint: checked.checkpoint,
+                    requested: checked.shown.clone(),
+                    shown: Some(checked.shown),
+                    account: Some(checked.account),
+                }),
+                LocalDraftPermissionResolution {
+                    mode: None,
+                    apply_remembered: false,
+                },
+            )
+        };
+        drop(app.handle_chat_ui(action));
+
+        let pending = app.chat_ui.draft_checkpoints.get(&card);
+        if has_usage {
+            let pending = pending.expect("the draft starts");
+            assert_eq!(pending.candidate.id, candidate);
+            assert_eq!(
+                app.chat_account(Provider::Codex, &pending.candidate.launch.recipe),
+                Some(shown)
+            );
+        } else {
+            assert!(pending.is_none());
+            let draft = runtime(&app, card);
+            assert_eq!(draft.composer.text().trim(), "/review the layout");
+            assert!(draft.composer_note().unwrap().contains("couldn't keep"));
+        }
+    }
+}
+
 /// A draft can't go to another of a device's accounts, whose default may
 /// allow more, before the device has said what this one's allows.
 #[test]

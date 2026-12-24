@@ -737,27 +737,81 @@ impl Cagents {
                 clear_draft_permission_override(recipe, provider);
                 verify_local = Some((shown, requested, account));
             }
-        } else if backend.is_some()
-            && automatic_account
+        } else if automatic_account
+            && runtime.chosen_permission_mode().is_none()
+            && match provider {
+                Provider::Claude => {
+                    backend.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                Provider::Codex => {
+                    crate::chat::compose::names_skill(
+                        &runtime.composer.text(),
+                        &runtime.snapshot.skills,
+                    ) || backend.is_some()
+                        && runtime.draft_permission.pending.is_some()
+                        && matches!(
+                            recipe_permission_mode(recipe, provider),
+                            PermissionPreview::ReadConfig
+                        )
+                }
+                _ => false,
+            }
+        {
+            // The other account can have a different default, so the mode it
+            // starts with is checked against this one's, which isn't known.
+            // Codex may have none to say; only a draft that names a skill
+            // is kept for that.
+            let pending = runtime.draft_permission.pending.is_some();
+            let (reason, note) = match (backend.is_some(), pending) {
+                (true, true) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "Checking permission settings on the device. Your message is still in the composer.",
+                ),
+                (true, false) => (
+                    SendRefusal::DevicePermissionUnconfirmed,
+                    "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+                (false, true) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Checking permission settings before switching accounts. Your message wasn’t sent.",
+                ),
+                (false, false) => (
+                    SendRefusal::PermissionModeChanged,
+                    "Couldn't confirm this draft's permissions. Choose a mode before switching accounts.",
+                ),
+            };
+            let check = self.read_draft_permission(target, true);
+            let kept = self.decline_send(target, reason, note);
+            return Task::batch([check, kept]);
+        } else if automatic_account
+            && matches!(provider, Provider::Claude | Provider::Codex)
             && matches!(
                 recipe_permission_mode(recipe, provider),
                 PermissionPreview::ReadConfig
             )
-            && runtime.chosen_permission_mode().is_none()
-            && (provider == Provider::Claude
-                || provider == Provider::Codex && runtime.draft_permission.pending.is_some())
+            && self.draft_can_stay(target)
+            && let Some(shown) = runtime.chosen_permission_mode().map(str::to_owned)
         {
-            // The other account can have a different default, so the mode it
-            // starts with is checked against this one's, which the device
-            // hasn't said yet. Codex may have none to say.
-            let note = if runtime.draft_permission.pending.is_some() {
-                "Checking permission settings on the device. Your message is still in the composer."
+            if runtime.draft_permission.checking_start.is_some() {
+                return Task::none();
+            }
+            // Checked before the start, not after: a draft the other account
+            // can't keep as it is can still start on its own. A mode drafts
+            // don't offer can't be asked of the other account at all.
+            if !draft_permission_modes(provider).contains(&shown) {
+                return self.start_chat_draft_with(target, None, backend, id);
+            }
+            clear_draft_permission_override(recipe, provider);
+            if backend.is_some() {
+                expected_permission = Some(shown.clone());
+                verify_route = account.map(|account| (shown, account));
             } else {
-                "The device couldn't confirm this draft's permissions. Choose a mode before switching accounts."
-            };
-            let check = self.read_draft_permission(target, true);
-            let kept = self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, note);
-            return Task::batch([check, kept]);
+                verify_local = Some((Some(shown.clone()), shown, account));
+            }
         } else if backend.is_none()
             && automatic_account
             && provider == Provider::Claude
@@ -1022,16 +1076,22 @@ impl Cagents {
         if !self.can_start_routed_draft_on(target, &account) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
+        let provider = checkpoint.candidate.launch.provider;
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
+                if self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
         };
-        let provider = checkpoint.candidate.launch.provider;
         let effective = resolution.mode.as_deref();
         if !draft_permission_preserves_authority(provider, Some(&shown), effective) {
+            if self.draft_can_stay(target) {
+                return self.start_routed_draft(target, None, checkpoint.candidate.id);
+            }
             return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permissions. Your message wasn't sent.");
         }
         if let Some(mode) = effective
@@ -1132,6 +1192,9 @@ impl Cagents {
         let effective = resolution.mode.as_deref();
         if let Some(shown_mode) = shown.as_deref() {
             if !draft_permission_preserves_authority(provider, Some(shown_mode), effective) {
+                if account.is_some() && self.draft_can_stay(target) {
+                    return self.start_routed_draft(target, None, checkpoint.candidate.id);
+                }
                 let note = if account.is_some() {
                     "The available account couldn't keep this draft's permissions. Your message wasn’t sent."
                 } else {

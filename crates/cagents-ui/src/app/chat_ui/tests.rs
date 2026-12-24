@@ -7750,10 +7750,9 @@ fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
     };
     let draft = |app: &mut Cagents, listed: &[chat::Skill]| {
         let card = draft_chat(app);
+        choose_read_only(app, card);
         let runtime = chat_runtime_mut(app, card);
-        let snapshot = Arc::make_mut(&mut runtime.snapshot);
-        snapshot.permission_mode = Some("readOnly".into());
-        snapshot.skills = listed.to_vec();
+        Arc::make_mut(&mut runtime.snapshot).skills = listed.to_vec();
         runtime.replace_draft(text_editor::Content::with_text("/review the layout"));
         (card, runtime.target)
     };
@@ -7872,6 +7871,54 @@ fn a_skill_draft_with_unknown_permissions_stays_while_its_account_has_usage() {
     }
 }
 
+/// A local Codex draft that names a skill doesn't go to another account while
+/// its permissions aren't known: once its own is out, the message is kept.
+#[test]
+fn a_skill_draft_with_unknown_permissions_is_kept_once_its_account_is_out() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let storage = tempfile::tempdir().unwrap();
+    open_session_at(
+        &mut app,
+        storage.path().join("unknown-mode-out-test.sqlite3"),
+        "chat-unknown-mode-out-test",
+    );
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_with_unknown_permissions(&mut app, Provider::Codex, "/review the layout");
+    let target = chat_runtime(&app, card).target;
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), false);
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+    // Its settings were read, and name no mode.
+    chat_runtime_mut(&mut app, card).draft_permission.pending = None;
+    drop(app.handle_chat_ui(Action::CapacityRouted(
+        target,
+        receipt,
+        route_draft_reply(&alternate),
+    )));
+    assert!(!app.chat_start_pending(card));
+    let draft = chat_runtime(&app, card);
+    assert_eq!(draft.composer.text().trim(), "/review the layout");
+    assert_eq!(
+        draft.composer_note(),
+        Some("Couldn't confirm this draft's permissions. Choose a mode before switching accounts.")
+    );
+}
+
+/// Has the person choose Read only for the Codex draft in `card`, which any
+/// account then starts it with.
+fn choose_read_only(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime_mut(app, card);
+    runtime.draft_permission.pending = None;
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    set_draft_permission_mode(
+        &mut runtime.session.launch.recipe,
+        Provider::Codex,
+        "readOnly",
+    );
+    let session = runtime.session.clone();
+    app.replace_chat_conversation(card, session);
+}
+
 /// A draft on `provider`'s system account whose permissions nothing has
 /// reported, which offers a skill `/review` names.
 fn draft_with_unknown_permissions(app: &mut Cagents, provider: Provider, text: &str) -> CardId {
@@ -7967,10 +8014,11 @@ fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
     let draft = |app: &mut Cagents, text: &str| {
         let card = draft_chat(app);
         let runtime = chat_runtime_mut(app, card);
-        // The device has said which mode the account it shows starts in.
+        // The device has said which mode the account it shows starts in,
+        // one that no draft can ask another account for.
         runtime.draft_permission.pending = None;
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
-        snapshot.permission_mode = Some("read-only".into());
+        snapshot.permission_mode = Some("untrusted/read-only".into());
         snapshot.skills = vec![chat::Skill {
             name: "review".into(),
             description: String::new(),
@@ -7992,8 +8040,13 @@ fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
     };
 
     let (card, target) = draft(&mut app, "Routed by the device");
+    choose_read_only(&mut app, card);
     answer(&mut app, target, route_draft_reply(&alternate));
     assert_eq!(started(&app, card), Some(alternate.clone()));
+
+    let (card, target) = draft(&mut app, "Permissions only its own account has");
+    answer(&mut app, target, route_draft_reply(&alternate));
+    assert_eq!(started(&app, card), Some(shown.clone()));
 
     let (card, target) = draft(&mut app, "An older device");
     answer(&mut app, target, CapacityRouteOutcome::Unsupported);
