@@ -279,14 +279,23 @@ impl RepositoryRuntime {
                 path: place.path,
                 ..RepositoryFile::default()
             });
-        if let View::Changes(basis) = &place.view
-            && self.file_has_basis(&file, basis)
-        {
-            return Some(self.update_inner(RepositoryAction::OpenWorkingDiff {
-                card,
-                file,
-                basis: basis.clone(),
-            }));
+        if let View::Changes(basis) = &place.view {
+            // Staging or unstaging a file moves its changes to the other
+            // comparison, which is then the one to go back to.
+            let other = match basis {
+                DiffBasis::HeadToIndex => DiffBasis::IndexToWorktree,
+                _ => DiffBasis::HeadToIndex,
+            };
+            if let Some(basis) = [basis.clone(), other]
+                .into_iter()
+                .find(|basis| self.file_has_basis(&file, basis))
+            {
+                return Some(self.update_inner(RepositoryAction::OpenWorkingDiff {
+                    card,
+                    file,
+                    basis,
+                }));
+            }
         }
         let task = self.open_file_entry(card, file);
         self.land_on(&place.view);
@@ -462,6 +471,52 @@ mod tests {
         load(&mut runtime, card, "a.rs");
         assert_eq!(at(&runtime).0, "a.rs");
         assert!(!runtime.can_travel(Travel::Back));
+    }
+
+    /// Reviewing goes file by file, staging each: back is for another look
+    /// at the changes just staged, not for the file without them.
+    #[test]
+    fn back_shows_changes_where_staging_moved_them() {
+        let card = CardId::new();
+        let mut runtime = browser(card, &["a.rs", "b.rs"]);
+        for path in ["a.rs", "b.rs"] {
+            let file = runtime.file(Path::new(path)).unwrap().clone();
+            drop(runtime.update(RepositoryAction::OpenWorkingDiff {
+                card,
+                file,
+                basis: DiffBasis::IndexToWorktree,
+            }));
+            load(&mut runtime, card, path);
+        }
+        let set = |runtime: &mut RepositoryRuntime, staged, unstaged| {
+            let FileListState::Ready(files) = &mut runtime.files else {
+                panic!("the list is ready");
+            };
+            (files[0].staged, files[0].unstaged) = (staged, unstaged);
+        };
+        let shown = |runtime: &RepositoryRuntime| {
+            let place = runtime.place().unwrap();
+            (place.path.display().to_string(), place.view)
+        };
+        set(&mut runtime, true, false);
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert_eq!(
+            shown(&runtime),
+            ("a.rs".into(), View::Changes(DiffBasis::HeadToIndex))
+        );
+        travel(&mut runtime, card, Travel::Forward);
+        load(&mut runtime, card, "b.rs");
+        assert_eq!(
+            shown(&runtime),
+            ("b.rs".into(), View::Changes(DiffBasis::IndexToWorktree))
+        );
+        // Committed meanwhile, it has no changes left to show.
+        set(&mut runtime, false, false);
+        travel(&mut runtime, card, Travel::Back);
+        load(&mut runtime, card, "a.rs");
+        assert_eq!(at(&runtime).0, "a.rs");
+        assert!(!runtime.shows_diff());
     }
 
     /// Links give a pane that holds one file others in its place, whose
