@@ -1,5 +1,6 @@
 //! One run, read from the top as an account of it: how it ended and when, why
-//! it stopped or never started, then what its agent said.
+//! it stopped or never started, what it was asked, the work its chat did, and
+//! what its agent said.
 
 use super::rows::event_label;
 use super::*;
@@ -41,6 +42,8 @@ impl State {
             page.push(crate::design::caption(on).into());
         }
         page.extend(self.run_reasons(run));
+        page.extend(self.run_prompt(run));
+        page.extend(self.run_work(run));
         page.extend(self.run_answer(run));
         page
     }
@@ -127,7 +130,7 @@ impl State {
                 .and_then(|selected| selected.blocked.as_deref());
             reasons.push(
                 crate::design::body(stuck.unwrap_or(
-                    "Its session is still closing, and the automation counts it as running until it has. If that takes long, the automation's page says why.",
+                    "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
                 ))
                 .into(),
             );
@@ -152,6 +155,23 @@ impl State {
             );
         }
         reasons
+    }
+
+    /// What its agent was asked, folded until it is wanted: the automation's
+    /// own instructions, which the reader mostly knows, with whatever this
+    /// run was about filled in.
+    fn run_prompt<'a>(&'a self, run: &'a RunDetail) -> Option<Element<'a, Action>> {
+        let prompt = run.prompt.as_deref().filter(|prompt| !prompt.is_empty())?;
+        let open = self.run_prompt_open == Some(run.firing.id);
+        let mut part = widget::column::with_capacity(2).spacing(space::XS).push(
+            crate::ui_controls::button::disclosure("Show prompt", "Hide prompt", open)
+                .outdent()
+                .on_press(Action::ToggleRunPrompt),
+        );
+        if open {
+            part = part.push(crate::design::body(prompt));
+        }
+        Some(part.into())
     }
 
     /// What the run's agent said last.
@@ -228,7 +248,6 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
-        Trigger::Manual { .. } => "Run by hand".into(),
         trigger => event_label(trigger),
     }
 }

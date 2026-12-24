@@ -147,6 +147,10 @@ class Prebuild(unittest.TestCase):
         (self.sentinel / "verdicts" / f"{sha}.json").write_text(
             json.dumps({"sha": sha, "passed": passed, "finished": time.time() - hours * 3600}))
 
+    def github(self, **results):
+        (self.sentinel / "github-runs.json").write_text(json.dumps(
+            {"rust": {sha: {"number": 1, "result": result} for sha, result in results.items()}}))
+
     def version(self, value):
         (self.repository / "Cargo.toml").write_text(f'[package]\nname = "cagents"\nversion = "{value}"\n')
 
@@ -249,6 +253,31 @@ class Prebuild(unittest.TestCase):
         self.assertEqual(prebuild.wait(self.repository, self.store, self.sentinel, passing, timeout=0), 0)
         self.assertEqual(self.run_once(), 0)
         self.assertEqual([build[0] for build in self.builds()], [passing])
+
+    def test_a_tip_whose_github_run_failed_waits_for_that_run_to_start_again(self):
+        self.version("0.2.4")
+        passing = self.commit("passing commit")
+        self.verdict(passing, True)
+        tip = self.commit("tip GitHub found failing")
+        self.compiled(tip)
+        self.github(**{tip: "failure"})
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual([build[0] for build in self.builds()], [passing])
+        # Its second attempt.
+        self.github(**{tip: "running"})
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual([build[0] for build in self.builds()], [passing, tip])
+
+    def test_a_request_builds_a_commit_whose_github_run_failed(self):
+        self.compiled(self.first)
+        self.github(**{self.first: "failure"})
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual(self.builds(), [])
+        with patch.object(sys, "argv", [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                                        "--sentinel-state", str(self.sentinel), "request", self.first]):
+            self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertEqual([build[0] for build in self.builds()], [self.first])
 
     def test_a_failed_speculative_bundle_does_not_hide_a_passing_ancestor(self):
         self.version("0.2.4")
@@ -673,6 +702,15 @@ class Prebuild(unittest.TestCase):
         self.assertIsNone(self.health())
         # Each new tip is untested at first, which reports nothing either.
         self.compiled(self.commit("untested too"))
+        self.assertIsNone(self.health())
+
+    def test_a_main_failing_on_github_owes_no_bundle(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        tip = self.old_commit("failing", 72)
+        self.compiled(tip)
+        self.problem()
+        self.github(**{tip: "failure"})
         self.assertIsNone(self.health())
 
     def test_a_tested_commit_owes_a_bundle_whatever_fails_later(self):

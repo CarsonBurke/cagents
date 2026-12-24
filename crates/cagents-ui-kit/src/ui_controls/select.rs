@@ -13,7 +13,7 @@
 //!   weight, and bundled [`Icon::Check`] on the current selection, plus smooth
 //!   pointer and keyboard navigation.
 
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, cell::RefCell, sync::LazyLock};
 
 use cosmic::{
     Element, Renderer, Theme,
@@ -28,13 +28,13 @@ use cosmic::{
     },
 };
 use iced_accessibility::{
-    A11yTree,
+    A11yId, A11yNode, A11yTree, IdEq,
     accesskit::{Action, Node, Rect, Role},
 };
 
 use crate::design::{self, space};
 
-use super::Icon;
+use super::{Icon, accessible_bounds::place};
 
 static CHEVRON_DOWN: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(Icon::ChevronDown.svg()));
@@ -143,6 +143,13 @@ pub(crate) struct State {
     measured_widths: Vec<f32>,
     max_option_width: f32,
     text_size: f32,
+    /// Where the open menu was last laid out, in the window.
+    menu: Rectangle,
+    /// What the runtime last moved this control's overlay by: minus every
+    /// scroll offset above it.
+    translation: Vector,
+    list_id: Id,
+    option_ids: RefCell<Vec<Id>>,
 }
 
 impl Default for State {
@@ -160,6 +167,10 @@ impl Default for State {
             measured_widths: Vec::new(),
             max_option_width: 0.0,
             text_size: 0.0,
+            menu: Rectangle::default(),
+            translation: Vector::ZERO,
+            list_id: Id::unique(),
+            option_ids: RefCell::default(),
         }
     }
 }
@@ -363,6 +374,41 @@ where
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
 
+        if let Event::A11y(id, request) = event {
+            if request.action != Action::Click {
+                return;
+            }
+            let own = self.id.clone().unwrap_or_else(|| state.default_id.clone());
+            if IdEq::eq(id, &own) {
+                if self.options.is_empty() {
+                    return;
+                }
+                if state.is_open {
+                    state.close();
+                } else {
+                    // Another control may have the keyboard, and this one can't
+                    // take it from it. The menu needs none: it takes the keys
+                    // while it is open.
+                    state.open(self.options.len(), self.selected);
+                }
+                shell.request_redraw();
+                shell.capture_event();
+            } else if state.is_open
+                && let Some(index) = state
+                    .option_ids
+                    .get_mut()
+                    .iter()
+                    .position(|option| IdEq::eq(option, id))
+                    .filter(|&index| index < self.options.len())
+            {
+                state.close();
+                shell.publish((self.on_select)(index));
+                shell.request_redraw();
+                shell.capture_event();
+            }
+            return;
+        }
+
         let press_pos = match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
             Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
@@ -564,6 +610,7 @@ where
         if !state.is_open || self.options.is_empty() {
             return None;
         }
+        state.translation = translation;
         let trigger = layout.bounds() + translation;
         let count = self.options.len();
         let content_height = if count == 0 {
@@ -595,6 +642,12 @@ where
         })))
     }
 
+    /// The control and, while its menu is open, the options in it. The window
+    /// reads only what its widgets say, never an overlay, so the control says
+    /// what its menu holds. With the keyboard it names the highlighted option as
+    /// its active descendant. Opened without it, by an assistive technology's
+    /// click, its list holds the reader's focus instead, as a
+    /// [`held_listbox`](super::listbox::held_listbox) does.
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
         let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds() - layout.virtual_offset();
@@ -617,14 +670,65 @@ where
         } else {
             node.set_disabled();
         }
-        node.set_bounds(Rect::new(
-            f64::from(bounds.x),
-            f64::from(bounds.y),
-            f64::from(bounds.x + bounds.width),
-            f64::from(bounds.y + bounds.height),
-        ));
+        let rect = |bounds: Rectangle| {
+            Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            )
+        };
+        node.set_bounds(rect(bounds));
         let id = self.id.clone().unwrap_or_else(|| state.default_id.clone());
-        A11yTree::leaf(node, id)
+        if !state.is_open || self.options.is_empty() {
+            return A11yTree::leaf(node, id);
+        }
+        let mut ids = state.option_ids.borrow_mut();
+        ids.resize_with(self.options.len(), Id::unique);
+        let inner = inner_rect(state.menu);
+        let options = A11yTree::join(self.options.iter().zip(ids.iter()).enumerate().map(
+            |(index, (option, id))| {
+                let mut row = Node::new(Role::ListBoxOption);
+                row.set_label(option.as_ref());
+                row.set_selected(self.selected == Some(index));
+                row.set_position_in_set(index);
+                row.set_size_of_set(self.options.len());
+                row.add_action(Action::Click);
+                let y = inner.y + index as f32 * (MENU_ROW_HEIGHT + MENU_ROW_GAP) - state.scroll_y;
+                row.set_bounds(rect(Rectangle::new(
+                    Point::new(inner.x, y),
+                    Size::new(inner.width, MENU_ROW_HEIGHT),
+                )));
+                A11yTree::leaf(row, id.clone())
+            },
+        ));
+        let mut list = Node::new(Role::ListBox);
+        if let Some(name) = self.name.as_deref().or(value) {
+            list.set_label(name);
+        }
+        list.set_bounds(rect(state.menu));
+        let active = state.highlighted.and_then(|index| ids.get(index));
+        let holder = if state.focused {
+            &mut node
+        } else {
+            list.set_modal();
+            &mut list
+        };
+        if let Some(active) = active {
+            holder.set_active_descendant(A11yId::from(active.clone()).into());
+        }
+        let mut popup =
+            A11yTree::node_with_child_tree(A11yNode::new(list, state.list_id.clone()), options);
+        // The menu is laid out in the window, but an ancestor that moves what is
+        // in it by its own scroll offset has taken that off this layout's. Add
+        // it back for them to remove, as an open context menu does.
+        place(
+            &mut popup,
+            state.translation + layout.virtual_offset(),
+            None,
+        );
+        node.set_controls(vec![A11yId::from(state.list_id.clone()).into()]);
+        A11yTree::node_with_child_tree(A11yNode::new(node, id), popup)
     }
 }
 
@@ -733,7 +837,8 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
             }
         }
         self.state.scroll_y = self.state.scroll_y.clamp(0.0, max_scroll);
-        layout::Node::new(Size::new(width, height)).move_to(Point::new(x, y))
+        self.state.menu = Rectangle::new(Point::new(x, y), Size::new(width, height));
+        layout::Node::new(self.state.menu.size()).move_to(self.state.menu.position())
     }
 
     fn update(
@@ -1447,5 +1552,112 @@ mod tests {
             menu_node.bounds().y + menu_node.bounds().height <= node.bounds().y,
             "menu flips above trigger near viewport bottom"
         );
+    }
+
+    /// A reader opens the select, hears the option the arrows reach, and picks one.
+    #[test]
+    fn a_reader_opens_a_select_and_chooses_from_it() {
+        use iced_accessibility::accesskit::{ActionRequest, NodeId, TreeId};
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let mut element: Element<'_, usize> =
+            select(&["First", "Second", "Third"][..], Some(0), |index| index).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let read = |element: &Element<'_, usize>, tree: &Tree| -> Vec<(NodeId, Node)> {
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable)
+                .into()
+        };
+        let click = |element: &mut Element<'_, usize>, tree: &mut Tree, target: NodeId| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &Event::A11y(
+                    Id::from(target.0),
+                    ActionRequest {
+                        action: Action::Click,
+                        target_tree: TreeId::ROOT,
+                        target_node: target,
+                        data: None,
+                    },
+                ),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        // What `role` names as its highlighted option, by that option's name.
+        let active = |nodes: &[(NodeId, Node)], role: Role| {
+            let id = nodes
+                .iter()
+                .find(|(_, node)| node.role() == role)?
+                .1
+                .active_descendant()?;
+            let (_, option) = nodes.iter().find(|(node, _)| *node == id)?;
+            option.label().map(str::to_owned)
+        };
+        let closed = read(&element, &tree);
+        assert_eq!(closed.len(), 1);
+        assert!(click(&mut element, &mut tree, closed[0].0).is_empty());
+
+        let key = keyboard::Key::Named(keyboard::key::Named::ArrowDown);
+        {
+            let mut menu = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("the click opened the menu");
+            let laid_out = menu.as_overlay_mut().layout(&renderer, viewport.size());
+            menu.as_overlay_mut().update(
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&laid_out),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+            );
+        }
+        let open = read(&element, &tree);
+        assert_eq!(active(&open, Role::ListBox).as_deref(), Some("Second"));
+        assert!(
+            open.iter().any(|(_, node)| node.is_modal()),
+            "the list holds the reader's focus, which the select doesn't have"
+        );
+        tree.state.downcast_mut::<State>().focus();
+        let focused = read(&element, &tree);
+        assert_eq!(active(&focused, Role::ComboBox).as_deref(), Some("Second"));
+        assert!(!focused.iter().any(|(_, node)| node.is_modal()));
+        let third = open
+            .iter()
+            .find(|(_, node)| node.label() == Some("Third"))
+            .expect("every option is read")
+            .0;
+        assert_eq!(click(&mut element, &mut tree, third), [2]);
+        assert_eq!(read(&element, &tree).len(), 1, "it closed");
     }
 }

@@ -3248,6 +3248,166 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
     drop(lease);
 }
 
+/// A helper keeps the conversation's rows itself. The one that says what is off
+/// in an untrusted project is there once, also for the next daemon.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_helpers_chat_says_that_its_project_is_not_trusted() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let _helper_executable = retained_helper_executable();
+    const MODE: &str = "CAGENTS_UNTRUSTED_ACTOR_TEST";
+    if std::env::var_os(MODE).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        for path in [
+            "home/.claude",
+            "run",
+            "data",
+            "config",
+            "cache",
+            "bin",
+            "project/.claude",
+        ] {
+            fs::create_dir_all(root.path().join(path)).unwrap();
+        }
+        let test = thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env_clear()
+            .envs(crate::retained_fixture::owner_env())
+            .env(
+                "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
+                retained_helper_executable(),
+            )
+            .env(MODE, "1")
+            .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
+            .env("CAGENTS_HOLDER_ROOT", root.path())
+            .env("HOME", root.path().join("home"))
+            .env("CLAUDE_CONFIG_DIR", root.path().join("home/.claude"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "untrusted actor fixture failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
+    install_provider(&root.join("bin/claude"));
+    let project = fs::canonicalize(root.join("project")).unwrap();
+    fs::write(
+        project.join(".claude/settings.json"),
+        r#"{"permissions": {"allow": ["Bash(make)"]}}"#,
+    )
+    .unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let proof = |name| HostSessionProof {
+        host_session_id: "untrusted-actor".into(),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new(name),
+    };
+    let first = proof("first");
+    let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &first).unwrap());
+    let registry_path = root.join("registry.sqlite3");
+    let mut registry = super::super::model::Registry::at(&registry_path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "project".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let mut state = HostState::new(first);
+    state.install_model(registry);
+    let host = Arc::new(HostLock::new(state));
+    let launch = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        project.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let id = launch.id;
+    // Started by an agent, for which cagents trusts no project.
+    start_execution(
+        &host,
+        0,
+        launch,
+        Arc::new(chat::protocol::ExecutionContext::capture(&project).unwrap()),
+    )
+    .unwrap();
+    let handle = host.lock().unwrap().chats[&id].handle();
+    let identity = handle.actor_identity().expect("a helper serves the chat");
+    struct Cleanup(crate::daemon::holder_registry::Record);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in [&self.0.root, &self.0.holder] {
+                if process.is_current() {
+                    unsafe {
+                        libc::kill(process.pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(identity.record.clone());
+    let says_so = |handle: &Handle| {
+        handle.set_visible(true);
+        wait_until(
+            || {
+                handle.snapshot(None).is_some_and(|snapshot| {
+                    snapshot.ready
+                        && snapshot
+                            .items
+                            .iter()
+                            .filter(|item| {
+                                item.id == "cagents-project-not-trusted"
+                                    && matches!(
+                                        &item.content,
+                                        chat::ItemContent::Delivery { body, .. }
+                                            if body.contains("permission rule")
+                                    )
+                            })
+                            .count()
+                            == 1
+                })
+            },
+            "the chat never said that its project isn't trusted",
+        );
+    };
+    says_so(&handle);
+    drop(handle);
+    drop(host);
+    drop(lease.take());
+    let next = proof("successor");
+    lease = Some(crate::daemon::HostLease::acquire(&paths, &next).unwrap());
+    let mut state = HostState::new(next);
+    state.install_model(super::super::model::Registry::at(&registry_path).unwrap());
+    let successor = Arc::new(HostLock::new(state));
+    restore_orphaned_native(&successor, &[]).unwrap();
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    assert_eq!(handle.actor_identity(), Some(identity));
+    says_so(&handle);
+    let replacement = successor.lock().unwrap().chats[&id].session();
+    handle.close().unwrap();
+    retained_actor::finish_close(&successor, &handle, &replacement).unwrap();
+    drop(lease);
+}
+
 /// Kill the actual host after the helper has durably retired but before the
 /// host has published the registry receipt. A successor must finish that exact
 /// commit using the roster and private receipt, without recreating an actor.

@@ -521,3 +521,37 @@ fn clipped_marks_visit_only_the_rows_in_view() {
     );
     assert!(none.is_empty(), "no marked line between them: {none:?}");
 }
+
+/// A paragraph is read whole, and a link in it can be followed.
+#[test]
+fn a_reader_hears_a_paragraph_and_can_follow_its_link() {
+    use iced_accessibility::accesskit::{Action, ActionRequest, Node, NodeId, Role, TreeId};
+
+    let mut preview = Preview::new("Read [the guide](https://example.com/guide) first.");
+    let ui = Preview::interface(
+        &preview.items,
+        &preview.fences,
+        &preview.theme,
+        &mut preview.cache,
+        &mut preview.renderer,
+    );
+    let nodes: Vec<(NodeId, Node)> = ui.a11y_nodes(mouse::Cursor::Unavailable).into();
+    preview.cache = Some(ui.into_cache());
+    assert!(nodes.iter().any(|(_, node)| {
+        node.role() == Role::Paragraph && node.label() == Some("Read the guide first.")
+    }));
+    let (target, _) = nodes
+        .iter()
+        .find(|(_, node)| node.role() == Role::Link && node.label() == Some("the guide"))
+        .expect("the link is in the tree");
+    preview.send(Event::A11y(
+        widget::Id::from(target.0),
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *target,
+            data: None,
+        },
+    ));
+    assert_eq!(preview.links, ["https://example.com/guide"]);
+}

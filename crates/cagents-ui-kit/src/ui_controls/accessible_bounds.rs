@@ -153,4 +153,50 @@ mod tests {
             assert_eq!(scrolled.x0, still.x0, "{role:?}");
         }
     }
+
+    /// Containers iced builds itself pass on what is in them, where it is shown.
+    #[test]
+    fn iced_containers_and_rich_text_reach_the_tree() {
+        use cosmic::iced::widget::{keyed_column, pin, responsive, rich_text, span};
+        let mut element: Element<'_, ()> = widget::column::with_children([
+            keyed_column([
+                (1u8, widget::text("Approve this automation?").into()),
+                (2, widget::button::text("Approve").on_press(()).into()),
+            ])
+            .into(),
+            rich_text::<(), (), _, _>([span("Keep "), span("going")]).into(),
+            widget::container(pin(widget::text("Pinned")).x(10).y(20))
+                .height(Length::Fixed(60.0))
+                .into(),
+            widget::container(responsive(|_| widget::text("Measured").into()))
+                .height(Length::Fixed(40.0))
+                .into(),
+        ])
+        .into();
+        let still = accessible(&mut element, 0.0);
+        let scrolled = accessible(&mut element, 30.0);
+        for label in [
+            "Approve this automation?",
+            "Keep going",
+            "Pinned",
+            "Measured",
+        ] {
+            assert_eq!(
+                still
+                    .iter()
+                    .filter(|node| node.label() == Some(label))
+                    .count(),
+                1,
+                "{label}"
+            );
+        }
+        assert!(still.iter().any(|node| node.role() == Role::Button));
+        assert_eq!(still.len(), scrolled.len());
+        for (still, scrolled) in still.iter().zip(&scrolled) {
+            let (Some(still), Some(scrolled)) = (still.bounds(), scrolled.bounds()) else {
+                continue;
+            };
+            assert_eq!(scrolled.y0, still.y0 - 30.0);
+        }
+    }
 }

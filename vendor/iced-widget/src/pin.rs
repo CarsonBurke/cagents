@@ -179,7 +179,11 @@ where
     ) {
         self.content.as_widget_mut().operate(
             tree,
-            layout.children().next().unwrap(),
+            layout
+                .children()
+                .next()
+                .unwrap()
+                .with_virtual_offset(layout.virtual_offset()),
             renderer,
             operation,
         );
@@ -199,7 +203,11 @@ where
         self.content.as_widget_mut().update(
             tree,
             event,
-            layout.children().next().unwrap(),
+            layout
+                .children()
+                .next()
+                .unwrap()
+                .with_virtual_offset(layout.virtual_offset()),
             cursor,
             renderer,
             clipboard,
@@ -218,7 +226,11 @@ where
     ) -> mouse::Interaction {
         self.content.as_widget().mouse_interaction(
             tree,
-            layout.children().next().unwrap(),
+            layout
+                .children()
+                .next()
+                .unwrap()
+                .with_virtual_offset(layout.virtual_offset()),
             cursor,
             viewport,
             renderer,
@@ -243,11 +255,33 @@ where
                 renderer,
                 theme,
                 style,
-                layout.children().next().unwrap(),
+                layout
+                    .children()
+                    .next()
+                    .unwrap()
+                    .with_virtual_offset(layout.virtual_offset()),
                 cursor,
                 &clipped_viewport,
             );
         }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &widget::Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        let Some(content) = layout.children().next() else {
+            return iced_accessibility::A11yTree::default();
+        };
+
+        self.content.as_widget().a11y_nodes(
+            content.with_virtual_offset(layout.virtual_offset()),
+            tree,
+            cursor,
+        )
     }
 
     fn overlay<'b>(
@@ -260,7 +294,11 @@ where
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         self.content.as_widget_mut().overlay(
             tree,
-            layout.children().next().unwrap(),
+            layout
+                .children()
+                .next()
+                .unwrap()
+                .with_virtual_offset(layout.virtual_offset()),
             renderer,
             viewport,
             translation,
