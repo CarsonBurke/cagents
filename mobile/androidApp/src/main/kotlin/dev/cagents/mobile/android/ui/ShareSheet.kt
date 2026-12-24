@@ -1,7 +1,6 @@
 package dev.cagents.mobile.android.ui
 
 import android.net.Uri
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,11 +20,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -34,7 +30,6 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -53,7 +48,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -91,51 +85,30 @@ internal fun shareTargets(tree: AgentsTree): List<ShareTarget> {
 internal fun matching(targets: List<ShareTarget>, words: String): List<ShareTarget> =
     if (words.isBlank()) targets else targets.filter { one -> listOfNotNull(one.title, one.place).any { it.contains(words.trim(), ignoreCase = true) } }
 
+/** A chat on one of the computers that can take what was shared. */
+private data class PlacedTarget(val vm: MainViewModel, val target: ShareTarget)
+
 /**
- * Which chat what another app [shared] goes to, on the computer it names,
- * which the person can change here. It joins what they are writing there,
- * to read and send themselves, or starts a new chat.
+ * Which chat what another app [shared] goes to, of those on every computer.
+ * It joins what they are writing there, to read and send themselves, or
+ * starts a new chat.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (NewWorkTarget) -> Unit) {
-    val computers by app.computers.collectAsStateWithLifecycle()
-    val standings by app.standings.collectAsStateWithLifecycle()
-    val current by app.current.collectAsStateWithLifecycle()
-    var chosen by rememberSaveable { mutableStateOf<String?>(null) }
-    var choosing by rememberSaveable { mutableStateOf(false) }
-    val vm = computers.firstOrNull { it.id == chosen } ?: current ?: return
-    val sheet = rememberModalBottomSheetState(
-        skipPartiallyExpanded = true,
-        confirmValueChange = { value ->
-            // A tap or swipe away from the computers goes to the chats, not out of the sheet.
-            val back = value == SheetValue.Hidden && choosing
-            if (back) choosing = false
-            !back
-        },
-    )
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = { app.dropShared(shared) },
         sheetState = sheet,
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Top) },
     ) {
-        val content = Modifier
-            .keepSheetInView(sheet)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
-            .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
-            .padding(bottom = 8.dp)
-        BackHandler(enabled = choosing) { choosing = false }
-        if (choosing) {
-            PickerPage(
-                "Computer",
-                standings.map { each ->
-                    PickerOption(each.id, each.name, if (each.away) "Can’t be reached" else null, each.id == vm.id) { chosen = each.id }
-                },
-                search = null, onBack = { choosing = false }, content,
-            )
-            return@ModalBottomSheet
-        }
-        Column(content) {
+        Column(
+            Modifier
+                .keepSheetInView(sheet)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                .clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth)
+                .padding(bottom = 8.dp),
+        ) {
             Column(Modifier.padding(horizontal = 16.dp)) {
                 Text("Add to a chat", style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                 Text(
@@ -145,36 +118,29 @@ internal fun ShareSheet(app: AppViewModel, shared: Shared, onNewChat: (NewWorkTa
                 )
             }
             SharedPreview(shared)
-            if (computers.size > 1) {
-                val name by vm.name.collectAsStateWithLifecycle()
-                AssistChip(
-                    onClick = { choosing = true },
-                    label = { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    leadingIcon = { Icon(Icons.Outlined.Computer, null, Modifier.size(18.dp)) },
-                    trailingIcon = { Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp)) },
-                    modifier = Modifier.padding(horizontal = 16.dp).semantics {
-                        contentDescription = "Computer: $name"
-                        role = Role.DropdownList
-                    },
-                )
-            }
-            // Each computer's list starts at its own top, with a search of its own.
-            key(vm.id) { Targets(app, vm, shared, onNewChat, Modifier.weight(1f, fill = false)) }
+            Targets(app, shared, onNewChat, Modifier.weight(1f, fill = false))
         }
     }
 }
 
 @Composable
-private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewChat: (NewWorkTarget) -> Unit, modifier: Modifier) {
-    val agents by vm.agents.collectAsStateWithLifecycle()
-    val link by vm.link.collectAsStateWithLifecycle()
-    val name by vm.name.collectAsStateWithLifecycle()
-    val remote by vm.remote.collectAsStateWithLifecycle()
+private fun Targets(app: AppViewModel, shared: Shared, onNewChat: (NewWorkTarget) -> Unit, modifier: Modifier) {
+    val all = everyComputer(app)
+    val current by app.current.collectAsStateWithLifecycle()
+    val listed = all.map { on ->
+        key(on.id) {
+            val agents by on.vm.agents.collectAsStateWithLifecycle()
+            remember(agents?.tree) { agents?.tree?.let(::shareTargets)?.map { PlacedTarget(on.vm, it) } }
+        }
+    }
     val focus = LocalFocusManager.current
     var query by rememberSaveable { mutableStateOf("") }
-    val targets = remember(agents?.tree) { agents?.tree?.let(::shareTargets) }
-    val shown = remember(targets, query) { matching(targets.orEmpty(), query) }
-    if (targets != null && targets.size >= SEARCH_FROM) {
+    val targets = remember(listed) { listed.filterNotNull().flatten().sortedByDescending { it.target.session.activeAt ?: 0L } }
+    val shown = remember(targets, query) {
+        val matched = matching(targets.map { it.target }, query).toSet()
+        targets.filter { it.target in matched }
+    }
+    if (targets.size >= SEARCH_FROM) {
         OutlinedTextField(
             value = query,
             onValueChange = { query = it.take(MAX_QUERY) },
@@ -189,15 +155,18 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
     var starting by remember { mutableStateOf(false) }
     var refused by remember { mutableStateOf(false) }
     val clear = ListItemDefaults.colors(containerColor = Color.Transparent)
+    // Where the last chat was started, or else any that can start one.
+    val starter = all.filter { it.link.canStartChat }.let { able -> able.firstOrNull { it.id == current?.id } ?: able.firstOrNull() }
     LazyColumn(modifier) {
-        if (link.canStartChat && query.isBlank()) {
+        if (starter != null && query.isBlank()) {
             item(key = "new", contentType = "new") {
+                val remote by starter.vm.remote.collectAsStateWithLifecycle()
                 val takes = shared.files.isEmpty() || !remote.lacks(Feature.StartAttachments)
                 val tint = if (takes) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
                 ListItem(
                     headlineContent = { Text("New chat", color = tint) },
                     supportingContent = when {
-                        !takes -> ({ Text(startAttachmentsHint(name)) })
+                        !takes -> ({ Text(startAttachmentsHint(starter.name)) })
                         refused -> ({ Text("The last new chat is still starting. Try again once it has.") })
                         else -> null
                     },
@@ -206,7 +175,7 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
                     modifier = Modifier.clickable(enabled = takes, role = Role.Button) {
                         if (!starting) scope.launch {
                             starting = true
-                            val target = app.startWithShared(shared, vm.id)
+                            val target = app.startWithShared(shared, starter.id)
                             starting = false
                             if (target == null) refused = true else onNewChat(target)
                         }
@@ -214,22 +183,23 @@ private fun Targets(app: AppViewModel, vm: MainViewModel, shared: Shared, onNewC
                 )
             }
         }
-        items(shown, key = { "chat/${it.session.id}" }, contentType = { "chat" }) { target ->
+        items(shown, key = { "chat/${it.vm.id}/${it.target.session.id}" }, contentType = { "chat" }) { (vm, target) ->
+            val place = listOfNotNull(target.place, vm.tellingApart(target.session.project)).joinToString(" on ")
             ListItem(
                 headlineContent = { Text(target.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                supportingContent = target.place?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
+                supportingContent = place.takeIf { it.isNotEmpty() }?.let { { Text(it, maxLines = 1, overflow = TextOverflow.Ellipsis) } },
                 leadingContent = { ProviderMark(target.session.provider, 24.dp) },
                 colors = clear,
                 modifier = Modifier.clickable(role = Role.Button) { app.addShared(shared, vm.id, target.session.id) },
             )
         }
         val nothing = when {
-            targets == null -> if (link.live) "Finding the chats on $name…" else "Waiting for $name to connect…"
-            targets.isEmpty() -> "No chat is open on $name."
-            shown.isEmpty() -> "No chat matches that."
-            else -> null
+            targets.isNotEmpty() -> if (shown.isEmpty()) "No chat matches that." else null
+            listed.any { it == null } -> if (all.any { it.link.live }) "Finding your chats…" else "Waiting to connect…"
+            else -> "No chat is open."
         }
         nothing?.let { item(key = "nothing", contentType = "note") { FindNote(it) } }
+        if (query.isBlank()) unreached(all, onComputer = { app.byId(it)?.retryNow() })
     }
 }
 

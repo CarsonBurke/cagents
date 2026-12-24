@@ -267,22 +267,18 @@ class NavigatorTest {
     }
 
     @Test
-    fun showingAnotherComputerClosesWhatProjectsAndWorkHadOpenOfTheFirst() {
+    fun removingAComputerClosesWhatWasOpenOfIt() {
         val nav = navigator()
-        nav.push(HistoryRoute(DESK))
+        nav.push(HistoryRoute)
         nav.openConversation(DESK, "s1")
         nav.select(Destination.Work)
-        nav.openWork(DESK, "a")
-        nav.select(Destination.Attention)
-        nav.openConversation(DESK, "s1")
-        nav.keepTo(LAPTOP, setOf(DESK, LAPTOP))
-        assertEquals(listOf<NavKey>(ProjectsRoute, HistoryRoute(LAPTOP)), nav.stacks.getValue(Destination.Projects).toList())
-        assertEquals(1, nav.stacks.getValue(Destination.Work).size)
-        // Attention is every computer's.
-        assertEquals(ConversationRoute(DESK, "s1", Destination.Attention), nav.top)
-        // Removed, nothing of it stays.
-        nav.keepTo(LAPTOP, setOf(LAPTOP))
-        assertEquals(AttentionRoute, nav.top)
+        nav.openWork(LAPTOP, "a")
+        nav.keepTo(setOf(DESK, LAPTOP))
+        assertEquals(3, nav.stacks.getValue(Destination.Projects).size)
+        nav.keepTo(setOf(LAPTOP))
+        assertEquals("a", (nav.top as WorkItemRoute).item)
+        // The saved chats are every computer's.
+        assertEquals(listOf<NavKey>(ProjectsRoute, HistoryRoute), nav.stacks.getValue(Destination.Projects).toList())
     }
 
     private companion object {

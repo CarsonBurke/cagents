@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.MarkChatUnread
@@ -37,18 +36,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,23 +57,19 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionAside
 import dev.cagents.mobile.client.AttentionEntry
-import dev.cagents.mobile.client.ChannelPlace
-import dev.cagents.mobile.client.ConnectFailure
-import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.limitDetail
 import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.protocol.QuickAnswer
@@ -89,14 +80,16 @@ import kotlin.time.TimeSource
 data class Selected(val computer: String, val session: String)
 
 /** One of the computers in the list, with what its cards need of it. */
-private data class Listed(val vm: MainViewModel, val standing: Standing, val channels: Map<String, String>, val named: Boolean) {
-    val live: Boolean get() = standing.link.live
+private class AskingComputer(val on: OnComputer, val channels: Map<String, String>) {
+    val vm: MainViewModel get() = on.vm
+    val standing: Standing get() = on.standing
+    val live: Boolean get() = on.link.live
 }
 
 /**
  * What needs the person on any computer: requests waiting on them first,
  * then failures, then what finished since they last looked. Each says what
- * it asks, and with several computers on which. What one asked that can't
+ * it asks, and a request says where it would be done. What a computer asked that can't
  * be reached follows what can be answered, under a note that says so.
  */
 @Composable
@@ -105,30 +98,16 @@ fun AttentionScreen(
     snackbar: SnackbarHostState,
     selected: Selected?,
     onOpen: (MainViewModel, session: String) -> Unit,
-    /** Opens a channel a chat was just started in, by its [ChannelPlace] key. */
-    onOpenStarted: (computer: String, place: String) -> Unit,
     /** Shows what to know or change of a computer, such as why it can't be reached. */
     onComputer: (String) -> Unit,
 ) {
     val merged by app.attention.collectAsStateWithLifecycle()
-    val standings by app.standings.collectAsStateWithLifecycle()
-    val current by app.current.collectAsStateWithLifecycle()
-    val computers by app.computers.collectAsStateWithLifecycle()
+    val all = everyComputer(app)
     val now = rememberNow()
     val deciding by app.deciding.collectAsStateWithLifecycle()
-    val several = computers.size > 1
-    val listed = remember(computers, standings) {
-        standings.mapNotNull { standing ->
-            val vm = computers.firstOrNull { it.id == standing.id } ?: return@mapNotNull null
-            val channels = standing.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()
-            Listed(vm, standing, channels, named = several)
-        }.associateBy { it.vm.id }
+    val listed = remember(all) {
+        all.map { on -> AskingComputer(on, on.link.projects.orEmpty().flatMap { project -> project.channels.map { it.id to it.title } }.toMap()) }.associateBy { it.vm.id }
     }
-    var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
-    newWork?.let { target -> NewChatSheet(app, target, onChange = { newWork = it }, onOpenStarted, onDismiss = { newWork = null }) }
-    // On the computer that shows, or else the first that can start one.
-    val startOn = (listOfNotNull(current) + computers).firstOrNull { listed[it.id]?.standing?.link?.canStartChat == true }
-    val onNewChat = startOn?.let { vm -> { newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) } }
 
     // Showing, the news in it is seen, and so is news that arrives while
     // it shows; but not while a conversation opened from it holds the
@@ -139,7 +118,7 @@ fun AttentionScreen(
         }
     }
     deciding?.let { asked ->
-        val vm = computers.firstOrNull { it.id == asked.computer }
+        val vm = listed[asked.computer]?.vm
         if (vm == null) {
             LaunchedEffect(asked) { app.endDeciding() }
         } else {
@@ -165,23 +144,10 @@ fun AttentionScreen(
         )
     }
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
-    val away = merged.away.mapNotNull { one -> listed[one.id]?.copy(standing = one) }
-    // Of the ones that may still answer; the only computer's own page says how it stands.
-    val connecting = if (several) listed.values.filter { !it.standing.away && !it.standing.link.loaded } else emptyList()
-    val empty = merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && away.isEmpty() && connecting.isEmpty()
+    val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels) } }
     val scroll = rememberLazyListState()
-    // A card's answers are where the button is, so it gives them its words' room.
-    val clear by remember { derivedStateOf { scroll.endIsClear } }
-    // Emptied, there is no list, and its state stays as it last was.
-    val inFull = { empty || clear }
-    val list = @Composable { padding: PaddingValues ->
-        AttentionList(scroll, merged, away, connecting, empty, listed, selected, now, acts, onComputer, room = if (onNewChat != null) NewChatRoom else 16.dp, padding)
-    }
-    if (several) {
-        DestinationFrame("Attention", "On ${computers.size} computers", snackbar, onChooseComputer = null, onNewChat, inFull, content = list)
-    } else {
-        val vm = computers.firstOrNull() ?: return
-        DestinationScaffold("Attention", vm, snackbar, onSettings = { onComputer(vm.id) }, onNewChat = onNewChat, newChatInFull = inFull) { _, padding -> list(padding) }
+    DestinationScaffold("Attention", all, snackbar, onComputer) { padding ->
+        AttentionList(scroll, merged, away, all, listed, selected, now, acts, onComputer, padding)
     }
 }
 
@@ -189,20 +155,19 @@ fun AttentionScreen(
 private fun AttentionList(
     list: LazyListState,
     merged: MergedAttention,
-    /** The computers that can't be reached, and those not heard from yet. */
-    away: List<Listed>,
-    connecting: List<Listed>,
-    empty: Boolean,
-    listed: Map<String, Listed>,
+    /** The computers that can't be reached. */
+    away: List<AskingComputer>,
+    all: List<OnComputer>,
+    listed: Map<String, AskingComputer>,
     selected: Selected?,
     now: Long,
     acts: CardActs,
     onComputer: (String) -> Unit,
-    /** Room beneath the last card. */
-    room: Dp,
     padding: PaddingValues,
 ) {
-    if (empty) {
+    // Kept to read; it can be answered once the computer is back.
+    val asked = away.filter { it.standing.needsYou > 0 }
+    if (merged.needsYou.isEmpty() && merged.failed.isEmpty() && merged.finished.isEmpty() && asked.isEmpty() && (all.size == 1 || all.all { it.link.loaded && !it.standing.away })) {
         EmptyState(
             Icons.Outlined.DoneAll,
             "Nothing needs you",
@@ -213,13 +178,13 @@ private fun AttentionList(
     }
     LazyColumn(
         state = list,
-        contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + room),
+        contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
         modifier = Modifier.fillMaxSize(),
     ) {
-        if (merged.needsYou.isEmpty() && (away.isNotEmpty() || connecting.isNotEmpty())) {
+        if (merged.needsYou.isEmpty() && all.size > 1 && all.any { it.standing.away || !it.link.loaded }) {
             item(key = "none", contentType = "none") {
                 Text(
-                    if (away.any { it.standing.needsYou > 0 }) "Nothing else needs you" else "Nothing needs you",
+                    if (asked.isNotEmpty()) "Nothing else needs you" else "Nothing needs you",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp, vertical = 16.dp),
@@ -227,76 +192,14 @@ private fun AttentionList(
             }
         }
         section(list, "Needs you", merged.needsYou, listed, selected, now, acts, clears = false)
-        connecting.forEach { one ->
-            item(key = "connecting/${one.vm.id}", contentType = "connecting") { Connecting(one.standing.name) }
-        }
-        away.forEach { one ->
-            item(key = "away/${one.vm.id}", contentType = "away") { Away(one, onComputer) }
-            // Kept to read; it can be answered once the computer is back.
+        asked.forEach { one ->
+            item(key = "asked/${one.vm.id}", contentType = "away") { Away(one.on, onComputer) }
             cards(list, one.standing.attention.inbox.needsYou.map { PlacedEntry(one.vm.id, it) }, listed, selected, now, acts)
         }
         section(list, "Failed", merged.failed, listed, selected, now, acts, clears = true)
         section(list, "Finished", merged.finished, listed, selected, now, acts, clears = true)
-    }
-}
-
-/** [name] is being reached for the first time since the app opened. */
-@Composable
-private fun Connecting(name: String) {
-    Row(
-        Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp).heightIn(min = 48.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-        Spacer(Modifier.width(12.dp))
-        Text("Connecting to $name…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-/** Says that a computer can't be reached, how old what it asked is, and what the person can do about it. */
-@Composable
-private fun Away(one: Listed, onComputer: (String) -> Unit) {
-    val vm = one.vm
-    val name = one.standing.name
-    val link = one.standing.link
-    val failure = (link.connection as? ConnectionState.NeedsAction)?.failure
-    val (action, act) = when (failure) {
-        is ConnectFailure.UnknownHostKey, is ConnectFailure.HostKeyChanged -> "Review" to vm::reviewHostKey
-        is ConnectFailure.Unauthorized -> "Settings" to { onComputer(vm.id) }
-        else -> "Try again" to vm::retryNow
-    }
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 12.dp, vertical = 8.dp),
-    ) {
-        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Outlined.CloudOff, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.error)
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    when {
-                        link.connection == ConnectionState.Offline -> "This phone is offline, so $name can’t be reached"
-                        failure != null -> "Can’t connect to $name"
-                        else -> "$name can’t be reached"
-                    },
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                val age = link.lastHeard?.let { ageOf(it) }
-                val asked = one.standing.needsYou > 0
-                listOfNotNull(
-                    failure?.message,
-                    when {
-                        age == null -> null
-                        asked -> "What it asked is from $age."
-                        else -> "Last heard from $age."
-                    },
-                ).joinToString(" ").ifEmpty { null }?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            TextButton(onClick = act, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "$action: $name" }) { Text(action) }
-        }
+        // Whether one has anything to say isn't known until it is reached.
+        unreached(all.filter { on -> asked.none { it.vm.id == on.id } }, onComputer, several = all.size > 1)
     }
 }
 
@@ -314,7 +217,7 @@ private fun LazyListScope.section(
     list: LazyListState,
     title: String,
     entries: List<PlacedEntry>,
-    listed: Map<String, Listed>,
+    listed: Map<String, AskingComputer>,
     selected: Selected?,
     now: Long,
     acts: CardActs,
@@ -361,7 +264,7 @@ private fun LazyListScope.section(
 private fun LazyListScope.cards(
     list: LazyListState,
     entries: List<PlacedEntry>,
-    listed: Map<String, Listed>,
+    listed: Map<String, AskingComputer>,
     selected: Selected?,
     now: Long,
     acts: CardActs,
@@ -426,7 +329,7 @@ internal fun askIcon(ask: Ask): ImageVector = when (ask) {
 private fun AttentionCard(
     entry: AttentionEntry,
     /** The computer it is from. */
-    on: Listed,
+    on: AskingComputer,
     selected: Boolean,
     now: Long,
     /** The answer given to its request that is under way, by its label. */
@@ -437,7 +340,9 @@ private fun AttentionCard(
     val session = entry.session
     val vm = on.vm
     val live = on.live
-    val computer = on.standing.name.takeIf { on.named }
+    // Where what it asks would be done is part of the request; the rest say whose they are where that is open.
+    val among by vm.among.collectAsStateWithLifecycle()
+    val computer = if (entry.ask.needsAnswer) among else vm.tellingApart(session?.project)
     // A limit says until when, rather than only that something stopped it.
     val there = now + on.standing.link.clockAhead
     val clock = LocalContext.current.let { context -> remember(context, there) { localClock(context, there) } }

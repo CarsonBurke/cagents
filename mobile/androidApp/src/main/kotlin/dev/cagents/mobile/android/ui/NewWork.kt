@@ -844,7 +844,7 @@ internal fun NewWorkSheet(
                             chooseFiles = chooseFiles, onChosen = { run.picking = null },
                         )
                     }
-                    if (resolved != null && options != null) {
+                    if (resolved != null) {
                         StartSettings(
                             resolved,
                             worktrees = newChannel && options.canCreateWorktrees,
