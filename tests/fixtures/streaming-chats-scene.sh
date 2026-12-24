@@ -121,6 +121,9 @@ screen_reader() {
         --method org.freedesktop.DBus.Properties.Set \
         org.a11y.Status ScreenReaderEnabled "<$1>" >/dev/null
 }
+# The tree is built some frames after a screen reader starts, and a click looks
+# for its label once.
+channels_listed() { evidence drive wait "Open channel $together" --timeout 10 >/dev/null; }
 rest() {
     evidence drive hover 1,1 >/dev/null
     sleep "$1"
@@ -157,7 +160,10 @@ cmd_measure() {
     # Whether the mark still needs time: its first five-second report covers
     # the step before it, so the summary needs a few more after that one.
     short() { [ $((SECONDS - began)) -lt 20 ]; }
+    # A run that failed may have left it off.
+    screen_reader true
     show_project
+    channels_listed
     open "$together"
     together_shown
     evidence shot streams-together
@@ -165,8 +171,9 @@ cmd_measure() {
     rest 6
     mark watch-three
     rest 21
-    screen_reader true
     mark switch
+    screen_reader true
+    channels_listed
     while short; do
         for n in 4 5 6 7 8; do
             open "Stream $n"
@@ -181,6 +188,7 @@ cmd_measure() {
     # Ends the phase, so that what finds the channel isn't measured.
     mark return
     screen_reader true
+    channels_listed
     open "$together"
     together_shown
     screen_reader false
