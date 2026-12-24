@@ -162,10 +162,19 @@ enum Asked {
     Replied(ControlError),
 }
 
-impl Asked {
-    fn is_busy(&self) -> bool {
-        matches!(self, Self::Replied(error) if error.is_daemon_busy())
-    }
+/// Whether a read-only request may be asked again: the source was busy, or a
+/// terminal it is closing hadn't finished yet, which ends by itself. Never for
+/// a request that stops or changes something.
+fn settles_for_a_read(error: &ControlError) -> bool {
+    error.is_daemon_busy()
+        || matches!(
+            error,
+            ControlError::Remote {
+                code: crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable,
+                retryable: true,
+                ..
+            }
+        )
 }
 
 impl From<PrepareError> for UpdateError {
@@ -395,12 +404,34 @@ impl Client {
     /// at once.
     fn asked_while_busy<T>(
         &mut self,
+        request: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
+        still_busy: &str,
+    ) -> Result<T, UpdateError> {
+        self.asked_while(ControlError::is_daemon_busy, request, still_busy)
+    }
+
+    /// [`Self::asked_while_busy`] for a request that only reads, which is also
+    /// asked again while a terminal is closing. If that lasts, the source's
+    /// own refusal is the error, since it names the terminal.
+    fn read_while_settling<T>(
+        &mut self,
+        request: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
+        still_busy: &str,
+    ) -> Result<T, UpdateError> {
+        self.asked_while(settles_for_a_read, request, still_busy)
+    }
+
+    fn asked_while<T>(
+        &mut self,
+        settles: fn(&ControlError) -> bool,
         mut request: impl FnMut(&mut ControlClient) -> Result<T, ControlError>,
         still_busy: &str,
     ) -> Result<T, UpdateError> {
         let (give_up, pause) = (self.busy.give_up(), self.busy_pause);
         let shared = matches!(self.busy, BusyPatience::Until(_));
         let allowance = self.attempt_allowance;
+        // What the source last refused for, unless it was only busy.
+        let mut refusal = None;
         let reply = retrying_busy(
             || {
                 // Rechecked even when no time is left, so a busy result only
@@ -409,24 +440,25 @@ impl Client {
                 if shared && Instant::now() + allowance > give_up {
                     return Err(Asked::OutOfTime);
                 }
-                request(client).map_err(Asked::Replied)
+                request(client).map_err(|error| {
+                    refusal = (!error.is_daemon_busy()).then(|| error.to_string());
+                    Asked::Replied(error)
+                })
             },
-            Asked::is_busy,
+            |asked| matches!(asked, Asked::Replied(error) if settles(error)),
             give_up,
             pause,
         );
         match reply {
             Ok(reply) => Ok(reply),
             Err(Asked::Unverified(error)) => Err(error),
-            Err(Asked::OutOfTime) => Err(UpdateError::SourceBusy {
-                serving: Box::new(self.proof().clone()),
-                message: still_busy.into(),
+            Err(Asked::OutOfTime | Asked::Replied(_)) => Err(match refusal {
+                Some(refusal) => invalid(refusal),
+                None => UpdateError::SourceBusy {
+                    serving: Box::new(self.proof().clone()),
+                    message: still_busy.into(),
+                },
             }),
-            Err(Asked::Replied(error)) if error.is_daemon_busy() => Err(UpdateError::SourceBusy {
-                serving: Box::new(self.proof().clone()),
-                message: still_busy.into(),
-            }),
-            Err(Asked::Replied(error)) => Err(invalid(error.to_string())),
         }
     }
 
@@ -479,10 +511,11 @@ impl Client {
         &mut self,
         policy: impact::Policy,
     ) -> Result<impact::DaemonImpact, UpdateError> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        self.verified()?
-            .upgrade_impact_with_deadline(policy, deadline)
-            .map_err(|error| invalid(error.to_string()))
+        let deadline = Instant::now() + SOURCE_BUSY_PATIENCE;
+        self.read_while_settling(
+            |client| client.upgrade_impact_with_deadline(policy, deadline),
+            STILL_BUSY_TO_CHECK,
+        )
     }
 
     /// The commands the conversations in `daemon` run in the background, for
@@ -579,13 +612,13 @@ impl Client {
     }
 
     /// The capability a service stop confirms. Preflight only issues an
-    /// expiring capability, and a busy source refuses it before issuing
-    /// anything, so it is asked again while busy.
+    /// expiring capability, and a source that is busy or closing a terminal
+    /// refuses it before issuing anything, so it is asked again meanwhile.
     pub(crate) fn shutdown_preflight(
         &mut self,
     ) -> Result<crate::terminal_ipc::ShutdownCapability, UpdateError> {
         let preflight =
-            self.asked_while_busy(ControlClient::shutdown_preflight, STILL_BUSY_TO_STOP)?;
+            self.read_while_settling(ControlClient::shutdown_preflight, STILL_BUSY_TO_STOP)?;
         self.peer.verify(self.client.proof())?;
         Ok(preflight.capability)
     }
@@ -619,7 +652,7 @@ impl Client {
     /// adopts or replays a session. No capability is confirmed by this reader.
     pub(crate) fn inventory_generation(&mut self) -> Result<u64, UpdateError> {
         let preflight =
-            self.asked_while_busy(ControlClient::shutdown_preflight, STILL_BUSY_TO_CHECK)?;
+            self.read_while_settling(ControlClient::shutdown_preflight, STILL_BUSY_TO_CHECK)?;
         self.peer.verify(self.client.proof())?;
         if preflight.capability.proof != *self.client.proof() {
             return Err(invalid(
@@ -2249,6 +2282,80 @@ mod prepare_receipt_tests {
         let mut source = leased_source(vec![busy(), busy(), preflight(7)], None);
         assert_eq!(source.client.inventory_generation().unwrap(), 7);
         assert_eq!(source.finish().len(), 3);
+    }
+
+    fn closing_terminal(retryable: bool) -> ServerMessage {
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            "Terminal retirement is pending for Build",
+            retryable,
+        ))
+    }
+
+    /// Closing a terminal while an update is reviewed or waits refuses every
+    /// look at the source until the close is done, and must not end the update.
+    #[test]
+    fn a_source_closing_a_terminal_is_asked_again_for_what_it_only_reads() {
+        let expected = impact::DaemonImpact {
+            capability: capability(7),
+            policy: impact::Policy::WhenIdle,
+            sessions: Vec::new(),
+            blockers: Vec::new(),
+        };
+        let answer = ServerMessage::Response {
+            response: ServerResponse::UpgradeImpact(expected.clone()),
+        };
+        let mut source = leased_source(
+            vec![
+                closing_terminal(true),
+                busy(),
+                answer,
+                closing_terminal(true),
+                preflight(7),
+            ],
+            None,
+        );
+        assert_eq!(
+            source
+                .client
+                .upgrade_impact(impact::Policy::WhenIdle)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(source.client.inventory_generation().unwrap(), 7);
+        assert_eq!(source.finish().len(), 5);
+    }
+
+    #[test]
+    fn a_terminal_that_stays_unavailable_ends_the_look_in_the_sources_own_words() {
+        let mut source = leased_source(vec![closing_terminal(false)], None);
+        let error = source
+            .client
+            .upgrade_impact(impact::Policy::WhenIdle)
+            .unwrap_err();
+        assert!(error.to_string().contains("pending for Build"), "{error}");
+        assert_eq!(source.finish().len(), 1);
+
+        let mut source = leased_source(vec![closing_terminal(true); 200], None);
+        source.client = source
+            .client
+            .with_busy_patience(BusyPatience::shared_for(Duration::from_millis(50)));
+        source.client.busy_pause = Duration::from_millis(10);
+        let error = source.client.inventory_generation().unwrap_err();
+        assert!(
+            matches!(&error, UpdateError::Invalid(message) if message.contains("pending for Build")),
+            "{error:?}"
+        );
+        assert!((2..=6).contains(&source.finish().len()));
+    }
+
+    /// The same refusal of a stop is final: only reads are asked again.
+    #[test]
+    fn a_stop_refused_for_a_closing_terminal_is_not_offered_again() {
+        let mut source = leased_source(vec![closing_terminal(true)], None);
+        let error = source.client.confirm_shutdown(capability(3)).unwrap_err();
+        assert!(error.to_string().contains("pending for Build"), "{error}");
+        assert_eq!(source.finish().len(), 1);
     }
 
     /// A confirmed stop refused as busy was refused before its capability was
