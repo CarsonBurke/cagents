@@ -2455,7 +2455,7 @@ impl Registry {
             .map_err(|error| error.to_string())?
             .flatten();
         Ok(text
-            .map(|text| crate::notifications::presentation::preview(&text))
+            .map(|text| crate::notifications::presentation::result_line(&text))
             .filter(|said| !said.is_empty()))
     }
 }
