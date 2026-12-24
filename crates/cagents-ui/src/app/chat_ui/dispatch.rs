@@ -1022,7 +1022,7 @@ impl Cagents {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed.
                         drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The original chat is retained."
+                            "The account change was not saved: {failure}. The chat stays on its original account."
                         )));
                     }
                 }
@@ -2151,7 +2151,7 @@ impl Cagents {
                 {
                     runtime.close_footer_menus();
                 }
-                if command_wakes_parked_chat(&command)
+                if command.resumes_parked()
                     && self
                         .chat_runtime(target)
                         .is_some_and(Runtime::can_send_after_idle_resume)
@@ -2505,6 +2505,11 @@ impl Cagents {
                         };
                     }
                     return runtime.changes.update_patch(event, &place);
+                }
+            }
+            Action::DetailColoured(target, key, coloured) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.detail_coloured(&key, &coloured);
                 }
             }
             Action::ChangesRecoloured(target, id, models, theme) => {
@@ -3370,7 +3375,7 @@ impl Cagents {
                         let snapshot = runtime.snapshot.clone();
                         runtime.prepare_transcript_cache(&snapshot);
                     }
-                    refresh_item_detail_cache(runtime, item, detail_open);
+                    return refresh_item_detail_cache(runtime, item, detail_open);
                 }
             }
             Action::ToggleTurn(target, key) => return self.disclose_turn(target, key, false),
@@ -3624,7 +3629,7 @@ impl Cagents {
                                 let snapshot = runtime.snapshot.clone();
                                 runtime.prepare_transcript_cache(&snapshot);
                             }
-                            refresh_item_detail_cache(runtime, item, detail_open);
+                            return refresh_item_detail_cache(runtime, item, detail_open);
                         }
                         return Task::none();
                     }
@@ -3660,7 +3665,7 @@ impl Cagents {
                                 runtime.prepare_transcript_cache(&snapshot);
                             }
                         }
-                        refresh_item_detail_cache(runtime, item, detail_open);
+                        return refresh_item_detail_cache(runtime, item, detail_open);
                     }
                 }
             }
@@ -3956,7 +3961,7 @@ impl Cagents {
                     .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
-                    self.refresh_sidebar_channels();
+                    self.refresh_limit_rows();
                 }
             }
             Action::RelabelTimes => {
@@ -4857,8 +4862,14 @@ impl<T: 'static> iced::advanced::widget::Operation<T> for FocusNearest {
 }
 
 /// Rebuilds the cached detail for `item` to match `open` without discarding a
-/// placeholder that is still being prepared in the background.
-fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open: bool) {
+/// placeholder that is still being prepared in the background. An opened step
+/// whose colours need grammars that aren't loaded opens plain, and the task
+/// brings them.
+fn refresh_item_detail_cache(
+    runtime: &mut Runtime,
+    item: Arc<chat::Item>,
+    open: bool,
+) -> Task<Message> {
     if CachedItem::prose(&item.content).is_none() || runtime.coordination_for(&item).is_some() {
         // A collapsed item can still be awaiting authenticated
         // bookmark-prefix verification. Opening it must not
@@ -4876,7 +4887,7 @@ fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open:
                         .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
             })
         {
-            return;
+            return Task::none();
         }
         if runtime.selected_subagent.is_none() {
             runtime.ensure_cache_synced();
@@ -4891,9 +4902,46 @@ fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open:
             None,
         );
         cached.item = Some(item);
+        let colours = if open && !crate::diff_view::syntaxes_loaded() {
+            colour_detail(runtime.target, &key, &mut cached, runtime.syntax_theme)
+        } else {
+            Task::none()
+        };
         runtime.presentation_cache_mut().insert(key, cached);
         if runtime.selected_subagent.is_none() {
             runtime.mark_cache_synced();
         }
+        return colours;
     }
+    Task::none()
+}
+
+/// Reads the colours of an opened step's texts on a worker, which loads the
+/// grammars they need.
+fn colour_detail(
+    target: Target,
+    key: &str,
+    cached: &mut CachedItem,
+    theme: crate::settings::SyntaxTheme,
+) -> Task<Message> {
+    let texts: Vec<_> = cached
+        .tool_texts_mut()
+        .filter_map(|text| text.await_colours(theme))
+        .collect();
+    if texts.is_empty() {
+        return Task::none();
+    }
+    let key = key.to_owned();
+    cosmic::task::future(async move {
+        let coloured = tokio::task::spawn_blocking(move || {
+            texts
+                .into_iter()
+                .map(tool_text::Uncoloured::colour)
+                .collect()
+        })
+        .await
+        // The texts then colour themselves as they are drawn.
+        .unwrap_or_else(|_| Arc::from([]));
+        Message::ChatUi(Action::DetailColoured(target, key, coloured))
+    })
 }

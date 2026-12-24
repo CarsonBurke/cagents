@@ -336,7 +336,7 @@ impl Draft {
             return Err("Name the command".into());
         }
         if self.variants.is_empty() {
-            return Err("Add a provider to run the command with".into());
+            return Err("Add an agent to run the command with".into());
         }
         let mut variants = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
@@ -1332,15 +1332,15 @@ impl State {
         }
         facts.push(fact(
             if definition.variants.len() > 1 {
-                "Providers, in order of preference"
+                "Agents, in order of preference"
             } else {
-                "Provider"
+                "Agent"
             },
             providers.into(),
         ));
         facts.push(fact("Accounts", accounts));
         facts.push(fact(
-            "Session",
+            "How it runs",
             crate::design::body(match definition.session {
                 Session::Foreground => "Opens as a pane in its project",
                 Session::Background => "Runs in the background and notifies when done",
@@ -1560,7 +1560,7 @@ impl State {
                             move |choice| Action::VariantProvider(index, choices[choice])
                         },
                     )
-                    .name("Provider"),
+                    .name("Agent"),
                 )
                 .width(Length::Fill)
                 .into(),
@@ -1569,7 +1569,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::ChevronUp,
-                        "Prefer this provider",
+                        "Prefer this agent",
                     )
                     .on_press(Action::RaiseVariant(index))
                     .into(),
@@ -1579,7 +1579,7 @@ impl State {
                 controls.push(
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::Close,
-                        "Remove this provider",
+                        "Remove this agent",
                     )
                     .on_press(Action::RemoveVariant(index))
                     .into(),
@@ -1603,7 +1603,7 @@ impl State {
             if draft.advanced {
                 block = block.push(
                     widget::column::with_children(vec![
-                        crate::design::caption("Permissions (blank uses the provider default)")
+                        crate::design::caption("Permissions (blank uses the agent's default)")
                             .into(),
                         crate::ui_controls::field::text("Permissions", &variant.permission)
                             .on_input(move |value| Action::VariantPermission(index, value))
@@ -1619,7 +1619,7 @@ impl State {
         }
         let used: BTreeSet<_> = draft.variants.iter().map(|v| v.provider).collect();
         let mut more = vec![
-            crate::ui_controls::button::secondary("Add a provider")
+            crate::ui_controls::button::secondary("Add an agent")
                 .on_press_maybe((used.len() < PROVIDERS.len()).then_some(Action::AddVariant))
                 .into(),
             crate::ui_controls::button::disclosure(
@@ -1633,11 +1633,9 @@ impl State {
         if count > 1 {
             more.insert(
                 0,
-                crate::design::caption(
-                    "The first provider with an account that can run it is used.",
-                )
-                .width(Length::Fill)
-                .into(),
+                crate::design::caption("The first agent with an account that can run it is used.")
+                    .width(Length::Fill)
+                    .into(),
             );
         }
         providers = providers.push(
@@ -1692,7 +1690,7 @@ impl State {
             }
             if !any {
                 providers = providers.push(crate::design::caption(
-                    "No accounts for these providers. Sign in from Accounts.",
+                    "No accounts for these agents. Sign in from Accounts.",
                 ));
             }
         }
@@ -1702,7 +1700,7 @@ impl State {
                 Some(usize::from(draft.background)),
                 |choice| Action::Background(choice == 1),
             )
-            .name("Where it runs")
+            .name("How it runs")
             .into(),
             crate::design::caption(if draft.background {
                 "You're notified when it finishes; open it from the notification."
@@ -1712,9 +1710,9 @@ impl State {
             .into(),
         ])
         .spacing(space::S);
-        let command = section("Command", "What the agent should do", command.into());
-        let providers = section("Providers and accounts", "Where it runs", providers.into());
-        let session = section("Session", "How you follow the run", session.into());
+        let command = section("What the agent should do", "", command.into());
+        let providers = section("Agents and accounts", "", providers.into());
+        let session = section("How it runs", "", session.into());
         let layout: Element<'a, Action> = if width >= 820.0 {
             widget::row::with_children(vec![
                 widget::container(command)

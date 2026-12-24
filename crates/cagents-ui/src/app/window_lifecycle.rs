@@ -499,13 +499,24 @@ impl Cagents {
         );
     }
 
-    /// The focused file pane when it shows text Find can search, its buffer
-    /// or a document's rendered preview: the only context in which the
-    /// search chord means "find in this file" rather than "find a project".
+    /// The focused pane when it shows a file's text Find can search, its
+    /// buffer, a document's rendered preview or a comparison, a pull
+    /// request's included: the only context in which the search chord means
+    /// "find in this file" rather than "find a project".
     pub(super) fn focused_findable_repository_card(&self) -> Option<CardId> {
         let card = self.workspace.focused()?;
-        match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) if runtime.find_available() => Some(card),
+        let file = self.file_on_screen(card)?;
+        (file.find_available() || file.find_is_shown()).then_some(card)
+    }
+
+    /// The file `card` shows, if it isn't a pull request's description or
+    /// list.
+    fn file_on_screen(&self, card: CardId) -> Option<&RepositoryRuntime> {
+        match self.cards.get(&card)? {
+            CardRuntime::Repository(runtime) => Some(runtime),
+            CardRuntime::PullRequests(pane) => {
+                pane.review.selected().is_some().then_some(&pane.runtime)
+            }
             _ => None,
         }
     }
@@ -517,10 +528,7 @@ impl Cagents {
         if self.pane_content_inputs_blocked(card) {
             return None;
         }
-        match self.cards.get(&card) {
-            Some(CardRuntime::Repository(runtime)) if runtime.find_is_open() => Some(card),
-            _ => None,
-        }
+        self.file_on_screen(card)?.find_is_shown().then_some(card)
     }
 
     pub(super) fn projects_sidebar_mode(&self) -> SidebarMode {

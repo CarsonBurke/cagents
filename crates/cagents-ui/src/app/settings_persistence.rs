@@ -1164,7 +1164,7 @@ impl Cagents {
                     }
                     _ => continue,
                 };
-                runtime.set_wrap(wrap);
+                tasks.push(repository_task(runtime.set_wrap(wrap)));
                 runtime.set_syntax_theme(syntax_theme);
                 // A comparison recoloured in the new palette is requested
                 // again rather than left empty until the next refresh.
@@ -1172,6 +1172,7 @@ impl Cagents {
             }
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
             self.device_ui.set_syntax_theme(syntax_theme);
+            self.automation_ui.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {

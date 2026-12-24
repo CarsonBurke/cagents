@@ -408,3 +408,59 @@ fn opening_find_on_a_very_large_comparison() {
     eprintln!("copy, before on the update thread: {copy:?}; the update now: {update:?}");
     assert_eq!(pane.runtime.diff_find.total(), 100_000);
 }
+
+/// Reading a review file by file, the search goes along: its field stays while
+/// the next file is read, the file opens where it would have, and the first
+/// step goes to the first match rather than past it.
+#[test]
+fn a_search_goes_along_to_the_next_file_of_a_review() {
+    let mut pane = Pane::new(BEFORE, AFTER);
+    let card = pane.card;
+    let basis = DiffBasis::CommitToParent {
+        oid: super::super::tests::fixture_oid(1),
+        parent: Some(super::super::tests::fixture_oid(2)),
+    };
+    let open = |pane: &mut Pane, path: &str, before: &str, after: &str| {
+        // Its read is left unanswered, for the comparison below to stand in.
+        drop(pane.runtime.update(RepositoryAction::OpenCommittedFile {
+            card,
+            path: crate::repository::RepoPath::parse(path).unwrap(),
+            old_path: None,
+            basis: basis.clone(),
+        }));
+        let strip = find_strip(card, &pane.runtime).is_some();
+        let comparison = super::super::tests::staged_text_diff(build_diff(before, after));
+        pane.runtime
+            .set_diff_state(basis.clone(), DiffState::ready(comparison));
+        let task = pane.runtime.sync_diff_find(card);
+        settle_find_tasks(&mut pane.runtime, task);
+        strip
+    };
+    assert!(!open(&mut pane, "first.rs", BEFORE, AFTER));
+    find(&mut pane, "print");
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (1, 2));
+
+    let more = format!("{AFTER}// print\n");
+    assert!(open(&mut pane, "second.rs", BEFORE, &more));
+    assert_eq!(pane.runtime.find_query(), Some("print"));
+    assert_eq!(position(&pane), (0, 3));
+    assert!(pane.runtime.selection().is_none(), "nothing jumped");
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (0, 3));
+    assert!(pane.runtime.selection().is_some());
+    step(&mut pane, true);
+    assert_eq!(position(&pane), (1, 3));
+
+    // A file without text to search hides the strip and keeps the search.
+    pane.runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(RenderedDiff::Error("binary".into())),
+    );
+    assert!(pane.runtime.find_is_open() && !pane.runtime.find_is_shown());
+    assert!(open(&mut pane, "third.rs", BEFORE, AFTER));
+    assert_eq!(position(&pane), (0, 2));
+
+    send(&mut pane, RepositoryAction::CloseFind { card });
+    assert!(!open(&mut pane, "fourth.rs", BEFORE, AFTER));
+}

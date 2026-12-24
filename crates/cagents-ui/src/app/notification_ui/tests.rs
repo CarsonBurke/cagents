@@ -1644,6 +1644,47 @@ fn attention_unmanaged_open_session_is_not_shadowed_by_its_retired_alias() {
     assert_eq!(app.durable.cards.len(), 2);
 }
 
+/// A finished run's pane names its reader once a restarted daemon opened it.
+/// The daemon still knows the agent by the session that ran.
+#[test]
+fn a_finished_runs_notification_opens_the_session_its_agent_ran() {
+    use crate::agent_execution::HostedSession;
+    let (_, mut agent) = scheduled_attention_fixture();
+    let mut ran = crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: agent.console.as_ref().unwrap().launch.clone(),
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+        proof: agent.console.as_ref().unwrap().continuity.live_proof(),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: crate::chat::NativeContinuity::retained_actor_for(Provider::Claude),
+    };
+    agent.session = Some(HostedSession::Chat(ran.clone()));
+    let original = ran.clone();
+    let activation =
+        |agent: &crate::agent_execution::Agent, shown: &crate::chat::Session| ManagedActivation {
+            agent: agent.clone(),
+            display: crate::workspace_model::views::ManagedDisplay {
+                scope: agent.placement.clone(),
+                pane: None,
+            },
+            session: HostedSession::Chat(shown.clone()),
+        };
+    ran.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    ran.proof.as_mut().unwrap().host_incarnation =
+        crate::model::HostIncarnation::new("later-daemon");
+    assert_eq!(
+        activation(&agent, &ran).owner(),
+        &HostedSession::Chat(original)
+    );
+    agent.origin = crate::agent_execution::Origin::User;
+    assert_eq!(activation(&agent, &ran).owner(), &HostedSession::Chat(ran));
+}
+
 #[test]
 fn attention_non_automation_activation_waits_for_normal_model_adoption() {
     let (mut app, mut agent) = scheduled_attention_fixture();

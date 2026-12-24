@@ -468,6 +468,21 @@ pub fn archived_console_matches(
         .is_some_and(|issued| issued.same_terminal(current))
 }
 
+/// Whether `reader` is the saved transcript of a finished run of `agent`. It
+/// carries the proof of the daemon that opened it, while its agent keeps the
+/// proof of the one that ran it, so the two differ from then on. A reader
+/// starts nothing.
+pub fn reads_finished_run(
+    agent: &crate::agent_execution::Agent,
+    reader: &crate::chat::Session,
+) -> bool {
+    use crate::agent_execution::{HostedSession, Origin};
+    matches!(agent.origin, Origin::Automation { .. })
+        && matches!(&agent.session, Some(HostedSession::Chat(original))
+            if original.native_continuity.retains_provider()
+                && reader.is_saved_history_projection_of(original))
+}
+
 pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: &Pane) -> bool {
     use crate::agent_execution::HostedSession;
     if let CardKind::Terminal(current) = &pane.kind
@@ -503,6 +518,9 @@ pub(crate) fn managed_pane_matches(agent: &crate::agent_execution::Agent, pane: 
             .as_ref()
             .is_some_and(|session| HostedSession::Terminal(session.clone()).same_process(&current))
     {
+        return true;
+    }
+    if matches!(&current, HostedSession::Chat(reader) if reads_finished_run(agent, reader)) {
         return true;
     }
     // A stopped pane retains its managed identity while paging the captured
@@ -651,6 +669,25 @@ impl View {
             .iter()
             .find(|pane| matches!(pane.kind, CardKind::Chat(_)) && !self.retired.contains(&pane.id))
             .map(|pane| pane.id)
+    }
+
+    /// Whether `card` may name this view's channel: its first chat or, while
+    /// it holds none, any of its terminals.
+    pub fn may_name_channel(&self, card: CardId) -> bool {
+        match self.primary_chat() {
+            Some(chat) => chat == card,
+            None => self.terminals().any(|(pane, _)| pane == card),
+        }
+    }
+
+    /// The open terminals, in pane order.
+    pub fn terminals(&self) -> impl Iterator<Item = (CardId, &crate::model::TerminalSession)> {
+        self.panes.iter().filter_map(|pane| match &pane.kind {
+            CardKind::Terminal(session) if !self.retired.contains(&pane.id) => {
+                Some((pane.id, session))
+            }
+            _ => None,
+        })
     }
 
     pub fn empty(scope: impl Into<Scope>) -> Self {
@@ -2240,6 +2277,45 @@ mod managed_display_tests {
         assert!(
             managed_display(&model, &agent).is_none(),
             "live actor lookup always requires its exact live proof"
+        );
+    }
+
+    #[test]
+    fn a_finished_run_read_under_a_later_daemon_is_still_its_agents_pane() {
+        use crate::{agent_execution::HostedSession, chat::NativeContinuity};
+        let (mut agent, mut pane, _) = fixture();
+        agent.origin = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let retained = NativeContinuity::retained_actor_for(crate::agent::Provider::Claude);
+        let Some(HostedSession::Chat(original)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        original.native_continuity = retained.clone();
+        let mut reader = original.clone();
+        reader.native_continuity = NativeContinuity::ReconnectOnly;
+        reader.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-daemon");
+        let model = super::super::WorkspaceModel::default();
+        let index = ManagedDisplayIndex::new(&model);
+        let mut shows = |agent: &crate::agent_execution::Agent, session: &crate::chat::Session| {
+            pane.kind = CardKind::Chat(session.clone());
+            index.permits_projection(agent, &pane)
+        };
+        assert!(shows(&agent, &reader));
+
+        let mut live = reader.clone();
+        live.native_continuity = retained;
+        assert!(
+            !shows(&agent, &live),
+            "a later daemon's live conversation is not the run's reader"
+        );
+        let mut other = reader.clone();
+        other.launch.recipe.working_directory = "/different".into();
+        assert!(!shows(&agent, &other));
+        agent.origin = Origin::User;
+        assert!(
+            !shows(&agent, &reader),
+            "only a run's pane is read this way"
         );
     }
 

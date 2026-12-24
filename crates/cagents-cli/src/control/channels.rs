@@ -151,8 +151,9 @@ pub(super) fn move_pane(
                 // A session no saved pane shows, or one named by the prefix
                 // `sessions` prints: the daemon moves its pane or gives it one.
                 Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
-                    let Some(session) = live_chat(client, target)? else {
-                        return Err(paneless_terminal(client, target).unwrap_or(error));
+                    let session = match live_chat(client, target)? {
+                        None => live_terminal(client, target)?.ok_or(error)?,
+                        Some(session) => session,
                     };
                     Some(CardId::from_uuid(session.as_uuid()))
                 }
@@ -631,31 +632,32 @@ fn live_chat(client: &mut ControlClient, target: &str) -> Result<Option<Terminal
     Ok(session)
 }
 
-/// Why `target` can't be moved, when it names a running terminal: each window
-/// shows one started from the command line in a pane of its own, so there is
-/// no shared pane to move (#5705).
-fn paneless_terminal(client: &mut ControlClient, target: &str) -> Option<AppError> {
+/// The running terminal `target` names by its full ID or by a prefix shared
+/// with no other, such as one `cagents terminal spawn` started.
+fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<TerminalId>, AppError> {
     let target = target.trim().to_ascii_lowercase();
     // Only what can start an ID, and no shorter than a listing's handles, so
     // a name or a stray letter finds nothing.
     if target.len() < 4 || !target.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-        return None;
+        return Ok(None);
     }
-    let id = client
+    let mut found = client
         .list()
-        .ok()?
+        .map_err(protocol_error)?
         .into_iter()
         .map(|terminal| terminal.session.id)
-        .find(|id| id.to_string().starts_with(&target))?;
-    Some(AppError::new(
-        "unsupported",
-        format!(
-            "Terminal {id} has no pane that windows share, so it can't be moved into a channel yet. To start an agent in a channel, use `cagents agent spawn --channel CHANNEL 'PROMPT'`"
-        ),
-    ))
+        .filter(|id| id.to_string().starts_with(&target));
+    let terminal = found.next();
+    if found.next().is_some() {
+        return Err(AppError::new(
+            "ambiguous",
+            "More than one terminal starts with that; use more of its ID",
+        ));
+    }
+    Ok(terminal)
 }
 
-/// One line saying where a conversation that had no pane now shows.
+/// One line saying where a session that no saved pane showed now does.
 fn opened_line(moved: &PaneMove, session: TerminalId) -> String {
     let channel = &moved.channel;
     let title = if channel.title.is_empty() {
@@ -664,8 +666,12 @@ fn opened_line(moved: &PaneMove, session: TerminalId) -> String {
         channel.title.as_str()
     };
     let made = if moved.created { "new " } else { "" };
+    let shown = match &moved.pane.kind {
+        CardKind::Terminal(_) => format!("Terminal {session}"),
+        _ => format!("Session {session} had no pane. It"),
+    };
     format!(
-        "Session {session} had no pane. It now shows in {made}channel \"{title}\" ({}) in {}; open that channel to see it.",
+        "{shown} now shows in {made}channel \"{title}\" ({}) in {}; open that channel to see it.",
         channel.id,
         checkout_location(channel)
     )
@@ -1543,7 +1549,36 @@ mod tests {
         server.join().unwrap();
         assert_eq!(error.kind, "not_found");
 
-        // A terminal started from the command line has no shared pane.
+        // Nor does a terminal that has gone.
+        let (model, _, to) = fixture();
+        let (mut client, server) = serve(
+            move |request| ServerMessage::Response {
+                response: match request {
+                    ClientRequest::ReadWorkspaceModel => ServerResponse::WorkspaceModel {
+                        model: model.clone(),
+                    },
+                    ClientRequest::Agent { .. } => return sessions_reply(vec![]),
+                    ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
+                        terminals: vec![],
+                        complete: true,
+                    },
+                    other => panic!("an unknown terminal sends no move: {other:?}"),
+                },
+            },
+            3,
+        );
+        let error = move_pane(&mut client, Some("abcd1234"), PaneDestination::Channel(to))
+            .err()
+            .unwrap();
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(error.kind, "not_found");
+    }
+
+    /// A terminal started from the command line, which windows show in panes
+    /// of their own, moves by the ID its listing prints (#5705).
+    #[test]
+    fn a_terminal_no_saved_pane_shows_moves_by_its_id() {
         let (model, _, to) = fixture();
         let terminal = TerminalDescriptor::relaunchable(
             TerminalId::new(),
@@ -1556,7 +1591,7 @@ mod tests {
             },
             None,
         );
-        let id = terminal.session.id.to_string();
+        let id = terminal.session.id;
         let (mut client, server) = serve(
             move |request| ServerMessage::Response {
                 response: match request {
@@ -1568,18 +1603,45 @@ mod tests {
                         terminals: vec![terminal.clone()],
                         complete: true,
                     },
-                    other => panic!("a terminal without a pane sends no move: {other:?}"),
+                    ClientRequest::MovePane {
+                        pane, destination, ..
+                    } => {
+                        assert_eq!(pane, Some(CardId::from_uuid(id.as_uuid())));
+                        assert_eq!(destination, PaneDestination::Channel(to));
+                        let mut pane = model.views[0].panes[0].clone();
+                        pane.kind = CardKind::Terminal(terminal.session.clone());
+                        ServerResponse::PaneMoved(PaneMove {
+                            pane,
+                            from: Scope::Worktree {
+                                repository: "/repo/.git".into(),
+                                path: "/repo".into(),
+                            },
+                            channel: model.channel(to).unwrap().clone(),
+                            created: false,
+                            sequence: model.sequence + 1,
+                            opened: true,
+                        })
+                    }
+                    other => panic!("unexpected request {other:?}"),
                 },
             },
-            3,
+            4,
         );
-        let error = move_pane(&mut client, Some(&id[..8]), PaneDestination::Channel(to))
-            .err()
-            .unwrap();
+        let output = move_pane(
+            &mut client,
+            Some(&id.to_string()[..8]),
+            PaneDestination::Channel(to),
+        )
+        .unwrap();
         drop(client);
         server.join().unwrap();
-        assert_eq!(error.kind, "unsupported");
-        assert!(error.message.contains(&id), "{}", error.message);
+        assert!(
+            output.human.starts_with(&format!(
+                "Terminal {id} now shows in channel \"channel\" ({to}) in /repo; open that channel to see it."
+            )),
+            "{}",
+            output.human
+        );
     }
 
     fn sessions_reply(sessions: Vec<cagents::agent_execution::directory::Member>) -> ServerMessage {

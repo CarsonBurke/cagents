@@ -1501,6 +1501,22 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
+    /// What names a channel that has no chat while an agent works here, not
+    /// after it left for the shell: what the provider calls its
+    /// agent's conversation here, else what the terminal's title does, which
+    /// ranks below any provider's name. Muse titles its terminal with a name
+    /// it picks at random.
+    pub(super) fn channel_name(&self) -> Option<(String, crate::model::ChannelTitleSource)> {
+        use crate::model::ChannelTitleSource::{Prompt, Provider};
+        let provider = self.agent_provider?;
+        let (title, source) = match self.conversation_title() {
+            Some(title) => (title, Provider),
+            None if provider == crate::agent::Provider::Muse => return None,
+            None => (self.agent_terminal_title()?, Prompt),
+        };
+        crate::workspace_model::channel_title(title).map(|title| (title, source))
+    }
+
     /// What that title calls the agent last reported running here.
     fn agent_terminal_title(&self) -> Option<&str> {
         self.agent_provider?
@@ -2445,6 +2461,7 @@ impl HostState {
                 !record.has_subscriber(client)
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
+                        && !record.handle().provider_parked()
                         && !record.returning_terminal())
             })
         {
@@ -3143,7 +3160,7 @@ impl HostState {
     /// Attachment is the only per-client input, so a broadcast to observers
     /// that are all unattached by construction can build one descriptor
     /// instead of one per recipient.
-    fn descriptor_as(
+    pub(super) fn descriptor_as(
         &self,
         attached: bool,
         terminal_id: TerminalId,
@@ -3878,6 +3895,7 @@ impl HostState {
     }
 
     fn inventory_count(&mut self) -> u64 {
+        self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
         let mut completed = 0;
         for record in self.chats.values_mut() {
@@ -4281,6 +4299,44 @@ impl HostState {
             (self.startup_custody.awaiting() != 0)
                 .then_some("Original terminal ownership is awaiting its startup outcome")
         })
+    }
+
+    /// Whether a terminal this daemon was asked to start runs, or may yet.
+    pub(super) fn may_still_run(&self, id: TerminalId) -> bool {
+        self.terminals
+            .get(&id)
+            .is_some_and(|record| !record.handle.is_completed())
+            || self
+                .publication_pending
+                .get(&id)
+                .is_some_and(|pending| !pending.handle.is_completed())
+            || self.spawning.contains(&id)
+            || self.startup_custody_contains(id)
+    }
+
+    /// Whether a window shows the terminal `id`.
+    pub(super) fn terminal_is_shown(&self, id: TerminalId) -> bool {
+        self.presentation.has_subscribers(id)
+    }
+
+    /// Stops the chats waiting for a terminal that has since ended from
+    /// waiting on.
+    pub(super) fn settle_returning_chats(&mut self) {
+        let ended = self
+            .chats
+            .iter()
+            .filter(|(_, record)| {
+                record
+                    .returning_to()
+                    .is_some_and(|terminal| !self.may_still_run(terminal))
+            })
+            .map(|(chat, _)| *chat)
+            .collect::<Vec<_>>();
+        for chat in ended {
+            if let Some(record) = self.chats.get_mut(&chat) {
+                record.set_returning_terminal(false);
+            }
+        }
     }
 
     pub(super) fn may_restore_session_notice(&self, id: TerminalId) -> bool {

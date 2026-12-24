@@ -275,6 +275,23 @@ class PushRegistrarTest {
     }
 
     @Test
+    fun aNewComputerKeyMovesThePhoneToAnEndpointMadeForIt() = runTest {
+        val phone = Phone(this)
+        away(phone)
+        phone.computer.welcome.value = welcome(challenge(2), vapid = "rotated")
+        runCurrent()
+        assertEquals(listOf(phone.id), phone.distributor.unsubscribed)
+        assertEquals(listOf(phone.id, phone.id), phone.distributor.subscribed)
+        // The computer can't push to the old endpoint any more, so it isn't told of it again.
+        assertEquals(1, phone.computer.registered.size)
+
+        phone.endpoint("https://push.example/2")
+        runCurrent()
+        assertEquals("https://push.example/2", phone.computer.registered.last().second.endpoint)
+        assertEquals(PushStatus.On, phone.registrar.status.value)
+    }
+
+    @Test
     fun aDistributorThatStillCantServeStaysUnavailable() = runTest {
         val phone = Phone(this)
         phone.distributor.serves = false

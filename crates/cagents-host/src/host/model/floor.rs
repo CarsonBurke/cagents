@@ -157,12 +157,14 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         db: super::schema::open_readonly(path)?,
         path: path.to_owned(),
         reserved_terminal_ids: Default::default(),
+        stopping: false,
         provisional_channels: Default::default(),
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
             Default::default(),
         )),
         mail_posted: Default::default(),
         write_turn: super::super::lock::WriteTurn::for_database(path),
+        unsynced: std::sync::Arc::new(super::late_sync::Unsynced::new(path)),
     };
     let snapshot = registry
         .db
@@ -476,12 +478,16 @@ mod tests {
                 db,
                 path: PathBuf::new(),
                 reserved_terminal_ids: Default::default(),
+                stopping: false,
                 provisional_channels: Default::default(),
                 concurrency: std::sync::Arc::new(
                     crate::agent_execution::concurrency::Setting::fixed(Default::default()),
                 ),
                 mail_posted: Default::default(),
                 write_turn: Default::default(),
+                unsynced: std::sync::Arc::new(super::super::late_sync::Unsynced::new(
+                    &PathBuf::new(),
+                )),
             },
             Record::new(proof, vec![session], vec![]),
             agent,

@@ -2035,6 +2035,9 @@ fn a_move_never_admitted_reopens_nothing() {
         picked: false,
         done: Arc::default(),
     });
+    // A pass that began before that can still change the wait saved below, and
+    // the attempt would no longer hold the current one.
+    chat.scan();
     let wait = LimitWait::new(
         Lineage(id),
         source.clone(),
@@ -3013,10 +3016,25 @@ fn an_agent_cut_off_that_cannot_be_reopened_reports_what_it_did() {
     // The next look must not find it before the daemon is gone.
     agent.chat.courier = None;
     cut_off_at_exit(&agent.chat.host);
+    let starts = || {
+        let root = std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap();
+        let starts = std::fs::read_to_string(Path::new(&root).join("directories"));
+        starts.unwrap().lines().count()
+    };
+    let before = starts();
     agent.chat.reboot();
 
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Interrupted, "{ended:?}");
+    let reason = ended.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("cagents could not carry it on: "),
+        "{reason}"
+    );
+    // An attempt starts no provider while the one before still holds the
+    // conversation, so how many get that far depends on when it lets go.
+    let tried = starts() - before;
+    assert!((1..=5).contains(&tried), "{tried} providers were started");
     assert_eq!(ended.result.text, "Read the code.");
     assert_eq!(ended.result.usage.output_tokens, 5);
     assert_eq!(agent.chat.prompts().len(), 2, "it is asked nothing more");

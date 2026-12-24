@@ -223,11 +223,14 @@ pub enum SettingsField {
     ShortcutEndChat,
     ShortcutPreviousDecision,
     ShortcutQuickChat,
+    ShortcutGoBack,
+    ShortcutGoForward,
+    ShortcutGoToLine,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 63] = [
+    pub const SHORTCUTS: [Self; 66] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -291,6 +294,9 @@ impl SettingsField {
         Self::ShortcutEndChat,
         Self::ShortcutPreviousDecision,
         Self::ShortcutQuickChat,
+        Self::ShortcutGoBack,
+        Self::ShortcutGoForward,
+        Self::ShortcutGoToLine,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -410,6 +416,9 @@ impl SettingsField {
             Self::ShortcutQuickChat => "Quick chat",
             Self::ShortcutNewEditor => "New editor",
             Self::ShortcutToggleTabFocus => "Toggle Tab moves focus",
+            Self::ShortcutGoBack => "Go back",
+            Self::ShortcutGoForward => "Go forward",
+            Self::ShortcutGoToLine => "Go to line",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -582,6 +591,9 @@ impl SettingsField {
             | Self::ShortcutQuickChat
             | Self::ShortcutNewEditor
             | Self::ShortcutToggleTabFocus
+            | Self::ShortcutGoBack
+            | Self::ShortcutGoForward
+            | Self::ShortcutGoToLine
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -666,6 +678,9 @@ pub(crate) struct ShortcutDraft {
     quick_chat: String,
     new_editor: String,
     toggle_tab_focus: String,
+    go_back: String,
+    go_forward: String,
+    go_to_line: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -734,6 +749,9 @@ impl ShortcutDraft {
             quick_chat: settings::format_chords(&shortcuts.quick_chat),
             new_editor: settings::format_chords(&shortcuts.new_editor),
             toggle_tab_focus: settings::format_chords(&shortcuts.toggle_tab_focus),
+            go_back: settings::format_chords(&shortcuts.go_back),
+            go_forward: settings::format_chords(&shortcuts.go_forward),
+            go_to_line: settings::format_chords(&shortcuts.go_to_line),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -1215,6 +1233,9 @@ impl SettingsDraft {
             SettingsField::ShortcutToggleTabFocus => {
                 self.keyboard_shortcuts.toggle_tab_focus = value;
             }
+            SettingsField::ShortcutGoBack => self.keyboard_shortcuts.go_back = value,
+            SettingsField::ShortcutGoForward => self.keyboard_shortcuts.go_forward = value,
+            SettingsField::ShortcutGoToLine => self.keyboard_shortcuts.go_to_line = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1435,6 +1456,18 @@ pub fn settings_update(
         }
         SettingsField::ShortcutToggleTabFocus => {
             next.keyboard_shortcuts.toggle_tab_focus = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutGoBack => {
+            next.keyboard_shortcuts.go_back = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutGoForward => {
+            next.keyboard_shortcuts.go_forward = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutGoToLine => {
+            next.keyboard_shortcuts.go_to_line = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutMovePaneLeft => {
@@ -1659,10 +1692,10 @@ pub fn settings_update(
         },
         SettingsField::DefaultWorktreePane => settings::DefaultPane::from_key(value)
             .map(|pane| next.default_worktree_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
+            .ok_or_else(|| "Choose Chat or Terminal.".to_owned()),
         SettingsField::DefaultChannelPane => settings::DefaultPane::from_key(value)
             .map(|pane| next.default_channel_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
+            .ok_or_else(|| "Choose Chat or Terminal.".to_owned()),
         SettingsField::EditorAutoSave => value
             .parse::<bool>()
             .map(|enabled| next.editor_auto_save = enabled)
@@ -2101,6 +2134,9 @@ impl SettingsField {
             Self::ShortcutQuickChat => Some(Command::QuickChat),
             Self::ShortcutNewEditor => Some(Command::NewEditor),
             Self::ShortcutToggleTabFocus => Some(Command::ToggleTabFocus),
+            Self::ShortcutGoBack => Some(Command::GoBack),
+            Self::ShortcutGoForward => Some(Command::GoForward),
+            Self::ShortcutGoToLine => Some(Command::GoToLine),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2201,6 +2237,9 @@ impl ShortcutDraft {
             (Command::QuickChat, self.quick_chat.as_str()),
             (Command::NewEditor, self.new_editor.as_str()),
             (Command::ToggleTabFocus, self.toggle_tab_focus.as_str()),
+            (Command::GoBack, self.go_back.as_str()),
+            (Command::GoForward, self.go_forward.as_str()),
+            (Command::GoToLine, self.go_to_line.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

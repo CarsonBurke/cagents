@@ -3696,6 +3696,176 @@ fn messages_taken_back_together_survive_edits_while_others_are_on_their_way() {
     );
 }
 
+/// A picture still loading into the draft keeps its place there when a
+/// waiting message comes back to the composer, whichever way it comes.
+#[test]
+fn a_picture_still_loading_stays_in_the_draft_a_message_returns_to() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for way in ["take back", "take back all", "recovered queue"] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) =
+                provider_queue(&mut app, vec![provider_message("a", "alpha")]);
+            write(&mut app, card, "look at");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            match way {
+                "take back" => {
+                    app.chat_runtime_mut(target).unwrap().take_back(
+                        "alpha",
+                        Vec::new(),
+                        PromptMode::Queue,
+                    );
+                }
+                "take back all" => {
+                    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                    settle(&mut app, card, Ok(()));
+                    provider_drops(&mut app, target, &handle, "a", Some(true));
+                }
+                _ => app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .insert_recovered_queue("alpha", Vec::new()),
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.composer.text().starts_with("alpha\n"), "{way}");
+            assert!(ticket.active(), "{way}: the picture goes on loading");
+            assert!(
+                runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]),
+                "{way}"
+            );
+            assert!(
+                runtime
+                    .composer
+                    .text()
+                    .trim_end()
+                    .ends_with(&format!("look at {token}")),
+                "{way}: {:?}",
+                runtime.composer.text()
+            );
+            assert_eq!(runtime.attachments.len(), 1, "{way}");
+        }
+    });
+}
+
+/// In a draft that holds nothing yet, it goes after every message that comes
+/// back, not between them.
+#[test]
+fn a_picture_loading_into_an_empty_draft_follows_all_that_returns() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for stop in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) = provider_queue(
+                &mut app,
+                vec![
+                    provider_message("a", "alpha"),
+                    provider_message("b", "beta"),
+                ],
+            );
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if stop {
+                drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                for _ in 0..2 {
+                    settle(&mut app, card, Ok(()));
+                }
+                for id in ["a", "b"] {
+                    provider_drops(&mut app, target, &handle, id, Some(true));
+                }
+            } else {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.insert_recovered_queue("alpha", Vec::new());
+                runtime.insert_recovered_queue("beta", Vec::new());
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let text = runtime.composer.text();
+            assert!(text.starts_with("alpha\n"), "{text:?}");
+            assert!(
+                text.trim_end().ends_with(&format!("beta {token}")),
+                "{text:?}"
+            );
+        }
+    });
+}
+
+/// A Send that waits for a picture was for the draft as it stood: whatever
+/// comes back meanwhile, even without words of its own, asks for another.
+#[test]
+fn a_waiting_send_does_not_carry_off_what_returned_meanwhile() {
+    let _admission = attachment_draft::test_admission();
+    let quote = "About src/retry.rs:1, in unstaged changes:\n\n```rust\nlet a = 1;\n```\n\n";
+    for recovered in [false, true] {
+        let (mut app, card, target) = draft_app();
+        write(&mut app, card, "look at");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        if recovered {
+            runtime.insert_recovered_queue("alpha", Vec::new());
+        }
+        let ticket = runtime.begin_attachment_insert();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        if recovered {
+            runtime.insert_recovered_queue("", vec![Attachment::file("/workspace/notes.txt")]);
+        } else {
+            runtime.take_back(quote, Vec::new(), PromptMode::Queue);
+            assert_eq!(runtime.composer.quotes().len(), 1);
+        }
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(attachment_inserts::SEND_AGAIN)
+        );
+        assert!(ticket.active());
+    }
+}
+
+/// The same holds for a name chosen from the list and for what another view
+/// adds to the draft.
+#[test]
+fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for name in [true, false] {
+            let (mut app, card, target) = draft_app();
+            write(&mut app, card, "look at ");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            if name {
+                write(&mut app, card, "@re");
+                let caret = chat_runtime(&app, card).composer.cursor().position;
+                let word = completion::Token::at("look at @re", caret, &['@'], || false).unwrap();
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .apply_completion(&word, "@readme.md");
+            } else {
+                app.add_to_draft(card, "And this?");
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
+            let expected = if name {
+                format!("look at {token} @readme.md ")
+            } else {
+                format!("look at {token} \n\nAnd this?")
+            };
+            assert_eq!(runtime.composer.text().trim_end(), expected.trim_end());
+            assert_eq!(runtime.attachments.len(), 1);
+            assert_eq!(runtime.composer_note(), None);
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.
@@ -21208,6 +21378,59 @@ fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
     );
 }
 
+/// A provider that ended with nothing wrong, as a finished automation run's
+/// does, is started again by the message sent to it. One that failed, or that
+/// still holds a message from before, is the reader's to start.
+#[test]
+fn sending_to_a_chat_that_ended_well_resumes_it_and_delivers() {
+    let stopped = |error: Option<&str>| {
+        let (mut app, card, target) = parked_claude_chat();
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut stopped = (*handle.snapshot()).clone();
+        stopped.generation += 1;
+        stopped.provider_parked = false;
+        stopped.error = error.map(Into::into);
+        handle.publish_snapshot_for_test(stopped);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        write(&mut app, card, "Look at the second one again");
+        (app, card, target)
+    };
+
+    let (mut app, card, target) = stopped(None);
+    let offer = chat_runtime(&app, card).stopped(false, false);
+    assert_eq!(
+        offer.guidance,
+        "Claude Code stopped. Send a message to continue."
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Resume chat", stopped::Press::Reconnect, true))
+    );
+    assert!(chat_runtime(&app, card).composer_submit_available());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer_note(), None);
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(!runtime.commands.is_idle(), "the message went");
+
+    let (mut app, card, target) = stopped(Some("Claude Code exited: exit status: 3"));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Look at the second one again");
+    assert!(runtime.composer_note().unwrap().contains("Resume chat"));
+
+    let (mut app, card, target) = stopped(None);
+    let anchor = chat_runtime(&app, card).held_prompt_anchor();
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(Followup::new(1, "Earlier".into(), Vec::new(), anchor));
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    assert!(app.chat_ui.attempt(card).is_none());
+}
+
 #[test]
 fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
     let (mut app, card, target) = parked_claude_chat();
@@ -32653,6 +32876,7 @@ fn a_switch_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let health = State::Unresponsive {
         since: std::time::SystemTime::UNIX_EPOCH,
         timeout: Duration::from_secs(30),
+        disk: false,
     };
     let (mut app, id) = live_codex_terminal_app();
     let _ = app.update(Message::ChatUi(Action::Switch(id)));
@@ -43555,4 +43779,91 @@ fn chat_discard_clears_all_per_card_side_tables_without_touching_siblings() {
     assert!(app.chat_ui.resuming_on_attach.contains_key(&keep));
     assert!(app.chat_ui.drafts.contains_key(&keep));
     assert!(app.chat_ui.started_elsewhere.contains(&keep));
+}
+
+/// A step opened while the grammars are not loaded is drawn plain, and drawn
+/// again in its colours once a worker has read them.
+#[test]
+fn an_opened_step_is_drawn_again_once_its_colours_are_read() {
+    let theme = crate::settings::SyntaxTheme::Auto;
+    let (mut app, card, target) = live_app(Some("step-colours"));
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.items = vec![
+        item("prompt", chat::Role::User, text("question")),
+        item(
+            "step",
+            chat::Role::Assistant,
+            ItemContent::Command {
+                label: String::new(),
+                command: "echo one && echo two".into(),
+                working_directory: String::new(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "one\ntwo".into(),
+            },
+        ),
+    ];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    drop(app.handle_chat_ui(Action::Toggle(target, "step".into())));
+
+    // Whether this process has the grammars loaded depends on the tests
+    // beside this one, so start the wait here.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let texts: Vec<_> = runtime
+        .cache
+        .edit()
+        .get_mut("step")
+        .unwrap()
+        .tool_texts_mut()
+        .filter_map(|text| text.await_colours(theme))
+        .collect();
+    assert_eq!(texts.len(), 1, "plain output has nothing to colour");
+    let colours = |app: &Cagents| {
+        let input = chat_runtime(app, card).cache["step"]
+            .tool_input
+            .as_ref()
+            .unwrap();
+        drop(input.view(theme, None, target, None));
+        input.colours()
+    };
+    assert!(colours(&app).is_none(), "it waits rather than load them");
+
+    let runtime = chat_runtime(&app, card);
+    let before = (
+        runtime.cache["step"].revision,
+        runtime.presentation_revision,
+    );
+    let coloured = texts
+        .into_iter()
+        .map(tool_text::Uncoloured::colour)
+        .collect();
+    drop(app.handle_chat_ui(Action::DetailColoured(target, "step".into(), coloured)));
+    let runtime = chat_runtime(&app, card);
+    assert_ne!(runtime.cache["step"].revision, before.0);
+    assert_ne!(runtime.presentation_revision, before.1);
+    let expected = prose::CodeBlock::new(Some("sh"), "echo one && echo two", theme);
+    assert_eq!(
+        colours(&app).unwrap().highlight(true).fingerprint(),
+        expected.highlight(true).fingerprint()
+    );
+
+    // An answer addressed to the pane's old target never arrives, so moving
+    // to another ends the wait.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    for text in runtime
+        .cache
+        .edit()
+        .get_mut("step")
+        .unwrap()
+        .tool_texts_mut()
+    {
+        text.await_colours(crate::settings::SyntaxTheme::Mocha);
+    }
+    assert!(colours(&app).is_none());
+    let moved = app.chat_ui.next_target(card);
+    app.chat_runtime_mut(target).unwrap().retarget(moved);
+    assert!(colours(&app).is_some());
 }

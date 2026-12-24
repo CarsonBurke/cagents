@@ -1334,7 +1334,7 @@ impl Registry {
         }
     }
 
-    pub(in crate::host) fn guard_paneless_chat_insert(
+    pub(in crate::host) fn guard_paneless_insert(
         db: &Connection,
         session: crate::model::TerminalId,
     ) -> Result<(), EditError> {
@@ -1348,7 +1348,7 @@ impl Registry {
     }
 
     pub(in crate::host) const CHAT_PANE_ALREADY_SAVED: &str =
-        "This conversation already has a saved pane. Move it from the window or name its pane ID.";
+        "This session already has a saved pane. Move it from the window or name its pane ID.";
 
     pub(crate) fn view_revision(&self, scope: &Scope) -> Result<u64, String> {
         store::revision(&self.db, scope)
@@ -1912,6 +1912,10 @@ impl<'a> PrimaryConversation<'a> {
     }
 }
 
+fn holds_terminal(view: &View, card: crate::model::CardId) -> bool {
+    view.terminals().any(|(pane, _)| pane == card)
+}
+
 fn write(db: &Connection, view: &View, recorder: &mut Recorder) -> Result<(), String> {
     let before = read(db, &view.scope)?;
     write_from(db, &before, view, recorder)
@@ -1932,7 +1936,10 @@ pub(super) fn write_from(
         let continued = match (&previous, &current) {
             (Some(previous), Some(current)) => previous.continues_as(current),
             (None, None) => true,
-            _ => false,
+            // A pane switched between chat and terminal goes on with its
+            // conversation, so the name stays.
+            (Some(chat), None) => holds_terminal(view, chat.pane),
+            (None, Some(chat)) => holds_terminal(before, chat.pane),
         };
         if !continued {
             // A new primary conversation starts a new automatic naming choice.

@@ -3818,10 +3818,18 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     );
     assert_eq!(Unfinished::news(Some(&left), attention), "");
     assert!(!left.settles);
-    let both = [fact, left_fact("cut off", None)];
+    // Another stop's words never stand beside the mark, whichever is first.
+    let both = [left_fact("cut off", None), fact.clone()];
     let both = Unfinished::of(&both).unwrap();
     assert!(both.settles);
-    assert_eq!(Unfinished::shown(Some(&both), attention), None);
+    assert_eq!(
+        Unfinished::shown(Some(&both), attention),
+        Some(fact.words.as_str())
+    );
+    assert_eq!(
+        Unfinished::shown(left_words("cut off", None).as_ref(), attention),
+        None
+    );
 }
 
 /// `channel` with a stopped chat that `words` say was left unfinished.
@@ -20552,12 +20560,12 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
         );
         assert_eq!(position.at, Ok(index));
         assert_eq!(
-            position.neighbor(true).map(|file| &file.path),
+            position.neighbor(true).map(|file| file.path),
             listed.get(index + 1),
             "the last file is the end, not the first again"
         );
         assert_eq!(
-            position.neighbor(false).map(|file| &file.path),
+            position.neighbor(false).map(|file| file.path),
             index.checked_sub(1).map(|index| &listed[index]),
         );
     }
@@ -20574,11 +20582,11 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
     let position = source.review_position(&scope, staged).unwrap();
     assert_eq!(position.at, Err(1));
     assert_eq!(
-        position.neighbor(true).map(|file| &file.path),
+        position.neighbor(true).map(|file| file.path),
         Some(&listed[2])
     );
     assert_eq!(
-        position.neighbor(false).map(|file| &file.path),
+        position.neighbor(false).map(|file| file.path),
         Some(&listed[0])
     );
 

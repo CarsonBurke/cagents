@@ -28,8 +28,10 @@ pub(in crate::host) use account_recovery::{
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
-pub(in crate::host) use lost_execution::lost_processes;
 use lost_execution::*;
+pub(in crate::host) use lost_execution::{
+    fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+};
 mod upgrade;
 use commands::*;
 pub(in crate::host) use commands::{Begun, Unanswered, prepare_ordinary_pane_resume};
@@ -133,7 +135,7 @@ pub(super) use native_recovery::restore_orphaned_native_preserving;
 pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -260,7 +262,19 @@ impl Record {
     }
 
     pub(in crate::host) fn set_returning_terminal(&mut self, value: bool) {
-        self.stream().returning_terminal = value;
+        let mut stream = self.stream();
+        stream.returning_terminal = value;
+        stream.returning_to = None;
+    }
+
+    /// The terminal this stopped chat still waits for, where that one started
+    /// and couldn't take the chat's place.
+    pub(in crate::host) fn returning_to(&self) -> Option<TerminalId> {
+        self.stream().returning_to
+    }
+
+    pub(in crate::host) fn wait_for_terminal(&mut self, terminal: TerminalId) {
+        self.stream().returning_to = Some(terminal);
     }
 
     /// The conversation as its actor now holds it: the source it started
@@ -1078,7 +1092,9 @@ fn changed_for_instance(
         claude_settings.unwatch(id);
     }
     let released = completed && !record.handle().owns_work();
-    let mobile_ended = released && !record.returning_terminal();
+    // A phone goes on showing a conversation whose idle provider was let go,
+    // which its next message resumes.
+    let mobile_ended = released && !record.returning_terminal() && !handle.provider_parked();
     let queue_ended =
         (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
             .then(|| record.current_session());
@@ -2474,6 +2490,28 @@ pub(super) fn require_ended_resume_terminal(
     ))
 }
 
+/// The console the agent of `chat` still records although its thread has none:
+/// a view that was put away before the one meant to replace it could start.
+/// None while a holder may still run it, or where the agent has another's.
+pub(in crate::host) fn ended_codex_console(
+    registry: &Mutex<super::model::Registry>,
+    chat: TerminalId,
+) -> Result<Option<crate::model::TerminalSession>, String> {
+    let console = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(chat)?
+        .and_then(|agent| agent.console)
+        .filter(|console| console.id == chat);
+    if console.is_some()
+        && crate::close_proof::holder_of_kind(chat, crate::daemon::holder_registry::Kind::Terminal)?
+            .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(console)
+}
+
 /// Attach a CLI view without stopping the server-owned thread or its native
 /// connection. Both descriptors retain the same daemon-owned session ID.
 fn codex_terminal_view(
@@ -2488,6 +2526,15 @@ fn codex_terminal_view(
     let chat_id = session.id;
     let handle = owners.target.handle.clone();
     let registry = super::agent_execution::registry(host).ok();
+    let previous_console = match session.terminal.clone() {
+        Some(console) => Some(*console),
+        None => registry
+            .as_deref()
+            .map(|registry| ended_codex_console(registry, chat_id))
+            .transpose()
+            .map_err(unavailable)?
+            .flatten(),
+    };
     let completed = {
         // The registry lock and its write turn precede the host lock.
         let mut store = registry
@@ -2571,7 +2618,6 @@ fn codex_terminal_view(
             .set_returning_terminal(true);
         completed
     };
-    let previous_console = session.terminal.clone();
     if let Some((source, terminal, proof)) = completed {
         let release = (|| {
             owners.require_current(host, closing)?;
@@ -2740,7 +2786,7 @@ fn codex_terminal_view(
             .map(|store| {
                 store.bind_handoff_console(
                     &before,
-                    previous_console.as_deref(),
+                    previous_console.as_ref(),
                     &descriptor.session,
                     switch_view,
                 )

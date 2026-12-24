@@ -190,6 +190,23 @@ pwd -P >> "$HOME/../directories"
 printf '%s\n' "$@" > "$HOME/../claude-arguments"
 # Refuses to run under an account a test spoils, or waits there.
 [ ! -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/refuse-start" ] || exit 4
+# As above under any account, but only the first time.
+if [ -e "$HOME/../refuse-start-once" ]; then
+  rm "$HOME/../refuse-start-once"
+  exit 4
+fi
+# Starts something that outlives it, but only the first time.
+if [ -e "$HOME/../outlive-start-once" ]; then
+  rm "$HOME/../outlive-start-once"
+  sleep 300 </dev/null >/dev/null 2>&1 &
+  printf '%s\n' "$!" > "$HOME/../survivor-pid"
+fi
+# Never gets ready, and ends with whatever ran it, but only the first time.
+if [ -e "$HOME/../hold-start-once" ]; then
+  mv "$HOME/../hold-start-once" "$HOME/../start-held"
+  cat > /dev/null
+  exit 4
+fi
 n=0
 held=0
 lifecycles=0

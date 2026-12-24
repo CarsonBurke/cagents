@@ -135,6 +135,8 @@ pub(super) fn start_publishing(
         .filter(|(_, resume, _)| resume.login_refusal && resume.source.launch.session_id.is_none())
         .map(|_| super::super::agent_execution::registry(host).map_err(retryable_unavailable))
         .transpose()?;
+    // One whose helper was killed leaves a record that reads as an owner.
+    retained_actor::release_ended_startups(host, &session, false).map_err(retryable_unavailable)?;
     // A helper may have committed installation before host publication failed.
     // Recover its durable outbox through authenticated adoption before asking
     // an unexposed startup guard to retire it without a semantic consumer.
@@ -834,6 +836,7 @@ pub(super) fn start_publishing(
             ));
         }
         let mut replacing = None;
+        state.settle_returning_chats();
         let recovering = if let Some(record) = state.chats.get(&session.id) {
             if record.returning_terminal() {
                 if record.session().launch.provider != session.launch.provider
@@ -1758,6 +1761,9 @@ pub(super) fn start_publishing(
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
+            // A phone that watched the paused provider is not attached to
+            // this one, and attaches again when told.
+            state.mobile_chat_ended(id);
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
@@ -1774,7 +1780,11 @@ pub(super) fn start_publishing(
         state.inventory_changed();
         drop(state);
         drop(retired);
-        drop(publication_store);
+        let saved = publication_store
+            .map_or(Ok(()), super::super::model::HostWrites::settle)
+            .inspect_err(|error| {
+                tracing::error!(%id, %error, "Could not sync the published conversation");
+            });
         // Reopening a previously stopped/parked conversation withdraws any
         // deliberate-close record so a later unexpected loss is still caught (#8051).
         let mut extra = Vec::new();
@@ -1794,9 +1804,12 @@ pub(super) fn start_publishing(
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };
+        // A power loss would bring back a binding that didn't reach the disk,
+        // and it needs these settings.
         if let Some(previous) = previous_park
-            && let Err(error) =
+            && let Err(error) = saved.and_then(|()| {
                 crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+            })
         {
             tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
         }

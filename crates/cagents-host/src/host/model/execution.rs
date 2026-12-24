@@ -502,6 +502,8 @@ pub(crate) const CARRIED_THROUGH_UPDATE: &str = "Its turn went on through a cage
 /// it up again, followed by why.
 pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
     "Stopped by a cagents update, which could not continue it";
+/// What a run says that was cut off because the daemon stopped.
+const STOPPED_WITH_DAEMON: &str = "The background service was stopped before this finished";
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
@@ -4379,7 +4381,16 @@ impl Registry {
         update: Update,
         now_ms: u64,
     ) -> Result<Run, String> {
-        self.advance_agent_run(id, revision, update, now_ms, Settler::Provider)
+        let settler = Settler::Provider {
+            stopping: self.stopping,
+        };
+        self.advance_agent_run(id, revision, update, now_ms, settler)
+    }
+
+    /// The daemon closes its providers to exit from now on; see
+    /// [`STOPPED_WITH_DAEMON`].
+    pub(in crate::host) fn set_stopping(&mut self) {
+        self.stopping = true;
     }
 
     /// Record a daemon-local observation under the same writer transaction
@@ -4392,6 +4403,7 @@ impl Registry {
         update: &Update,
         now_ms: u64,
     ) -> Result<bool, ExecutionError> {
+        let stopping = self.stopping;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -4414,7 +4426,8 @@ impl Registry {
             tracing::warn!(%id, reason, "provider observation does not match the run");
             return Ok(false);
         }
-        apply_run_update(&tx, run, update.clone(), now_ms, Settler::Provider)?;
+        let settler = Settler::Provider { stopping };
+        apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
         tx.commit()?;
         Ok(true)
     }
@@ -4466,8 +4479,9 @@ enum Settler {
     Daemon,
     /// The turn's outcome as its provider reported it, which also says the
     /// provider never had a prompt it refused before starting, or as the
-    /// daemon found it, lost with its provider.
-    Provider,
+    /// daemon found it, lost with its provider. `stopping` is whether the
+    /// daemon was closing its providers to exit.
+    Provider { stopping: bool },
     /// Its agent's close. A claimed prompt may already be with the provider,
     /// awaiting its acknowledgement; only a queued one is proved unsent.
     Close,
@@ -4479,6 +4493,9 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
+    /// The person closed the agent or what it was in while the run waited to
+    /// go on, as its diagnostic says. That ended it, whatever it waited for.
+    PutAway,
 }
 
 /// What the retained helpers a starting daemon adopted hold, as their
@@ -4501,8 +4518,10 @@ pub(super) fn update_agent_run_in(
     revision: u64,
     update: Update,
     now_ms: u64,
+    stopping: bool,
 ) -> Result<Run, String> {
-    advance_agent_run_in(tx, id, revision, update, now_ms, Settler::Provider)
+    let settler = Settler::Provider { stopping };
+    advance_agent_run_in(tx, id, revision, update, now_ms, settler)
 }
 
 /// Ends `run` as cancelled, for the reason `why`, if it still waits in its
@@ -4544,7 +4563,7 @@ fn advance_agent_run_in(
     // provider reports of it is about the stopped turn, which already ended,
     // so it changes nothing. Once sent, a report may be the continuation's,
     // even before it started.
-    if settler == Settler::Provider && waits_to_go_on(tx, id)? {
+    if matches!(settler, Settler::Provider { .. }) && waits_to_go_on(tx, id)? {
         return Ok(run);
     }
     validate_run_update(&run, &update)?;
@@ -4602,7 +4621,7 @@ fn apply_run_update(
         Update::Resumed => run.state = State::Running,
         Update::Finished { state, mut result } => {
             // The turn a usage limit stopped may go on under another account.
-            if settler == Settler::Provider
+            if matches!(settler, Settler::Provider { .. })
                 && state == State::Failed
                 && let Some(held) = limits::hold(tx, &run, &result, now_ms)?
             {
@@ -4617,7 +4636,7 @@ fn apply_run_update(
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
-            let reported = matches!(settler, Settler::Provider | Settler::Lost { .. });
+            let reported = matches!(settler, Settler::Provider { .. } | Settler::Lost { .. });
             // The turn a confirmed update stopped goes on after the update,
             // where it can, as this same run, as does one sent to carry on
             // such a turn whose provider was lost before it started.
@@ -4674,6 +4693,12 @@ fn apply_run_update(
             };
             let (state, mut result) = match state {
                 State::Failed | State::Cancelled if limited => match left.take() {
+                    Some(left) if settler == Settler::PutAway => {
+                        let reason = result.diagnostic.take();
+                        let (state, mut ended) = left.end(state, result);
+                        ended.diagnostic = reason.or(ended.diagnostic);
+                        (state, ended)
+                    }
                     Some(left) => left.end(state, result),
                     None => (state, result),
                 },
@@ -4691,6 +4716,9 @@ fn apply_run_update(
                     (State::Cancelled, result)
                 }
                 State::Cancelled if suspension == Some(UpdateSuspension::Stopped) => {
+                    result
+                        .diagnostic
+                        .take_if(|reason| reason == crate::agent_execution::CLOSED_UNREPORTED);
                     result.diagnostic.get_or_insert_with(|| stopped.into());
                     (State::Cancelled, result)
                 }
@@ -4711,6 +4739,17 @@ fn apply_run_update(
                     } else {
                         format!("{NOT_CONTINUED_AFTER_UPDATE}: {reason}. {QUEUE_GOES_ON}")
                     });
+                    (State::Cancelled, result)
+                }
+                // Nothing else says why, unless someone had asked it to stop.
+                State::Cancelled
+                    if settler == (Settler::Provider { stopping: true })
+                        && result.diagnostic.as_deref().is_none_or(|reason| {
+                            reason == crate::agent_execution::CLOSED_UNREPORTED
+                        })
+                        && !limits::stop_asked(tx, id)? =>
+                {
+                    result.diagnostic = Some(STOPPED_WITH_DAEMON.into());
                     (State::Cancelled, result)
                 }
                 _ => (state, result),

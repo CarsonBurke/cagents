@@ -2725,7 +2725,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
             size,
         );
         nodes.extend(super::super::tests::accessible_nodes(
-            &mut app.removed_body(&missing),
+            &mut app.removed_body(CardId::new(), &missing),
             &renderer,
             size,
         ));
@@ -3455,7 +3455,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert!(app.status.is_none(), "{:?}", app.status);
     assert!(
-        format!("{:?}", app.project_ui).contains("Session storage is unavailable"),
+        format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
         app.project_ui
     );

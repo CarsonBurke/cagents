@@ -440,9 +440,7 @@ async fn rebind_receipt(
     tokio::task::spawn_blocking(move || {
         receipt
             .recv()
-            .map_err(|error| {
-                ChatRebindError::Failed(format!("Session writer disconnected: {error}"))
-            })
+            .map_err(|error| ChatRebindError::Failed(format!("Saving stopped: {error}")))
             .and_then(|result| result)
     })
     .await
@@ -885,9 +883,9 @@ impl Phase {
     }
 }
 
-const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is retained, so review it and send again.";
+const REPLACED_DRAFT: &str = "This draft changed in another window. Nothing was started; your draft is kept, so review it and send again.";
 
-const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is retained, so send it again once the pane has moved.";
+const PANE_MOVING: &str = "This pane is still moving to another channel. Nothing was started; your draft is kept, so send it again once the pane has moved.";
 
 const ALREADY_STARTED: &str = "This chat has already started, so it can't start again here. Copy your draft into a new chat and send it there.";
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str = "cagents couldn't reach its background service. Your draft is still here. Send it again after reconnecting.";
@@ -2622,6 +2620,35 @@ impl CachedItem {
                 .sum::<usize>()
     }
 
+    /// The texts an opened step shows.
+    fn tool_texts_mut(&mut self) -> impl Iterator<Item = &mut tool_text::ToolText> {
+        self.tool_input
+            .iter_mut()
+            .chain(&mut self.tool_output)
+            .chain(&mut self.patches)
+    }
+
+    fn awaits_colours(&self) -> bool {
+        self.tool_input
+            .iter()
+            .chain(&self.tool_output)
+            .chain(&self.patches)
+            .any(tool_text::ToolText::awaits_colours)
+    }
+
+    /// Ends an opened step's wait for its colours, and says whether it was
+    /// waiting, so is to be drawn again.
+    fn take_colours(&mut self, coloured: &[tool_text::Coloured]) -> bool {
+        let mut waited = false;
+        for text in self.tool_texts_mut() {
+            waited |= text.take_colours(coloured);
+        }
+        if waited {
+            self.revision = Self::next_revision();
+        }
+        waited
+    }
+
     fn estimated_heap_bytes(&self) -> usize {
         let [text, nodes, _] = self
             .document
@@ -4201,24 +4228,6 @@ pub(super) enum IdleResumeAction {
     Command(Command),
 }
 
-fn command_wakes_parked_chat(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Prompt { .. }
-            | Command::Slash { .. }
-            | Command::Compact
-            | Command::Branch { .. }
-            | Command::ListBranches
-            | Command::SetModel { .. }
-            | Command::SetFastMode { .. }
-            | Command::SetPermissionMode { .. }
-            | Command::RefreshPermissions
-            | Command::UpdatePermissionSettings { .. }
-            | Command::DismissPermissionDenial { .. }
-            | Command::SetInterruptMode { .. }
-    )
-}
-
 /// The open model picker. Each opening starts afresh: the query typed last
 /// time and the provider browsed then are not what the reader looks for now.
 #[derive(Debug, Default)]
@@ -5099,7 +5108,7 @@ fn close_fresh_conversation(
 ) -> Result<(), String> {
     // Even abandoned Fresh cleanup must not follow an ID-only live handle.
     let source =
-        source.ok_or_else(|| "The hosted chat does not match the exact saved chat".to_owned())?;
+        source.ok_or_else(|| "The running chat isn't the one saved in this pane".to_owned())?;
     super::channel_ui::close_captured_chat(endpoint?, source)
 }
 

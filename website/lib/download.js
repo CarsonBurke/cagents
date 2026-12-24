@@ -55,29 +55,22 @@ export const formatSize = (bytes) => `${Math.round(bytes / 1e6)} MB`;
 
 const longDate = new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeZone: "UTC" });
 
-// The files the guide's macOS command downloads from the release it names.
-const MAC_COMMAND_FILES = [(v) => `cagents-${v}-aarch64-apple-darwin.tar.gz`, () => "install-macos.sh", () => "SHA256SUMS-macos"];
-
 // The installation guide's own commands, so the page and the guide can't
-// disagree. The macOS one names a release: the page names the latest when it
-// has every file the command downloads, and otherwise keeps the guide's.
-export const installCommands = (root, release) =>
-  commandsFromGuide(readFileSync(new URL("../docs/installation.md", root), "utf8"), release);
+// disagree. Both find the latest release themselves.
+export const installCommands = (root) =>
+  commandsFromGuide(readFileSync(new URL("../docs/installation.md", root), "utf8"));
 
-export function commandsFromGuide(guide, release) {
+export function commandsFromGuide(guide) {
   const block = (after) => {
     const start = guide.indexOf(after);
     const match = start < 0 ? null : /```sh\n([\s\S]*?)\n```/.exec(guide.slice(start));
     if (!match) throw new Error(`docs/installation.md has no sh block after "${after}"`);
     return match[1];
   };
-  const linux = block("## Install with the verified installer");
-  const mac = block("**Install from Terminal.**");
-  const pinned = /^( *tag=')v\d+\.\d+\.\d+(')$/m;
-  if (!pinned.test(mac)) throw new Error("the macOS install command in docs/installation.md no longer pins tag='vX.Y.Z'");
-  const version = releaseVersion(release);
-  const complete = version && MAC_COMMAND_FILES.every((name) => releaseAssetUrl(release, name(version)));
-  return { linux, mac: complete ? mac.replace(pinned, `$1v${version}$2`) : mac };
+  return {
+    linux: block("## Install with the verified installer"),
+    mac: block("**Install from Terminal.**"),
+  };
 }
 
 // A command keeps its lines, so its box scrolls sideways; it takes keyboard
@@ -179,7 +172,7 @@ export function renderDownloadPage(html, { root, release }) {
   const notes = version
     ? `<a class="arrow-link" href="/releases/#v${version}">What's new in ${version}</a>`
     : `<a class="arrow-link" href="/releases/">Release notes</a>`;
-  const commands = installCommands(root, release);
+  const commands = installCommands(root);
   const verify = verifyCommands(files);
   return html
     .replace("<!--download-about-->", () => about)

@@ -2183,7 +2183,7 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenCandidates
         | Action::NextDecision
         | Action::PreviousDecision => "Navigation",
-        Action::ToggleTabFocus => "Editor",
+        Action::ToggleTabFocus | Action::GoBack | Action::GoForward | Action::GoToLine => "Editor",
         _ => "Panes",
     }
 }

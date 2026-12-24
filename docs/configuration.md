@@ -180,6 +180,9 @@ next_decision = ["Alt+Shift+A"]
 end_chat = []
 previous_decision = ["Alt+Shift+Z"]
 quick_chat = ["Ctrl+Shift+A"]
+go_back = ["Alt+Left"]
+go_forward = ["Alt+Right"]
+go_to_line = ["Ctrl+G"]
 
 [notifications]
 enabled = true
@@ -245,8 +248,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
-| `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor. When it is off, you scroll sideways |
-| `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
+| `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
+| `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
 | `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
@@ -605,8 +608,9 @@ them back as version 3 the next time it saves.
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
   `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
-  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z), and
-  `quick_chat` (Ctrl+Shift+A). If another action already uses that chord, the
+  `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
+  `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),
+  and `go_to_line` (Ctrl+G). If another action already uses that chord, the
   existing binding is kept and the new action stays unbound (`[]`) until you
   give it a free chord.
 - **Your bindings:** any binding you set yourself is kept, including an empty

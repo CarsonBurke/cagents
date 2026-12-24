@@ -1461,6 +1461,10 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::Scroll(TerminalScroll::Bottom))
     }
 
+    pub fn scroll_prompts(&self, delta: isize) -> Result<(), TerminalSendError> {
+        self.try_command(ClientCommand::Scroll(TerminalScroll::Prompts(delta as i64)))
+    }
+
     pub fn scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {
         self.try_command(ClientCommand::Scroll(TerminalScroll::Row(row)))
     }

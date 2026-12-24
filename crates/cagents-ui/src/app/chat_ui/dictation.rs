@@ -246,7 +246,9 @@ fn insert_dictated_utterance(
     remember_names(&mut session.names, text);
     let mut end = session.end;
     if !end.valid {
-        // The place was edited away: the text goes at the end.
+        // The place was edited away: the text goes at the end. What lies
+        // between isn't all dictated, so Discard no longer takes it back.
+        session.start.valid = false;
         end = attachment_draft::Bookmark::new(text_editor::Cursor {
             position: last_position(content),
             selection: None,
@@ -553,9 +555,42 @@ impl Runtime {
         }
     }
 
-    /// An edit that does not say where it moved text: where dictation was
-    /// writing is unknown, so what follows goes at the end of the draft and
-    /// Discard keeps what is there.
+    /// Follows a paste or a picture that landed in the draft. It wasn't
+    /// dictated, so Discard must not take it: one that lands where dictation
+    /// starts stays ahead of the words, and one that lands among them leaves
+    /// Discard nothing it can take back whole.
+    pub(super) fn dictation_joined(&mut self, change: &crate::editor_history::TextChange) {
+        let Some(Pane::Session(session)) = &mut self.dictation else {
+            return;
+        };
+        let at = |position: text_editor::Position| (position.line, position.column);
+        let (start, end) = (session.start.cursor.position, session.end.cursor.position);
+        if change.removed.is_empty() && at(change.start) == at(start) {
+            let after = attachment_draft::Bookmark::new(text_editor::Cursor {
+                position: change.inserted_end(),
+                selection: None,
+            });
+            if at(start) == at(end) && session.end.valid {
+                session.end = after;
+            } else {
+                session.end.changed(change);
+            }
+            if session.start.valid {
+                session.start = after;
+            }
+            return;
+        }
+        let among = at(start) <= at(change.start) && at(change.start) < at(end);
+        session.start.changed(change);
+        session.end.changed(change);
+        if among {
+            session.start.valid = false;
+        }
+    }
+
+    /// A name was picked for the draft, which doesn't stop dictation as typing
+    /// does. What follows goes at the end, after the name, and Discard keeps
+    /// what is there, as the name can lie among the dictated words.
     pub(super) fn dictation_lost_place(&mut self) {
         if let Some(Pane::Session(session)) = &mut self.dictation {
             session.start.valid = false;
@@ -2434,11 +2469,88 @@ mod tests {
     fn a_place_edited_away_sends_the_rest_to_the_end_and_discard_keeps_the_draft() {
         let (mut app, card, target) = dictating("Hello world", 5);
         hear(&mut app, final_text("there"));
-        app.chat_runtime_mut(target).unwrap().dictation_lost_place();
+        // Over the end of what dictation wrote and the start of what follows.
+        let at = |column| text_editor::Position { line: 0, column };
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.move_to(text_editor::Cursor {
+            position: at("Hello there w".len()),
+            selection: Some(at("Hello ther".len())),
+        });
+        runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new("apy W".into()),
+        )));
         hear(&mut app, final_text("again"));
-        assert_eq!(draft(&app, card), "Hello there world again");
+        assert_eq!(draft(&app, card), "Hello therapy World again");
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
-        assert_eq!(draft(&app, card), "Hello there world again");
+        assert_eq!(draft(&app, card), "Hello therapy World again");
+    }
+
+    /// A name picked from the menu while listening is the person's own.
+    #[test]
+    fn discard_keeps_a_name_picked_while_dictating_and_the_rest_follows_it() {
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.name_in_draft("@notes.md", super::super::completion::Kind::File);
+        assert!(runtime.dictating());
+        assert_eq!(draft(&app, card), "Look at @notes.md");
+        hear(&mut app, final_text("again"));
+        assert_eq!(draft(&app, card), "Look at @notes.md again");
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card), "Look at @notes.md again");
+    }
+
+    /// A picture or a paste can land while someone dictates. Only the words
+    /// they said go with Discard.
+    #[test]
+    fn discard_keeps_what_landed_while_dictating() {
+        fn land(app: &mut Cagents, target: Target, column: usize) {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let applied = runtime.apply_attachment_insert(
+                caret(column),
+                "pasted ",
+                Vec::new(),
+                Default::default(),
+            );
+            assert!(matches!(applied, draft_input::AppliedInput::Text(_)));
+        }
+
+        // Before anything was said: the words follow it.
+        let (mut app, card, target) = dictating("", 0);
+        land(&mut app, target, 0);
+        hear(&mut app, final_text("Look at this"));
+        assert_eq!(draft(&app, card), "pasted look at this");
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card).trim_end(), "pasted");
+
+        // Where the first words went, once they were written.
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        land(&mut app, target, 0);
+        hear(&mut app, final_text("this"));
+        assert_eq!(draft(&app, card), "pasted Look at this");
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card).trim_end(), "pasted");
+
+        // Among them: the next words still go where dictation was writing.
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        land(&mut app, target, "Look ".len());
+        hear(&mut app, final_text("this"));
+        assert_eq!(draft(&app, card), "Look pasted at this");
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card), "Look pasted at this");
+
+        // Over the first of them.
+        let (mut app, card, target) = dictating("", 0);
+        hear(&mut app, final_text("Look at"));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let mut look = caret(0);
+        look.selection = Some(caret("Look".len()).position);
+        let applied = runtime.apply_attachment_insert(look, "See", Vec::new(), Default::default());
+        assert!(matches!(applied, draft_input::AppliedInput::Text(_)));
+        drop(app.handle_chat_ui(Action::DictationDiscard(target)));
+        assert_eq!(draft(&app, card), "See at");
     }
 
     #[test]

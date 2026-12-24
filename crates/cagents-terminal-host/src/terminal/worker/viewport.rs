@@ -6,7 +6,7 @@ use std::sync::{
 use ghostty_vt::{
     Terminal,
     screen::Screen,
-    terminal::{Point, PointCoordinate, TrackedGridRef},
+    terminal::{Point, PointCoordinate, ScrollViewport, TrackedGridRef},
 };
 
 use crate::terminal::ipc::TerminalScroll;
@@ -28,8 +28,39 @@ pub struct ViewportAnchor {
 #[derive(Debug)]
 enum AnchorTarget {
     Absolute(u64),
-    Relative { basis: Arc<AnchorRow>, lines: i64 },
+    /// Where `moves` lead, in order, from `basis`, or from the row `offset`
+    /// while that has no place.
+    Moved {
+        basis: Option<Arc<AnchorRow>>,
+        offset: u64,
+        moves: Vec<Move>,
+    },
 }
+
+/// Only the worker's grid knows where the prompts are, so a move after one to
+/// a prompt waits for the worker too.
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Lines(i64),
+    Prompts(i64),
+}
+
+impl Move {
+    fn joined(self, next: Self) -> Option<Self> {
+        match (self, next) {
+            (Self::Lines(pending), Self::Lines(lines)) => {
+                Some(Self::Lines(pending.saturating_add(lines)))
+            }
+            (Self::Prompts(pending), Self::Prompts(prompts)) => {
+                Some(Self::Prompts(pending.saturating_add(prompts)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The unlike moves in a row a view keeps until it is next read.
+const MAX_PENDING_MOVES: usize = 64;
 
 #[derive(Debug)]
 struct AnchorRow(AtomicU64);
@@ -69,6 +100,11 @@ impl ViewportAnchor {
                 };
                 from.saturating_add_signed(lines)
             }
+            // Saved history keeps no prompts, so its view stays.
+            TerminalScroll::Prompts(prompts) => match archive_omitted {
+                None => return Some(Self::moved(previous, Move::Prompts(prompts), maximum)),
+                Some(omitted) => previous?.archived_offset(omitted)?.min(maximum),
+            },
         };
         let omitted = archive_omitted.unwrap_or(0);
         Self::at(
@@ -81,6 +117,42 @@ impl ViewportAnchor {
     /// that row is at or below `maximum`, the top row of the bottom view.
     pub fn at(offset: u64, maximum: u64) -> Option<Self> {
         (offset < maximum).then(|| Self::for_target(AnchorTarget::Absolute(offset)))
+    }
+
+    fn moved(previous: Option<&Self>, next: Move, maximum: u64) -> Self {
+        let Some(anchor) = previous else {
+            return Self::for_target(AnchorTarget::Moved {
+                basis: None,
+                offset: maximum,
+                moves: vec![next],
+            });
+        };
+        Self::for_target(match &anchor.target {
+            // Moves before the next frame share one predecessor pin.
+            AnchorTarget::Moved {
+                basis,
+                offset,
+                moves,
+            } if anchor.row.offset().is_none() => {
+                let mut moves = moves.clone();
+                if let Some(joined) = moves.last().and_then(|last| last.joined(next)) {
+                    moves.pop();
+                    moves.push(joined);
+                } else if moves.len() < MAX_PENDING_MOVES {
+                    moves.push(next);
+                }
+                AnchorTarget::Moved {
+                    basis: basis.clone(),
+                    offset: *offset,
+                    moves,
+                }
+            }
+            _ => AnchorTarget::Moved {
+                basis: Some(anchor.row.clone()),
+                offset: anchor.offset().unwrap_or(maximum),
+                moves: vec![next],
+            },
+        })
     }
 
     fn for_target(target: AnchorTarget) -> Self {
@@ -101,24 +173,11 @@ impl ViewportAnchor {
     /// `maximum` is the host's latest bottom row, which only bounds targets
     /// that are not yet relative to a pinned row.
     pub fn scroll_by(&self, lines: i64, maximum: u64) -> Option<Self> {
-        if self.row.offset().is_some() {
-            return Some(Self::for_target(AnchorTarget::Relative {
-                basis: self.row.clone(),
-                lines,
-            }));
-        }
         match &self.target {
-            AnchorTarget::Absolute(offset) => {
+            AnchorTarget::Absolute(offset) if self.row.offset().is_none() => {
                 Self::at((*offset).min(maximum).saturating_add_signed(lines), maximum)
             }
-            // Wheel events before the next frame share one predecessor pin.
-            AnchorTarget::Relative {
-                basis,
-                lines: pending,
-            } => Some(Self::for_target(AnchorTarget::Relative {
-                basis: basis.clone(),
-                lines: pending.saturating_add(lines),
-            })),
+            _ => Some(Self::moved(Some(self), Move::Lines(lines), maximum)),
         }
     }
 
@@ -129,10 +188,20 @@ impl ViewportAnchor {
         Some(self.row.offset().unwrap_or_else(|| {
             match &self.target {
                 AnchorTarget::Absolute(offset) => *offset,
-                AnchorTarget::Relative { basis, lines } => basis
-                    .offset()
-                    .unwrap_or_default()
-                    .saturating_add_signed(*lines),
+                AnchorTarget::Moved {
+                    basis,
+                    offset,
+                    moves,
+                } => moves.iter().fold(
+                    basis
+                        .as_ref()
+                        .and_then(|basis| basis.offset())
+                        .unwrap_or(*offset),
+                    |offset, next| match next {
+                        Move::Lines(lines) => offset.saturating_add_signed(*lines),
+                        Move::Prompts(_) => offset,
+                    },
+                ),
             }
         }))
     }
@@ -180,7 +249,7 @@ impl ViewportAnchors {
 
     pub(super) fn resolve(
         &mut self,
-        terminal: &Terminal<'static>,
+        terminal: &mut Terminal<'static>,
         position: &ViewportPosition,
         rows: u16,
     ) -> Result<Option<u64>, ghostty_vt::Error> {
@@ -203,14 +272,27 @@ impl ViewportAnchors {
         } else {
             match &anchor.target {
                 AnchorTarget::Absolute(offset) => *offset,
-                AnchorTarget::Relative { basis, lines } => self
-                    .pin(basis)
-                    .map(pin_offset)
-                    .transpose()?
-                    .or_else(|| basis.offset())
-                    .unwrap_or_default()
-                    .min(maximum)
-                    .saturating_add_signed(*lines),
+                AnchorTarget::Moved {
+                    basis,
+                    offset,
+                    moves,
+                } => {
+                    let mut offset = basis
+                        .as_ref()
+                        .and_then(|basis| self.pin(basis))
+                        .map(pin_offset)
+                        .transpose()?
+                        .or_else(|| basis.as_ref().and_then(|basis| basis.offset()))
+                        .unwrap_or(*offset);
+                    for next in moves {
+                        let from = offset.min(maximum);
+                        offset = match *next {
+                            Move::Lines(lines) => from.saturating_add_signed(lines),
+                            Move::Prompts(prompts) => prompt_offset(terminal, from, prompts)?,
+                        };
+                    }
+                    offset
+                }
             }
         };
         if offset >= maximum {
@@ -245,6 +327,35 @@ impl ViewportAnchors {
             }
         }
     }
+}
+
+/// The row `prompts` prompts from the row `from`: the farthest one there is
+/// when there are fewer, `from` itself without any that way back, and the
+/// bottom without any on. The grid's own viewport is lent to find it.
+fn prompt_offset(
+    terminal: &mut Terminal<'static>,
+    from: u64,
+    prompts: i64,
+) -> Result<u64, ghostty_vt::Error> {
+    let shown = terminal.scrollbar()?;
+    let place =
+        |offset: u64| usize::try_from(offset).map_or(ScrollViewport::Bottom, ScrollViewport::Row);
+    terminal.scroll_viewport(place(from));
+    let start = terminal.scrollbar();
+    terminal.scroll_viewport(ScrollViewport::Prompts(prompts as isize));
+    let found = terminal.scrollbar();
+    terminal.scroll_viewport(if shown.offset + shown.len >= shown.total {
+        ScrollViewport::Bottom
+    } else {
+        place(shown.offset)
+    });
+    let (start, found) = (start?.offset, found?.offset);
+    Ok(match prompts {
+        1.. if found <= start => u64::MAX,
+        1.. => found,
+        _ if found < start => found,
+        _ => from,
+    })
 }
 
 fn pin_offset(pin: &TrackedGridRef) -> Result<u64, ghostty_vt::Error> {

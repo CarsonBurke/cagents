@@ -225,6 +225,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -261,10 +263,10 @@ determine which models and permissions are available.
 - Other workspace shortcuts act in a terminal too, such as **Alt+Q** for the
   previous pane, **Alt+W** for its width and **Alt+I** for its inspector.
   **Ctrl+P** and the chat, editor and review shortcuts go to its program.
-- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+- **Ctrl+F** finds in the focused chat transcript, editor, diff or web page, in
   settings, and on a board. In any other pane, and in a text field in the
-  sidebar or an inspector, it searches projects. The
-  review chords act in pull request and local diff panes.
+  sidebar or an inspector, it searches projects. The review chords act in pull
+  request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -294,7 +296,9 @@ determine which models and permissions are available.
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for channels and worktrees. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  or `:42:7` goes to that line and column of it, and so does its path with them, as
+  a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -410,6 +414,13 @@ To undo a file's changes instead, point at it and click the undo arrow,
 discard back, choose **Undo** in the panel before you close the window. A file that
 has changed since is left alone. Unstage a staged file with its **−** before you
 discard it.
+
+To read each change before staging it, click a file. Above its diff are where it
+is in the list, arrows to the files before and after it, and **Stage file**, or
+`Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
+there, the button is **Save and stage**. New files come after the changed ones,
+and after the last file the diff stays open. For a file with conflicts the button
+is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
 
 The Source control and Files views:
 
@@ -1186,8 +1197,17 @@ mark at the row's agent, or `C` on the row, to open its chat and carry on. If
 there is nothing left to do, select the row and press **Mark as done**, and it
 stops saying so. Usage limits show only for chats this window has loaded.
 
+A **bold title** is work you haven't opened since it last changed: since its
+last commit was pushed, or without a pull request, since anything in its branch
+changed. Work an agent filed without a pull request is bold until you open its
+page, and again when the agent updates it. Opening work from this list, or a
+pull request anywhere in cagents, makes its title regular. To do that without
+opening it, select it and press **Mark as read**.
+
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
+its worktree when it has none. A pull request opened with `Enter` leaves the
+keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
+on to the next. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
@@ -1324,11 +1344,16 @@ hour, day, weekday or week, or on a cron expression. A time can be typed as `9`,
 city or region searches the known ones. The form shows when the schedule as
 entered runs next, in its timezone and, if that differs, in yours.
 
-**Show more settings** has the agent, its account, model, effort and
-permissions, the name, how runs are started and shown, and a command to run
-first. A saved automation's name is at the top of its form instead. Left empty,
-the name is made from how the instructions begin. These settings open by
-themselves when one of them was chosen or still has to be.
+**Permissions** lists what the chosen agent can be allowed, and says what
+becomes of a run that has to ask: nobody may be there, so it stops until you
+answer it, and later scheduled runs are skipped until then. Changing the agent
+sets it back to that agent's default.
+
+**Show more settings** has the agent, its account, model and effort, the name,
+how runs are started and shown, and a command to run first. A saved automation's
+name is at the top of its form instead. Left empty, the name is made from how
+the instructions begin. These settings open by themselves when one of them was
+chosen or still has to be.
 
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
@@ -1341,8 +1366,8 @@ while that one can't take it, and on any other account it waits. A line under
 the account says so where runs may move; choose Auto, or choose the account
 again to keep every run on it.
 
-New automations are paused. **Enable…** and **Run now…** show the exact saved
-launch settings before confirmation; changing those settings or the schedule
+New automations are paused. **Enable…** and **Run now…** show what the
+automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
 pauses future runs until you confirm again. Renaming preserves the existing
 execution settings.
 
@@ -1393,11 +1418,12 @@ nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
-Exit zero permits the prompt; another exit skips it. Cancellation and timeout
+Exit zero permits the prompt; another exit skips it, however much it prints. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
 automatically. Precheck supervision uses two short-lived helper processes per
-active precheck, with at most four prechecks at once.
+active precheck, with at most four prechecks at once. A scheduled run that is due
+while four are running waits for one to end, for up to 15 minutes.
 
 A run that reaches the limit on concurrent agent runs is not failed. It stays
 **Queued** and its details say how many runs hold the slots. It starts when
@@ -1461,8 +1487,8 @@ conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
@@ -1511,13 +1537,13 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Lifecycle** in the native automation details (**Show lifecycle receipts**,
+**Changes** in the native automation details (**Show changes**,
 which stay current while shown), or `automation audit`, lists committed
 management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
 not a person's identity. Run outcomes remain in **Run history**. Audit reads do
-not launch providers or change a schedule. The last 256 lifecycle receipts per
+not launch providers or change a schedule. The last 256 receipts per
 automation are retained, including after removal; pages contain at most 100.
 Use the audit page's `next` value as `--before SEQUENCE` for an older page.
 Earlier unrecorded or expired events remain explicitly unavailable: their actor
@@ -1710,6 +1736,9 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
+One marked **Steward and merge** whose run finished without merging its pull
+request says **Finished · not merged**. Once it merges, its work leaves the list,
+and its pull request says **Merged**.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
@@ -1780,7 +1809,7 @@ or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
-and what it runs on, and choose its providers in order of preference, each
+and what it runs on, and choose its agents in order of preference, each
 with its own model, reasoning effort and permissions. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
@@ -1960,9 +1989,14 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   the affected text. They stay visible while you edit and follow inserted or
   removed lines until the server publishes a new set. **F8** / **Shift+F8**
   move to the next or previous diagnostic and show its message; the command
-  palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
+  palette offers the same actions. **Ctrl+Space** requests completion, on a Mac too
+  unless macOS uses it to switch input sources; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 
@@ -1980,9 +2014,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   **Page Down** move the caret, and select with **Shift**.
 - The changes listed in a chat, and a comparison of two copies of a file, can be
   selected and copied with the pointer in the same way.
-- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
-  sides share counts once. A match among folded lines opens just enough of the
-  fold, and a fold says how many matches it still hides.
+- **Ctrl+F** finds text in a diff, a pull request's included, in removed and
+  added lines alike. A line both sides share counts once. A match among folded
+  lines opens just enough of the fold, and a fold says how many matches it still
+  hides. In a pull request, a commit or a branch's changes, the search goes
+  along to the next file you open.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for
@@ -2011,8 +2047,12 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
 The address bar keeps the complete URL and accepts local addresses such as
 `localhost:3000`. Failed navigation keeps your input available to correct.
 **Ctrl+L** focuses the address bar; **Ctrl+R** or **F5** reloads, and **Alt+Left**
-and **Alt+Right** navigate history. The loading indicator reserves its space,
-and Stop cancels navigation. Search input uses the configured search URL.
+and **Alt+Right** navigate history. **Ctrl+Shift+R** or **Shift+F5** reloads past
+the browser's cache. The loading indicator reserves its space, and Stop cancels
+navigation. Search input uses the configured search URL.
+
+A middle click or **Ctrl**+click on a link opens it in a pane beside the page and
+leaves you where you are. **Shift**+click takes you to that pane.
 
 **Ctrl+F** finds text in the page: **Enter** and **Shift+Enter** go to the next
 and previous match, and **Escape** closes the find bar with the match still
@@ -2734,6 +2774,10 @@ it, and provider session storage remains the source for resumed history.
 - **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
+- **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
+  **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
+  go to the previous and next command, in a shell that marks its prompts: fish
+  does so by itself, other shells with their OSC 133 integration.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in
