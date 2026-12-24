@@ -891,6 +891,33 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
     }
 }
 
+/// A selection that reaches past the rows in view is read from the terminal,
+/// for the primary selection alone.
+#[test]
+fn a_long_selection_reaches_the_primary_selection_and_not_the_clipboard() {
+    use cagents_ui_transcript::chat_ui::text_copy::{Intent, isolated_context};
+    use iced::advanced::clipboard::Kind;
+    use iced::runtime::clipboard::Action;
+    let _context = isolated_context();
+    let (mut app, card, mut peer) = fixture();
+    let copied = Intent::begin();
+    drop(
+        app.update(Message::TerminalFind(terminal_ui::Action::Selected(
+            card,
+            copy_range(),
+        ))),
+    );
+    assert!(copied.is_current(), "a copy under way is still the latest");
+    let request = receive_copy_request(&peer);
+    let effects = clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request));
+    let [Action::Write { target, contents }] = effects.as_slice() else {
+        panic!("one write to the primary selection");
+    };
+    assert_eq!(*target, Kind::Primary);
+    assert_eq!(contents, "terminal output");
+    assert!(app.terminal_ui.find[&card].pending_primary.is_none());
+}
+
 #[test]
 fn a_program_copies_only_from_the_focused_terminal_of_the_window_in_use() {
     use crate::terminal::ProgramClipboard::Standard;

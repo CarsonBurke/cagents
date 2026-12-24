@@ -2599,6 +2599,93 @@ fn a_double_click_takes_the_whole_token_and_a_blank_run_whole_too() {
     assert_eq!(clicked(5, SelectionMode::Line), (at(7, 0), at(7, 39)));
 }
 
+/// A path the grid broke is one word, and the line it stands in one line.
+#[test]
+fn a_word_or_line_the_width_broke_is_selected_whole() {
+    let wrapped = |text: &str| {
+        Arc::new(RowSnapshot {
+            wrapped: true,
+            ..(*row(text)).clone()
+        })
+    };
+    let rows = vec![
+        row("before"),
+        wrapped("at src/te"),
+        wrapped("rminal/wi"),
+        row("dget.rs ok"),
+        row("after"),
+    ];
+    let grid = selection_grid(&rows, 9);
+    for (line, column) in [(8, 5), (9, 0), (10, 6)] {
+        let word = Selection::new(at(line, column), SelectionMode::Word).span(grid);
+        assert_eq!(word, (at(8, 3), at(10, 6)));
+        assert_eq!(selection_text(grid, word), "src/terminal/widget.rs");
+        let whole = Selection::new(at(line, column), SelectionMode::Line).span(grid);
+        assert_eq!(whole, (at(8, 0), at(10, 8)));
+    }
+    // A line that ends with its row stays apart from the next.
+    let word = Selection::new(at(7, 5), SelectionMode::Word).span(grid);
+    assert_eq!(selection_text(grid, word), "before");
+}
+
+#[test]
+fn shift_click_moves_the_end_of_a_selection() {
+    let rows = vec![row("first row"), row("second row"), row("third row")];
+    let grid = selection_grid(&rows, 12);
+    let press = |state: &mut WidgetState, cell: SelectionCell| {
+        let position = Point::new(
+            f32::from(cell.column) * 10.0,
+            (cell.row - grid.offset) as f32 * 20.0,
+        );
+        state.begin_selection(grid, cell, position, false);
+    };
+    let extend = |state: &mut WidgetState, cell: SelectionCell| {
+        let position = Point::new(
+            f32::from(cell.column) * 10.0,
+            (cell.row - grid.offset) as f32 * 20.0,
+        );
+        state.extend_to_click(cell, position)
+    };
+    let span = |state: &WidgetState| state.selection.unwrap().span(grid);
+
+    let mut state = WidgetState::default();
+    assert!(!extend(&mut state, at(8, 3)), "there is nothing to extend");
+
+    // From a click, which selected nothing itself.
+    press(&mut state, at(7, 2));
+    state.selection = None;
+    state.selecting = false;
+    assert!(extend(&mut state, at(9, 4)));
+    assert!(state.selecting, "a drag goes on from there");
+    assert_eq!(span(&state), (at(7, 2), at(9, 4)));
+    // The other end stays, on either side of it.
+    assert!(extend(&mut state, at(8, 1)));
+    assert_eq!(span(&state), (at(7, 2), at(8, 1)));
+    // The second click of a double click selects its word.
+    assert!(!extend(&mut state, at(8, 1)));
+
+    state.clear_selection();
+    assert!(!extend(&mut state, at(9, 1)));
+}
+
+#[test]
+fn a_selection_dragged_past_an_edge_scrolls_faster_the_farther_it_is() {
+    let geometry = TerminalGeometry::new(
+        Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0)),
+        DEFAULT_FONT_SIZE,
+        1.0,
+        "",
+        LINE_HEIGHT_RATIO,
+        DEFAULT_PADDING,
+    );
+    let height = geometry.grid_bounds.height;
+    let at = |y| edge_scroll(Point::new(10.0, y), geometry);
+    assert_eq!((at(0.0), at(height - 1.0)), (0, 0));
+    assert_eq!((at(-1.0), at(height)), (-1, 1));
+    assert_eq!(at(-2.5 * geometry.cell_height), -3);
+    assert_eq!(at(height + 1000.0 * geometry.cell_height), 10);
+}
+
 /// One command the widget handed its terminal, in the order it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Sent {

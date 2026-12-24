@@ -846,6 +846,22 @@ impl Cagents {
                         metadata_changed = true;
                     }
                 }
+                TerminalEvent::ClipboardText { request, result }
+                    if self
+                        .terminal_ui
+                        .find
+                        .get_mut(&card)
+                        .and_then(|find| find.pending_primary.take_if(|pending| *pending == request))
+                        .is_some() =>
+                {
+                    if let Ok(text) = result
+                        && !text.trim().is_empty()
+                    {
+                        clipboard_task = clipboard_task.chain(
+                            iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App),
+                        );
+                    }
+                }
                 TerminalEvent::ClipboardText { request, result } => {
                     let pending = self.terminal_ui.find.get_mut(&card).and_then(|find| {
                         find.pending_copy.take_if(|pending| pending.request == request)

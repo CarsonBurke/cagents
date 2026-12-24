@@ -31,6 +31,8 @@ pub enum Action {
         selection: crate::terminal::SearchMatch,
         intent: Intent,
     },
+    /// A selection was finished: its text goes to the primary selection.
+    Selected(CardId, crate::terminal::SearchMatch),
     PasteClipboard(CardId),
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
@@ -860,6 +862,8 @@ pub(super) struct Find {
     pub select_all_request: u64,
     pub selection_reset: u64,
     pub pending_copy: Option<PendingCopy>,
+    /// The latest finished selection the terminal was asked the text of.
+    pub pending_primary: Option<uuid::Uuid>,
     searched_content: Option<SearchContent>,
     refresh_generation: u64,
     refresh_pending: Option<u64>,
@@ -1278,6 +1282,7 @@ impl Cagents {
             | Action::Context(card, ..)
             | Action::Copy(card, _)
             | Action::CopySelection { card, .. }
+            | Action::Selected(card, _)
             | Action::PasteClipboard(card)
             | Action::Paste(card, _)
             | Action::ConfirmPaste(card, _)
@@ -1343,6 +1348,16 @@ impl Cagents {
                     });
                 }
                 find.pending_copy = Some(PendingCopy { request, intent });
+                return Task::none();
+            }
+            Action::Selected(_, selection) => {
+                let request = uuid::Uuid::new_v4();
+                // Nobody asked for a copy, so one that can't be had is not
+                // reported.
+                find.pending_primary = handle
+                    .copy_selection(request, selection)
+                    .is_ok()
+                    .then_some(request);
                 return Task::none();
             }
             Action::PasteClipboard(_) => {
@@ -1472,6 +1487,7 @@ impl Cagents {
         find.matches = Arc::default();
         find.selected = 0;
         find.pending_copy = None;
+        find.pending_primary = None;
         if find.open
             && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card)
         {
