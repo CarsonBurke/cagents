@@ -6006,6 +6006,88 @@ fn a_sign_in_that_cannot_be_confirmed_is_retried_then_left_pending() {
 }
 
 #[test]
+fn signing_in_again_uses_a_code_while_the_browser_sign_in_is_busy() {
+    let directory = tempfile::tempdir().unwrap();
+    let said = "Codex's browser sign-in is busy, so this sign-in uses a code. Follow the steps in its terminal.";
+    // Known to be busy at once, or only once the host was asked.
+    for known in [true, false] {
+        let mut app = context_inspector_test_app(false);
+        let directory = directory.path().join(known.to_string());
+        std::fs::create_dir(&directory).unwrap();
+        let (_, id) = linked_logins(&mut app, &directory, &["work@example.com"])
+            .pop()
+            .unwrap();
+        let owner = app.account_ui.probe_owner(&id).unwrap();
+        app.account_ui.browser_preparing = known;
+        let _ = app.update(Message::AccountUi(Action::SignIn(id.clone())));
+        assert!(app.account_ui.preparing_logins.contains(&owner));
+        assert_eq!(app.account_ui.preparing_browser_login.is_none(), known);
+        assert_eq!(notice_messages(&app).contains(&said.to_owned()), known);
+        let _ = app.update(Message::AccountUi(Action::LoginReady {
+            owner,
+            id: id.clone(),
+            provider: Provider::Codex,
+            device: true,
+            program: Ok(("/tools/codex".into(), None)),
+        }));
+        assert_eq!(notice_messages(&app), [said]);
+        assert!(app.durable.cards.iter().any(|card| {
+            matches!(&card.kind, CardKind::Terminal(session)
+                if session.launch.arguments == ["login", "--device-auth"])
+        }));
+    }
+}
+
+#[test]
+fn a_busy_browser_sign_in_names_the_code_control_of_its_own_account() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let (_, id) = linked_logins(&mut app, directory.path(), &["work@example.com"])
+        .pop()
+        .unwrap();
+    let owner = app.account_ui.probe_owner(&id).unwrap();
+    app.account_ui.preparing_logins.insert(owner);
+    let _ = app.update(Message::AccountUi(Action::LoginReady {
+        owner,
+        id,
+        provider: Provider::Codex,
+        device: false,
+        program: Ok(("/tools/codex".into(), None)),
+    }));
+    let listed = app
+        .durable
+        .cards
+        .iter()
+        .find(|card| {
+            matches!(&card.kind, CardKind::Terminal(session)
+                if account::login::is_codex_browser(&session.launch))
+        })
+        .expect("the sign-in opened a terminal")
+        .id;
+    let key = uuid::Uuid::from_u128(707);
+    let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
+    let _ = app.open_account_login(
+        Provider::Codex,
+        false,
+        None,
+        Ok((key, home.clone(), "/tools/codex".into(), None)),
+    );
+    let added = app.sign_in_card(Provider::Codex, &home).unwrap();
+    for (card, said) in [
+        (listed, account::login::PORT_BUSY_AGAIN),
+        (added, account::login::PORT_BUSY),
+    ] {
+        app.fail_terminal_creation(card, account::login::BUSY, true);
+        let notice = app.status.take().expect("the failure is reported");
+        assert_eq!(notice.details.as_deref(), Some(said));
+        assert!(
+            matches!(app.cards.get(&card), Some(CardRuntime::Failed(error))
+                if account::login::callback_failed(error))
+        );
+    }
+}
+
+#[test]
 fn sign_ins_left_pending_are_taken_up_only_when_no_window_can_still_run_them() {
     let mut app = context_inspector_test_app(false);
     app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));

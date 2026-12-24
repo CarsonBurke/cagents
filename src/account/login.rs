@@ -7,7 +7,11 @@ use crate::{
 };
 
 pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.";
-pub const PORT_BUSY: &str = "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
+/// Said of a new account whose browser sign-in can't start.
+pub const PORT_BUSY: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
+/// [`PORT_BUSY`] for an account that is already listed, which signs in with a
+/// code from its own menu. Add account would only find it listed already.
+pub const PORT_BUSY_AGAIN: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose Sign in again with a code in the account's menu.";
 
 pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
     std::path::Path::new(&recipe.program)
@@ -88,6 +92,9 @@ pub fn callback_failed(text: &str) -> bool {
         || text.contains("port 127.0.0.1:1455 is already in use")
         || text.contains("port 127.0.0.1:1457 is already in use")
         || text.contains(&PORT_BUSY.to_ascii_lowercase())
+        || text.contains(&PORT_BUSY_AGAIN.to_ascii_lowercase())
+        // What earlier versions said, which a saved failure may still hold.
+        || text.contains("browser callback port (1455) is busy")
         || text.contains(&BUSY.to_ascii_lowercase())
 }
 
@@ -129,6 +136,14 @@ mod tests {
             "Error: Address already in use (os error 98)"
         ));
         assert!(callback_failed("Port 127.0.0.1:1457 is already in use"));
+        for said in [
+            BUSY,
+            PORT_BUSY,
+            PORT_BUSY_AGAIN,
+            "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.",
+        ] {
+            assert!(callback_failed(said), "{said}");
+        }
         assert!(!callback_failed(
             "Starting local login server on 127.0.0.1:1455"
         ));

@@ -1303,10 +1303,11 @@ impl Cagents {
     pub(super) fn fail_terminal_creation(&mut self, card: CardId, reason: &str, requested: bool) {
         // A sign-in's busy callback port keeps the fixed explanation the
         // sign-in recovery recognizes.
-        let login_busy = matches!(
+        let login_busy = (matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
-        ) && account::login::callback_failed(reason);
+        ) && account::login::callback_failed(reason))
+        .then(|| self.browser_sign_in_busy(card));
         let failure = terminal_failure::creation_failure(reason, login_busy);
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());
@@ -1316,7 +1317,8 @@ impl Cagents {
                 Raised::asked_if(requested),
                 terminal_failure::creation_title(self.notice_pane_name(card).as_deref()),
             )
-            .with_details(reason.to_owned())
+            // The daemon can't tell which control the sign-in came from.
+            .with_details(login_busy.unwrap_or(reason))
             .with_key(NoticeKey::TerminalStart(card)),
         );
     }

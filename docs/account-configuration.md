@@ -201,7 +201,8 @@ signed in at the same time in separate homes.
 
 To refresh an existing login, choose **Sign in again** in its account menu.
 Local Codex accounts also offer **Sign in again with a code**, which keeps
-the same home and works without an available local browser callback port.
+the same home. **Sign in again** uses a code by itself, and says so, while
+Codex's browser sign-in is busy.
 Finish or close an account's current sign-in terminal before starting another.
 When it finishes, its tab closes and the pane you started it from comes back; if
 you have gone elsewhere meanwhile, the tab stays and says that you're signed in.

@@ -4144,6 +4144,17 @@ fn with_callback_unread(unread: Option<String>, outcome: Outcome) -> Outcome {
     }
 }
 
+/// Whether another sign-in, or another program, holds what Codex's browser
+/// sign-in needs, so that only a code can sign in now.
+fn browser_login_blocked() -> Result<bool, String> {
+    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    match check_browser_login_host(&path) {
+        Ok(()) => Ok(account::login::check_callback_port().is_err()),
+        Err(error) if error == account::login::BUSY => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn callback_failed_on_host(terminal: TerminalId) -> Result<bool, String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =

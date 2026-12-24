@@ -3,6 +3,15 @@ use super::*;
 /// How long after an account's models could not be read to try again.
 const MODELS_RETRY_AFTER: Millis = 60_000;
 
+/// Says why a sign-in asked for in the browser shows a code. It is said once
+/// and goes by itself, as the terminal has the steps.
+fn code_instead_notice() -> TransientNotice {
+    TransientNotice::success(
+        Raised::Asked,
+        "Codex's browser sign-in is busy, so this sign-in uses a code. Follow the steps in its terminal.",
+    )
+}
+
 impl Cagents {
     pub(in crate::app) fn resume_catalog_accounts(&self) -> Vec<Account> {
         let mut accounts = self
@@ -2012,10 +2021,16 @@ impl Cagents {
                 device,
                 program,
             } => {
+                // Asked for in the browser, which turned out to be taken.
+                let code_instead = device && self.account_ui.preparing_browser_login == Some(owner);
                 if !self.finish_login_preparation(&id, owner) {
                     return Task::none();
                 }
-                self.open_login_prepared(&id, provider, device, program)
+                let opened = self.open_login_prepared(&id, provider, device, program);
+                if code_instead && self.status.is_none() {
+                    self.status = Some(code_instead_notice());
+                }
+                opened
             }
             Action::RegistryLoaded(result) => {
                 if let Ok(mut registry) = result {
@@ -2951,13 +2966,34 @@ impl Cagents {
             .account(&id)
             .expect("account checked above")
             .owner;
-        if account.provider == Provider::Codex && !device && self.codex_browser_busy() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                account::login::BUSY,
-            ));
-            return Task::none();
+        // The code signs in to the same home, so a taken browser sign-in is
+        // no reason to send the person looking for another control.
+        let device = if account.provider == Provider::Codex && !device && self.codex_browser_busy()
+        {
+            self.status = Some(code_instead_notice());
+            true
+        } else {
+            device
+        };
+    /// What `card`'s browser sign-in says while another one keeps it from
+    /// starting, naming the control that signs in to the same account.
+    pub(in crate::app) fn browser_sign_in_busy(&self, card: CardId) -> &'static str {
+        let listed = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if self
+                    .account_ui
+                    .accounts
+                    .iter()
+                    .any(|state| signs_in(&state.account, &session.launch))
+        );
+        if listed {
+            account::login::PORT_BUSY_AGAIN
+        } else {
+            account::login::PORT_BUSY
         }
+    }
+
         self.account_ui.preparing_logins.insert(owner);
         if account.provider == Provider::Codex && !device {
             self.account_ui.preparing_browser_login = Some(owner);
@@ -2985,12 +3021,11 @@ impl Cagents {
         let provider = account.provider;
         cosmic::task::future(async move {
             let search_path = probe::search_path().await;
-            let program = tokio::task::spawn_blocking(move || {
-                if account.provider == Provider::Codex && !device {
-                    browser_login_available()?;
-                }
+            let prepared = tokio::task::spawn_blocking(move || {
+                let device =
+                    device || (account.provider == Provider::Codex && browser_login_blocked()?);
                 probe::find_executable(account.provider.executable(), search_path.as_deref())
-                    .map(|program| (program, search_path))
+                    .map(|program| (device, (program, search_path)))
                     .ok_or_else(|| {
                         format!("{} is not installed", probe::cli_name(account.provider))
                     })
@@ -3030,6 +3065,10 @@ impl Cagents {
         _provider: Provider,
         device: bool,
         program: Result<(PathBuf, Option<std::ffi::OsString>), String>,
+            let (device, program) = match prepared {
+                Ok((device, program)) => (device, Ok(program)),
+                Err(error) => (device, Err(error)),
+            };
     ) -> Task<Message> {
         let program = match program {
             Ok(program) => Some(program),
