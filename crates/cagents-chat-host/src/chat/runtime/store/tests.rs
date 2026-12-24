@@ -3576,9 +3576,11 @@ fn a_scoped_tool_settlement_preserves_the_existing_body() {
         })
         .unwrap();
     crate::chat::runtime::project_events_for_test(&mut snapshot, projected);
+    // Too long to keep, it is cut without losing what ran or how it ended.
     assert!(matches!(
-        snapshot.subagents[0].items[0].content,
-        ItemContent::Text { .. }
+        &snapshot.subagents[0].items[0].content,
+        ItemContent::Command { command, output, status: ToolStatus::Succeeded, exit_code: Some(0), .. }
+            if command == "cargo test" && crate::chat::is_excerpt(output)
     ));
 }
 
