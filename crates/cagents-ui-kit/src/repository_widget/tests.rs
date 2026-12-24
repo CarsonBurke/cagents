@@ -10085,7 +10085,7 @@ fn widget_nodes(element: &Element<'_, RepositoryAction>) -> usize {
     count(&iced::advanced::widget::Tree::new(element))
 }
 
-fn fixture_oid(seed: u8) -> Oid {
+pub(super) fn fixture_oid(seed: u8) -> Oid {
     Oid::parse_object(format!("{}{seed:02x}", "ab".repeat(19))).expect("a valid object id")
 }
 

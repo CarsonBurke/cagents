@@ -234,10 +234,10 @@ determine which models and permissions are available.
 - Other workspace shortcuts act in a terminal too, such as **Alt+Q** for the
   previous pane, **Alt+W** for its width and **Alt+I** for its inspector.
   **Ctrl+P** and the chat, editor and review shortcuts go to its program.
-- **Ctrl+F** finds in the focused chat transcript, editor or web page, in
+- **Ctrl+F** finds in the focused chat transcript, editor, diff or web page, in
   settings, and on a board. In any other pane, and in a text field in the
-  sidebar or an inspector, it searches projects. The
-  review chords act in pull request and local diff panes.
+  sidebar or an inspector, it searches projects. The review chords act in pull
+  request and local diff panes.
 - Settings from an older version move to the current defaults wherever they
   still hold an old default; shortcuts you changed are kept. See
   [Upgrading older settings files](configuration.md#upgrading-older-settings-files).
@@ -1962,9 +1962,11 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   **Page Down** move the caret, and select with **Shift**.
 - The changes listed in a chat, and a comparison of two copies of a file, can be
   selected and copied with the pointer in the same way.
-- **Ctrl+F** finds text in a diff, in removed and added lines alike. A line both
-  sides share counts once. A match among folded lines opens just enough of the
-  fold, and a fold says how many matches it still hides.
+- **Ctrl+F** finds text in a diff, a pull request's included, in removed and
+  added lines alike. A line both sides share counts once. A match among folded
+  lines opens just enough of the fold, and a fold says how many matches it still
+  hides. In a pull request, a commit or a branch's changes, the search goes
+  along to the next file you open.
 - Right-click a selection or a line of a diff for the rest. **Copy as patch**
   gives a patch of just those lines, which `git apply` takes on the old
   version. **Copy line reference** gives `path:12-18`, and says `(old)` for

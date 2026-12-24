@@ -2333,7 +2333,7 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.typing = control;
                 }
-                Task::none()
+                self.focus_browser_pdf(card)
             }
             #[cfg(target_os = "linux")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
@@ -2389,7 +2389,8 @@ impl Cagents {
                             navigate,
                             iced::runtime::task::effect(iced::runtime::Action::widget(
                                 iced::advanced::widget::operation::focusable::unfocus(),
-                            )),
+                            ))
+                            .chain(self.focus_browser_pdf(card)),
                         ])
                     }
                     Err(_) => {

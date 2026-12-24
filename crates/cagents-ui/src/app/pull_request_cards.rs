@@ -973,6 +973,52 @@ mod tests {
         }
     }
 
+    /// Find opens and closes over the file a review shows, as it does in a file
+    /// pane, and leaves the description alone.
+    #[test]
+    fn find_in_pane_searches_the_file_under_review() {
+        use workspace_widget::GlobalShortcut::FindInPane;
+        let (mut app, _) = pull_request_test_app(&[7]);
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let send = |app: &mut Cagents, action| {
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        drop(app.run_workspace_command(FindInPane, keyboard::Modifiers::empty()));
+        assert!(!pane(&app, card).runtime.find_is_open());
+
+        send(
+            &mut app,
+            Action::SelectFile(RepoPath::parse("a.rs").unwrap()),
+        );
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        repository_widget::test_support::finish_comparison(
+            &mut shown.runtime,
+            "needle\nold\n",
+            "needle\nnew needle\n",
+        );
+        drop(app.run_workspace_command(FindInPane, keyboard::Modifiers::empty()));
+        assert!(pane(&app, card).runtime.find_is_open());
+        assert_eq!(app.focused_repository_card_with_find(), Some(card));
+
+        // It goes along to the next file, until Escape closes it.
+        send(&mut app, Action::NextFile);
+        assert_eq!(app.focused_repository_card_with_find(), Some(card));
+        assert_eq!(
+            app.card_keyboard_focus(card),
+            repository_widget::find_focus_id(card)
+        );
+        drop(app.update(Message::Repository(RepositoryAction::CloseFind { card })));
+        assert_eq!(app.focused_repository_card_with_find(), None);
+
+        // The description has no strip for Escape to close.
+        send(&mut app, Action::ShowDescription(7));
+        assert_eq!(app.focused_repository_card_with_find(), None);
+        assert_eq!(app.focused_findable_repository_card(), None);
+    }
+
     /// What a refresh brings under a pane left open is read once the person
     /// does something there.
     #[test]
