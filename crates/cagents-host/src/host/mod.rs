@@ -2595,6 +2595,12 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
             state.has_committed_upgrade(),
         )
     };
+    if !upgrading && let Some(registry) = host.services().execution_registry() {
+        registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_stopping();
+    }
     let mut result = state::finish_upgrade(host);
     for (session, chat, instance) in chats {
         #[cfg(target_os = "linux")]

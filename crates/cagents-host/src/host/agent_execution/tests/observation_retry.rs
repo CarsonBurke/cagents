@@ -52,6 +52,32 @@ fn stop_preserves_a_completed_actors_pending_result() {
 }
 
 #[test]
+fn a_local_turn_cut_off_by_stopping_the_daemon_says_so() {
+    let name = "host::agent_execution::tests::observation_retry::a_local_turn_cut_off_by_stopping_the_daemon_says_so";
+    if isolated(name).is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    let root = path.parent().unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let (_, handle, _) = local_actor(&host, first.agent.id);
+    assert!(handle.actor_identity().is_none(), "expected a local actor");
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    let store = registry(&host).unwrap();
+    let ended = store.lock().unwrap().agent_run(first.run.id).unwrap();
+    assert_eq!(ended.state, State::Cancelled);
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some("The background service was stopped before this finished")
+    );
+}
+
+#[test]
 fn poisoned_observation_leaves_later_results_and_close_available() {
     let name = "host::agent_execution::tests::observation_retry::poisoned_observation_leaves_later_results_and_close_available";
     if isolated(name).is_some() {
