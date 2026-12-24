@@ -115,6 +115,7 @@ fn a_deletion_that_saved_work_can_be_undone_from_its_notice() {
     assert_eq!(offered(&app), ["Restore"]);
 
     app.project_ui.saved_work = vec![feature.clone()];
+    let other = offer(&mut app, vec![feature.clone(), deleted("later")]).unwrap();
     drop(app.update(Message::WorktreeRestore(Action::Finished {
         offer: id,
         results: vec![(feature, Ok(restored(None)))],
@@ -130,6 +131,9 @@ fn a_deletion_that_saved_work_can_be_undone_from_its_notice() {
         "Restored feature with the unsaved work."
     );
     assert!(app.project_ui.saved_work.is_empty());
+    let left = &app.project_ui.restorable[&other];
+    assert_eq!(left.len(), 1, "no other notice brings it back again");
+    assert_eq!(left[0].label, "later");
 }
 
 #[test]

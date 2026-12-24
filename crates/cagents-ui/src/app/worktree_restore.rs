@@ -144,6 +144,9 @@ impl Cagents {
         id: String,
     ) -> Option<NoticeAction> {
         let deleted = self.project_ui.restorable.get(&offer)?;
+        if deleted.is_empty() {
+            return None;
+        }
         Some(NoticeAction::new(
             if deleted.len() > 1 {
                 "Restore all"
@@ -160,7 +163,8 @@ impl Cagents {
         match action {
             Action::Restore(offer) => {
                 // Out of reach until it is answered, so it runs once.
-                let Some(deleted) = self.project_ui.restorable.remove(&offer) else {
+                let deleted = self.project_ui.restorable.remove(&offer);
+                let Some(deleted) = deleted.filter(|deleted| !deleted.is_empty()) else {
                     return Task::none();
                 };
                 self.status = Some(TransientNotice::progress(
@@ -189,10 +193,12 @@ impl Cagents {
                 let mut failed = Vec::new();
                 for (deleted, result) in results {
                     if result.is_ok() {
-                        // A later deletion no longer has this one to report.
-                        self.project_ui
-                            .saved_work
-                            .retain(|saved| saved.saved != deleted.saved);
+                        // Another notice may name this one too, and a later
+                        // deletion no longer has it to report.
+                        let others = self.project_ui.restorable.values_mut();
+                        for listed in others.chain([&mut self.project_ui.saved_work]) {
+                            listed.retain(|listed| *listed != deleted);
+                        }
                         projects.insert(deleted.project, deleted.repository);
                     } else {
                         failed.push(deleted);
