@@ -2182,18 +2182,20 @@ fn refusals_name_a_waiting_subagent_and_how_to_let_it_go() {
 /// Whoever asked for the close learns from the refusal that nothing closed.
 #[test]
 fn a_refusal_for_work_under_way_says_the_conversation_was_left_open() {
-    let mut state = Snapshot::default();
-    state.subagents = vec![super::super::Subagent {
-        id: "toolu_dev".into(),
-        kind: "Run the dev server".into(),
-        description: "Run the dev server".into(),
-        status: ToolStatus::Waiting,
-        model: None,
-        waiting: false,
-        detail: String::new(),
-        background: true,
-        items: Vec::new(),
-    }];
+    let mut state = Snapshot {
+        subagents: vec![super::super::Subagent {
+            id: "toolu_dev".into(),
+            kind: "Run the dev server".into(),
+            description: "Run the dev server".into(),
+            status: ToolStatus::Waiting,
+            model: None,
+            waiting: false,
+            detail: String::new(),
+            background: true,
+            items: Vec::new(),
+        }],
+        ..Default::default()
+    };
     let held = idle_close_refusal(UpdateReadiness::Busy, &state);
     state.busy = true;
     let busy = idle_close_refusal(UpdateReadiness::Busy, &state);
