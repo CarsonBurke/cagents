@@ -374,7 +374,7 @@ impl Cagents {
         .with_key(NoticeKey::DiskFull);
         if self.offers_finished_worktrees() {
             notice.with_details(
-                "cagents can delete each worktree a day after its pull request merged, if it holds no unsaved work. Turn on Delete finished worktrees in the Projects settings.",
+                "With Delete finished worktrees on, in the Projects settings, cagents deletes each worktree a day after its pull request merged, if it holds no unsaved work.",
             )
         } else {
             notice
@@ -395,8 +395,7 @@ impl Cagents {
     fn has_worktrees_in(&self, home: &Path) -> bool {
         self.sidebar_model.projects.iter().any(|project| {
             project.worktrees.iter().any(|worktree| {
-                project.repository.parent() != Some(worktree.path.as_path())
-                    && worktree.path.starts_with(home)
+                project.folder() != worktree.path && worktree.path.starts_with(home)
             })
         })
     }
