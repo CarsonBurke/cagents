@@ -278,7 +278,12 @@ impl editor::Editor for Editor {
         self.buffer().lines.get(index).map(|line| editor::Line {
             text: Cow::Borrowed(line.text()),
             ending: match line.ending() {
-                cosmic_text::LineEnding::Lf => editor::LineEnding::Lf,
+                // Rich text alone ends lines at the other two.
+                cosmic_text::LineEnding::Lf
+                | cosmic_text::LineEnding::NextLine
+                | cosmic_text::LineEnding::ParagraphSeparator => {
+                    editor::LineEnding::Lf
+                }
                 cosmic_text::LineEnding::CrLf => editor::LineEnding::CrLf,
                 cosmic_text::LineEnding::Cr => editor::LineEnding::Cr,
                 cosmic_text::LineEnding::LfCr => editor::LineEnding::LfCr,
@@ -861,15 +866,21 @@ impl editor::Editor for Editor {
             / buffer.metrics().line_height)
             .ceil() as i32;
 
-        let last_visible_line = buffer.lines[scroll.line..]
+        // cagents: the lines may have been edited since the last layout, and
+        // it adds up row heights where this divides by one, so it may have
+        // laid out a row fewer. Nothing is drawn from the first line without
+        // a layout on.
+        let Some(below) = buffer.lines.get(scroll.line..) else {
+            return;
+        };
+        let last_visible_line = below
             .iter()
             .enumerate()
             .find_map(|(i, line)| {
-                let visible_lines = line
-                    .layout_opt()
-                    .as_ref()
-                    .expect("Line layout should be cached")
-                    .len() as i32;
+                let Some(layout) = line.layout_opt() else {
+                    return Some(scroll.line + i);
+                };
+                let visible_lines = layout.len() as i32;
 
                 if window > visible_lines {
                     window -= visible_lines;
@@ -924,6 +935,13 @@ impl editor::Editor for Editor {
         }
 
         internal.editor.shape_as_needed(font_system.raw(), false);
+
+        // cagents: that may have scrolled, which moves the caret on screen.
+        let _ = internal
+            .selection
+            .write()
+            .expect("Write to cursor cache")
+            .take();
 
         self.0 = Some(Arc::new(internal));
     }
