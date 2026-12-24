@@ -1234,11 +1234,34 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
             .any(|(text, _)| text == UNSEEN_PAUSE)
     );
 
+    let show = |state: &mut State, action: Action, result: Result<Response, String>| {
+        let Some(Effect::Request {
+            sequence,
+            request: Request::Show { id },
+        }) = state.update(action)
+        else {
+            panic!("the automation is read")
+        };
+        assert_eq!(id, paused.id);
+        assert_eq!(state.take_opened(), None, "not before it is shown");
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(result),
+        });
+    };
     assert_eq!(state.take_opened(), None);
-    assert!(matches!(
-        state.update(Action::Select(paused.id)),
-        Some(Effect::Request { request: Request::Show { id }, .. }) if id == paused.id
-    ));
+    show(
+        &mut state,
+        Action::Select(paused.id),
+        Err("The daemon is busy".into()),
+    );
+    assert_eq!(state.take_opened(), None, "it was never seen");
+    assert!(state.error.as_deref().unwrap().contains("busy"));
+    show(
+        &mut state,
+        Action::Select(paused.id),
+        Ok(Response::Automation(paused.clone().into())),
+    );
     assert_eq!(state.take_opened(), Some(paused.id));
     assert_eq!(state.take_opened(), None, "taken once");
 
@@ -1257,7 +1280,11 @@ fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
     assert_eq!(state.take_opened(), None);
     state.update(Action::Select(paused.id));
     let generation = state.discard_generation;
-    state.update(Action::DiscardDraft(generation));
+    show(
+        &mut state,
+        Action::DiscardDraft(generation),
+        Ok(Response::Automation(paused.clone().into())),
+    );
     assert_eq!(state.take_opened(), Some(paused.id));
 }
 
@@ -7306,6 +7333,199 @@ fn retained_history_press_cannot_open_a_replacement_after_explicit_refresh() {
         };
         assert_eq!(id, refreshed.id);
     }
+}
+
+/// Sends the open edit, and answers it and the read that follows a refusal.
+fn refuse_save(
+    state: &mut State,
+    refusal: &str,
+    now: Result<Automation, String>,
+) -> Option<Effect> {
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Edit { .. },
+    }) = state.update(Action::Save)
+    else {
+        panic!("the edit should save: {:?}", state.error);
+    };
+    let Some(Effect::Request {
+        sequence,
+        request: Request::Show { .. },
+    }) = state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err(refusal.into())),
+    })
+    else {
+        panic!("a refused edit reads the automation again");
+    };
+    assert!(!state.can_discard_draft(), "it may still be saved");
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(now.map(|now| Response::Automation(now.into()))),
+    })
+}
+
+/// An edit written while the automation was paused, enabled or run by itself
+/// is saved all the same.
+#[test]
+fn an_edit_is_saved_over_an_automation_only_paused_or_enabled_since() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 3;
+    now.enabled = !now.enabled;
+    let Some(Effect::Request {
+        request:
+            Request::Edit {
+                revision,
+                definition,
+                ..
+            },
+        ..
+    }) = refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone()))
+    else {
+        panic!("it is saved again: {:?}", state.error);
+    };
+    assert_eq!(revision, now.revision);
+    assert_eq!(definition.name, "Renamed");
+}
+
+/// Another person's or window's edit is replaced only by a second save, and
+/// what was written here is kept for it.
+#[test]
+fn an_edit_replaces_one_made_elsewhere_only_when_saved_again() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 1;
+    now.definition.prompt.push_str(" And say so.");
+    assert!(refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())).is_none());
+    // It is still said once something else is changed.
+    state.update(Action::Field(Field::Name, "Renamed again".into()));
+    assert!(
+        Outline::of(&state, 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text.contains("changed elsewhere"))
+    );
+    assert_eq!(state.draft.as_ref().unwrap().name, "Renamed again");
+    assert!(matches!(
+        state.update(Action::Save),
+        Some(Effect::Request { request: Request::Edit { revision, .. }, .. })
+            if revision == now.revision
+    ));
+}
+
+/// A refusal the automation's state doesn't explain is shown as it came, also
+/// when the automation can't be read.
+#[test]
+fn a_refused_edit_says_why() {
+    let (_, now) = editing(None, None);
+    for read in [Ok(now), Err("Connection lost".to_owned())] {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        let read = read.map(|mut now: Automation| {
+            now.id = state.draft.as_ref().unwrap().base.unwrap().0;
+            now
+        });
+        assert!(refuse_save(&mut state, "The account is signed out", read).is_none());
+        assert_eq!(state.error.as_deref(), Some("The account is signed out"));
+        assert!(state.draft.as_ref().unwrap().advanced);
+        assert!(state.can_discard_draft());
+    }
+}
+
+/// What the daemon will refuse while a run is held is said before the edit is
+/// written.
+#[test]
+fn an_edit_during_a_run_says_what_can_be_changed() {
+    let (mut state, _) = editing(None, None);
+    assert!(state.edit_limit().is_none());
+    state.selected.as_mut().unwrap().active_firing = Some(Uuid::new_v4());
+    let limit = state.edit_limit().unwrap();
+    assert!(
+        Outline::of(&state, 900.0, 2400.0)
+            .texts
+            .iter()
+            .any(|(text, _)| text == limit)
+    );
+}
+
+/// A save whose reply was lost is found saved, not taken for someone else's
+/// edit; also when the automation could be read only after another try.
+#[test]
+fn a_save_whose_reply_was_lost_is_found_saved() {
+    for read_failed_first in [false, true] {
+        let (mut state, existing) = editing(None, None);
+        let mut now = existing.clone();
+        state.update(Action::Field(Field::Name, "Renamed".into()));
+        now.revision += 1;
+        now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+        now.definition.settle_account(Some(&existing.definition));
+        if read_failed_first {
+            let lost = Err("Connection lost".to_owned());
+            assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
+            assert!(state.draft.is_some());
+        }
+        refuse_save(&mut state, "Connection lost", Ok(now.clone()));
+        assert!(state.draft.is_none(), "it was saved");
+        assert!(state.error.is_none());
+        assert!(state.notice.as_deref().unwrap().starts_with("Saved."));
+        assert_eq!(state.selected.as_ref().unwrap().revision, now.revision);
+    }
+}
+
+/// What is written after a save whose reply was lost is saved over it.
+#[test]
+fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
+    let (mut state, mut now) = editing(None, None);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    now.revision += 1;
+    now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+    let lost = Err("Connection lost".to_owned());
+    assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
+    state.update(Action::Field(Field::Name, "Renamed again".into()));
+    assert!(matches!(
+        refuse_save(&mut state, "Automation changed; reload it", Ok(now.clone())),
+        Some(Effect::Request { request: Request::Edit { revision, definition, .. }, .. })
+            if revision == now.revision && definition.name == "Renamed again"
+    ));
+}
+
+/// An automation read behind the saved commands is seen once they are left.
+#[test]
+fn an_automation_read_behind_the_commands_opens_when_they_are_left() {
+    let row = automation();
+    let id = row.id;
+    let mut state = State {
+        rows: vec![row.summary(None)].into(),
+        ..State::default()
+    };
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::Select(row.id)) else {
+        panic!("the automation is read");
+    };
+    state.show_commands();
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::Automation(row.into()))),
+    });
+    assert_eq!(state.take_opened(), None);
+    state.leave_commands();
+    assert_eq!(state.take_opened(), Some(id));
+}
+
+/// Choosing the account it already uses keeps its runs on that account, so an
+/// automation without that choice doesn't have the edit in it.
+#[test]
+fn a_refused_choice_of_the_same_account_is_sent_again() {
+    let (mut state, mut now) = editing(None, None);
+    assert!(!now.definition.account_chosen);
+    state.draft.as_mut().unwrap().account_chosen = true;
+    now.revision += 1;
+    now.enabled = !now.enabled;
+    assert!(matches!(
+        refuse_save(&mut state, "Automation changed; reload it", Ok(now)),
+        Some(Effect::Request { request: Request::Edit { definition, .. }, .. })
+            if definition.account_chosen
+    ));
 }
 
 /// What a run said is a line under its row, and is read as the Markdown it
