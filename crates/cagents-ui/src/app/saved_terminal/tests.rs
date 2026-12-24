@@ -1067,7 +1067,7 @@ fn a_startup_gate_checks_a_raced_saved_terminal_again() {
         card,
         source,
         request,
-        Err("Terminal ownership changed while checking recovery; reconnect again".into()),
+        Err("The terminal changed while cagents was checking it. Reconnect again".into()),
     )));
     assert_eq!(
         app.saved_terminal_status(card),

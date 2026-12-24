@@ -1,6 +1,5 @@
 package dev.cagents.mobile.android.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -8,15 +7,16 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -27,16 +27,11 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.adaptive.ExperimentalMaterial3AdaptiveApi
 import androidx.compose.material3.adaptive.layout.ThreePaneScaffoldScope
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -44,16 +39,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.protocol.Feature
@@ -63,73 +55,26 @@ import kotlin.time.TimeMark
 import kotlinx.coroutines.delay
 
 /**
- * A top-level destination's frame: its name, the computer it shows, what the
- * connection is doing, and [content] once the computer has sent its list.
+ * A top-level destination's frame: its name, what the connections are doing
+ * where that is the same for all of the list, and [content] once a computer
+ * has sent its own.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DestinationScaffold(
+internal fun DestinationScaffold(
     title: String,
-    vm: MainViewModel,
+    all: List<OnComputer>,
     snackbar: SnackbarHostState,
-    onSettings: () -> Unit,
-    /** Changes which computer shows; null with only one. */
-    onChooseComputer: (() -> Unit)? = null,
+    /** Shows what to know or change of a computer, such as why it can't be reached. */
+    onComputer: (String) -> Unit,
     /** Starts a new chat, from a button over the content; null where none can start. */
     onNewChat: (() -> Unit)? = null,
     /** Whether that button has room for its words. */
     newChatInFull: () -> Boolean = { true },
     /** What the bar offers beside its title. */
-    actions: @Composable RowScope.(link: Link) -> Unit = {},
-    content: @Composable (link: Link, padding: PaddingValues) -> Unit,
-) {
-    val remote by vm.link.collectAsStateWithLifecycle()
-    val computer by vm.name.collectAsStateWithLifecycle()
-    CompositionLocalProvider(LocalLive provides remote.live, LocalClockAhead provides remote.clockAhead) {
-        DestinationFrame(
-            title, "On $computer", snackbar, onChooseComputer, onNewChat, newChatInFull,
-            actions = { actions(remote) },
-            banner = {
-                ConnectionBanner(
-                    connection = remote.connection,
-                    hasData = remote.loaded,
-                    live = remote.live,
-                    lastHeard = remote.lastHeard,
-                    computer = computer,
-                    onRetry = vm::retryNow,
-                    onSettings = onSettings,
-                    onReviewHostKey = vm::reviewHostKey,
-                )
-            },
-        ) { padding ->
-            if (!remote.loaded) {
-                Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
-                    // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
-                    val connection = remote.connection
-                    if (connection == ConnectionState.Connected || connection == ConnectionState.Unresponsive ||
-                        (connection is ConnectionState.Connecting && connection.lastFailure == null)
-                    ) {
-                        CircularProgressIndicator()
-                    }
-                }
-            } else {
-                content(remote, padding)
-            }
-        }
-    }
-}
-
-/** A top-level destination's bars: its title and [place], New chat over the [content], and a [banner] beneath the title. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun DestinationFrame(
-    title: String,
-    place: String,
-    snackbar: SnackbarHostState,
-    onChooseComputer: (() -> Unit)?,
-    onNewChat: (() -> Unit)?,
-    newChatInFull: () -> Boolean = { true },
     actions: @Composable RowScope.() -> Unit = {},
-    banner: @Composable () -> Unit = {},
+    /** What shows in the bar in place of the title and [actions], such as a search. */
+    bar: (@Composable () -> Unit)? = null,
     content: @Composable (padding: PaddingValues) -> Unit,
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -150,49 +95,53 @@ internal fun DestinationFrame(
         },
         topBar = {
             Column {
-                TopAppBar(title = { ScreenTitle(title, place, onChooseComputer) }, actions = actions, scrollBehavior = scrollBehavior)
-                banner()
+                bar?.invoke() ?: TopAppBar(
+                    title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    actions = actions,
+                    scrollBehavior = scrollBehavior,
+                )
+                ConnectionsBanner(all, onComputer)
             }
         },
-        content = content,
-    )
-}
-
-/** A screen's [title] over the [place] it shows, which with [onChoose] opens the others. */
-@Composable
-internal fun ScreenTitle(title: String, place: String, onChoose: (() -> Unit)?) {
-    Column(
-        if (onChoose == null) {
-            Modifier
+    ) { padding ->
+        if (all.any { it.link.loaded } || (all.size > 1 && all.all { it.standing.away })) {
+            content(padding)
         } else {
-            // All of it is the button, as the second line alone is too small to tap.
-            Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClickLabel = "Change computer", role = Role.DropdownList, onClick = onChoose)
-                .heightIn(min = 48.dp)
-                .padding(end = 8.dp)
-        },
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        OnComputer(place, onChoose)
+            Box(Modifier.fillMaxSize().padding(padding), Alignment.Center) {
+                // Only while nothing has gone wrong yet; after a failure the banner says why and what to do.
+                val waiting = all.any {
+                    val connection = it.link.connection
+                    connection == ConnectionState.Connected || connection == ConnectionState.Unresponsive ||
+                        (connection is ConnectionState.Connecting && connection.lastFailure == null)
+                }
+                if (waiting || all.size > 1) CircularProgressIndicator()
+            }
+        }
     }
 }
 
-/** The line beneath a title saying where it is. */
+/** What the connection to the only computer is doing; with several, only that the phone is offline, as their lists say the rest. */
 @Composable
-internal fun OnComputer(place: String, onChoose: (() -> Unit)?) {
-    val color = if (onChoose == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            place,
-            style = MaterialTheme.typography.labelMedium,
-            color = color,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
+internal fun ConnectionsBanner(
+    all: List<OnComputer>,
+    onComputer: (String) -> Unit,
+    /** Whether the screen shows something of the only computer. */
+    hasData: Boolean = all.any { it.link.loaded },
+) {
+    val only = all.singleOrNull()
+    if (only != null) {
+        ConnectionBanner(
+            connection = only.link.connection,
+            hasData = hasData,
+            live = only.link.live,
+            lastHeard = only.link.lastHeard,
+            computer = only.name,
+            onRetry = only.vm::retryNow,
+            onSettings = { onComputer(only.id) },
+            onReviewHostKey = only.vm::reviewHostKey,
         )
-        if (onChoose != null) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = color)
+    } else {
+        OfflineBanner(all.isNotEmpty() && all.all { it.link.connection == ConnectionState.Offline }) { all.forEach { it.vm.retryNow() } }
     }
 }
 

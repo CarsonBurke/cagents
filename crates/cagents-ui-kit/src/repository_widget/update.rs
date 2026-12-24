@@ -1316,7 +1316,7 @@ impl RepositoryRuntime {
                         document.dirty = true;
                         document.conflict = true;
                         document.error = Some(
-                            "The save result did not match the active document snapshot; the disk state is unknown. Reload or overwrite before leaving."
+                            "cagents can't tell whether this file was saved. Reload it or overwrite it before leaving."
                                 .into(),
                         );
                         document.error_from_document_watch = false;

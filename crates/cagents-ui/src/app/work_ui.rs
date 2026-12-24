@@ -156,7 +156,7 @@ impl Cagents {
                             url,
                         }))
                     }
-                    None => self.open_clicked_link(url),
+                    None => self.open_pull_request_on_github(url),
                 }
             }
             Effect::OpenUrl(url) => match Url::parse(&url) {

@@ -729,7 +729,7 @@ fn read(
         return Outcome::Failed {
             reason: Reason::Unavailable,
             detail: format!(
-                "Cannot preview {}: this chat has no verified working directory. Ask for an absolute image path.",
+                "Cannot preview {}: cagents doesn't know this chat's folder. Ask for the image's full path.",
                 clipped(url, TIP)
             ),
             stamp: None,

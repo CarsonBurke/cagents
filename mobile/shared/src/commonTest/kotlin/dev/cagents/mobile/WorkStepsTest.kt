@@ -63,6 +63,7 @@ class WorkStepsTest {
                 item("asks", NextStepGroup.NeedsYou),
                 item("fails", NextStepGroup.NeedsYou),
             ),
+            { it },
         )
         assertEquals(
             listOf(
