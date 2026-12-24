@@ -299,7 +299,7 @@ fn attached_pr_overrides_reused_branch_without_hiding_unpushed_open_work() {
             "repo".into(),
             "/repo".into(),
             vec![row],
-            vec![SidebarPullRequest::from_github(project_id, &open, &[])],
+            vec![SidebarPullRequest::from_github(project_id, &open)],
         );
         project.github_ready = true;
         project
@@ -22336,7 +22336,7 @@ fn a_worktrees_menu_opens_its_pull_request_for_review() {
         let GitHubAvailability::Ready { pull_requests, .. } = availability else {
             unreachable!()
         };
-        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0, &[]);
+        let row = sidebar::SidebarPullRequest::from_github(project, &pull_requests[0].0);
         let worktree = &mut app.sidebar_model.projects[0].worktrees[0];
         worktree.set_pull_request(row);
         let worktree_id = Some(worktree.id);

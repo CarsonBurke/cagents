@@ -956,7 +956,8 @@ mod tests {
             Some(Checks {
                 passed: 2,
                 failed: 6,
-                pending: 2,
+                // One of them in a state GitHub has yet to explain.
+                pending: 3,
                 cancelled: 1,
                 skipped: 1,
             })

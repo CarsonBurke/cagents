@@ -1406,11 +1406,7 @@ fn local_edit_retains_archived_pr_authority_but_checkout_to_other_fork_drops_it(
         Vec::new(),
     );
     sidebar_project.github_ready = true;
-    sidebar_project.worktrees[0].set_pull_request(SidebarPullRequest::from_github(
-        project,
-        &pr,
-        &pr.check_summaries(),
-    ));
+    sidebar_project.worktrees[0].set_pull_request(SidebarPullRequest::from_github(project, &pr));
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.sidebar_model.projects.push(sidebar_project);
     app.repository_load.generations.insert(project, 2);
@@ -2727,11 +2723,8 @@ fn failed_remote_refresh_keeps_open_archive_until_local_reset() {
     let mut recent = archived.pull_request;
     recent.number = 8;
     recent.head_ref_name = "another-feature".into();
-    app.sidebar_model.projects[0].replace_pull_requests(vec![SidebarPullRequest::from_github(
-        project.id,
-        &recent,
-        &[],
-    )]);
+    app.sidebar_model.projects[0]
+        .replace_pull_requests(vec![SidebarPullRequest::from_github(project.id, &recent)]);
     drop(app.update_git(Action::Remote {
         project: project.id,
         generation: 1,

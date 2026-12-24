@@ -1419,11 +1419,8 @@ fn required_review_policy_does_not_claim_the_viewer_was_requested() {
     let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
     for decision in ["REVIEW_REQUIRED", "CHANGES_REQUESTED"] {
         pull_request.review_decision = Some(crate::github::RemoteValue(decision.into()));
-        let row = super::SidebarPullRequest::from_github(
-            crate::model::ProjectId::new(),
-            &pull_request,
-            &[],
-        );
+        let row =
+            super::SidebarPullRequest::from_github(crate::model::ProjectId::new(), &pull_request);
         assert!(!row.needs_review);
         assert!(!row.review_requested_again);
     }
@@ -16517,31 +16514,39 @@ fn the_controls_toggle_is_offered_only_where_it_opens_something() {
 }
 
 #[test]
-fn check_status_prefers_failure_then_pending_then_success() {
-    let check = |bucket: &str, state: &str| PullRequestCheck {
-        bucket: RemoteValue(bucket.into()),
-        completed_at: None,
-        description: String::new(),
-        event: String::new(),
-        link: Url::parse("https://github.com/example/check").unwrap(),
-        name: "check".into(),
-        started_at: None,
-        state: RemoteValue(state.into()),
-        workflow: String::new(),
+fn check_status_follows_the_pull_requests_checks() {
+    let status = |states: &[&str]| {
+        let mut pull_request = crate::pull_request_review::test_support::pull_request(51);
+        pull_request.status_check_rollup = Some(
+            states
+                .iter()
+                .map(
+                    |state| crate::github::PullRequestCheckRollup::StatusContext {
+                        context: (*state).into(),
+                        state: RemoteValue((*state).into()),
+                        target_url: None,
+                        created_at: None,
+                    },
+                )
+                .collect(),
+        );
+        // More of them than were listed, and no word from GitHub on the rest.
+        let listed = CheckStatus::of(&pull_request);
+        pull_request.status_check_count = Some(states.len() as u64 + 1);
+        (listed, CheckStatus::of(&pull_request))
     };
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pass", "success")]),
-        CheckStatus::Passing
-    );
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pending", "queued")]),
-        CheckStatus::Pending
-    );
-    assert_eq!(
-        CheckStatus::from_checks(&[check("pending", "queued"), check("fail", "failure")]),
-        CheckStatus::Failing
-    );
-    assert_eq!(CheckStatus::from_checks(&[]), CheckStatus::Unknown);
+    use CheckStatus::{Failing, Passing, Pending, Unknown};
+    for (states, expected) in [
+        (&["SUCCESS"][..], (Passing, Pending)),
+        (&["SKIPPED"], (Passing, Pending)),
+        (&["SUCCESS", "QUEUED"], (Pending, Pending)),
+        (&["QUEUED", "FAILURE"], (Failing, Failing)),
+        (&["SUCCESS", "CANCELLED"], (Failing, Pending)),
+        (&["SUCCESS", "NEW_STATE"], (Pending, Pending)),
+        (&[], (Unknown, Pending)),
+    ] {
+        assert_eq!(status(states), expected, "{states:?}");
+    }
 }
 
 #[test]
