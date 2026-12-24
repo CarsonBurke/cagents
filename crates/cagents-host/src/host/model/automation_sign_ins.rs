@@ -235,6 +235,19 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// Forgets the notice of `automation` that is over, once it is withdrawn.
+    /// Runs don't advance an automation's lifecycle, so its next notice can
+    /// have the same sequence, and would be taken for over as well.
+    pub(in crate::host) fn forget_wait_notice(&mut self, automation: Uuid) -> Result<(), String> {
+        self.db
+            .execute(
+                "DELETE FROM automation_sign_in_notices WHERE automation = ?1 AND over",
+                [automation.to_string()],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// The notices of what nothing waits for any more, by automation.
     pub(in crate::host) fn wait_notices_over(&self) -> Result<Vec<(String, u64)>, String> {
         self.db

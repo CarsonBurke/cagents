@@ -96,6 +96,26 @@ impl Transfer {
         let Some((untold, name)) = untold else {
             return Ok(None);
         };
+        let previous = (untold.automation.to_string(), untold.sequence);
+        if self.over.contains(&previous) {
+            // The journal can't tell the two apart until the last is withdrawn
+            // and forgotten.
+            let withdrawn = notifications.is_restored()
+                && !notifications
+                    .unread_automation_notices()
+                    .iter()
+                    .any(|(_, id, sequence)| {
+                        (*id, *sequence) == (untold.automation, untold.sequence)
+                    });
+            if !withdrawn {
+                return Ok(Some(RECEIPT_POLL));
+            }
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_wait_notice(untold.automation)?;
+            self.over.retain(|over| *over != previous);
+        }
         let receipt = notifications.record_committed(event(&untold, &name))?;
         self.sent = Some((untold, receipt));
         Ok(Some(RECEIPT_POLL))

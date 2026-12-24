@@ -2089,6 +2089,34 @@ impl JournalTestBridge {
         })
     }
 
+    /// Withdraws the automation notices that are over and publishes the rest,
+    /// as the broker does each time it wakes.
+    pub(in crate::host) fn reconcile_automations(
+        &mut self,
+        registry: &super::agent_execution::SharedRegistry,
+    ) -> Result<(), String> {
+        let mut snapshot = Snapshot {
+            notices: self.journal.list()?,
+            ..Snapshot::default()
+        };
+        {
+            let registry = registry.lock().unwrap();
+            reconcile_automation_attention(
+                &mut self.journal,
+                &mut snapshot,
+                &mut Withdrawals::default(),
+                false,
+                |id, sequence| registry.automation_attention_resolved(id, sequence),
+            )?;
+        }
+        *self.handle.0.snapshot.lock().unwrap() = snapshot;
+        self.handle
+            .0
+            .restored
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
     pub(in crate::host) fn flush_waiting_clears(&mut self) -> Result<(), String> {
         let mut pending = self.handle.0.pending.lock().unwrap();
         commit_waiting_clears(&mut self.journal, &pending.cleared_waiting, |_, _| {})?;
