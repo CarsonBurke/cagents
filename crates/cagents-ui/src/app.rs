@@ -82,6 +82,7 @@ mod card_helpers;
 mod card_runtime;
 mod card_views;
 mod chat_activity;
+mod file_navigation;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -2137,6 +2138,21 @@ impl Application for Cagents {
                 iced::Event::Window(event) => window_geometry_message(&event, event_window),
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
+                }
+                // What shows the event first may take it, as a page in the
+                // browser does.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
+                    if status == event::Status::Ignored =>
+                {
+                    match button {
+                        iced::mouse::Button::Back => {
+                            Some(Message::Travel(repository_widget::Travel::Back))
+                        }
+                        iced::mouse::Button::Forward => {
+                            Some(Message::Travel(repository_widget::Travel::Forward))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }),

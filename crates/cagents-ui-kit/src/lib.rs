@@ -61,6 +61,7 @@ pub mod interaction;
 pub mod latency_fixture;
 pub mod launch_form;
 pub mod lifecycle;
+pub mod line_target;
 pub mod live_read;
 pub mod lsp;
 pub mod markdown_links;

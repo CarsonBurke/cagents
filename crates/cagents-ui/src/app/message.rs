@@ -644,6 +644,8 @@ pub enum Message {
         message: String,
     },
     ClipboardReadFailed,
+    /// The mouse's back or forward button, for the editor in front.
+    Travel(repository_widget::Travel),
     #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,
