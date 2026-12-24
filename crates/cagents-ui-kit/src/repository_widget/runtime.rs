@@ -161,6 +161,7 @@ impl RepositoryRuntime {
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_line: None,
+            trail: trail::Trail::default(),
             pending_editor_focus: None,
             next_save_ticket: 0,
             lsp_document: None,
@@ -1079,8 +1080,12 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
+        let elsewhere = self.descriptor.worktree != view.worktree;
+        if elsewhere {
+            self.leave_place();
+        }
         let protection = self.protect_editor_worktree(&view.worktree);
-        if self.descriptor.worktree != view.worktree {
+        if elsewhere {
             self.original_editor_root = None;
             self.original_read_attested = false;
             self.file_histories.clear();
@@ -1666,6 +1671,19 @@ impl RepositoryRuntime {
         line: usize,
         column: Option<usize>,
     ) -> Option<Task<RepositoryAction>> {
+        let from = self.place();
+        let task = self.place_on_line(card, line, column)?;
+        self.left(from);
+        Some(task)
+    }
+
+    /// [`Self::go_to_line`], where opening the file was the jump.
+    pub(super) fn place_on_line(
+        &mut self,
+        card: CardId,
+        line: usize,
+        column: Option<usize>,
+    ) -> Option<Task<RepositoryAction>> {
         let shown = self.show_buffer_for_jump(card).ok()?;
         let DocumentState::Editable(document) = &mut self.document else {
             return None;
@@ -1701,6 +1719,19 @@ impl RepositoryRuntime {
     /// moved there would land where nobody can see it, and the keystrokes
     /// that follow would go nowhere. Nothing changes when it is refused.
     pub fn reveal_position(
+        &mut self,
+        card: CardId,
+        at: LspPosition,
+    ) -> Result<Task<RepositoryAction>, RevealRefusal> {
+        let from = self.place();
+        let task = self.arrive_at(card, at)?;
+        self.left(from);
+        Ok(task)
+    }
+
+    /// [`Self::reveal_position`], where opening the file was the jump and
+    /// this is only its landing.
+    pub fn arrive_at(
         &mut self,
         card: CardId,
         at: LspPosition,
@@ -3368,6 +3399,14 @@ impl RepositoryRuntime {
             self.pending_fragment = Some(fragment.to_owned());
             return Task::none();
         }
+        let from = self.place();
+        let task = self.show_fragment(card, fragment);
+        self.left(from);
+        task
+    }
+
+    /// Shows the line or heading `fragment` names in the open file.
+    pub(super) fn show_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
         if let Some(coordinates) = fragment.strip_prefix('L') {
             let (line, column) = coordinates
                 .split_once(':')

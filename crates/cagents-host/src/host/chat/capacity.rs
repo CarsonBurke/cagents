@@ -681,6 +681,7 @@ impl Reservation {
                 "The provider's startup cleanup is still unconfirmed",
             ));
         }
+        state.settle_returning_chats();
         if let Some(record) = state.chats.get(&source.id) {
             // An exact live Codex terminal pair is an attachment, not admission.
             // Authenticate it before allowing the existing fast path to run.

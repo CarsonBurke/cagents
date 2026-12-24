@@ -50,6 +50,10 @@ impl Cagents {
             // the reconciliation's own message came first.
             settled.push(self.update(Message::RepositoryReconciliationDue));
         }
+        if self.shared_projection.due_before(&message) {
+            // As above: the message finds the workspace already projected.
+            settled.push(self.update(Message::SharedProjectionDue));
+        }
         match self.hold(message) {
             ControlFlow::Continue(message) => {
                 ControlFlow::Continue((message, Task::batch(settled)))
@@ -302,6 +306,7 @@ impl Cagents {
                 | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
+                | Message::ShowBeside { .. }
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
@@ -949,6 +954,7 @@ impl Cagents {
                 self.handle_pull_request_review(card, action)
             }
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
+            Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -1067,6 +1073,10 @@ impl Cagents {
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
+            }
+            Message::ShowBeside { card, list } => {
+                self.set_terminal_review_owner(None);
+                self.show_beside(card, list)
             }
             Message::PaneWidgetFocused(id) => {
                 self.set_terminal_review_owner(None);
@@ -2050,6 +2060,13 @@ impl Cagents {
                 Task::none()
             }
             Message::RepositoryReconciliationDue => self.reconcile_pending_repositories(),
+            Message::SharedProjectionDue => {
+                projection = Projection::Unchanged;
+                if let Some(owed) = self.shared_projection.take() {
+                    self.owe_projection(owed);
+                }
+                Task::none()
+            }
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
                 if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
@@ -3528,6 +3545,7 @@ impl Cagents {
         let UpdateEntry {
             channel_cleanup_paused,
             notice_control,
+            shares_projection,
             timed,
             settled_projection,
             #[cfg(any(test, feature = "development"))]
@@ -3567,9 +3585,15 @@ impl Cagents {
             projection = Projection::Full;
             camera_only = false;
         }
+        // A save, or a replica snapshot, reads what this update projects.
+        let shared = shares_projection
+            && projection == Projection::Full
+            && !(camera_only || save_view || model_update || settings_due || advanced || resumed);
         let _projection_trace = crate::ui_trace::projection(
             if camera_only && projection == Projection::Full {
                 "Camera"
+            } else if shared {
+                "Shared"
             } else {
                 projection.name()
             },
@@ -3637,6 +3661,14 @@ impl Cagents {
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
                 projection_stage!("worktree_protections", self.sync_worktree_protections())
+            }
+            Projection::Full if shared => {
+                let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
+                let due = self.shared_projection.owe(OwedProjection {
+                    reconcile_row_selection,
+                    ..OwedProjection::full()
+                });
+                Task::batch([notices, due])
             }
             Projection::Full => {
                 #[cfg(test)]

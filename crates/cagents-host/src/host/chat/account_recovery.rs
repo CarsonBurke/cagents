@@ -634,6 +634,7 @@ pub(in crate::host) fn resume_direct(
                 "The original conversation is changing. Try again when it settles.",
             ));
         }
+        state.settle_returning_chats();
         let record = state.chats.get(&source.id).ok_or_else(changed)?;
         let execution = if record.handle().is_completed() {
             ResumeExecution::Stopped(record.execution_instance())

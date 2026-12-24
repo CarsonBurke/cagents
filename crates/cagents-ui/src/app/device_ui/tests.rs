@@ -2725,7 +2725,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
             size,
         );
         nodes.extend(super::super::tests::accessible_nodes(
-            &mut app.removed_body(&missing),
+            &mut app.removed_body(CardId::new(), &missing),
             &renderer,
             size,
         ));

@@ -25,6 +25,7 @@ import dev.cagents.mobile.client.AnswerTurns
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.ConnectFailure
+import dev.cagents.mobile.client.LastStart
 import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.DefaultChoice
@@ -722,6 +723,7 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
             describe = { failure -> failure.describe(computer(), withheld = remote.value.withholds(Feature.StartWork)) },
             onStarted = ::followStart,
             keep = keep,
+            onUsed = { agent, offered -> startedWith.write(settings.value.computerId, lastStart().then(agent, offered).encode()) },
         )
     }
 
@@ -735,14 +737,20 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
 
     /**
      * Where a chat not asked for in any one project starts: the project the
-     * phone last started one in, or the computer's only one. Otherwise null,
-     * for the person to choose.
+     * phone last started one in, unless it was closed since. Null before
+     * that; see [AppViewModel.projectToBeginIn].
      */
     internal fun projectToStartIn(): String? =
-        projectToStartIn(startedIn.read(settings.value.computerId), remote.value.projects.orEmpty().map { it.id })
+        startedIn.read(settings.value.computerId)?.takeIf { last -> remote.value.projects.orEmpty().any { it.id == last } }
 
     /** A chat was started in [project]; see [projectToStartIn]. */
     internal fun startedIn(project: String) = startedIn.write(settings.value.computerId, project)
+
+    /** The agent and model a chat was last started with from this phone, by computer. */
+    private val startedWith = PreferencesTextStore(app.getSharedPreferences("started-with", android.content.Context.MODE_PRIVATE))
+
+    /** What the next chat there starts as, unless the person chooses otherwise. */
+    internal fun lastStart(): LastStart = startedWith.read(settings.value.computerId)?.let(LastStart::decode) ?: LastStart()
 
     private val _starting = MutableStateFlow<Map<String, PendingStart>>(emptyMap())
 

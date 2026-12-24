@@ -164,6 +164,7 @@ impl Registry {
                     },
                 },
                 now_ms,
+                false,
             )?;
             changed = true;
         }
@@ -203,6 +204,7 @@ impl Registry {
         let identity = serde_json::to_string(owner).map_err(|error| error.to_string())?;
         let digest =
             Sha256::digest(serde_json::to_vec(event).map_err(|error| error.to_string())?).to_vec();
+        let stopping = self.stopping;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -274,6 +276,7 @@ impl Registry {
                     current.revision,
                     update.clone(),
                     now_ms,
+                    stopping,
                 )?;
                 changed = true;
             }

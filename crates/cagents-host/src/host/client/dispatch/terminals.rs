@@ -287,7 +287,7 @@ pub(super) fn scroll(
 ) -> Result<RequestOutcome, ProtocolError> {
     if matches!(
         scroll,
-        TerminalScroll::Lines(delta) if !(-1_000_000..=1_000_000).contains(&delta)
+        TerminalScroll::Lines(delta) | TerminalScroll::Prompts(delta) if !(-1_000_000..=1_000_000).contains(&delta)
     ) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,

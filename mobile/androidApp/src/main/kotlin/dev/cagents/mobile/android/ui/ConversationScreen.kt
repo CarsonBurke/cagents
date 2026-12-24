@@ -47,7 +47,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -176,7 +175,6 @@ fun ConversationScreen(
                         onBack = onBack,
                         live = live,
                         plan = if (conversation?.loaded == true) state.plan else emptyList(),
-                        onSettings = { watch.sheet = SheetFrom.Settings }.takeIf { view.settingsOpen },
                         place = among?.let { "on $it" },
                     )
                 }
@@ -202,7 +200,7 @@ fun ConversationScreen(
                     // Measured from the screen's top: in a channel, its bar and tabs are above this one.
                     val above = { topBar + (inChannel?.above?.invoke() ?: 0.dp) }
                     BottomPanel(
-                        vm, session, conversation, view.directory, view.leadingRequest, live, visible, caps, watch, snackbar, above,
+                        vm, session, conversation, view.directory, view.provider, view.providerLabel, view.leadingRequest, live, visible, caps, watch, snackbar, above,
                         limited = { LimitNoticeBar(vm, watch.limitWaits, view, title, live, onUsage) },
                     ) {
                         follow = true
@@ -224,18 +222,12 @@ fun ConversationScreen(
         LaunchedEffect(watch, given) { watch.addShared(context, room) }
         val photos = rememberPhotoSources(watch.attached, photoLimit, vm::tell)
         val chooseFiles = rememberFilePicker(watch.attached, photoLimit, vm::tell)
-        // The channel's bar asks for this tab's settings.
-        inChannel?.chrome?.let { chrome ->
-            LaunchedEffect(chrome.settingsFor) {
-                if (chrome.settingsFor == session) {
-                    chrome.settingsFor = null
-                    if (changeable) watch.sheet = SheetFrom.Settings
-                }
+        if (changeable) {
+            when (watch.sheet) {
+                ChatSheet.Add -> ComposerSheet(vm, session, conversation, view.capabilities, live, watch, photos, photoLimit, chooseFiles)
+                ChatSheet.Model -> ChatModelSheet(vm, session, conversation, live) { watch.sheet = null }
+                null -> Unit
             }
-        }
-        val from = watch.sheet
-        if (from != null && changeable) {
-            ComposerSheet(vm, session, conversation, view.capabilities, live, watch, from, photos, photoLimit, chooseFiles)
         }
         Box(Modifier.fillMaxSize().padding(padding)) {
             when {
@@ -253,18 +245,11 @@ fun ConversationScreen(
 
 /**
  * How a conversation shows as a tab of its channel: [above] is how much of
- * the screen the channel's bar takes, [shown] whether it is the tab showing
- * rather than one beside it, as while swiping between them, and [chrome]
- * what the channel's bar asks of it.
+ * the screen the channel's bar takes, and [shown] whether it is the tab
+ * showing rather than one beside it, as while swiping between them.
  */
 @Immutable
-class InChannel(val above: () -> Dp, val shown: Boolean, val chrome: ChannelChrome)
-
-/** What the channel's bar asks of its tabs: [settingsFor] is the session whose settings to open. */
-@Stable
-class ChannelChrome {
-    var settingsFor by mutableStateOf<String?>(null)
-}
+class InChannel(val above: () -> Dp, val shown: Boolean)
 
 /**
  * What a conversation's screen shows of the remote state. Its conversation
@@ -292,11 +277,6 @@ internal data class ConversationView(
     val project: String? = null,
 ) {
     val computer: String get() = capabilities.computer
-
-    /** Whether the conversation's settings can change now: it is open, and the computer can change them from here. */
-    val settingsOpen: Boolean
-        get() = conversation?.loaded == true && conversation.ended == null && !conversation.state.exited &&
-            conversation.state.readOnly == null && capabilities.can(Feature.ChatSettings)
 
     /**
      * The provider for the header's status line, beneath a title that is the
@@ -520,6 +500,8 @@ private fun BottomPanel(
     session: String,
     conversation: Conversation,
     directory: String?,
+    provider: String?,
+    agent: String?,
     /** The request the Projects and Attention lists name for it. */
     leadingRequest: String?,
     connected: Boolean,
@@ -560,7 +542,8 @@ private fun BottomPanel(
     }
     val deciding = requests.isNotEmpty() && blocked == null && !decisions.replying
 
-    Surface(tonalElevation = if (deciding) 0.dp else 2.dp) {
+    // On the chat's own ground: the message box is what stands out.
+    Surface {
         Column {
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
@@ -601,7 +584,7 @@ private fun BottomPanel(
                         modifier = Modifier.fillMaxWidth().padding(16.dp),
                     )
                 } else {
-                    Composer(vm, session, conversation, connected, caps, watch, waiting = requests.isNotEmpty(), onSent)
+                    Composer(vm, session, conversation, connected, caps, provider, agent, watch, waiting = requests.isNotEmpty(), onSent)
                 }
             }
         }

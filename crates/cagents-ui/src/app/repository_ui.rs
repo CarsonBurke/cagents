@@ -239,6 +239,10 @@ impl Cagents {
             }
             _ => None,
         };
+        let file_name = selected_view
+            .as_ref()
+            .and_then(|view| view.selected_file.as_deref()?.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
         if let Some(view) = selected_view
             && let Some(state) = self.card_state_mut(card)
             && state.kind != CardKind::Repository(view.clone())
@@ -247,6 +251,12 @@ impl Cagents {
             let file_changed = !crate::workspace_model::views::same_editor_file(&state.kind, &next);
             state.kind = next;
             if file_changed {
+                // The pane is called by its file, as one a link opens is.
+                let name = file_name.and_then(|name| normalize_card_name(&name));
+                if let Some(name) = name {
+                    state.title = name.clone();
+                    let _ = self.workspace.rename_card(card, name);
+                }
                 self.shared_views.pending_reveals.remove(&card);
             }
             // Saved now, though it is browsing: unlike where the editor is,

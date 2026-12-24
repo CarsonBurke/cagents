@@ -198,6 +198,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -267,7 +269,9 @@ determine which models and permissions are available.
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for channels and worktrees. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  or `:42:7` goes to that line and column of it, and so does its path with them, as
+  a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -1174,7 +1178,9 @@ pull request anywhere in cagents, makes its title regular. To do that without
 opening it, select it and press **Mark as read**.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
+its worktree when it has none. A pull request opened with `Enter` leaves the
+keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
+on to the next. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
@@ -1380,11 +1386,12 @@ nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
-Exit zero permits the prompt; another exit skips it. Cancellation and timeout
+Exit zero permits the prompt; another exit skips it, however much it prints. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
 automatically. Precheck supervision uses two short-lived helper processes per
-active precheck, with at most four prechecks at once.
+active precheck, with at most four prechecks at once. A scheduled run that is due
+while four are running waits for one to end, for up to 15 minutes.
 
 A run that reaches the limit on concurrent agent runs is not failed. It stays
 **Queued** and its details say how many runs hold the slots. It starts when
@@ -1448,8 +1455,8 @@ conversation stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
 automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
-are skipped, and the finished prompt is never resent. History shows “session
-release pending” during cleanup. Explicitly pausing the schedule stays effective
+are skipped, and the finished prompt is never resent. History shows
+“Session still closing” during cleanup. Explicitly pausing the schedule stays effective
 after cleanup. Permission requests and uncertain ownership still require attention.
 If you take over the conversation, automatic cleanup and reuse
 stop until ownership is resolved. Closing the automation's conversation does not
@@ -1697,6 +1704,9 @@ automation for one project takes that project's items before one for every
 project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
+One marked **Steward and merge** whose run finished without merging its pull
+request says **Finished · not merged**. Once it merges, its work leaves the list,
+and its pull request says **Merged**.
 A run that waits for your answer doesn't count towards **At once**, so one
 question doesn't hold up the items after it; an automation still has at most 8
 runs open. Answer the question in its chat, or with `cagents agent requests` and
@@ -1950,6 +1960,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 
@@ -2723,6 +2737,10 @@ it, and provider session storage remains the source for resumed history.
 - **Ctrl+Shift+F** searches retained terminal scrollback. **Enter** and **Shift+Enter**
   navigate matches; the search controls can match case. The current match has
   a stronger highlight than the other matches.
+- **Shift+PageUp** and **Shift+PageDown** scroll by a page, **Shift+Home** and
+  **Shift+End** to either end. **Ctrl+Shift+PageUp** and **Ctrl+Shift+PageDown**
+  go to the previous and next command, in a shell that marks its prompts: fish
+  does so by itself, other shells with their OSC 133 integration.
 - Right-click for copy, paste, select all, clear scrollback and link actions.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in

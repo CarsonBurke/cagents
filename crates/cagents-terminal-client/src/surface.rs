@@ -190,6 +190,11 @@ impl TerminalSurface {
         self.handle.scroll_to_bottom()
     }
 
+    /// Moves to the previous or next shell prompt, or that many of them.
+    pub fn scroll_prompts(&self, delta: isize) -> Result<(), TerminalSendError> {
+        self.handle.scroll_prompts(delta)
+    }
+
     pub fn scroll_to_row(&self, row: u64) -> Result<(), TerminalSendError> {
         self.handle.scroll_to_row(row)
     }

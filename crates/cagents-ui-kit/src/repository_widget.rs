@@ -25,10 +25,12 @@ mod file_history;
 mod file_host;
 mod runtime;
 mod save_and_reload;
+mod trail;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
+pub use trail::Travel;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
@@ -1159,6 +1161,11 @@ pub enum RepositoryAction {
     ToggleTabFocus {
         card: CardId,
     },
+    /// Goes back to the place before the last jump, or forward again.
+    Travel {
+        card: CardId,
+        travel: Travel,
+    },
 }
 
 /// What the comparison's menu does with the lines selected in it.
@@ -1275,6 +1282,7 @@ impl RepositoryAction {
             | Self::ZoomFont { card, .. }
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
+            | Self::Travel { card, .. }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -3243,6 +3251,8 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// The places jumps have left, for going back and forward.
+    trail: trail::Trail,
     pending_editor_focus: Option<AsyncIdentity>,
     next_save_ticket: u64,
     next_diff_request: u64,

@@ -82,6 +82,7 @@ mod card_helpers;
 mod card_runtime;
 mod card_views;
 mod chat_activity;
+mod file_navigation;
 mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
@@ -454,6 +455,9 @@ pub struct Cagents {
     /// load order. Any message other than another background load reconciles
     /// them first.
     pending_repository_reconciliation: Vec<PathBuf>,
+    /// The full projection a run of background arrivals shares; see
+    /// [`projection_state::SharedProjection`].
+    shared_projection: projection_state::SharedProjection,
     /// While a run of shared model updates is applied, what its edges have
     /// left owed so far. `None` outside a run, where every update
     /// reconciles as it is applied.
@@ -783,6 +787,40 @@ impl Cagents {
         let focus = self.focus_workspace_card(id);
         let read = self.note_chosen(id);
         Task::batch([focus, read])
+    }
+
+    /// Brings `card` into view as [`Self::choose_workspace_card`] does, and
+    /// leaves the keyboard in `list`, where it was opened from, unless that
+    /// takes some of `list` out of view.
+    fn show_beside(&mut self, card: CardId, list: CardId) -> Task<Message> {
+        if self.closes_out_of_sight(card) {
+            return Task::none();
+        }
+        let back = self.bring_back(card);
+        let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
+        let update = match self.workspace.focus(card) {
+            Ok(update) => update,
+            Err(error) => {
+                self.report_strip_error(StripAttempt::Focus, Some(card), &error);
+                return Task::batch([back, opened]);
+            }
+        };
+        // The list has the focus again before the panes hear of the move, so
+        // the keyboard never leaves it.
+        let kept = self
+            .workspace
+            .rests_in_view(list)
+            .then(|| self.workspace.focus_without_scrolling(list).ok())
+            .flatten();
+        let shown = self.apply_viewport(update, true, DurableChange::None);
+        let kept = match kept {
+            Some(update) => Task::batch([
+                self.apply_viewport(update, false, DurableChange::None),
+                self.note_chosen(list),
+            ]),
+            None => self.note_chosen(card),
+        };
+        Task::batch([back, opened, shown, kept])
     }
 
     /// Whether the wheel over `id` reads or chooses anything, so only those
@@ -1804,6 +1842,7 @@ impl Application for Cagents {
             replica_capture: ReplicaCapture::default(),
             navigation_save_generation: 0,
             pending_repository_reconciliation: Vec::new(),
+            shared_projection: projection_state::SharedProjection::for_window(),
             observed_run: None,
             released_repository_navigation: HashMap::new(),
             input_focus: keyboard_focus::State::default(),
@@ -2103,6 +2142,21 @@ impl Application for Cagents {
                 iced::Event::Window(event) => window_geometry_message(&event, event_window),
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
+                }
+                // What shows the event first may take it, as a page in the
+                // browser does.
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
+                    if status == event::Status::Ignored =>
+                {
+                    match button {
+                        iced::mouse::Button::Back => {
+                            Some(Message::Travel(repository_widget::Travel::Back))
+                        }
+                        iced::mouse::Button::Forward => {
+                            Some(Message::Travel(repository_widget::Travel::Forward))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }),
@@ -2482,6 +2536,8 @@ impl Application for Cagents {
                     ..
                 }
         );
+        let shares_projection =
+            self.dispatching == 0 && self.shared_projection.shares_after(&message);
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2529,6 +2585,7 @@ impl Application for Cagents {
             UpdateEntry {
                 channel_cleanup_paused,
                 notice_control,
+                shares_projection,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
                 #[cfg(any(test, feature = "development"))]

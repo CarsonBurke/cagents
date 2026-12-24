@@ -2110,6 +2110,42 @@ fn indexed_roots_match_component_matching_for_nested_and_relative_paths() {
     }
 }
 
+/// A lookup that hashes only its own ancestors finds what matching against
+/// every known and listed root finds.
+#[test]
+fn a_single_lookup_finds_the_nearest_known_or_listed_root() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.known_worktree_roots = KnownWorktreeRoots::from_iter(
+        ["/repo", "/repo/nested", "/gone/deep/checkout"].map(PathBuf::from),
+    );
+    let row = |path: &str| SidebarWorktree::from_durable(WorktreeId::new(), path.into(), None);
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        "/repo/.git".into(),
+        vec![row("/repo/nested/listed"), row("/gone/deep")],
+        vec![],
+    )];
+    for (directory, root) in [
+        ("/repo/src", Some("/repo")),
+        ("/repo/nested/src", Some("/repo/nested")),
+        ("/repo/nested/listed/src", Some("/repo/nested/listed")),
+        ("/gone/deep/src", Some("/gone/deep")),
+        ("/gone/deep/checkout/src", Some("/gone/deep/checkout")),
+        ("/repo-fix/src", None),
+    ] {
+        let directory = Path::new(directory);
+        let root = root.map(Path::new);
+        assert_eq!(app.nearest_worktree_root(directory), root, "{directory:?}");
+        assert_eq!(
+            app.lazy_worktree_roots().resolve(directory),
+            root,
+            "{directory:?}"
+        );
+    }
+}
+
 #[test]
 fn scope_switches_preserve_durable_cards_and_global_browser_descriptors() {
     let mut a = terminal("/repo/src");

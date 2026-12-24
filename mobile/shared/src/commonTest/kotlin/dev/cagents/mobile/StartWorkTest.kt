@@ -5,6 +5,8 @@ import dev.cagents.mobile.client.Checkout
 import dev.cagents.mobile.client.CheckoutChoice
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.ControllerConfig
+import dev.cagents.mobile.client.LastStart
+import dev.cagents.mobile.client.ModePick
 import dev.cagents.mobile.client.ModelPick
 import dev.cagents.mobile.client.OutgoingFile
 import dev.cagents.mobile.client.RemoteController
@@ -22,16 +24,16 @@ import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
 import dev.cagents.mobile.client.branchProblem
 import dev.cagents.mobile.client.changes
-import dev.cagents.mobile.client.missing
-import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.describe
 import dev.cagents.mobile.client.fixedTo
+import dev.cagents.mobile.client.modelLabel
 import dev.cagents.mobile.client.modelRow
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
 import dev.cagents.mobile.client.standing
+import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.ImageAttachment
@@ -570,7 +572,7 @@ class StartWorkTest {
     fun onlyAChatTakesPhotosAndFilesWithOrWithoutWords() {
         val options = WorkOptions(listOf(StartProvider("claude", surfaces = listOf(Surface.Chat, Surface.Terminal))))
         fun request(kind: Surface, text: String, images: List<ImageAttachment> = listOf(screenshot)) =
-            StartChoices(kind = kind).resolve(options).request(PROJECT, "c1", "", "", text, images, listOf(log))
+            StartChoices().resolve(options).copy(kind = kind).request(PROJECT, "c1", "", "", text, images, listOf(log))
         assertEquals("Fix it.", request(Surface.Chat, "Fix it.")?.prompt)
         assertEquals("screen.png, build.log", request(Surface.Chat, "  ")?.prompt)
         assertNull(request(Surface.Terminal, "Fix it."))
@@ -743,36 +745,120 @@ class StartWorkTest {
     @Test
     fun theComputersDefaultsFillInWhatThePersonLeaves() {
         val resolved = StartChoices().resolve(options)
-        assertEquals(listOf(terminalOnly, claude), resolved.providers)
-        assertEquals(listOf(Surface.Chat, Surface.Terminal), resolved.kinds)
+        // One that starts only in a terminal has no chat to offer.
+        assertEquals(listOf(claude), resolved.providers)
         assertEquals(Surface.Chat, resolved.kind)
         assertEquals(claude, resolved.provider)
         assertEquals("acceptEdits", resolved.permissionMode?.id)
         assertEquals(CheckoutChoice.Main, resolved.checkout)
 
-        // Without a default, the first that starts as the kind.
-        val terminal = StartChoices(kind = Surface.Terminal).resolve(options.copy(defaultProvider = null))
-        assertEquals(terminalOnly, terminal.provider)
-        assertNull(terminal.permissionMode)
+        // Without a default, the first that starts a chat.
+        assertEquals(codex, StartChoices().resolve(twoAgents.copy(defaultProvider = null)).provider)
+    }
+
+    private val codex = StartProvider(
+        "codex", "Codex", listOf(Surface.Chat, Surface.Terminal), listOf(PermissionMode("readOnly"), PermissionMode("yolo")),
+        models = listOf(ModelChoice("gpt-5.5", "GPT-5.5", listOf("low", "high"), "low"), ModelChoice("gpt-5.5-mini", "GPT-5.5 mini")),
+        defaultModel = "gpt-5.5",
+    )
+    private val twoAgents get() = WorkOptions(listOf(codex, twoAccounts, terminalOnly), defaultProvider = "claude")
+
+    @Test
+    fun choosingAModelDecidesTheAgent() {
+        val start = StartChoices(permissionMode = ModePick("manual"), account = "claude/work", checkout = CheckoutChoice.New)
+        val groups = StartChoices().modelGroups(twoAgents)
+        assertEquals(listOf("Codex", "Claude Code"), groups.map { it.provider.label })
+        assertEquals(listOf("Default (GPT-5.5)", "GPT-5.5 mini"), groups[0].rows.map { it.label })
+        assertEquals(listOf(null, "Haiku 5"), groups.map { it.selectedRow?.label })
+
+        val mini = start.modelGroups(twoAgents)[0].let { it.choose(it.rows[1]) }
+        // Permissions and account are one agent's own; the worktree is the chat's.
+        assertEquals(StartChoices("codex", checkout = CheckoutChoice.New, model = ModelPick("gpt-5.5-mini", null)), mini)
+        val request = assertNotNull(mini.copy(checkout = CheckoutChoice.Main).resolve(twoAgents).request(PROJECT, null, "", "", "Fix it."))
+        assertEquals(Triple("codex", "gpt-5.5-mini", Surface.Chat), Triple(request.provider, request.model, request.surface))
+
+        // Another model of the same agent keeps the rest.
+        val haiku = StartChoices(permissionMode = ModePick("manual")).modelGroups(twoAgents)[1].let { group -> group.choose(group.rows.first { it.id == "haiku" }) }
+        assertEquals(StartChoices("claude", ModePick("manual"), model = ModelPick("haiku", "low")), haiku)
     }
 
     @Test
-    fun kindAndProviderFollowEachOther() {
-        val codex = StartChoices().withProvider(terminalOnly, options)
-        assertEquals(Surface.Terminal, codex.kind)
-        assertEquals(terminalOnly, codex.resolve(options).provider)
-        // Chat again: Codex can't, so the default takes over.
-        val chat = codex.withKind(Surface.Chat, options)
-        assertNull(chat.provider)
-        assertEquals(claude, chat.resolve(options).provider)
-        // A provider that can keeps its place.
-        val claudeTerminal = StartChoices(provider = "claude").withKind(Surface.Terminal, options)
-        assertEquals(claude, claudeTerminal.resolve(options).provider)
+    fun anOlderComputerOffersEachAgentOnItsDefault() {
+        val older = WorkOptions(listOf(claude, StartProvider("codex", "Codex", listOf(Surface.Chat))), defaultProvider = "claude")
+        val groups = StartChoices().modelGroups(older)
+        assertEquals(listOf("Claude Code", "Codex"), groups.map { it.shown.modelLabel })
+        assertEquals(listOf(true, false), groups.map { it.selected })
+        val shown = groups[1].choices.resolve(older)
+        assertEquals("Codex", shown.modelLabel)
+        val request = assertNotNull(shown.request(PROJECT, null, "", "", "Fix it."))
+        assertEquals(listOf("codex", null, null), listOf(request.provider, request.model, request.reasoning))
+    }
+
+    @Test
+    fun whatWasUsedLastIsTheStart() {
+        val asked = AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high")
+        val last = LastStart.decode(LastStart().then(AgentChoice(Surface.Chat, "claude", "manual", "opus", "high"), twoAgents).then(asked, twoAgents).encode())
+        val shown = StartChoices().resolve(twoAgents, last)
+        assertEquals("GPT-5.5 · High", shown.modelLabel)
+        assertEquals(listOf("codex", "gpt-5.5", "high"), listOf(shown.provider?.id, shown.model, shown.reasoning))
+        // Each agent keeps its own.
+        val claude = StartChoices().modelGroups(twoAgents, last).first { it.provider.id == "claude" }.shown
+        assertEquals(listOf("opus", "high"), listOf(claude.model, claude.reasoning))
+    }
+
+    @Test
+    fun permissionsAreTheComputersEachTime() {
+        val usual = StartChoices().resolve(twoAgents)
+        val last = LastStart().then(AgentChoice(Surface.Chat, "claude", "yolo", "opus", "high"), twoAgents)
+            .then(AgentChoice(Surface.Chat, "codex", "yolo", "gpt-5.5", "high"), twoAgents)
+        StartChoices().modelGroups(twoAgents, last).forEach { group ->
+            assertEquals(StartChoices(provider = group.provider.id).resolve(twoAgents).permissionMode, group.shown.permissionMode)
+        }
+        assertEquals(emptyList(), StartChoices().resolve(twoAgents, last).changes(twoAgents))
+        assertEquals(usual.permissionMode, StartChoices(provider = usual.provider?.id).resolve(twoAgents, last).permissionMode)
+    }
+
+    @Test
+    fun whatWasUsedLastGivesWayToTheComputer() {
+        // Gone since: the computer's own.
+        val gone = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "gone", "high"), choosable)
+        val shown = StartChoices().resolve(choosable, gone)
+        assertEquals("haiku" to "low", shown.model to shown.reasoning)
+        assertEquals(LastStart(), LastStart.decode("{"))
+
+        // Another default made on the computer since comes first.
+        val opus = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", "high"), choosable)
+        assertEquals("opus", StartChoices().resolve(choosable, opus).model)
+        val changed = choosable.copy(providers = choosable.providers.map { if (it.id == "claude") it.copy(reasoning = null) else it })
+        assertEquals("haiku" to null, StartChoices().resolve(changed, opus).run { model to reasoning })
+        val codex = LastStart().then(AgentChoice(Surface.Chat, "codex", null, null, null), twoAgents.copy(defaultProvider = "claude"))
+        assertEquals("codex", StartChoices().resolve(twoAgents.copy(defaultProvider = "claude"), codex).provider?.id)
+    }
+
+    @Test
+    fun whatTheComputerWouldStartIsNotKept() {
+        // Such as a start made before the computer had listed its models.
+        val unlisted = twoAgents.copy(defaultProvider = "claude", providers = listOf(claude))
+        assertEquals(LastStart(), LastStart().then(AgentChoice(Surface.Chat, "claude", "acceptEdits", null, null), unlisted))
+        // Going back to the computer's own forgets the choice before it.
+        val picked = LastStart().then(AgentChoice(Surface.Chat, "claude", null, "opus", null), unlisted)
+        assertEquals(setOf("claude"), picked.models.keys)
+        assertEquals(LastStart(), picked.then(AgentChoice(Surface.Chat, "claude", null, null, null), unlisted))
+    }
+
+    @Test
+    fun aWorktreesBranchSaysWhatItIsFor() {
+        assertEquals("fix-the-invoice-totals-a1b2", worktreeBranch("Fix the invoice totals.", "a1b2"))
+        assertEquals("dont-round-the-totals-please-a1b2", worktreeBranch("Don\u2019t round the totals, please: they add up", "a1b2"))
+        // No keys or numbers, which would be pushed with it.
+        assertEquals("use-a1b2", worktreeBranch("Use sk_live_abc123 4111", "a1b2"))
+        assertEquals("chat-a1b2", worktreeBranch("\u00fcberpr\u00fcfen", "a1b2"))
+        assertNull(branchProblem(worktreeBranch("x".repeat(12).plus(" ").repeat(9), "a1b2")))
     }
 
     @Test
     fun choicesTheComputerNoLongerOffersFallBack() {
-        val stale = StartChoices(permissionMode = "yolo", checkout = CheckoutChoice.Worktree("gone"))
+        val stale = StartChoices(permissionMode = ModePick("yolo"), checkout = CheckoutChoice.Worktree("gone"))
         val resolved = stale.resolve(options)
         assertEquals("acceptEdits", resolved.permissionMode?.id)
         assertEquals(CheckoutChoice.Main, resolved.checkout)
@@ -795,7 +881,7 @@ class StartWorkTest {
     )
     private val choosable = WorkOptions(listOf(twoAccounts, terminalOnly), defaultProvider = "claude")
 
-    /** The model and effort [shown] starts with, as the sheet's row reads. */
+    /** The model and effort [shown] starts with. */
     private fun modelLabel(shown: ResolvedStart) =
         listOfNotNull(shown.modelRow.label, shown.reasoning?.let(::reasoningLabel)).joinToString(" · ")
 
@@ -819,35 +905,18 @@ class StartWorkTest {
     }
 
     @Test
-    fun onlyWhatThePersonChangedIsNamed() {
-        fun changes(choices: StartChoices, title: String = "", branch: String = "") = choices.resolve(choosable).changes(choosable, title, branch)
+    fun onlyWhatDiffersAndDoesNotShowIsNamed() {
+        fun changes(choices: StartChoices) = choices.resolve(choosable).changes(choosable)
         assertEquals(emptyList(), changes(StartChoices()))
-        // The agent and kind show by themselves, and bring their own defaults.
-        assertEquals(emptyList(), changes(StartChoices(kind = Surface.Terminal, provider = "codex")))
+        // The model shows by itself.
         val shown = StartChoices().resolve(choosable)
-        assertEquals(listOf("Opus 5.5"), changes(StartChoices().withModel(shown.offer.modelRow("opus"), shown)))
-        assertEquals(listOf("Effort: Default"), changes(StartChoices().withReasoning(null, shown)))
-        assertEquals(listOf("Ask before edits"), changes(StartChoices(permissionMode = "manual")))
+        assertEquals(emptyList(), changes(StartChoices().withModel(shown.offer.modelRow("opus"), shown)))
+        assertEquals(listOf("Ask before edits"), changes(StartChoices(permissionMode = ModePick("manual"))))
         // Choosing what it would be anyway changes nothing.
-        assertEquals(emptyList(), changes(StartChoices(permissionMode = "acceptEdits", account = "claude/system")))
-        assertEquals("Work", changes(StartChoices(account = "claude/work")).first { it == "Work" })
-        val away = choosable.copy(canCreateWorktrees = true, worktrees = listOf("feature/invoices"))
-        val worktree = StartChoices(checkout = CheckoutChoice.Worktree("feature/invoices")).resolve(away)
-        assertEquals(listOf("feature/invoices", "Totals"), worktree.changes(away, " Totals ", ""))
-        val new = StartChoices(checkout = CheckoutChoice.New).resolve(away)
-        assertEquals(listOf("fix/totals"), new.changes(away, "", "fix/totals"))
-    }
-
-    @Test
-    fun whatHasToBeChosenFirstIsNamed() {
-        assertNull(StartChoices().resolve(options).missing(""))
+        assertEquals(emptyList(), changes(StartChoices(permissionMode = ModePick("acceptEdits"), account = "claude/system")))
+        assertEquals(listOf("Work"), changes(StartChoices(account = "claude/work")))
         val new = StartChoices(checkout = CheckoutChoice.New).resolve(options)
-        assertEquals("Name the branch", new.missing(""))
-        assertEquals("Fix the branch name", new.missing("-totals"))
-        assertNull(new.missing("fix/totals"))
-        val freer = options.copy(providers = listOf(claude.copy(defaultPermissionMode = null, mustChoosePermissionMode = true)))
-        assertEquals("Choose permissions", StartChoices().resolve(freer).missing(""))
-        assertNull(StartChoices(permissionMode = "manual").resolve(freer).missing(""))
+        assertEquals(listOf("New worktree"), new.changes(options))
     }
 
     @Test
@@ -863,11 +932,11 @@ class StartWorkTest {
         // Each goes with its own choice, even of what stood in.
         val model = StartChoices().withModel(shown.offer.modelRow("opus"), shown)
         assertEquals(listOf("No Codex.", "No bypass."), model.resolve(replaced).replaced)
-        val mode = model.copy(permissionMode = "acceptEdits")
+        val mode = model.copy(permissionMode = ModePick("acceptEdits"))
         assertEquals(listOf("No Codex."), mode.resolve(replaced).replaced)
         assertEquals(emptyList(), mode.copy(provider = "claude").resolve(replaced).replaced)
         // A choice the computer no longer offers is none.
-        assertEquals(shown.replaced, StartChoices(permissionMode = "gone", model = ModelPick("gone", null)).resolve(replaced).replaced)
+        assertEquals(shown.replaced, StartChoices(permissionMode = ModePick("gone"), model = ModelPick("gone", null)).resolve(replaced).replaced)
     }
 
     @Test
@@ -876,7 +945,7 @@ class StartWorkTest {
         val shown = StartChoices().resolve(freer)
         assertTrue(shown.mustChoosePermissions)
         assertNull(shown.request(PROJECT, "c1", "", "", "Fix it."))
-        val chosen = StartChoices(permissionMode = "acceptEdits").resolve(freer)
+        val chosen = StartChoices(permissionMode = ModePick("acceptEdits")).resolve(freer)
         assertFalse(chosen.mustChoosePermissions)
         assertEquals("acceptEdits", chosen.request(PROJECT, "c1", "", "", "Fix it.")?.permissionMode)
     }
@@ -913,7 +982,7 @@ class StartWorkTest {
         val shown = StartChoices().resolve(choosable)
         assertEquals("claude/system", shown.account?.id)
         assertEquals("claude/system", shown.request(PROJECT, "c1", "", "", "Fix it.")?.account)
-        val work = StartChoices(account = "claude/work", permissionMode = "acceptEdits", model = ModelPick("haiku", "low")).resolve(choosable)
+        val work = StartChoices(account = "claude/work", permissionMode = ModePick("acceptEdits"), model = ModelPick("haiku", "low")).resolve(choosable)
         assertEquals("Default (Opus 5.5)", modelLabel(work))
         assertNull(work.permissionMode)
         assertEquals("claude/work", work.request(PROJECT, "c1", "", "", "Fix it.")?.account)
@@ -923,8 +992,8 @@ class StartWorkTest {
         assertNull(switching.request(PROJECT, "c1", "", "", "Fix it.")?.account)
         assertEquals("Automatic", switching.automaticAccountLabel)
         // Another provider starts from its own defaults.
-        val codex = StartChoices(account = "claude/work", permissionMode = "manual", model = ModelPick(null, "low")).withProvider(terminalOnly, choosable)
-        assertEquals(StartChoices(Surface.Terminal, "codex"), codex)
+        val other = StartChoices(account = "claude/work", permissionMode = ModePick("manual"), model = ModelPick(null, "low")).withProvider(codex, shown)
+        assertEquals(StartChoices("codex"), other)
     }
 
     @Test
@@ -1001,17 +1070,6 @@ class StartWorkTest {
         assertNull(branchProblem("release-1.2_rc"))
         assertEquals("A branch name can't start or end with a space.", branchProblem("fix "))
         listOf("-x", "fix totals", "fix/ümlaut", "a".repeat(81), "..").forEach { assertTrue(branchProblem(it) != null, it) }
-        assertEquals("One line", channelTitleInput("One\nline"))
-        assertEquals(200, channelTitleInput("x".repeat(300)).length)
-        // The bidirectional marks the computer refuses, which could make a name read otherwise.
-        assertEquals("Totals fix", channelTitleInput("\u202ETotals\u200F fix\u2066\u2069\u061C"))
-        // And the invisible spaces and line breaks it refuses; joiners stay, which emoji need.
-        assertEquals("Pay pal \u200D", channelTitleInput("Pay\u2028pal\u200B\u2060\uFEFF \u200D"))
-        assertEquals("Softhyphen", channelTitleInput("Soft\u00ADhyphen\u3164\uDB40\uDC41"))
-        // Format characters beyond the first plane go too, as the computer refuses them; emoji stay.
-        assertEquals("Beam\uD83D\uDE00", channelTitleInput("Be\uD834\uDD73am\uD804\uDCBD\uD83D\uDE00"))
-        // The limit never splits an emoji in two.
-        assertEquals(199, channelTitleInput("x".repeat(199) + "\uD83D\uDE00").length)
         assertNull(promptProblem("Fix it."))
         assertTrue(promptProblem("é".repeat(128 * 1024 + 1)) != null)
         // Within the size, but six bytes each once escaped for the request's line.
