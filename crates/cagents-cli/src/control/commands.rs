@@ -274,7 +274,7 @@ fn execute_with(
 fn definition_from(path: &Path) -> Result<Definition, AppError> {
     let invalid = |error: serde_json::Error| AppError::new("command_definition", error);
     let bytes = definition_bytes(path, "command_definition", "command")?;
-    let definition: Definition = serde_json::from_slice(&bytes).map_err(invalid)?;
+    let definition: Definition = parse_definition(&bytes).map_err(invalid)?;
     let given: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
     let known = serde_json::to_value(&definition).map_err(invalid)?;
     if let Some((unknown, fields)) = unknown_field(&given, &known) {

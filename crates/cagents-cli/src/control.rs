@@ -121,8 +121,55 @@ fn read_json_definition<T: serde::de::DeserializeOwned>(
     kind: &'static str,
     entity: &str,
 ) -> Result<T, AppError> {
-    serde_json::from_slice(&definition_bytes(path, kind, entity)?)
+    parse_definition(&definition_bytes(path, kind, entity)?)
         .map_err(|error| AppError::new(kind, error))
+}
+
+/// A definition, whose agents may name their provider and surface as commands
+/// take them and listings print them, such as `codex`, besides `Codex`, as a
+/// definition is saved. Those names aren't aliases on the types themselves
+/// because the daemon's protocol records the types' names.
+fn parse_definition<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> serde_json::Result<T> {
+    let mut definition: Value = serde_json::from_slice(bytes)?;
+    let mut respelled = false;
+    if let Some(agent) = definition.get_mut("agent") {
+        respelled |= saved_names(agent);
+    }
+    if let Some(variants) = definition.get_mut("variants").and_then(Value::as_array_mut) {
+        for variant in variants {
+            respelled |= saved_names(variant);
+        }
+    }
+    if respelled {
+        serde_json::from_value(definition)
+    } else {
+        // Names the line of a mistake.
+        serde_json::from_slice(bytes)
+    }
+}
+
+/// Spells the provider and surface of `agent` as definitions are saved, and
+/// whether that changed anything.
+fn saved_names(agent: &mut Value) -> bool {
+    use cagents::{agent::Provider, agent_execution::Surface};
+    let provider = agent["provider"].as_str().and_then(|name| match name {
+        "antigravity" => Some(Provider::Antigravity),
+        _ => Provider::ALL
+            .into_iter()
+            .find(|provider| provider.executable() == name),
+    });
+    let surface = agent["surface"].as_str().and_then(|name| match name {
+        "chat" => Some(Surface::Chat),
+        "terminal" => Some(Surface::Terminal),
+        _ => None,
+    });
+    if let Some(provider) = provider {
+        agent["provider"] = json!(provider);
+    }
+    if let Some(surface) = surface {
+        agent["surface"] = json!(surface);
+    }
+    provider.is_some() || surface.is_some()
 }
 
 /// The bytes of the definition file at `path`, or of standard input.

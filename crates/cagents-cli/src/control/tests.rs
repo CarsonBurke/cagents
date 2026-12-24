@@ -2700,3 +2700,35 @@ fn launch_recipe_fields_identify_a_serialized_recipe() {
     expected.sort_unstable();
     assert_eq!(fields, expected.iter().collect::<Vec<_>>());
 }
+
+#[test]
+fn a_definition_takes_the_names_listings_print() {
+    use cagents::automations::{Definition, builtin};
+    use serde_json::{Value, json};
+    let saved = builtin::default(
+        builtin::PERMISSION_REVIEWER,
+        cagents::agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        },
+    )
+    .unwrap();
+    let mut written = serde_json::to_value(&saved).unwrap();
+    assert_eq!(written["agent"]["provider"], "Codex");
+    written["agent"]["provider"] = json!("codex");
+    written["agent"]["surface"] = json!("chat");
+    let read = |written: &Value| {
+        super::parse_definition::<Definition>(&serde_json::to_vec(written).unwrap())
+    };
+    assert_eq!(read(&written).unwrap(), saved);
+    for name in ["agy", "antigravity", "Antigravity"] {
+        written["agent"]["provider"] = json!(name);
+        assert_eq!(
+            read(&written).unwrap().agent.provider,
+            cagents::agent::Provider::Antigravity
+        );
+    }
+    written["agent"]["provider"] = json!("codexx");
+    assert!(read(&written).is_err());
+}

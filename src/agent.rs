@@ -76,16 +76,10 @@ pub fn omp_data_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> {
 // `Provider::since`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub enum Provider {
-    // JSON also takes the names commands take and listings print.
-    #[serde(alias = "omp")]
     Omp,
-    #[serde(alias = "claude")]
     Claude,
-    #[serde(alias = "codex")]
     Codex,
-    #[serde(alias = "agy", alias = "antigravity")]
     Antigravity,
-    #[serde(alias = "muse")]
     Muse,
 }
 
