@@ -1345,6 +1345,7 @@ impl Cagents {
         self.sidebar_state.forget_card_attention(card);
         self.sidebar_state.clear_agent_activity(card);
         self.pull_request_inspector.forget_card(card);
+        self.forget_file_search(card);
         if let Some(runtime) = self.cards.remove(&card) {
             match runtime {
                 CardRuntime::Terminal(_handle) => {

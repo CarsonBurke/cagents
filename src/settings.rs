@@ -2259,6 +2259,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 61] = [
     "go_back",
     "go_forward",
     "go_to_line",
+    "search_files",
 ];
 
 /// Introduced actions that every build writing a table at the paired

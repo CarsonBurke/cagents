@@ -198,6 +198,25 @@ pub(in crate::app) mod tests {
         );
     }
 
+    /// Words no project has can still be looked for in the files in front, by
+    /// the row the search ends with.
+    #[test]
+    fn a_search_that_finds_no_project_reaches_the_search_of_files() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        drop(app.update(Message::Sidebar(SidebarAction::SearchChanged(
+            "tidewater".into(),
+        ))));
+        assert!(app.visible_sidebar_rows().is_empty());
+        app.sidebar_model.searches_files = true;
+        let task = app.update(Message::Sidebar(SidebarAction::FocusFirstSearchResult));
+        // No worktree is in front here, which the update has seen.
+        app.sidebar_model.searches_files = true;
+        assert_eq!(
+            super::super::tests::focused(&app, task),
+            Some(sidebar::search_files_id())
+        );
+    }
+
     #[test]
     fn closing_search_clears_query_and_restores_toggle_focus_in_both_densities() {
         for compact in [false, true] {

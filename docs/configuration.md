@@ -182,6 +182,7 @@ quick_chat = ["Ctrl+Shift+A"]
 go_back = ["Alt+Left"]
 go_forward = ["Alt+Right"]
 go_to_line = ["Ctrl+G"]
+search_files = []
 
 [notifications]
 enabled = true

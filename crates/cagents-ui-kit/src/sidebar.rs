@@ -99,8 +99,9 @@ pub use project_list::{
     files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
     focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
     opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id,
-    pull_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
-    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
+    pull_focus_id, resize_handle_id, search_files_id, search_focus_id, search_is_reachable,
+    search_toggle_focus_id, selected_project, status_glyph, view, view_in_window, workspace_mark,
+    worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -294,6 +295,9 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether the text of the files in front can be searched, which a
+    /// search of the projects then offers for the same words.
+    pub searches_files: bool,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
     /// recognize an unchanged project list in O(1) on every frame.
     pub projects: SharedRevisioned<Vec<SidebarProject>>,
@@ -477,6 +481,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            searches_files: false,
         }
     }
 
@@ -505,6 +510,7 @@ impl SidebarModel {
             file_management: false,
             device: None,
             beside_start_page: false,
+            searches_files: false,
         }
     }
 
@@ -4111,6 +4117,8 @@ pub enum SidebarAction {
         channel_id: ChannelId,
     },
     SearchChanged(String),
+    /// Search the text of the files in front for these words.
+    SearchFiles(String),
     SetFilter(SidebarFilter),
     /// Drops the rows the Attention list keeps only because they were dealt
     /// with there.
