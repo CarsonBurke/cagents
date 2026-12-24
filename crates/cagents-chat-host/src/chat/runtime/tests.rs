@@ -8517,12 +8517,22 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
     assert_eq!(snapshot.requests, std::slice::from_ref(&request));
     assert_eq!(notes(&snapshot), 0);
 
+    // One the reviewer leaves to the person says why at once, though the
+    // agent, still waiting, says nothing that would publish it.
+    let mut deferred = review(request.clone(), "this one is yours");
+    deferred.answer = None;
+    handle.answer_reviewed(deferred).unwrap();
+    let noted = handle.snapshot(None).unwrap();
+    assert_eq!(noted.requests, std::slice::from_ref(&request));
+    assert_eq!(notes(&noted), 1);
+    assert!(noted.generation > snapshot.generation);
+
     // The request as read answers it, and the note joins the transcript.
     handle
         .answer_reviewed(review(request.clone(), "the task edits config"))
         .unwrap();
     let snapshot = until(&handle, |snapshot| {
-        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 1
+        !snapshot.busy && snapshot.requests.is_empty() && notes(snapshot) == 2
     });
     assert!(snapshot.items.iter().any(|item| matches!(
         &item.content,
@@ -8536,7 +8546,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         handle.answer_reviewed(review(request.clone(), "again")),
         Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
     ));
-    assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
+    assert_eq!(notes(&handle.snapshot(None).unwrap()), 2);
 }
 
 #[test]
