@@ -4382,7 +4382,9 @@ class AutomationWork(unittest.TestCase):
         def cli(*args, **_):
             asked.append(args)
             if args[:2] == ("automation", "list"):
-                return 0, {"data": {"automations": [automation or self.saved]}}
+                return 0, {"data": {"automations": [{"id": "a", "name": self.automations.NAME}]}}
+            if args[:2] == ("automation", "show"):
+                return 0, {"data": {"automation": automation or self.saved}}
             if args[:2] == ("automation", "run"):
                 state = states.pop(0) if len(states) > 1 else states[0]
                 return 0, {"data": {"run": {"firing": {"state": "running"}, "agent": {"id": "agent"}, "run": {"state": state}}}}

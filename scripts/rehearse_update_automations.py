@@ -49,10 +49,12 @@ def run(rehearsal, firing):
 
 
 def listed(rehearsal):
-    """The person's automation, as the serving version lists it, or None."""
+    """The person's automation in full, if the serving version lists it."""
     _, response = rehearsal.cli('automation', 'list', check=False)
-    return next((row for row in unfinished.data(response).get('automations') or []
-                 if row['definition']['name'] == NAME), None)
+    row = next((row for row in unfinished.data(response).get('automations') or [] if row['name'] == NAME), None)
+    if row is None:
+        return None
+    return unfinished.data(rehearsal.cli('automation', 'show', row['id'], check=False)[1]).get('automation')
 
 
 def settings(automation):
