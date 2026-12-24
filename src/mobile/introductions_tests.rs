@@ -1,0 +1,743 @@
+use std::sync::Mutex;
+
+use super::*;
+use crate::mobile::{
+    access::{Ability, AllowedPhone, Reply, Request},
+    reach::Tailscale,
+};
+
+const CLI: &str = "/x/cagents";
+
+/// A daemon's record of allowed phones. It answers requests until `lasts`
+/// runs out, as one does that a cut-off request no longer reaches.
+struct Daemon {
+    allowed: BTreeMap<String, Allowed>,
+    agent: bool,
+    lasts: usize,
+}
+
+impl Default for Daemon {
+    fn default() -> Self {
+        Self {
+            allowed: BTreeMap::new(),
+            agent: false,
+            lasts: usize::MAX,
+        }
+    }
+}
+
+impl AccessRecord for Daemon {
+    fn phone_access(&mut self, request: Request) -> Result<Option<Reply>, String> {
+        if self.agent {
+            return Err("Agents can't change phones.".into());
+        }
+        self.lasts = self.lasts.checked_sub(1).ok_or("cut off")?;
+        Ok(Some(match request {
+            Request::List => Reply::Phones(
+                self.allowed
+                    .iter()
+                    .map(|(phone, allowed)| AllowedPhone {
+                        phone: phone.clone(),
+                        allowed: allowed.clone(),
+                    })
+                    .collect(),
+            ),
+            Request::Allow { phone, allowed } => {
+                self.allowed.insert(phone, allowed);
+                Reply::Recorded
+            }
+            Request::Remove { phone } => {
+                self.allowed.remove(&phone);
+                Reply::Recorded
+            }
+            Request::Connect { .. } => unreachable!("only a bridge connects"),
+        }))
+    }
+}
+
+/// One computer: its file, its `authorized_keys` and its daemon.
+struct Computer {
+    home: tempfile::TempDir,
+    daemon: Daemon,
+}
+
+impl Computer {
+    fn new() -> Self {
+        Self {
+            home: tempfile::tempdir().unwrap(),
+            daemon: Daemon::default(),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        self.home.path().join("data/phone-introductions.json")
+    }
+
+    fn keys(&self) -> AuthorizedKeys {
+        AuthorizedKeys::in_home(self.home.path())
+    }
+
+    fn lines(&self) -> usize {
+        self.keys().phones().unwrap().len()
+    }
+
+    /// Pairs the phone here by its own code.
+    fn pair(&mut self, key: &PublicKey, allowed: &Allowed) {
+        let command = pairing::bridge_command(Path::new(CLI), key).unwrap();
+        let (path, keys) = (self.path(), self.keys());
+        let phone = key.fingerprint();
+        on_its_own(Some(&path), &phone, || {
+            phones::pair(&mut self.daemon, &phone, allowed, || {
+                keys.add_phone(key, "Pixel 9", &command)
+            })
+        })
+        .unwrap();
+    }
+
+    fn receive(&mut self, input: &[u8]) -> Result<Received, String> {
+        let (path, keys) = (self.path(), self.keys());
+        receive(
+            &path,
+            &mut self.daemon,
+            &keys,
+            Path::new(CLI),
+            input,
+            network,
+        )
+    }
+
+    fn give_up(&mut self, key: &PublicKey) -> Result<Withdrawn, String> {
+        let (path, keys) = (self.path(), self.keys());
+        give_up(&path, &mut self.daemon, &keys, &withdrawal(key)).map(|(_, withdrawn)| withdrawn)
+    }
+
+    /// Introduces the phone to `laptop`, which answers as `run` does.
+    fn introduce(&mut self, key: &PublicKey, run: &impl Run) -> Result<(), String> {
+        let known = [saved(1, "laptop")];
+        self.introduce_to(key, &known, 0, run)
+    }
+
+    fn introduce_to(
+        &mut self,
+        key: &PublicKey,
+        known: &[(DeviceId, Device)],
+        to: usize,
+        run: &impl Run,
+    ) -> Result<(), String> {
+        let (path, keys) = (self.path(), self.keys());
+        let own = host_key(9);
+        let here = Here {
+            path: &path,
+            keys: &keys,
+            known,
+            host_key: Some(&own),
+        };
+        let offer = Offer {
+            id: known[to].0,
+            device: known[to].1.clone(),
+        };
+        introduce(here, &mut self.daemon, &key.fingerprint(), &offer, run)
+    }
+
+    fn computers(&self, key: &PublicKey) -> Vec<IntroducedComputer> {
+        Introductions::load(&self.path()).unwrap().computers(
+            &key.fingerprint(),
+            &[saved(1, "laptop"), saved(2, "server")],
+        )
+    }
+
+    fn offers(&self, key: &PublicKey) -> usize {
+        Introductions::load(&self.path())
+            .unwrap()
+            .offers(key, &[saved(1, "laptop"), saved(2, "server")])
+            .len()
+    }
+
+    fn contents(&self) -> Option<Vec<u8>> {
+        std::fs::read(self.path()).ok()
+    }
+}
+
+fn phone(seed: u8) -> PublicKey {
+    PublicKey::ed25519(&[seed; 32])
+}
+
+fn host_key(seed: u8) -> String {
+    PublicKey::ed25519(&[seed; 32]).fingerprint()
+}
+
+fn saved(id: u128, name: &str) -> (DeviceId, Device) {
+    (
+        uuid::Uuid::from_u128(id).to_string().parse().unwrap(),
+        Device {
+            name: name.into(),
+            host: format!("me@{name}"),
+            executable: "cagents".into(),
+        },
+    )
+}
+
+fn network() -> Network {
+    Network {
+        name: "laptop".into(),
+        user: "me".into(),
+        port: 22,
+        listening: true,
+        host_key: Some(host_key(8)),
+        tailscale: Tailscale::NotInstalled,
+        lan: vec!["192.168.1.30".into()],
+        blocked: Vec::new(),
+        only_tailscale: false,
+    }
+}
+
+fn introduction(key: &PublicKey, allowed: &Allowed) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "version": 1, "key": key.openssh(), "name": "Pixel 9", "allowed": allowed,
+    }))
+    .unwrap()
+}
+
+fn withdrawal(key: &PublicKey) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "version": 1, "key": key.openssh() })).unwrap()
+}
+
+fn exited(code: i32, stdout: String, stderr: &str) -> io::Result<ProcessOutput> {
+    Ok(ProcessOutput {
+        exit_code: Some(code),
+        signal: None,
+        success: code == 0,
+        stdout: stdout.into_bytes(),
+        stderr: stderr.as_bytes().to_vec(),
+    })
+}
+
+fn answered(data: serde_json::Value) -> io::Result<ProcessOutput> {
+    exited(
+        0,
+        format!(
+            "Welcome!\n{}\n",
+            serde_json::json!({ "ok": true, "command": "mobile", "data": data })
+        ),
+        "",
+    )
+}
+
+fn reach_of(host_key: String) -> serde_json::Value {
+    serde_json::json!({
+        "user": "me", "port": 22, "host_key": host_key, "hosts": ["laptop.ts.net", "192.168.1.30"],
+        "known": false,
+    })
+}
+
+#[test]
+fn asked_twice_a_device_lets_a_phone_in_once_and_removes_it_once() {
+    let mut laptop = Computer::new();
+    let key = phone(1);
+    let input = introduction(&key, &Allowed::asked());
+    let first = laptop.receive(&input).unwrap();
+    assert_eq!(
+        serde_json::to_value(&first).unwrap(),
+        serde_json::json!({
+            "user": "me", "port": 22, "host_key": host_key(8), "hosts": ["192.168.1.30"],
+            "known": false,
+        })
+    );
+    assert_eq!(laptop.receive(&input).unwrap(), first);
+    assert_eq!(laptop.daemon.allowed.len(), 1);
+    assert_eq!(laptop.lines(), 1);
+
+    assert!(laptop.give_up(&key).unwrap().removed);
+    assert!(laptop.daemon.allowed.is_empty());
+    assert_eq!(laptop.lines(), 0);
+    assert!(!laptop.give_up(&key).unwrap().removed);
+}
+
+#[test]
+fn an_introduction_cut_off_anywhere_is_completed_and_can_be_withdrawn() {
+    let key = phone(1);
+    let fingerprint = key.fingerprint();
+    let input = introduction(&key, &Allowed::asked());
+    // The daemon is asked three times before it records the phone.
+    for lasts in 0..=4 {
+        let mut laptop = Computer::new();
+        laptop.daemon.lasts = lasts;
+        let done = laptop.receive(&input).is_ok();
+        assert_eq!(done, lasts == 4, "after {lasts}");
+        laptop.daemon.lasts = usize::MAX;
+        assert!(!laptop.receive(&input).unwrap().known, "after {lasts}");
+        assert_eq!((laptop.daemon.allowed.len(), laptop.lines()), (1, 1));
+        assert!(laptop.give_up(&key).unwrap().removed);
+        assert_eq!((laptop.daemon.allowed.len(), laptop.lines()), (0, 0));
+    }
+
+    // Noted and recorded, with no line; and a line that lost its record.
+    let mut laptop = Computer::new();
+    laptop.receive(&input).unwrap();
+    laptop.keys().remove_phone(&key).unwrap();
+    assert!(!laptop.receive(&input).unwrap().known);
+    assert_eq!((laptop.daemon.allowed.len(), laptop.lines()), (1, 1));
+    laptop.daemon.allowed.clear();
+    assert!(!laptop.receive(&input).unwrap().known);
+    assert_eq!(laptop.daemon.allowed[&fingerprint], Allowed::asked());
+    assert_eq!(laptop.lines(), 1);
+    assert!(laptop.give_up(&key).unwrap().removed);
+}
+
+#[test]
+fn a_phone_paired_with_the_device_itself_keeps_what_it_has() {
+    let mut laptop = Computer::new();
+    let key = phone(1);
+    laptop.pair(&key, &Allowed::follow());
+    let answer = laptop
+        .receive(&introduction(&key, &Allowed::asked()))
+        .unwrap();
+    assert!(answer.known);
+    assert_eq!(laptop.daemon.allowed[&key.fingerprint()], Allowed::follow());
+    assert!(!laptop.give_up(&key).unwrap().removed);
+    assert_eq!((laptop.daemon.allowed.len(), laptop.lines()), (1, 1));
+
+    // Pairing there later makes an introduced phone the device's own.
+    let other = phone(2);
+    laptop
+        .receive(&introduction(&other, &Allowed::follow()))
+        .unwrap();
+    laptop.pair(&other, &Allowed::asked());
+    assert!(!laptop.give_up(&other).unwrap().removed);
+    assert_eq!(laptop.lines(), 2);
+}
+
+#[test]
+fn a_device_gives_no_more_than_it_was_asked_nor_than_pairing_does() {
+    let mut laptop = Computer::new();
+    let key = phone(1);
+    laptop
+        .receive(&introduction(&key, &Allowed::follow()))
+        .unwrap();
+    assert_eq!(laptop.daemon.allowed[&key.fingerprint()], Allowed::follow());
+
+    let other = phone(2);
+    let input = serde_json::json!({
+        "version": 1, "key": other.openssh(), "name": "Pixel 9",
+        "allowed": ["merge", "rule_the_world"],
+    });
+    laptop.receive(input.to_string().as_bytes()).unwrap();
+    assert_eq!(
+        laptop.daemon.allowed[&other.fingerprint()],
+        [Ability::Merge].into_iter().collect()
+    );
+}
+
+#[test]
+fn a_device_changes_nothing_for_an_agent_or_a_request_it_cannot_trust() {
+    let key = phone(1);
+    let good = introduction(&key, &Allowed::asked());
+    let mut laptop = Computer::new();
+    laptop.daemon.agent = true;
+    laptop.receive(&good).unwrap_err();
+    laptop.give_up(&key).unwrap_err();
+    assert_eq!(std::fs::read_dir(laptop.home.path()).unwrap().count(), 0);
+
+    laptop.daemon.agent = false;
+    let with = |field: &str, value: serde_json::Value| {
+        let mut request: serde_json::Value = serde_json::from_slice(&good).unwrap();
+        request[field] = value;
+        request.to_string().into_bytes()
+    };
+    let rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ";
+    for input in [
+        with("version", 2.into()),
+        with("key", rsa.into()),
+        with(
+            "key",
+            format!("{}\n{}", key.openssh(), phone(2).openssh()).into(),
+        ),
+        with("key", format!("command=\"sh\" {}", key.openssh()).into()),
+        with("allowed", serde_json::json!(["Not A Name"])),
+        with("name", "x".repeat(MAX_REQUEST).into()),
+        b"{".to_vec(),
+    ] {
+        laptop.receive(&input).unwrap_err();
+    }
+    assert_eq!(std::fs::read_dir(laptop.home.path()).unwrap().count(), 0);
+
+    // Nor where no phone could reach it.
+    let (path, keys) = (laptop.path(), laptop.keys());
+    for network in [
+        Network {
+            listening: false,
+            ..network()
+        },
+        Network {
+            host_key: None,
+            ..network()
+        },
+        Network {
+            lan: vec!["fe80::1".into()],
+            ..network()
+        },
+    ] {
+        receive(
+            &path,
+            &mut laptop.daemon,
+            &keys,
+            Path::new(CLI),
+            &good,
+            || network,
+        )
+        .unwrap_err();
+    }
+    assert!(laptop.daemon.allowed.is_empty());
+    assert_eq!(laptop.lines(), 0);
+}
+
+#[test]
+fn a_phone_is_told_only_of_its_own_computers_once_they_answered() {
+    let mut desktop = Computer::new();
+    let (key, other) = (phone(1), phone(2));
+    desktop.pair(&key, &Allowed::follow());
+    desktop.pair(&other, &Allowed::asked());
+    assert_eq!(desktop.offers(&key), 2);
+
+    let sent = Mutex::new(Vec::new());
+    desktop
+        .introduce(&key, &|device: &Device,
+                           arguments: &'static str,
+                           input: Vec<u8>| {
+            assert_eq!((device.host.as_str(), arguments), ("me@laptop", INTRODUCE));
+            sent.lock().unwrap().push(input);
+            answered(reach_of(host_key(8)))
+        })
+        .unwrap();
+    // It is asked for no more than the phone may do here.
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sent.into_inner().unwrap()[0]).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&introduction(&key, &Allowed::follow()))
+            .unwrap()
+    );
+    assert_eq!(
+        desktop.computers(&key),
+        [IntroducedComputer {
+            name: "laptop".into(),
+            user: "me".into(),
+            port: 22,
+            host_key: host_key(8),
+            hosts: vec!["laptop.ts.net".into(), "192.168.1.30".into()],
+        }]
+    );
+    assert!(desktop.computers(&other).is_empty());
+    assert_eq!((desktop.offers(&key), desktop.offers(&other)), (1, 2));
+
+    // A device no longer saved isn't told of, and one renamed goes by its name now.
+    let introductions = Introductions::load(&desktop.path()).unwrap();
+    assert!(introductions.computers(&key.fingerprint(), &[]).is_empty());
+    assert_eq!(
+        introductions.computers(&key.fingerprint(), &[saved(1, "travel")])[0].name,
+        "travel"
+    );
+}
+
+#[test]
+fn a_hostile_answer_reaches_neither_the_file_nor_the_phone() {
+    let key = phone(1);
+    let with = |field: &str, value: serde_json::Value| {
+        let mut answer = reach_of(host_key(8));
+        answer[field] = value;
+        answer
+    };
+    for (answer, says) in [
+        (with("port", 0.into()), "laptop: It gave no SSH port."),
+        (
+            with("port", 65536.into()),
+            "laptop gave an answer cagents can't read.",
+        ),
+        (
+            with("user", "me\n".into()),
+            "laptop: Its user name can't be used here.",
+        ),
+        (
+            with("user", "-oProxyCommand=x".into()),
+            "laptop: Its user name can't be used here.",
+        ),
+        (
+            with("user", "".into()),
+            "laptop: Its user name can't be used here.",
+        ),
+        (
+            with("host_key", "SHA256:short".into()),
+            "laptop: It gave no Ed25519 SSH host key.",
+        ),
+        (
+            with("host_key", phone(3).openssh().into()),
+            "laptop: It gave no Ed25519 SSH host key.",
+        ),
+        (
+            with("host_key", host_key(9).into()),
+            "laptop has this computer's own SSH host key.",
+        ),
+        (
+            with(
+                "hosts",
+                serde_json::json!([
+                    "a\nb",
+                    "-oProxyCommand=x",
+                    "a b",
+                    "$(x)",
+                    "",
+                    "a..b",
+                    "localhost",
+                    "127.0.0.1",
+                    "::1",
+                    "fe80::1",
+                    "fe80::1%wlan0",
+                    "169.254.1.1",
+                    "0.0.0.0",
+                    "::ffff:127.0.0.1",
+                    "2130706433",
+                    "0x7f000001",
+                ]),
+            ),
+            "laptop: It has no address a phone can use.",
+        ),
+    ] {
+        let mut desktop = Computer::new();
+        desktop.pair(&key, &Allowed::asked());
+        let error = desktop
+            .introduce(&key, &|_: &Device, _: &'static str, _: Vec<u8>| {
+                answered(answer.clone())
+            })
+            .unwrap_err();
+        assert_eq!(error, says);
+        assert!(desktop.computers(&key).is_empty());
+        let introductions = Introductions::load(&desktop.path()).unwrap();
+        let given = &introductions.given[&key.fingerprint()].devices[&saved(1, "laptop").0];
+        assert_eq!(given.state, State::Asked, "{says}");
+    }
+}
+
+#[test]
+fn unusable_addresses_are_left_out_and_the_rest_are_limited() {
+    let mut hosts = ["fe80::1%wlan0", "127.0.0.1", "a\nb"]
+        .map(str::to_owned)
+        .to_vec();
+    hosts.extend((0..1000).map(|n| format!("box-{n}.ts.net")));
+    let reach = Reach {
+        user: "me".into(),
+        port: 22,
+        host_key: host_key(8),
+        hosts,
+    }
+    .usable()
+    .unwrap();
+    assert_eq!(reach.hosts.len(), MAX_HOSTS);
+    assert_eq!(reach.hosts[0], "box-0.ts.net");
+    for host in [
+        "fd7a:115c:a1e0::1",
+        "100.88.1.4",
+        "box",
+        "my_box.lan",
+        "4.example",
+    ] {
+        assert!(is_host(host), "{host}");
+    }
+}
+
+#[test]
+fn two_devices_cannot_have_one_host_key() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let known = [saved(1, "laptop"), saved(2, "server")];
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| answered(reach_of(host_key(8)));
+    desktop.introduce_to(&key, &known, 0, &run).unwrap();
+    assert_eq!(
+        desktop.introduce_to(&key, &known, 1, &run).unwrap_err(),
+        "server has the same SSH host key as laptop."
+    );
+    assert_eq!(desktop.computers(&key).len(), 1);
+    // The first is no longer saved: the second may be the same one, renamed.
+    desktop.introduce_to(&key, &known[1..], 0, &run).unwrap();
+}
+
+#[test]
+fn a_device_that_did_not_let_the_phone_in_is_named_with_the_reason() {
+    let usage = r#"{"ok":false,"error":{"kind":"usage","message":"unrecognized subcommand"}}"#;
+    let refused = "{\"ok\":false,\"error\":{\"kind\":\"mobile_phones\",\"message\":\"No\\u001b[2J \\u202e\\nway.\"}}";
+    let key = phone(1);
+    let failed = |answer: &(dyn Fn() -> io::Result<ProcessOutput> + Sync)| {
+        let mut desktop = Computer::new();
+        desktop.pair(&key, &Allowed::asked());
+        let error = desktop
+            .introduce(&key, &|_: &Device, _: &'static str, _: Vec<u8>| answer())
+            .unwrap_err();
+        assert_eq!(desktop.offers(&key), 2);
+        let asked = Introductions::load(&desktop.path()).unwrap().given.len();
+        (error, asked)
+    };
+    // One that has no such command did nothing, so there is nothing to undo.
+    assert_eq!(
+        failed(&|| exited(2, String::new(), usage)),
+        ("Update cagents on laptop first.".into(), 0)
+    );
+    assert_eq!(
+        failed(&|| exited(127, String::new(), "sh: cagents: not found")),
+        ("cagents isn't on laptop.".into(), 0)
+    );
+    assert_eq!(
+        failed(&|| exited(255, String::new(), "Connection refused")),
+        ("laptop couldn't be reached.".into(), 1)
+    );
+    assert_eq!(
+        failed(&|| Err(io::Error::other("timed out"))),
+        ("laptop couldn't be reached.".into(), 1)
+    );
+    assert_eq!(
+        failed(&|| exited(1, String::new(), refused)),
+        ("laptop: No[2J  way.".into(), 1)
+    );
+}
+
+#[test]
+fn removing_a_phone_withdraws_it_wherever_it_was_asked_for() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let known = [saved(1, "laptop"), saved(2, "server")];
+    let reached = |_: &Device, _: &'static str, _: Vec<u8>| answered(reach_of(host_key(8)));
+    let cut_off = |_: &Device, _: &'static str, _: Vec<u8>| Err(io::Error::other("timed out"));
+    desktop.introduce_to(&key, &known, 0, &reached).unwrap();
+    desktop.introduce_to(&key, &known, 1, &cut_off).unwrap_err();
+
+    let (path, keys) = (desktop.path(), desktop.keys());
+    remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap();
+    assert_eq!(desktop.lines(), 0);
+    assert!(desktop.daemon.allowed.is_empty());
+    assert!(desktop.computers(&key).is_empty());
+
+    let left = withdraw_left(
+        &path,
+        None,
+        &known,
+        &|device: &Device, arguments: &'static str, input: Vec<u8>| {
+            assert_eq!((arguments, &input), (WITHDRAW, &withdrawal(&key)));
+            if device.name == "server" {
+                return Err(io::Error::other("unreachable"));
+            }
+            answered(serde_json::json!({ "removed": true }))
+        },
+    )
+    .unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(
+        (left[0].0.phone_name.as_str(), left[0].1.as_str()),
+        ("Pixel 9", "server couldn't be reached.")
+    );
+    assert_eq!(
+        Introductions::load(&path).unwrap().left(),
+        [left[0].0.clone()]
+    );
+
+    // Its profile is gone, and it is still reached as it was.
+    let again = withdraw_left(
+        &path,
+        Some(&key.fingerprint()),
+        &[],
+        &|device: &Device, _: &'static str, _: Vec<u8>| {
+            assert_eq!(device.host, "me@server");
+            answered(serde_json::json!({ "removed": false }))
+        },
+    );
+    assert!(again.unwrap().is_empty());
+    assert_eq!(
+        Introductions::load(&path).unwrap(),
+        Introductions::default()
+    );
+}
+
+#[test]
+fn a_phone_removed_while_a_device_is_asked_is_withdrawn_from_it() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let (path, keys) = (desktop.path(), desktop.keys());
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| {
+        // Another window's connection to the same daemon.
+        remove(Some(&path), Ok(&mut Daemon::default()), &keys, &key).unwrap();
+        answered(reach_of(host_key(8)))
+    };
+    desktop.introduce(&key, &run).unwrap();
+    assert!(desktop.computers(&key).is_empty());
+    assert_eq!(Introductions::load(&path).unwrap().left().len(), 1);
+}
+
+#[test]
+fn an_introduced_phone_goes_no_further() {
+    let mut laptop = Computer::new();
+    let key = phone(1);
+    laptop
+        .receive(&introduction(&key, &Allowed::asked()))
+        .unwrap();
+    assert_eq!(laptop.offers(&key), 0);
+    let asked = Mutex::new(0);
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| {
+        *asked.lock().unwrap() += 1;
+        answered(reach_of(host_key(7)))
+    };
+    laptop.introduce(&key, &run).unwrap_err();
+    assert_eq!(*asked.lock().unwrap(), 0);
+    assert!(laptop.computers(&key).is_empty());
+
+    // Paired there by its own code, it is that computer's own.
+    laptop.pair(&key, &Allowed::asked());
+    assert_eq!(laptop.offers(&key), 2);
+}
+
+#[test]
+fn an_agent_introduces_and_removes_nothing() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    desktop.pair(&key, &Allowed::asked());
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| answered(reach_of(host_key(8)));
+    desktop.introduce(&key, &run).unwrap();
+    let before = desktop.contents();
+    desktop.daemon.agent = true;
+    let known = [saved(1, "laptop"), saved(2, "server")];
+    assert_eq!(
+        desktop.introduce_to(&key, &known, 1, &run).unwrap_err(),
+        "Agents can't change phones."
+    );
+    let (path, keys) = (desktop.path(), desktop.keys());
+    remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap_err();
+    assert_eq!(desktop.contents(), before);
+    assert_eq!(desktop.daemon.allowed.len(), 1);
+}
+
+#[test]
+fn a_damaged_file_gives_nothing_and_is_left_as_it_is() {
+    let mut desktop = Computer::new();
+    let key = phone(1);
+    let path = desktop.path();
+    crate::secure_file::prepare_private_directory(path.parent().unwrap()).unwrap();
+    push::write_private(&path, b"{\"given\":").unwrap();
+    // Pairing works without it.
+    desktop.pair(&key, &Allowed::asked());
+    Introductions::load(&path).unwrap_err();
+    desktop
+        .receive(&introduction(&phone(2), &Allowed::asked()))
+        .unwrap_err();
+    desktop.give_up(&key).unwrap_err();
+    assert_eq!((desktop.daemon.allowed.len(), desktop.lines()), (1, 1));
+    let run = |_: &Device, _: &'static str, _: Vec<u8>| -> io::Result<ProcessOutput> {
+        panic!("nothing is asked")
+    };
+    desktop.introduce(&key, &run).unwrap_err();
+    // Removing works too, and says what it couldn't see to.
+    let keys = desktop.keys();
+    let error = remove(Some(&path), Ok(&mut desktop.daemon), &keys, &key).unwrap_err();
+    assert!(
+        error.starts_with("The phone can no longer connect here"),
+        "{error}"
+    );
+    assert_eq!((desktop.daemon.allowed.len(), desktop.lines()), (0, 0));
+    assert_eq!(desktop.contents().unwrap(), b"{\"given\":");
+}

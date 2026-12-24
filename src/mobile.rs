@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod commands;
+pub mod introductions;
 pub mod notify;
 pub mod pairing;
 pub mod phones;

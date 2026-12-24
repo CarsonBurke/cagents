@@ -1089,6 +1089,23 @@ pub struct Welcome {
     pub now: Option<u64>,
 }
 
+/// Another of the person's computers, which let this phone in when it was
+/// paired with the one it is connected to. A phone takes one only when every
+/// field is as described, and at most 32 of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntroducedComputer {
+    /// What the paired computer calls it.
+    pub name: String,
+    pub user: String,
+    /// Its SSH port, never 0.
+    pub port: u16,
+    /// Its Ed25519 host key's fingerprint, for the phone to pin: `SHA256:`
+    /// and 43 characters of base64.
+    pub host_key: String,
+    /// One to 16 DNS names or IP addresses, in the order to try them.
+    pub hosts: Vec<String>,
+}
+
 /// The key a phone registers with its push distributor, so that only this
 /// computer can push to the endpoint it is given, and what the phone signs
 /// to prove which paired phone registers.
