@@ -346,11 +346,9 @@ impl AtWork {
 
 /// The helper that reopened the conversation is killed too, before it was
 /// installed. Nothing was sent to it, so the same run goes on.
+// Needs `startup_install_fixture`, which is Linux-only.
+#[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn an_agent_goes_on_when_the_helper_that_reopens_it_is_killed() {
     if isolated_retained() {
         return;
@@ -403,11 +401,9 @@ fn an_agent_goes_on_when_the_helper_that_reopened_it_dies_too() {
 }
 
 /// The first helper of a new agent is killed before it was installed.
+// Needs `startup_install_fixture`, which is Linux-only.
+#[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn a_new_agent_whose_helper_is_killed_can_be_closed() {
     if isolated_retained() {
         return;
@@ -441,11 +437,9 @@ fn a_new_agent_whose_helper_is_killed_can_be_closed() {
 
 /// As above, but something it ran goes on. It isn't closed over that, and the
 /// person can end what is left first.
+// Needs `startup_install_fixture`, which is Linux-only.
+#[cfg(target_os = "linux")]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
 fn what_a_killed_start_left_running_can_be_ended() {
     if isolated_retained() {
         return;
