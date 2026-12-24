@@ -185,6 +185,8 @@ impl Draft {
         let when = form_section("When", "", schedule.into());
         let permissions = form_section("Permissions", "", self.permissions());
         let place = form_section("Where", "", place);
+        let place = widget::column::with_children(vec![place, permissions]).spacing(space::L);
+        // Side by side, all of it fits a pane without scrolling to save.
         let when_and_where: Element<'a, Action> = if width >= 820.0 {
             widget::row::with_children(vec![
                 widget::container(when).width(Length::FillPortion(3)).into(),
@@ -195,14 +197,13 @@ impl Draft {
             .spacing(space::L)
             .into()
         } else {
-            widget::column::with_children(vec![when, place])
+            widget::column::with_children(vec![when, place.into()])
                 .spacing(space::L)
                 .into()
         };
         fields = fields.extend([
             form_section("What the agent should do", "", what),
             when_and_where,
-            permissions,
             crate::ui_controls::button::disclosure(
                 "Show more settings",
                 "Hide more settings",

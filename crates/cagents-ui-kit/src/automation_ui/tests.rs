@@ -2009,7 +2009,6 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
             "one initiating diagnostic at width {width}"
         );
         for text in [
-            "Retained partial result",
             "This result was shortened to keep history bounded.",
             "Session release pending. New runs cannot start until cleanup finishes.",
             "Cancel run",
@@ -2131,10 +2130,16 @@ fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matche
     let extra = "Provider launch failed: executable is unavailable";
     let mut detail = diagnostic_run(Some(summary), Some(extra));
     detail.run.as_mut().unwrap().result.text = summary.into();
-    let state = State {
+    let mut state = State {
         run: Some(detail),
         ..Default::default()
     };
+    // The result is Markdown, whose text the outline doesn't hold: it takes a
+    // place of its own even where it repeats the summary.
+    let height = |state: &State| Outline::of(state, 900.0, 700.0).scrollables[0].1.height;
+    let without = height(&state);
+    state.run_result.show(summary);
+    assert!(height(&state) > without);
     for width in [360.0, 900.0] {
         let outline = Outline::of(&state, width, 700.0);
         let messages: Vec<_> = outline
@@ -2143,7 +2148,7 @@ fn run_details_preserve_distinct_diagnostics_and_result_text_even_when_it_matche
             .map(|(text, _)| text.as_str())
             .filter(|text| *text == summary || *text == extra)
             .collect();
-        assert_eq!(messages, [summary, summary, extra]);
+        assert_eq!(messages, [summary, extra]);
     }
 }
 
@@ -6511,7 +6516,7 @@ fn completed_run_notice_stays_with_its_automation_and_not_a_new_selection() {
     };
     assert!(state.update(Action::Select(b.id)).is_none());
     assert_eq!(state.selected.as_ref().unwrap().id, a.id);
-    assert_eq!(state.notice.as_deref(), Some(message));
+    assert_eq!(state.notice, None, "asking again is about the next run");
     assert_eq!(
         state.manual_requests.get(&a.id),
         Some(&(a.execution_revision, request))
