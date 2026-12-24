@@ -38,12 +38,12 @@ pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;
 use ssh_carrier::SshCarrier;
 mod ssh_diagnostics;
-#[cfg(feature = "ui")]
-pub use reachability::may_be_asleep;
 pub use reachability::{
     ConnectionDiagnostics, ConnectionPath, Reachability, Recovery, StartupFailure, Unreachable,
     UnreachableReason, Unresponsive, reachability_kind, startup_failure, unreachable, unresponsive,
 };
+#[cfg(feature = "ui")]
+pub use reachability::{may_be_asleep, may_be_waking};
 #[cfg(test)]
 use ssh_diagnostics::ssh_reason;
 use ssh_diagnostics::{network_failure, ssh_exit_diagnostics};

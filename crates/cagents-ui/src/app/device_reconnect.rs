@@ -19,6 +19,10 @@ use cosmic::iced::futures::StreamExt;
 /// reached, and for the window having opened some other way.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How often the screen tries again by itself while a device it found awake
+/// can't take the window yet.
+const WAKING_TRIES: u8 = 3;
+
 /// What a look found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
@@ -91,6 +95,8 @@ struct Reconnect {
     opening_here: bool,
     /// The network didn't get to the device, so it may only be asleep.
     away: bool,
+    /// How often the screen tried by itself since the device was last away.
+    woken: u8,
     /// Numbers the waits between looks; an older one's answer means nothing.
     wait: u64,
     /// The last look found the window open.
@@ -110,7 +116,15 @@ impl Reconnect {
         reachability: Option<Reachability>,
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
-        self.away = crate::device::may_be_asleep(reachability, &reason);
+        let asleep = crate::device::may_be_asleep(reachability, &reason);
+        if asleep {
+            self.woken = 0;
+        }
+        // One that has just woken can take the connection before its network
+        // or its background service is ready for it.
+        self.away = asleep
+            || (1..=WAKING_TRIES).contains(&self.woken)
+                && crate::device::may_be_waking(reachability, &reason);
         self.seen_open = false;
         let device = self.request.device.clone();
         cosmic::task::future(async move {
@@ -258,6 +272,7 @@ impl cosmic::Application for Reconnect {
             phase: Phase::Checking,
             opening_here: false,
             away: false,
+            woken: 0,
             wait: 0,
             seen_open: false,
             notice: None,
@@ -308,6 +323,7 @@ impl cosmic::Application for Reconnect {
                 self.seen_open = false;
                 if look == Look::Reachable && matches!(self.phase, Phase::Failed(_)) {
                     self.notice = None;
+                    self.woken += 1;
                     return self.connect();
                 }
                 self.look_later()
@@ -318,6 +334,7 @@ impl cosmic::Application for Reconnect {
                 }
                 self.notice = None;
                 self.retries += 1;
+                self.woken = 0;
                 self.last_retry = Some(std::time::SystemTime::now());
                 self.connect()
             }
@@ -469,9 +486,11 @@ impl cosmic::Application for Reconnect {
                 }
                 if self.away {
                     rows.push(
-                        design::body(format!(
-                            "This window opens by itself once {device} can be reached."
-                        ))
+                        design::body(if self.woken == 0 {
+                            format!("This window opens by itself once {device} can be reached.")
+                        } else {
+                            format!("{device} may still be waking up. This window tries again by itself.")
+                        })
                         .into(),
                     );
                 }
@@ -612,6 +631,7 @@ mod tests {
             phase,
             opening_here: false,
             away: false,
+            woken: 0,
             wait: 0,
             seen_open: false,
             notice: None,
@@ -705,6 +725,37 @@ mod tests {
             drop(screen.diagnose(reason.into(), Some(reachability)));
             assert!(!screen.away, "{reason}");
         }
+
+        // One that answers before it is ready for the window is tried a few
+        // times more, but never one that refused the login.
+        let stuck = "build-host was reached over SSH, but its daemon did not answer";
+        let fails = |screen: &mut Reconnect, reason: &str, reachability| {
+            drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
+            assert!(matches!(screen.phase, Phase::Connecting));
+            drop(screen.update(ReconnectMessage::Connected(Err((
+                reason.into(),
+                Some(reachability),
+            )))));
+            drop(
+                screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
+                    reason.into(),
+                ))),
+            );
+        };
+        let mut screen = away();
+        for _ in 0..WAKING_TRIES {
+            fails(&mut screen, stuck, Reachability::Unresponsive);
+            assert!(screen.away);
+        }
+        fails(&mut screen, stuck, Reachability::Unresponsive);
+        assert!(!screen.away, "it isn't only waking");
+        let mut screen = away();
+        fails(
+            &mut screen,
+            "me@build-host: Permission denied (publickey)",
+            Reachability::Unreachable,
+        );
+        assert!(!screen.away);
 
         // Opening here meanwhile is the person's choice, and stands.
         let mut screen = away();

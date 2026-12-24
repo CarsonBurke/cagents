@@ -82,6 +82,25 @@ pub fn may_be_asleep(reachability: Option<Reachability>, message: &str) -> bool 
             || message.contains(&UnreachableReason::PeerOffline.to_string()))
 }
 
+/// Whether `message`, with which a device that was just found awake couldn't
+/// be used, fits one still getting ready: its SSH server hung up before any
+/// login, or nothing there answered yet.
+#[cfg(feature = "ui")]
+pub fn may_be_waking(reachability: Option<Reachability>, message: &str) -> bool {
+    const HUNG_UP: [&str; 5] = [
+        "Connection closed by",
+        "Connection reset by",
+        "kex_exchange_identification",
+        "ssh_exchange_identification",
+        "banner exchange",
+    ];
+    match reachability {
+        Some(Reachability::Unresponsive) => true,
+        Some(Reachability::Unreachable) => HUNG_UP.iter().any(|hung_up| message.contains(hung_up)),
+        None => false,
+    }
+}
+
 pub fn reachability_kind(error: &io::Error) -> Option<Reachability> {
     if unreachable(error).is_some() {
         Some(Reachability::Unreachable)
