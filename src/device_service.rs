@@ -2729,6 +2729,15 @@ fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
         .map_err(|error| ready_error(error, crate::device::is_remote()))
 }
 
+/// [`ready_client`] for an action a person asked for, on the selected
+/// device's explicit-action transport.
+#[cfg(feature = "ui")]
+fn ready_client_for_explicit_action() -> Result<crate::control::ControlClient, ReadyError> {
+    crate::terminal::connect_ready_daemon_for_explicit_action()
+        .map(|ready| ready.client)
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
 /// A device's connection failure stays typed, so a caller can say which
 /// side to update or that the connection was lost. This computer's own
 /// daemon keeps its rebuild guidance.
