@@ -2498,9 +2498,18 @@ pub(super) fn editable_document_view<'a>(
                 }
                 let action = match &press.key {
                     // Control on a Mac too, as in Xcode: Spotlight takes
-                    // Command+Space.
+                    // Command+Space. Option+Escape below is for whoever
+                    // switches input sources with Control+Space.
                     Key::Character(character)
                         if character.as_str() == " " && press.modifiers.control() =>
+                    {
+                        Some(EditorLspAction::Complete)
+                    }
+                    Key::Named(Named::Escape)
+                        if cfg!(target_os = "macos")
+                            && press.modifiers.alt()
+                            && !press.modifiers.control()
+                            && !press.modifiers.logo() =>
                     {
                         Some(EditorLspAction::Complete)
                     }

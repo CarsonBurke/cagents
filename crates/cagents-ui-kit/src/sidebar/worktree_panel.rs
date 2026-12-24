@@ -3952,6 +3952,9 @@ fn changes_footer<'a>(
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
     let continues_without_commit = continuing && source.staged_count == 0;
+    // With nothing chosen, the commit takes everything the view lists.
+    let commits_all = !amending && source.commits_all();
+    let (commit_all_files, leaves_out_repository) = source.commit_all_extent();
     let can_commit = !modal_open
         && !source.busy()
         && (continues_without_commit || !draft.subject.trim().is_empty())
@@ -3960,12 +3963,17 @@ fn changes_footer<'a>(
         } else if amending {
             source.head_oid.is_some() && source.conflict_count() == 0 && !amends_another
         } else {
-            source.has_commit_content()
+            source.has_commit_content() || commits_all
         });
     let commit_action = if continuing {
         SidebarAction::ContinueOperation {
             key: key.clone(),
             kind: OperationKind::Rebase,
+        }
+    } else if commits_all {
+        SidebarAction::CommitAll {
+            key: key.clone(),
+            message: message.to_owned(),
         }
     } else {
         SidebarAction::Commit {
@@ -4067,12 +4075,18 @@ fn changes_footer<'a>(
             });
     }
 
-    let commit_label = if continuing {
-        "Continue rebase"
+    let commit_all_label = match commit_all_files {
+        1 => "Commit 1 file".to_owned(),
+        files => format!("Commit {files} files"),
+    };
+    let commit_label: Cow<'static, str> = if continuing {
+        "Continue rebase".into()
     } else if amending {
-        "Amend commit"
+        "Amend commit".into()
+    } else if commits_all {
+        commit_all_label.clone().into()
     } else {
-        "Commit"
+        "Commit".into()
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
     let commit_hint = if !has_subject && !continues_without_commit {
@@ -4094,6 +4108,12 @@ fn changes_footer<'a>(
             Some(OperationKind::Revert) => "Nothing to commit; skip this revert",
             _ => "Nothing to commit; skip this cherry-pick",
         }
+    } else if commits_all {
+        if leaves_out_repository {
+            "Nothing is staged; commit every changed file except the repositories inside this one"
+        } else {
+            "Nothing is staged; commit every changed file"
+        }
     } else if !source.has_commit_content() && !amending {
         "Stage changes to commit"
     } else if !amending
@@ -4111,8 +4131,10 @@ fn changes_footer<'a>(
         "The last commit has changed"
     } else if !can_commit && amending && source.head_oid.is_none() {
         "No commit to amend"
+    } else if amending {
+        "Amend commit"
     } else {
-        commit_label
+        "Commit"
     };
     // The subject and description fields commit on the platform's command
     // modifier with Enter.
@@ -4128,8 +4150,9 @@ fn changes_footer<'a>(
             "Commit"
         })
         .instead("Amend commit", amending)
+        .instead(commit_all_label, commits_all)
         .icon(Icon::Commit)
-        .name(commit_label)
+        .name(commit_label.clone())
         .description(format!("Shortcut: {commit_chord}"))
         .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
         .on_press_maybe(can_commit.then_some(commit_action)),

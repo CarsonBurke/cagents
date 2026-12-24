@@ -2,6 +2,7 @@
 //! worktree rows, and the confirmations they open.
 use super::*;
 use crate::model::ChannelId;
+use cagents_source_control::{CommitAll, commit_all};
 use sidebar::{
     SelectionIntent, SelectionRow,
     navigation::{Activation, Current},
@@ -87,7 +88,12 @@ impl Cagents {
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => Activation::project_heading(project),
+            Some(Current::Project(project)) => Activation::project_heading(
+                project,
+                self.sidebar_state
+                    .worktree_display(project.id)
+                    .shows_checkouts(),
+            ),
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -554,6 +560,9 @@ impl Cagents {
             SidebarAction::WindowMenu => Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ShowWindowMenu)),
             SidebarAction::ReorderMember { project, source, before } => self.reorder_sidebar_member(project, source, before),
             SidebarAction::ReorderProject { project, before } => self.reorder_sidebar_project(project, before),
+            SidebarAction::ReviewRequest { id, revision } => {
+                self.update_automation_approval(automation_approval::Action::Open { id, revision })
+            }
             SidebarAction::CancelWorktreeOperation(id) => self.cancel_worktree_operation(id),
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),
@@ -988,6 +997,37 @@ impl Cagents {
                     request,
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
+            }
+            SidebarAction::CommitAll { key, message } => {
+                let Some((selection, shown)) = self
+                    .source_control_model(&key)
+                    .map(|source| (source.commit_all_selection(), source.shown_checkout()))
+                    .filter(|(selection, _)| !selection.is_empty())
+                else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let commit_revision =
+                    self.sidebar_state.submitted_commit_revision(&key, &message, false);
+                let Some(operation) = self.begin_mutation(&key, MutationKind::Commit, commit_revision) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let worktree = key.canonical_path.clone();
+                self.mutation_work(key, operation, MutationOperation::Commit, move |cancellation| {
+                    match commit_all(
+                        worktree,
+                        message,
+                        selection,
+                        Some(shown),
+                        cancellation,
+                        cagents_source_control::answer_repository,
+                    ) {
+                        CommitAll::Refused(reason) => commit_report(Err(reason)),
+                        CommitAll::NotStaged(staged) => {
+                            (mutation_report(MutationOperation::Stage, staged), false)
+                        }
+                        CommitAll::Ran(outcome) => commit_report(outcome),
+                    }
+                })
             }
             SidebarAction::Push {
                 key,

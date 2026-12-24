@@ -232,7 +232,9 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                     area: ChangeArea::Untracked,
                     kind: ChangeKind::Untracked,
                     conflict: None,
-                    submodule: false,
+                    // Every untracked file is listed by name, so a folder is
+                    // another repository, which Git lists but doesn't enter.
+                    submodule: path.ends_with(b"/"),
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,

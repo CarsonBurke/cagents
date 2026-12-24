@@ -12770,6 +12770,12 @@ fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
     let missing = create(&elsewhere).err().unwrap();
     assert!(missing.contains(linked.to_str().unwrap()), "{missing}");
 
+    // So may the default folder, through a link: signing in can't make it.
+    std::os::unix::fs::symlink(&linked, &home).unwrap();
+    let missing = create(&launch).err().unwrap();
+    assert!(missing.contains(home.to_str().unwrap()), "{missing}");
+    std::fs::remove_file(&home).unwrap();
+
     // A saved chat's folder went missing, which signing in may not bring back.
     launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());
     let missing = create(&launch).err().unwrap();

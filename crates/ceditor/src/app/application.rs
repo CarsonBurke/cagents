@@ -1349,6 +1349,7 @@ impl Application for Editor {
                         | SidebarAction::CommitMessageChanged { key, .. }
                         | SidebarAction::AmendChanged { key, .. }
                         | SidebarAction::Commit { key, .. }
+                        | SidebarAction::CommitAll { key, .. }
                         | SidebarAction::Push { key, .. }
                         | SidebarAction::Fetch { key, .. }
                         | SidebarAction::TogglePullChoice { key }
@@ -1497,6 +1498,52 @@ impl Application for Editor {
                                 },
                                 move |result| Message::DiscardUndone(id, undo, result),
                             )
+                        }
+                        SidebarAction::CommitAll { message, .. } => {
+                            let Some((selection, shown)) = self
+                                .tab(id)
+                                .and_then(|tab| tab.sidebar.source_control.as_ref())
+                                .map(|source| {
+                                    (source.commit_all_selection(), source.shown_checkout())
+                                })
+                                .filter(|(selection, _)| !selection.is_empty())
+                            else {
+                                return Task::none();
+                            };
+                            let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
+                            else {
+                                return Task::none();
+                            };
+                            cosmic::task::future(async move {
+                                let submitted = message.clone();
+                                let result =
+                                    tokio::task::spawn_blocking(move || {
+                                        match commit_all(
+                                            worktree,
+                                            message,
+                                            selection,
+                                            Some(shown),
+                                            &CancellationToken::default(),
+                                            cagents_source_control::answer_within_limit,
+                                        ) {
+                                            CommitAll::Refused(reason) => Err(reason),
+                                            CommitAll::NotStaged(staged) => {
+                                                Err(sidebar::mutation_report(
+                                                    sidebar::MutationOperation::Stage,
+                                                    staged,
+                                                )
+                                                .map_or_else(String::new, |report| {
+                                                    report.into_single_text(None)
+                                                }))
+                                            }
+                                            CommitAll::Ran(outcome) => outcome,
+                                        }
+                                    })
+                                    .await
+                                    .map_err(|error| error.to_string())
+                                    .and_then(|result| result);
+                                Message::Committed(id, submitted, result)
+                            })
                         }
                         SidebarAction::Commit { message, amend, .. } => {
                             let shown = self.tab(id).and_then(|tab| {

@@ -3516,8 +3516,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if let Some(head) = self.resolve_head(repository, cancellation)? {
             return Ok(BaseRevision::object_id(head.to_string())?);
         }
+        if refs.local.is_empty() && refs.remote.is_empty() {
+            return Err(match remote.or(remotes.first()) {
+                None => ValidationError::NoCommits,
+                Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+            }
+            .into());
+        }
         Err(ValidationError::InvalidBase(
-            "No default branch or commit exists; create an initial commit or specify a base".into(),
+            "No default branch was found; choose the branch to start from".into(),
         )
         .into())
     }
