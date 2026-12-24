@@ -76,7 +76,7 @@ const BUNDLED: &[&str] = &[
     // The last answer shows the result, with pictures of a visible change.
     "afc4f004d39feb54edc41d2916148d603b20f229fd703d1f3b62fcd8520f5073",
     // A chat goes on when the agents it started end.
-    "81c575738b740685c630d158953e968ddbd2973cdba2a3d52d470ed663c448d6",
+    "8adb1476f72c8690cc8225b13ef08a6df437d2e7b681d1b83cffa909e176be14",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
