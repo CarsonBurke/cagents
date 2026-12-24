@@ -146,6 +146,37 @@ impl Daemon {
         )
     }
 
+    /// A Claude chat in `conversation` whose helper process a script plays. It
+    /// is up and idle, and can be told what cagents itself sends.
+    pub(in crate::host::work) fn scripted(
+        &self,
+        conversation: &str,
+    ) -> (Chat, crate::chat::runtime::ScriptedHelper) {
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(self.host.proof().clone()),
+            terminal: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+            owned_codex_listener: None,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe::shell("/".into()).unwrap(),
+                session_id: Some(conversation.to_owned()),
+                draft_model: None,
+            },
+        };
+        let (mut chat, helper) =
+            Chat::fixture_scripted(&source, Err("fixture has no account".into()));
+        chat.fixture_opens_frames();
+        {
+            let mut script = helper.script.lock().unwrap();
+            script.confirmed_session = Some(conversation.to_owned());
+            script.session_id = Some(conversation.to_owned());
+        }
+        chat.refresh_retained_state().unwrap();
+        (chat, helper)
+    }
+
     pub(in crate::host::work) fn host_chat(
         &self,
         provider: Provider,
@@ -806,6 +837,34 @@ fn a_session_that_started_another_conversation_has_moved_on() {
     assert_eq!(daemon.makers(), [session]);
 }
 
+/// Its provider reports a chat idle before it has come up and after it failed
+/// all the same.
+#[test]
+fn a_holder_is_idle_only_when_nothing_says_otherwise() {
+    let mut daemon = Daemon::new();
+    let (chat, helper) = daemon.scripted(FIRST);
+    let reports = |starting, failure: Option<&str>| {
+        let mut script = helper.script.lock().unwrap();
+        script.starting = starting;
+        script.failure = failure.map(str::to_owned);
+        drop(script);
+        chat.refresh_retained_state().unwrap();
+    };
+    let session = daemon.host_chat(
+        Provider::Claude,
+        FIRST,
+        &daemon.root.join("app"),
+        chat.clone(),
+    );
+    append(&daemon.claude(FIRST), &pushed(1));
+    daemon.turn(session);
+    assert_eq!(daemon.holder().state, Standing::Idle);
+    reports(true, None);
+    assert_eq!(daemon.holder().state, Standing::Starting);
+    reports(false, Some("The provider refused the request"));
+    assert_eq!(daemon.holder().state, Standing::Failed);
+}
+
 #[test]
 fn a_closed_sessions_work_goes_with_its_conversation() {
     let mut daemon = Daemon::new();
@@ -989,6 +1048,102 @@ fn a_commit_is_work_on_the_branch_checked_out_then() {
     );
 }
 
+/// Claude writes `file`.
+fn wrote(minute: u64, file: &Path) -> String {
+    called(
+        minute,
+        file.parent().unwrap(),
+        "Write",
+        json!({"file_path": file}),
+        json!({"content": "", "is_error": false}),
+    )
+}
+
+/// A daemon where one chat pushed `fix/login` and a reviewer then wrote `file`
+/// there, in a project that ignores `*.notes`.
+fn pushed_then_wrote(file: &str, prepare: impl FnOnce(&Daemon)) -> (Daemon, [TerminalId; 2]) {
+    let mut daemon = Daemon::new();
+    append(&daemon.repository().join("info/exclude"), "*.notes\n");
+    prepare(&daemon);
+    daemon.checked_out_since(1);
+    let maker = daemon.open(Provider::Claude, FIRST);
+    append(&daemon.claude(FIRST), &pushed(2));
+    daemon.turn(maker);
+    let reviewer = daemon.open(Provider::Claude, SECOND);
+    append(
+        &daemon.claude(SECOND),
+        &wrote(5, &daemon.login().join(file)),
+    );
+    daemon.turn(reviewer);
+    (daemon, [maker, reviewer])
+}
+
+#[test]
+fn an_ignored_file_does_not_take_the_pull_request() {
+    let (daemon, [maker, _]) = pushed_then_wrote("review.notes", |_| ());
+    assert_eq!(daemon.makers(), [maker]);
+    assert!(daemon.is_surely_held());
+}
+
+#[test]
+fn a_reviewer_who_edits_a_real_file_holds_it() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("login.rs", |_| ());
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+    assert!(!daemon.is_surely_held());
+}
+
+#[test]
+fn a_tracked_file_matching_an_ignore_rule_still_counts() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("release.notes", |daemon| {
+        append(&daemon.login().join("release.notes"), "First\n");
+        git(&daemon.login(), &["add", "-f", "release.notes"]);
+    });
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+}
+
+#[test]
+fn an_edit_counts_when_git_cannot_say_what_is_ignored() {
+    let (daemon, [maker, reviewer]) = pushed_then_wrote("review.notes", |daemon| {
+        let index = daemon.repository().join("worktrees/login/index");
+        std::fs::write(index, "damaged").unwrap();
+    });
+    assert_eq!(daemon.makers(), [reviewer, maker]);
+}
+
+#[test]
+fn an_ignored_and_a_real_file_changed_together_count() {
+    let mut daemon = Daemon::new();
+    append(&daemon.repository().join("info/exclude"), "*.notes\n");
+    daemon.checked_out_since(1);
+    let session = daemon.open(Provider::Codex, FIRST);
+    let changed = |minute: u64, names: &[&str]| {
+        let changes = names
+            .iter()
+            .map(|name| {
+                let path = daemon.login().join(name);
+                (path.to_str().unwrap().to_owned(), json!({}))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        completed(
+            minute,
+            json!({"type": "FileChange", "status": "completed", "changes": changes}),
+        )
+    };
+    let (ignored, both) = (
+        changed(2, &["review.notes"]),
+        changed(3, &["login.rs", "review.notes"]),
+    );
+    append(
+        &daemon.codex(FIRST),
+        &(daemon.thread(0, FIRST, json!({})) + &ignored),
+    );
+    daemon.turn(session);
+    assert_eq!(daemon.holder_of("fix/login"), None);
+    append(&daemon.codex(FIRST), &both);
+    daemon.turn(session);
+    assert_eq!(daemon.holder().last_at_unix_ms, at(3));
+}
+
 /// Without the line that says where a push went, it is the repository its
 /// command ran in that counts, not the conversation's.
 #[test]
@@ -1052,7 +1207,7 @@ fn work_the_daemon_recorded_itself_counts_too() {
         by_subagent: false,
         origin: super::super::transcript::Origin {
             at_unix_ms: Some(at(1)),
-            directory: None,
+            ..Default::default()
         },
     };
     daemon.work.save_recorded(&daemon.host, session, &[found]);

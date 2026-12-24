@@ -4457,7 +4457,10 @@ fn upgrade_gate_requires_all_hundred_saved_panes_and_preserves_their_composers()
     runtime.disconnected = true;
     runtime.error = Some("Upgrade replacement changed configuration".into());
     let reason = app.startup_pane_check().unwrap_err();
-    let title = app.card_display_title(app.card_state(card).unwrap());
+    // As its tab does, which numbers panes titled alike.
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
     assert!(
         reason.starts_with(&format!(
             "1 saved pane could not reconnect: \u{201c}{title}\u{201d}."
@@ -6388,6 +6391,37 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
     assert_eq!(runtime.sought, Some(0));
     assert!(runtime.commands.in_flight().unwrap().seeks());
+}
+
+/// The newest window comes for one the chat went on without, unless they
+/// went to read elsewhere before it was asked for.
+#[test]
+fn the_newest_window_comes_only_for_one_who_still_catches_up() {
+    for stays in [true, false] {
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.scroll_memory.request_edge(None, scroll::Edge::End);
+        runtime.scroll_memory.catch_up();
+        runtime.deferred_page = Some(HistoryNavigation::CatchUp);
+        if !stays {
+            runtime.scroll_memory.land(45, 0.0);
+        }
+        drop(app.resume_history_navigation(target));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert_eq!(
+            runtime
+                .commands
+                .in_flight()
+                .and_then(|pending| pending.page),
+            stays.then_some(view::Page::Latest)
+        );
+    }
 }
 
 #[test]

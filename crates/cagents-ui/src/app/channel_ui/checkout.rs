@@ -1594,6 +1594,19 @@ mod tests {
         pane
     }
 
+    /// An editor on a file in `folder`, as opening the file makes it.
+    fn file_pane(folder: &Path) -> CardState {
+        let mut pane = strip_pane(folder);
+        pane.kind = CardKind::Repository(crate::model::RepositoryView {
+            project: ProjectId::new(),
+            repository: folder.to_path_buf(),
+            worktree: folder.to_path_buf(),
+            selected_file: Some("main.rs".into()),
+            reveal: None,
+        });
+        pane
+    }
+
     impl Fixture {
         /// The window holds the daemon's model, so adoption may run.
         fn connect(&mut self) {
@@ -2728,6 +2741,163 @@ mod tests {
             fixture.app.sidebar_focus(),
             crate::sidebar::SidebarFocus::Repository { worktree: gone }
         );
+    }
+
+    /// An editor names the worktree its file is from, which may still be
+    /// there when its channel's own isn't: its inspector shows that
+    /// worktree's changes, not that the channel's was removed. A terminal in
+    /// the same channel, and an editor whose own worktree is gone or can't
+    /// be confirmed, still say so.
+    #[test]
+    fn an_editor_in_a_removed_worktrees_channel_shows_its_own_worktree() {
+        use super::super::super::pull_request_ui::WorkScope;
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let gone = PathBuf::from("/nonexistent/feature-two");
+        let missing = fixture.channel(1, Some(&gone));
+        let held = fixture.channel(2, Some(&linked));
+        let shown = file_pane(&linked);
+        let stale = file_pane(&gone);
+        let unlisted = file_pane(Path::new("/nonexistent/feature-three"));
+        let terminal = strip_pane(&linked);
+        let refused = file_pane(&linked.join("src"));
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        for (id, cards) in [
+            (missing, vec![shown.id, stale.id, unlisted.id, terminal.id]),
+            (held, vec![refused.id]),
+        ] {
+            durable
+                .channels
+                .iter_mut()
+                .find(|channel| channel.id == id)
+                .unwrap()
+                .cards = cards;
+        }
+        durable.active_channel = Some(missing);
+        durable.focused = Some(shown.id);
+        durable.cards = vec![
+            shown.clone(),
+            stale.clone(),
+            unlisted.clone(),
+            terminal.clone(),
+            refused.clone(),
+        ]
+        .into();
+        // The registry holds the second channel's worktree, though it is
+        // listed.
+        fixture.app.shared_views.refused_saved_checkouts.insert(
+            crate::workspace_model::views::Scope::Channel(held),
+            crate::app::shared_views::CheckoutRefusal::Failed {
+                error: "not confirmed".into(),
+                present: true,
+            },
+        );
+        fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        fixture.app.index_cards();
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+
+        assert_eq!(
+            fixture.app.work_summary(shown.id).scope,
+            WorkScope::Focus,
+            "the editor's worktree is listed"
+        );
+        for (pane, of) in [
+            (&stale, missing),
+            (&unlisted, missing),
+            (&terminal, missing),
+            (&refused, held),
+        ] {
+            assert!(
+                matches!(
+                    fixture.app.work_summary(pane.id).scope,
+                    WorkScope::Removed(ref removed) if removed.channel == of
+                ),
+                "{:?}",
+                pane.kind
+            );
+        }
+
+        // The channel still binds nothing; the editor's inspector pins its
+        // own worktree over that.
+        assert_eq!(
+            fixture.app.sidebar_focus(),
+            crate::sidebar::SidebarFocus::Removed
+        );
+        fixture.app.open_pane_inspector_now(shown.id);
+        assert_eq!(fixture.app.inspector_panel_pin(), Some(linked));
+    }
+
+    /// An editor names its file's folder, so its inspector shows the listed
+    /// checkout around that: the nearest one, and never the repository around
+    /// a nested worktree that is gone.
+    #[test]
+    fn an_editors_inspector_shows_the_worktree_around_its_file() {
+        use super::super::super::pull_request_ui::WorkScope;
+        let mut fixture = fixture();
+        let main = fixture.main.path().to_path_buf();
+        let nested = main.join(".worktrees/nested");
+        let gone = main.join(".worktrees/gone");
+        let project = fixture.project;
+        let worktrees = |app: &mut Cagents, change: &dyn Fn(&mut Vec<SidebarWorktree>)| {
+            let row = app
+                .sidebar_model
+                .projects
+                .iter_mut()
+                .find(|row| row.id == project)
+                .unwrap();
+            change(&mut row.worktrees);
+            drop(app.refresh_sidebar_worktree_panes());
+        };
+        let row =
+            SidebarWorktree::from_durable(WorktreeId::new(), nested.clone(), Some("nested".into()));
+        worktrees(&mut fixture.app, &|rows: &mut Vec<SidebarWorktree>| {
+            rows.push(row.clone());
+        });
+        let missing = fixture.channel(1, Some(&gone));
+        let in_main = file_pane(&main.join("src/app"));
+        let in_nested = file_pane(&nested.join("src"));
+        let in_gone = file_pane(&gone.join("src"));
+        let panes = [in_main.id, in_nested.id, in_gone.id];
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == missing)
+            .unwrap()
+            .cards = panes.to_vec();
+        durable.active_channel = Some(missing);
+        durable.focused = Some(in_main.id);
+        durable.cards = vec![in_main.clone(), in_nested.clone(), in_gone.clone()].into();
+        fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        fixture.app.index_cards();
+
+        // What the panels are pinned to and what the inspector acts on.
+        let shows = |app: &mut Cagents, card: CardId, worktree: Option<&Path>| {
+            drop(app.workspace.focus(card));
+            app.open_pane_inspector_now(card);
+            app.sync_pane_inspectors();
+            let scope = app.work_summary(card).scope;
+            assert_eq!(scope == WorkScope::Focus, worktree.is_some(), "{scope:?}");
+            assert_eq!(app.inspector_panel_pin().as_deref(), worktree);
+            assert_eq!(
+                app.pane_worktree_key(card, &scope)
+                    .map(|key| key.canonical_path)
+                    .as_deref(),
+                worktree
+            );
+        };
+        shows(&mut fixture.app, in_main.id, Some(&main));
+        shows(&mut fixture.app, in_nested.id, Some(&nested));
+        shows(&mut fixture.app, in_gone.id, None);
+
+        // Removed while the window is open, it is gone too.
+        worktrees(&mut fixture.app, &|rows: &mut Vec<SidebarWorktree>| {
+            rows.retain(|row| row.path != nested);
+        });
+        shows(&mut fixture.app, in_nested.id, None);
+        shows(&mut fixture.app, in_main.id, Some(&main));
     }
 
     /// A listing records each worktree's branch, so it outlives the worktree.

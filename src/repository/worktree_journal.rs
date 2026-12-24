@@ -814,10 +814,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             && missing_registration(worktree, &journal.request.destination))
                 })
             {
-                return Err(ValidationError::InvalidBranch(format!(
-                    "Branch is already checked out at {}; no branch was changed",
-                    worktree.path.display()
-                ))
+                return Err(ValidationError::BranchCheckedOut {
+                    branch: journal.request.branch.as_str().to_owned(),
+                    path: worktree.path.clone(),
+                    missing: !worktree.path.exists(),
+                }
                 .into());
             }
             // Fetch is a mutation too: journal its intention before updating any
@@ -831,79 +832,35 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     ValidationError::Io(format!("journal write failed: {error}"))
                 })?;
             if let Some(consent) = &journal.pr_checkout {
-                self.fetch_reviewed_pr_creation_head(
-                    &journal.request,
-                    consent,
-                    &lease,
-                    cancellation,
-                )?;
+                self.fetch_reviewed_pr_creation_head(&journal.request, consent, cancellation)?;
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
-                // A tag with a remote ref's spelling is not a cached branch.
-                let cache_check = self
-                    .git_read(
-                        &journal.request.repository,
-                        ["show-ref", "--verify", "--quiet", "--", reference.as_str()],
-                    )
-                    .env("GIT_NO_LAZY_FETCH", "1");
-                let cache_output = self.run(&cache_check, cancellation)?;
-                let cached = if cache_output.success {
-                    true
-                } else if cache_output.exit_code == Some(1) {
-                    false
-                } else {
-                    return Err(git_failure(&cache_check, cache_output).into());
+                let base = base_refresh::RemoteBase {
+                    reference,
+                    track: journal.request.track,
                 };
-                if journal.request.track || !cached {
-                    let remotes = self.remotes(&journal.request.repository, cancellation)?;
-                    let (remote, branch) = remotes
-                        .iter()
-                        .filter_map(|remote| {
-                            reference
-                                .strip_prefix(&format!("refs/remotes/{}/", remote.name))
-                                .map(|branch| (&remote.name, branch))
-                        })
-                        .max_by_key(|(remote, _)| remote.len())
-                        .ok_or_else(|| {
-                            ValidationError::InvalidBase(format!(
-                                "No configured remote owns {reference}"
-                            ))
-                        })?;
-                    let _remote =
-                        self.checked_remote(&journal.request.repository, remote, cancellation)?;
-                    ValidatedBranchName::parse(branch)?;
-                    // `--refmap=`: the refspec names the one cache this
-                    // creation reads, and the remote's configured mapping
-                    // must not also rewrite whatever other refs it routes the
-                    // fetched branch to.
-                    let mut fetch = self.git_mutation(
-                        &journal.request.repository,
-                        [
-                            "fetch",
-                            "--no-tags",
-                            "--no-recurse-submodules",
-                            "--refmap=",
-                            "--end-of-options",
-                            remote.as_str(),
-                            &format!("+refs/heads/{branch}:{reference}"),
-                        ],
-                    );
-                    fetch.inherited_lease = Some(inherited_worktree_lease(&lease)?);
-                    if let Err(failure) = self.run_checked(&fetch, cancellation) {
-                        if !cached || cancellation.is_cancelled() {
-                            return Err(failure.into());
-                        }
-                        remote_refresh_warning = Some(format!(
-                            "Remote refresh failed; using cached {reference}: {}",
-                            failure.reported_detail()
-                        ));
-                        // The outcome's warnings are what the app shows, so
-                        // say which ref the worktree was created from.
-                        let mut warning = failure;
-                        warning.message = format!(
-                            "Could not refresh {reference}; created from its last fetched commit"
-                        );
-                        journal.warnings.push(warning);
-                    }
+                if let Some(mut failure) = self.refresh_base(
+                    &journal.request.repository,
+                    &journal.common_dir,
+                    &base,
+                    cancellation,
+                )? {
+                    remote_refresh_warning = Some(format!(
+                        "Remote refresh failed; using cached {reference}: {}",
+                        failure.reported_detail()
+                    ));
+                    let name = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
+                    let reason = if failure.kind == ProcessFailureKind::TimedOut {
+                        // What Git said until then isn't why it was stopped.
+                        failure.stderr.clear();
+                        format!("Fetching {name} took too long")
+                    } else {
+                        format!("Couldn't fetch {name}")
+                    };
+                    failure.message =
+                        format!("{reason}, so this starts from the copy fetched earlier");
+                    // The app shows the first in its notice and the rest on
+                    // demand, and this one says what the worktree holds.
+                    journal.warnings.insert(0, failure);
                 }
             }
             // Resolve exact typed refs before peeling their objects. A full ref
@@ -1374,8 +1331,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
         } else {
             journal.state = WorktreeOperationState::OutcomeUnknown;
+            journal.detail = unfinished_detail(journal, &residual);
             journal.outcome = Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
-            journal.detail = "Partial or unowned state; inspect manually, do not retry".into();
         }
     }
 
@@ -1555,4 +1512,33 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// What a creation that stopped partway left, and the way on from it. The
+/// journal keeps this branch and folder together to itself, so either has to
+/// change. Git's reason comes from the warnings, which every settlement of the
+/// journal finds unchanged.
+fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState) -> String {
+    let request = &journal.request;
+    let reason = journal
+        .warnings
+        .iter()
+        .skip(request.resolution_warnings.len())
+        .next_back()
+        .map(|failure| format!(" ({})", failure.reported_detail()))
+        .unwrap_or_default();
+    if residual.branch_exists
+        && residual.registered_worktree.is_none()
+        && residual.destination == DestinationResidualState::Absent
+    {
+        format!(
+            "The branch {} was left without a worktree. Create the worktree under another name, or choose another destination to use that branch.{reason}",
+            request.branch.as_str()
+        )
+    } else {
+        format!(
+            "The worktree wasn't finished. If {} exists, check it for anything you need, then create the worktree under another name.{reason}",
+            request.destination.display()
+        )
+    }
 }

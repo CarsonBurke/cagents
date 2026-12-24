@@ -5414,8 +5414,35 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     handle.set_interest(true, true).unwrap();
     assert!(matches!(next(), Wake::Changed), "what it holds is shown");
     assert!(matches!(next(), Wake::Changed), "and then what it reads");
+    assert!(!handle.is_behind());
     drop(handle);
     worker.join().unwrap();
+}
+
+#[test]
+fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
+    let reads = Reads::new(
+        Arc::new(Publications::new(Snapshot::default())),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let visible = AtomicBool::new(false);
+    assert!(!reads.left_behind());
+    reads.fall_behind();
+    assert!(reads.left_behind(), "a read is to be made");
+    reads.mark_due();
+    assert!(!reads.left_behind(), "one is");
+    {
+        let mut state = reads.state();
+        state.due = false;
+        state.pending = Some(SentRead { id: 1, hidings: 0 });
+    }
+    assert!(!reads.left_behind(), "one is on its way");
+    assert!(!reads.catch_up(&visible), "answered out of sight");
+    assert!(reads.state().behind);
+    visible.store(true, Ordering::Release);
+    assert!(reads.catch_up(&visible));
+    assert!(!reads.state().behind);
+    assert!(!reads.catch_up(&visible), "it was already caught up");
 }
 
 #[test]

@@ -94,6 +94,37 @@ fn an_unloaded_codex_child_does_not_count_as_live_mobile_work() {
 }
 
 #[test]
+fn a_plan_is_put_away_as_on_the_desktop() {
+    use chat::PlanState::{Active, Done};
+    let mut snapshot = snapshot(Vec::new());
+    let mut steps = |states: &[chat::PlanState], turn, busy| {
+        snapshot.plan = states
+            .iter()
+            .map(|status| chat::PlanStep {
+                text: "Fix it".into(),
+                status: *status,
+            })
+            .collect();
+        snapshot.plan_turn = Some(1);
+        snapshot.turn_generation = turn;
+        snapshot.busy = busy;
+        conversation_state(&snapshot).plan.len()
+    };
+    assert_eq!(steps(&[Done, Done], 1, false), 2, "through its own turn");
+    assert_eq!(
+        steps(&[Done, Done], 2, true),
+        0,
+        "finished before this turn"
+    );
+    assert_eq!(steps(&[Done, Active], 2, true), 2, "may be taken up again");
+    assert_eq!(steps(&[Done, Active], 2, false), 0, "wasn't taken up");
+
+    // A plan whose turn isn't known shows.
+    snapshot.plan_turn = None;
+    assert_eq!(conversation_state(&snapshot).plan.len(), 2);
+}
+
+#[test]
 fn a_watch_starts_with_everything_and_then_streams_text_as_appends() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
     let first = mirror

@@ -81,6 +81,6 @@ You are a senior app developer tasked with creating a great Agent Development En
   - If you need live testing with an agent (fixture isn't sufficient) you must use the cheapest model, such as haiku/luna on low reasoning.
 - Fixtures, fake providers and the development runner are yours to maintain, like product code. When one is missing a state, is flaky, leaks processes or refuses a legitimate use, fix or extend it in your PR rather than working around it, and leave it easier for the next agent. Point fixture providers at their own config directory; never write fixture files into the real `~/.claude` or `~/.codex`.
 - For browser or feature-boundary changes, run `check:isolation` before landing, then on `main` verify `test:ui`, `test:cef`, and the unavailable-browser fallback path.
-- Use `mise run fmt:check` after Rust edits (`mise run fmt` rewrites). It checks Cargo roots and the Rust source trees hidden behind `include!` macros. `mise run ci` runs what GitHub CI runs, except its Rust lanes.
+- Use `mise run fmt:check` after Rust edits (`mise run fmt` rewrites). It checks the files changed since `origin/main`, untracked ones included, in a moment; `-- --all` checks the whole workspace, as GitHub does on `main`. `mise run ci` runs what GitHub CI runs, except its Rust lanes.
 
 The full runner option reference, test lanes, resource guidance, and troubleshooting are in `docs/development.md`.

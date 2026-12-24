@@ -160,6 +160,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         owns_session: instance.owns_session,
         launch_requests: instance.requests.clone(),
         launch_notice: instance.notice.clone(),
+        protect_folders: cagents::worktree_cleanup::complete_standalone_editor_protection,
         window: (window_size, window_maximized),
     };
     type Shell = Cosmic<app::Editor>;

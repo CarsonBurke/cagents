@@ -113,9 +113,9 @@ impl State {
     }
 }
 
-/// How tall a terminal pane's requests may grow: one request and the edge
-/// of the next.
-const TERMINAL_REQUEST_CEILING: f32 = 180.0;
+/// How tall a terminal pane's requests may grow while there are several: one
+/// whose text wraps, and the edge of the next.
+const TERMINAL_REQUESTS_CEILING: f32 = 240.0;
 
 /// The most pending requests of one project a window reads. An agent asks
 /// for scheduled work rarely, and each is reviewed on its own.
@@ -867,7 +867,12 @@ pub(super) fn automation_request_heads_view<'a>(
             .height(Length::Shrink),
             design::base,
         ))
-        .max_height(TERMINAL_REQUEST_CEILING)
+        // One alone shows whole, button included, where the pane has room.
+        .max_height(if requests.len() == 1 {
+            f32::INFINITY
+        } else {
+            TERMINAL_REQUESTS_CEILING
+        })
         .into(),
     )
 }
@@ -3630,6 +3635,43 @@ mod tests {
                 (Context, "Tag.".to_owned()),
             ]
         );
+    }
+
+    /// In a narrow pane a request's text wraps, and its button still shows.
+    #[test]
+    fn a_terminals_only_request_shows_whole_however_narrow_its_pane() {
+        use iced::advanced::{layout, widget::Tree};
+        let height = |mut element: Element<'_, Message>, width| {
+            let mut tree = Tree::new(element.as_widget());
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &crate::app::tests::headless_renderer(),
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 900.0)),
+                )
+                .size()
+                .height
+        };
+        let request = |id| AutomationRequestProps {
+            id: uuid::Uuid::from_u128(id),
+            revision: 1,
+            heading: "Approve scheduled work: Read the issues opened since yesterday".into(),
+            review_name: "Review the request".into(),
+            schedule: "Schedule: Weekdays at 08:30 (America/Vancouver)".into(),
+            runs: "Runs with Claude Code in a new chat, in the project's own folder".into(),
+            can_review: true,
+        };
+        let width = 200.0;
+        let card = height(
+            automation_request_card_view(&request(1)),
+            width - 2.0 * space::S,
+        );
+        assert!(card > 180.0, "the text wraps: {card}");
+        let alone = height(automation_request_heads_view(&[request(1)]).unwrap(), width);
+        assert!(alone >= card, "{alone} cuts off a card of {card}");
+        let two = automation_request_heads_view(&[request(1), request(2)]).unwrap();
+        assert!(height(two, width) <= TERMINAL_REQUESTS_CEILING);
     }
 
     /// The review says when what is shown can't be saved, or can't be

@@ -509,8 +509,8 @@ impl Cagents {
                         ..
                     } => pull_requests
                         .iter()
-                        .map(|(pull_request, checks)| {
-                            SidebarPullRequest::from_github(loaded.project.id, pull_request, checks)
+                        .map(|(pull_request, _)| {
+                            SidebarPullRequest::from_github(loaded.project.id, pull_request)
                                 .read_by(*read)
                         })
                         .collect(),
@@ -699,13 +699,27 @@ impl Cagents {
                 self.repository_load
                     .github_availability
                     .insert(project_id, unavailable);
+                let row = self.sidebar_model.project(project_id);
+                let message = match row {
+                    Some(project) => {
+                        format!("Couldn't read {}. It stays in the sidebar.", project.name)
+                    }
+                    // A folder just picked has no row yet.
+                    None if open_cards => "Couldn't open the folder.".to_owned(),
+                    None => {
+                        "Couldn't read one of your projects. It stays in the sidebar.".to_owned()
+                    }
+                };
                 self.status = Some(TransientNotice::failure(
-                    Raised::Background,
-                    "Couldn't read one of your projects. It stays in the sidebar.",
+                    Raised::asked_if(open_cards),
+                    message,
                     &error,
                 ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
-                task = self.apply_closed_project_tombstones();
+                task = Task::batch([
+                    self.apply_closed_project_tombstones(),
+                    self.look_for_unread_project(project_id),
+                ]);
             }
         }
         ControlFlow::Continue(task)

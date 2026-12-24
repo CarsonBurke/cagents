@@ -244,7 +244,7 @@ fn overlay_placed<'a>(
     }
     let backdrop = crate::interaction::opaque(backdrop);
     let placed = widget::container(crate::interaction::fade(
-        crate::interaction::opaque(surface),
+        crate::interaction::dialog(crate::interaction::opaque(surface)),
         progress,
     ));
     let placed = match top {
@@ -774,6 +774,42 @@ pub(super) mod tests {
             );
             assert!(content > viewport.height, "the body scrolls instead");
         }
+    }
+
+    /// A screen reader meets a dialog as one, named by the question it asks.
+    #[test]
+    fn a_dialog_tells_a_screen_reader_what_it_asks() {
+        use iced_accessibility::accesskit::Role;
+        let mut element = overlay(
+            confirmation_surface(
+                Question::DeleteChannel,
+                widget::column::with_children(vec![
+                    design::title("Delete it?").into(),
+                    design::body("Its agents keep running.").into(),
+                ]),
+                confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel").on_press(Message::CancelDialog),
+                    crate::ui_controls::button::destructive("Delete")
+                        .on_press(Message::CancelDialog),
+                ),
+                480.0,
+            ),
+            None,
+            1.0,
+        );
+        let nodes = crate::app::tests::accessible_nodes(
+            &mut element,
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            iced::Size::new(800.0, 600.0),
+        );
+        let dialogs: Vec<_> = nodes
+            .iter()
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Dialog)
+            .collect();
+        assert_eq!(dialogs.len(), 1);
+        assert!(dialogs[0].is_modal());
+        assert_eq!(dialogs[0].label(), Some("Delete it?"));
     }
 
     /// Every confirmation keeps its answers in reach, however long what it
