@@ -10,6 +10,24 @@ pub(super) fn query(provider: Option<Provider>) -> Query {
     }
 }
 
+/// The report of every account, archived ones included. A daemon that can't
+/// send those is refused rather than read as having none.
+pub(super) fn read_archived(
+    client: &mut ControlClient,
+    authority: Authority,
+    query: Query,
+) -> Result<Report, AppError> {
+    client
+        .account_report(authority, query, true, None)
+        .map_err(protocol_error)?
+        .ok_or_else(|| {
+            AppError::new(
+                "account_list",
+                "The background service on this device is too old to list archived accounts. Update cagents there, or leave out --archived.",
+            )
+        })
+}
+
 #[derive(Serialize)]
 struct Entry<'a> {
     id: &'a cagents::account::AccountId,
@@ -122,8 +140,8 @@ pub(super) fn output(report: &Report, limited: Option<Provider>, ids: bool) -> C
             ]
         })
         .collect();
-    // Only a retained caller account can be archived, so the column shows
-    // only when one is.
+    // Archived accounts are listed only where asked for or where the caller
+    // runs on one, so the column shows only when one is.
     let archived = accounts.iter().any(|account| account.archived);
     let mut human = super::super::format::table_of(
         [
@@ -290,6 +308,64 @@ mod tests {
         assert!(Cli::try_parse_from(["cagents", "account", "list", "--refresh"]).is_err());
         assert!(
             Cli::try_parse_from(["cagents", "account", "list", "--provider", "unknown"]).is_err()
+        );
+    }
+
+    /// A daemon that can't send archived accounts is told apart from one that
+    /// has none, and is asked nothing.
+    #[test]
+    fn archived_accounts_are_refused_by_a_service_that_cannot_list_them() {
+        use std::{os::unix::net::UnixStream, thread};
+        let parsed = Cli::try_parse_from(["cagents", "account", "list", "--archived"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            TopCommand::Account {
+                command: AccountCommand::List { archived: true, .. },
+            }
+        ));
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        server_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let server = thread::spawn(move || {
+            let proof = HostSessionProof {
+                host_session_id: cagents::model::HostSessionId::new("account-list-peer"),
+                boot_id: cagents::model::BootId::new("private-boot"),
+                host_incarnation: cagents::model::HostIncarnation::new("private-incarnation"),
+            };
+            let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            write_frame(
+                &mut server_stream,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: vec![],
+                        },
+                    },
+                },
+            )
+            .unwrap();
+            assert!(
+                read_frame::<ClientEnvelope>(&mut server_stream)
+                    .unwrap()
+                    .is_none(),
+                "nothing is asked of a service that can't answer"
+            );
+        });
+        let result = ControlClient::from_stream(client_stream)
+            .map_err(protocol_error)
+            .and_then(|mut client| {
+                super::read_archived(&mut client, Authority::default(), query(None))
+            });
+        server.join().unwrap();
+        let error = format!("{:?}", result.unwrap_err());
+        assert!(
+            error.contains("too old to list archived accounts"),
+            "{error}"
         );
     }
 

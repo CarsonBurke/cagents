@@ -2012,6 +2012,54 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Checks `account` on the selected device. A daemon that predates saying
+/// whether a sign-in finished is told only that the login may have changed,
+/// and leaves a disagreement about whose login it is standing.
+#[cfg(feature = "ui")]
+pub fn check_account(
+    account: crate::account::Account,
+    force: bool,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<crate::account::probe::Outcome, String> {
+    use crate::{
+        account::AccountHome,
+        terminal_ipc::named::{AccountCheck, SignIn},
+    };
+
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    let checked = client
+        .account_check(AccountCheck {
+            id: account.id(),
+            home: match &account.home {
+                AccountHome::System => None,
+                _ => account.resolved_home(),
+            },
+            force,
+            sign_in,
+        })
+        .map_err(reader_message)?;
+    if let Some(checked) = checked {
+        return Ok(checked.into_outcome());
+    }
+    let operation = if sign_in == SignIn::Unknown {
+        Operation::AccountProbe { account, force }
+    } else {
+        Operation::AccountProbeAfterLogin { account }
+    };
+    match client.device_operation(operation).map_err(reader_message)? {
+        Reply::AccountProbe(value) => {
+            serde_json::from_value(value).map_err(|error| error.to_string())
+        }
+        _ => Err("The device did not return account usage".into()),
+    }
+}
+
 /// Reads recorded account usage history from the selected device's daemon.
 /// Returns `Ok(None)` when the remote daemon does not advertise
 /// `AccountsHistory`.
@@ -3222,23 +3270,63 @@ fn registry_reply(registry: crate::account::registry::Registry) -> Result<Reply,
         .map(Reply::AccountRegistry)
         .map_err(|error| error.to_string())
 }
-/// Probe a home's usage. After a sign-in, a Claude home's cached profile
-/// metadata belongs to the previous login and is discarded first.
+/// `account` as this device's own windows name it. A window of another
+/// computer names the system login by the home it was told, which would hide
+/// that a second record of the login disagrees about who it is.
+#[cfg(feature = "host")]
+fn own_account(account: crate::account::Account) -> crate::account::Account {
+    let own = crate::account::Account::system(account.provider);
+    if account.is_system() && account.resolved_home() == own.resolved_home() {
+        own
+    } else {
+        account
+    }
+}
+
+/// Prepares the check of `account` after what is known of a sign-in to it. A
+/// Claude home's cached profile metadata belongs to the previous login and is
+/// discarded; only a finished sign-in settles whose login it is.
+#[cfg(feature = "host")]
+pub fn prepare_check(
+    account: &crate::account::Account,
+    cache: Option<&crate::account::cache::Cache>,
+    sign_in: crate::terminal_ipc::named::SignIn,
+) -> Result<(), String> {
+    use crate::terminal_ipc::named::SignIn;
+    if sign_in == SignIn::Unknown || account.provider != crate::agent::Provider::Claude {
+        return Ok(());
+    }
+    let Some((cache, key)) = cache.zip(account.cache_key()) else {
+        return Ok(());
+    };
+    cache
+        .invalidate_plan(&key)
+        .map_err(|error| error.to_string())?;
+    if sign_in == SignIn::Finished
+        && let Err(error) = crate::account::probe::record_sign_in(account, cache)
+    {
+        tracing::debug!(%error, "cannot record the finished sign-in");
+    }
+    Ok(())
+}
+
+/// Probe a home's usage for a window that can't say whether a sign-in
+/// finished.
 #[cfg(feature = "host")]
 fn probe_account(
     account: crate::account::Account,
     force: bool,
     login_changed: bool,
 ) -> Result<Reply, String> {
+    use crate::terminal_ipc::named::SignIn;
+    let account = own_account(account);
     let cache = crate::account::cache::Cache::installation();
-    if login_changed
-        && account.provider == crate::agent::Provider::Claude
-        && let (Some(cache), Some(key)) = (&cache, account.cache_key())
-    {
-        cache
-            .invalidate_plan(&key)
-            .map_err(|error| error.to_string())?;
-    }
+    let sign_in = if login_changed {
+        SignIn::Possible
+    } else {
+        SignIn::Unknown
+    };
+    prepare_check(&account, cache.as_ref(), sign_in)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

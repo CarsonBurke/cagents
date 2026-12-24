@@ -2394,6 +2394,97 @@ fn older_automations_may_leave_the_default_account() {
     assert_eq!(others, expected);
 }
 
+/// Settings lists an account it can't start new chats on, says so beside
+/// its name, and choosing it says why instead of doing nothing.
+#[test]
+fn choosing_a_default_with_a_conflicted_login_says_why() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["same@example.com", "same@example.com"],
+    );
+    for (_, id) in &accounts {
+        let reply = signed_in_as(&mut app, id, "same@example.com");
+        let _ = app.update(reply);
+    }
+    let duplicate = &accounts[1].1;
+    let standing = |app: &Cagents, id: &AccountId| {
+        app.default_account_choices()
+            .into_iter()
+            .flat_map(|(_, choices)| choices)
+            .find(|choice| &choice.id == id)
+            .and_then(|choice| choice.standing)
+    };
+    assert_eq!(
+        standing(&app, duplicate).as_deref(),
+        Some("Same login, can't be chosen")
+    );
+    let before = app.default_account(Provider::Codex);
+    let _ = app.update(Message::AccountUi(Action::SetDefault(duplicate.clone())));
+    assert_eq!(app.default_account(Provider::Codex), before);
+    assert!(
+        app.notices.recent().any(|entry| {
+            let notice = &entry.notice.message;
+            notice.starts_with("New chats can't start on ")
+                && notice.contains("Signed in to the same login as")
+        }),
+        "the refusal is explained"
+    );
+}
+
+/// The choice of a default says what each account has left.
+#[test]
+fn default_account_choices_say_what_each_has_left() {
+    let mut app = context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    app.account_ui.set_session_usage_fixture(&id, Some(0.4));
+    let standing = app
+        .default_account_choices()
+        .into_iter()
+        .flat_map(|(_, choices)| choices)
+        .find(|choice| choice.id == id)
+        .and_then(|choice| choice.standing)
+        .unwrap();
+    assert!(standing.contains("60% left"), "{standing}");
+}
+
+/// Two accounts of a provider can't share a name: the field stays open with
+/// what was typed, and a different name is then saved.
+#[test]
+fn a_name_another_account_has_is_not_saved() {
+    let mut app = context_inspector_test_app(false);
+    let first = app.account_ui.add_managed_fixture(Provider::Codex, 8);
+    let second = app.account_ui.add_managed_fixture(Provider::Codex, 9);
+    app.account_ui.set_fixture_label(&first, Some("Work"));
+    let label = |app: &Cagents| {
+        let account = &app.account_ui.account(&second).unwrap().account;
+        app.account_ui.registry.label(account).map(str::to_owned)
+    };
+    let first_email = format!("{}@example.com", uuid::Uuid::from_u128(8));
+    for taken in [" work ", first_email.as_str()] {
+        let _ = app.update(Message::AccountUi(Action::Rename(second.clone())));
+        let _ = app.update(Message::AccountUi(Action::RenameInput(taken.into())));
+        let _ = app.update(Message::AccountUi(Action::RenameCommit));
+        assert_eq!(label(&app), None, "{taken}");
+        assert_eq!(
+            app.account_ui.table.rename,
+            Some((second.clone(), taken.to_owned()))
+        );
+    }
+    let _ = app.update(Message::AccountUi(Action::RenameInput("Work 2".into())));
+    let _ = app.update(Message::AccountUi(Action::RenameCommit));
+    assert_eq!(label(&app).as_deref(), Some("Work 2"));
+    assert_eq!(app.account_ui.table.rename, None);
+    // The name an account already has is never refused, even one that was
+    // shared before names had to differ.
+    app.account_ui.set_fixture_label(&second, Some("Work"));
+    let _ = app.update(Message::AccountUi(Action::Rename(second.clone())));
+    let _ = app.update(Message::AccountUi(Action::RenameCommit));
+    assert_eq!(app.account_ui.table.rename, None);
+}
+
 #[test]
 fn archiving_a_duplicate_keeps_existing_session_resolution() {
     let directory = tempfile::tempdir().unwrap();
@@ -2441,6 +2532,43 @@ fn archiving_a_duplicate_keeps_existing_session_resolution() {
     let retained = app.account_ui.account(&accounts[0].1).unwrap();
     assert_eq!(app.account_ui.login_conflict(retained), None);
     let _ = app.accounts_pane();
+}
+
+/// An archived account is listed under Archived and comes back as the same
+/// account, unless a listed account uses the same files.
+#[test]
+fn an_archived_duplicate_can_be_restored_and_archived_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let accounts = linked_logins(
+        &mut app,
+        directory.path(),
+        &["same@example.com", "same@example.com"],
+    );
+    for (_, id) in &accounts {
+        let reply = signed_in_as(&mut app, id, "same@example.com");
+        let _ = app.update(reply);
+    }
+    let (key, archived) = accounts[1].clone();
+    let _ = app.update(Message::AccountUi(Action::ArchiveDuplicate(
+        archived.clone(),
+    )));
+    let listed = |app: &Cagents| {
+        app.account_ui
+            .archived()
+            .map(|account| account.id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&app), [archived.clone()]);
+
+    // Its files are its own, so it comes back though the login is listed, and
+    // the person can then archive the other one instead.
+    let _ = app.update(Message::AccountUi(Action::Unarchive(archived.clone())));
+    assert!(!app.account_ui.registry.is_archived(key));
+    assert!(listed(&app).is_empty());
+    let (_, kept) = &accounts[0];
+    let _ = app.update(Message::AccountUi(Action::ArchiveDuplicate(kept.clone())));
+    assert_eq!(listed(&app), [kept.clone()]);
 }
 
 #[test]
@@ -3918,7 +4046,6 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                     state.usage().identity.clone(),
                     state.usage().present,
                 );
-                let retained_catalog = app.account_ui.catalog(provider).cloned();
                 let waiting = probe_reply_effects(&app);
                 let clock = RefCell::new(VecDeque::from(match provider {
                     Provider::Claude => vec![observed_at - 1, observed_at, observed_at + 1],
@@ -3981,19 +4108,21 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         .any(|choice| choice.id == id)
                 );
                 if phase == 1 {
-                    let Outcome::Failed(message) = produced else {
+                    let Outcome::Failed(account::observations::Failure { message, learned }) =
+                        produced
+                    else {
                         panic!("sparse/malformed quota must use the actual transient completion");
                     };
+                    // The sign-in and models were read beside the quota.
+                    let learned = learned.unwrap();
+                    assert!(learned.identity.is_some() && learned.catalog.is_some());
                     assert!(!message.is_empty());
-                    assert_eq!(
-                        (
-                            state.usage().snapshot.clone(),
-                            state.usage().identity.clone(),
-                            state.usage().present
-                        ),
-                        retained,
-                        "{provider:?} {case}"
-                    );
+                    let (snapshot, identity, present) = retained;
+                    assert_eq!(state.usage().snapshot, snapshot, "{provider:?} {case}");
+                    // Figures on record keep the login they were read for.
+                    let identity = if known { identity } else { learned.identity };
+                    assert_eq!(state.usage().identity, identity, "{provider:?} {case}");
+                    assert_eq!(state.usage().present, present, "{provider:?} {case}");
                     assert_eq!(state.usage().failure.as_deref(), Some(message.as_str()));
                     assert_eq!(state.schedule().failures(), 1);
                     assert!(!state.schedule().should_probe(
@@ -4007,7 +4136,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         true
                     ));
                     assert!(state.schedule().manual_ready(finished));
-                    assert_eq!(app.account_ui.catalog(provider), retained_catalog.as_ref());
+                    assert_eq!(app.account_ui.catalog(provider), learned.catalog.as_deref());
                     assert!(app.automatic_account(&current).is_none());
                     if known {
                         let previous = state.usage().snapshot.as_ref().unwrap();
@@ -4024,10 +4153,7 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                                 .is_some()
                         );
                     } else {
-                        assert!(
-                            state.usage().snapshot.is_none() && state.usage().identity.is_none()
-                        );
-                        assert!(!state.usage().present);
+                        assert!(state.usage().snapshot.is_none() && !state.usage().present);
                     }
                 } else {
                     let Outcome::Answered {

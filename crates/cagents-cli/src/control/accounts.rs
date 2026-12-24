@@ -86,9 +86,18 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
         }
         AccountCommand::LoginHistory { account } => return login_history(account.as_ref()),
         AccountCommand::Forecasts => return forecasts(),
-        AccountCommand::List { provider, ids } => {
+        AccountCommand::List {
+            provider,
+            ids,
+            archived,
+        } => {
             let mut client = control_daemon_client()?;
-            let report = read_report(&mut client, effective_authority(), list::query(provider))?;
+            let query = list::query(provider);
+            let report = if archived {
+                list::read_archived(&mut client, effective_authority(), query)?
+            } else {
+                read_report(&mut client, effective_authority(), query)?
+            };
             return Ok(list::output(&report, provider, ids));
         }
         AccountCommand::Info {
@@ -164,6 +173,13 @@ fn read_report(
     let deadline = query
         .refresh
         .then(|| Instant::now() + Duration::from_secs(90));
+    if let Some(report) = client
+        .account_report(authority.clone(), query.clone(), false, deadline)
+        .map_err(protocol_error)?
+    {
+        return Ok(report);
+    }
+    // A daemon from before it says only that a reset can't be used.
     let report = match client
         .agent_before(
             authority,

@@ -135,8 +135,21 @@ pub(super) fn short_plan(provider: Provider, plan: &str) -> &str {
     }
 }
 
-pub(super) fn dash<'a>() -> Element<'a, Message> {
-    design::caption("—").into()
+/// What stands for a figure there is none of: a dash, which says why when
+/// pointed at or read aloud.
+pub(super) fn dash<'a>(reason: String) -> Element<'a, Message> {
+    crate::interaction::tooltip(
+        crate::ui_controls::labelled(design::caption("—"), reason.clone()),
+        reason,
+    )
+}
+
+/// Why `account` has no figure for `limit`, such as "weekly limit".
+fn not_reported(account: &AccountState, limit: &str) -> String {
+    format!(
+        "{} reported no {limit} for this account",
+        account.account.provider.label()
+    )
 }
 
 /// What stands in an account's figures' place while it has none worth
@@ -309,10 +322,10 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
 
 /// A meter: what is left of a window, its bar, and when it resets or,
 /// where its forecast has it run out (or perhaps run out) before then, when
-/// it runs out.
+/// it runs out. Without a window, a dash that gives the reason passed for it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn meter<'a>(
-    window: Option<&UsageWindow>,
+    window: Result<&UsageWindow, String>,
     forecast: Option<&WindowForecast>,
     title: Option<&'a str>,
     now: Millis,
@@ -335,8 +348,9 @@ pub(super) fn meter<'a>(
             None => figure,
         }
     };
-    let Some(window) = window else {
-        return titled(dash());
+    let window = match window {
+        Ok(window) => window,
+        Err(reason) => return titled(dash(reason)),
     };
     let figure = usage_figure(window.used, mode);
     let percent = match mode {
@@ -466,10 +480,10 @@ pub(super) fn meter<'a>(
 
 /// What an account has in extra usage, as a cell.
 pub(super) fn credits_cell<'a>(
-    snapshot: Option<&UsageSnapshot>,
+    account: &AccountState,
     title: Option<&'a str>,
 ) -> Element<'a, Message> {
-    let summary = snapshot
+    let summary = figures(account)
         .and_then(|snapshot| snapshot.credits.as_ref())
         .map(|credits| {
             let summary = design::caption(credits.summary())
@@ -482,7 +496,7 @@ pub(super) fn credits_cell<'a>(
                 summary.into()
             }
         })
-        .unwrap_or_else(dash);
+        .unwrap_or_else(|| dash(not_reported(account, "extra usage")));
     match title {
         Some(title) => widget::row::with_children(vec![design::caption(title).into(), summary])
             .spacing(space::S)
@@ -545,11 +559,23 @@ pub(super) fn row<'a>(
                 let cell = match column {
                     // A model pool's figures are on lines of their own.
                     _ if !pools.is_empty() => iced::widget::Space::new().into(),
-                    Column::Credits => credits_cell(snapshot, title),
+                    Column::Credits => credits_cell(account, title),
                     column => meter(
-                        snapshot.and_then(|snapshot| {
-                            window_of(snapshot, column.kind().expect("a meter has a window"))
-                        }),
+                        snapshot
+                            .and_then(|snapshot| {
+                                window_of(snapshot, column.kind().expect("a meter has a window"))
+                            })
+                            .ok_or_else(|| {
+                                not_reported(
+                                    account,
+                                    match column {
+                                        Column::Session => "session limit",
+                                        Column::Weekly => "weekly limit",
+                                        Column::Model => "limit for one model",
+                                        Column::Credits => "extra usage",
+                                    },
+                                )
+                            }),
                         forecast.and_then(|forecast| match column {
                             Column::Session => forecast.session.as_ref(),
                             Column::Weekly => forecast.weekly.as_ref(),
@@ -614,7 +640,8 @@ pub(super) fn row<'a>(
     if !has_problem && let Some(snapshot) = snapshot {
         for pool in &pools {
             let session = meter(
-                pool_window(snapshot, pool, true),
+                pool_window(snapshot, pool, true)
+                    .ok_or_else(|| not_reported(account, &format!("session limit on {pool}"))),
                 None,
                 layout.stacked.then_some("Session"),
                 now,
@@ -624,7 +651,8 @@ pub(super) fn row<'a>(
                 layout.tight_meters(),
             );
             let week = meter(
-                pool_window(snapshot, pool, false),
+                pool_window(snapshot, pool, false)
+                    .ok_or_else(|| not_reported(account, &format!("weekly limit on {pool}"))),
                 None,
                 layout.stacked.then_some("Week"),
                 now,
@@ -934,9 +962,12 @@ pub(super) fn account_cell<'a>(
                 )
             })
     };
-    if renaming.is_some() {
-        subtitle =
-            vec!["Enter to save, Escape to cancel. Leave empty for the default name.".into()];
+    if let Some((id, draft)) = renaming {
+        subtitle = vec![if state.name_taken(id, draft) {
+            "Another account already has this name. Choose a different one.".into()
+        } else {
+            "Enter to save, Escape to cancel. Leave empty for the default name.".into()
+        }];
     }
     let name = match origin.filter(|_| renaming.is_none()) {
         Some(origin) => crate::interaction::tooltip(name, origin),
@@ -1032,11 +1063,82 @@ pub(super) fn unreported_list<'a>(
     (!lines.is_empty()).then(|| card(lines))
 }
 
+/// Room for Restore at an archived account's end.
+const RESTORE_WIDTH: f32 = 96.0;
+
+/// An archived account: its name, last known login and home, and the way to
+/// list it again.
+pub(super) fn archived_row<'a>(
+    state: &'a State,
+    account: &'a AccountState,
+) -> Element<'a, Message> {
+    use crate::account::registry::ArchiveState;
+
+    let name = state.display_name(account);
+    let archive = account
+        .account
+        .registry_key()
+        .and_then(|key| state.registry.archive_state(key));
+    let mut details: Vec<String> = Vec::new();
+    if archive == Some(ArchiveState::SignedOut) {
+        details.push("Signed out".into());
+    }
+    if let Some(email) = account.email(&state.registry) {
+        let email = state.display_address(email);
+        if email != name {
+            details.push(email.into_owned());
+        }
+    }
+    if let Some(home) = account.account.resolved_home() {
+        details.push(
+            state
+                .display_home_path(&home.to_string_lossy())
+                .into_owned(),
+        );
+    }
+    let blocked = match archive {
+        Some(ArchiveState::SignOutPending) => Some("Still being signed out"),
+        // Another device changes only its own record of a sign-out.
+        Some(ArchiveState::SignedOut) if crate::device::is_remote() => {
+            Some("Signed out on that device, so restore it there")
+        }
+        _ => None,
+    };
+    let restore = crate::ui_controls::button::secondary("Restore")
+        .name(format!("Restore {name}"))
+        .on_press_maybe(
+            blocked
+                .is_none()
+                .then(|| Message::AccountUi(Action::Unarchive(account.id.clone()))),
+        );
+    let restore = match blocked {
+        Some(reason) => restore.disabled_reason(reason),
+        None => restore,
+    };
+    line(
+        widget::icon(crate::ui_controls::provider_icon(account.account.provider))
+            .size(design::ROW_ICON_SIZE)
+            .into(),
+        widget::column::with_children(vec![
+            crate::ui_controls::fade_text(name).into(),
+            crate::ui_controls::FadeText::caption(details.join(" · ")).into(),
+        ])
+        .spacing(1)
+        .into(),
+        Vec::new(),
+        restore.into(),
+        RESTORE_WIDTH,
+        ROW_HEIGHT,
+    )
+}
+
 /// How tall a provider's pooled chart is, axis labels included.
 pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
 /// What a provider's accounts have left this week together, how fast it
-/// drains and what runs out first, and the chart of both: shown above the
+/// drains and what runs out first, and the chart of both. One account's row
+/// already says what it has left and when it runs out, so above a single
+/// account only the pace and the chart remain. Shown above the
 /// accounts while the heading's history control is on, as
 /// [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
@@ -1047,15 +1149,20 @@ pub(super) fn pool_summary<'a>(
     let forecast = state.forecasts.providers.get(&provider)?;
     let pool = &forecast.pool;
     let now = unix_seconds(state.now_ms) as u64;
-    let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+    // The pool names its unmeasured accounts too.
+    let together = forecast.accounts.len().saturating_sub(pool.unmeasured) > 1;
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
-    let mut headline: Vec<Element<'a, Message>> = vec![
-        design::heading(figure.text)
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .into(),
-    ];
+    let mut headline: Vec<Element<'a, Message>> = Vec::new();
+    if together {
+        let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+        headline.push(
+            design::heading(figure.text)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
     let mut words: Vec<String> = Vec::new();
     if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
         words.push(pace);
@@ -1066,22 +1173,25 @@ pub(super) fn pool_summary<'a>(
     if !words.is_empty() {
         headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
     }
-    headline.push(iced::widget::Space::new().width(Length::Fill).into());
     // Older readings may fall within the other range, so the choice stays
     // wherever there are any.
     if forecast.has_history() {
+        headline.push(iced::widget::Space::new().width(Length::Fill).into());
         headline.push(chart_range(state.table.range));
     }
-    let mut parts: Vec<Element<'a, Message>> = vec![
-        widget::row::with_children(headline)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into(),
-    ];
+    let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    if !headline.is_empty() {
+        parts.push(
+            widget::row::with_children(headline)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+    }
     // What runs out first, where it warns; a verdict that all is well is
     // what the chart already shows.
     if let Some(verdict) = outlook
-        .filter(|outlook| outlook.warning)
+        .filter(|outlook| together && outlook.warning)
         .and_then(|outlook| outlook.verdict)
     {
         parts.push(
@@ -1119,7 +1229,7 @@ pub(super) fn pool_summary<'a>(
             } else if forecast.latest_reading.is_some() {
                 format!(
                     "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.seconds() / 86_400,
+                    state.forecasts.range.days(),
                 )
             } else {
                 "History starts now. The chart fills in as cagents checks these accounts."
@@ -1400,7 +1510,7 @@ pub(super) fn menu<'a>(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Archive duplicate",
-                        format!("Keep {}. Preserve this home's login, files and saved sessions. Link its home to restore it.", state.display_name(retained)),
+                        format!("Keep {}. This one moves to Archived with its login, files and saved sessions.", state.display_name(retained)),
                         action(Action::ArchiveDuplicate(id.clone())),
                     )
                     .into(),
