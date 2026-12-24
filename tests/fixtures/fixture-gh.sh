@@ -57,6 +57,8 @@
 #       when loading discussion, while the review context and files still load.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
+#   home/.config/fixture-forge-comment-lost  The connection breaks as a comment
+#       on a pull request is sent, and GitHub doesn't get it.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -651,6 +653,10 @@ add_comment() {
         jq -nc --arg message "$refusal" '{data: {addComment: null},
             errors: [{type: "FORBIDDEN", path: ["addComment"], message: $message}]}'
         printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
+    if [ -f "$config/fixture-forge-comment-lost" ]; then
+        printf 'error connecting to api.github.com: connection reset by peer\n' >&2
         exit 1
     fi
     exec 9>>"$config/fixture-forge-create.lock"
