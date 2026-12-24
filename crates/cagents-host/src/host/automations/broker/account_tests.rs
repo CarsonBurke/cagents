@@ -1033,7 +1033,18 @@ fn a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one() {
         let registry = fixture.handle.0.registry.lock().unwrap();
         registry.agent(agent).unwrap().channel().unwrap()
     };
+    let shown_in = || {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry
+            .pane_view(crate::model::CardId::from_uuid(agent.as_uuid()))
+            .unwrap()
+            .map(|view| view.scope)
+    };
     let deleted = channel();
+    assert_eq!(
+        shown_in(),
+        Some(crate::agent_execution::Placement::Channel(deleted))
+    );
     fixture
         .handle
         .0
@@ -1042,11 +1053,17 @@ fn a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one() {
         .unwrap()
         .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: deleted })
         .unwrap();
+    assert_eq!(shown_in(), None);
 
     fixture.due();
     fixture.assert_went_on(&firing);
     let replacement = channel();
     assert_ne!(replacement, deleted);
+    // Its conversation is there too, not an empty channel.
+    assert_eq!(
+        shown_in(),
+        Some(crate::agent_execution::Placement::Channel(replacement))
+    );
     let registry = fixture.handle.0.registry.lock().unwrap();
     assert_eq!(
         registry.automation(fixture.automation.id).unwrap().channel,

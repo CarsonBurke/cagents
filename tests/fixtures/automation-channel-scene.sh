@@ -8,7 +8,7 @@
 # For each of the two, one run is stopped in its first turn, and one waits
 # before it starts, in the channel an earlier run left. Each channel is deleted
 # meanwhile, then the account comes back. Every run must go on in a new channel
-# and finish, without sending the automation's prompt twice. Shoots, for each:
+# that shows its chat, and finish, without sending the automation's prompt twice. Shoots, for each:
 #
 #   CAUSE-waits    the stopped run, while it waits.
 #   CAUSE-deleted  the same, once its channel is gone.
@@ -157,9 +157,14 @@ for cause in usage sign-in; do
     latest "$stopped" >&2
     latest "$unstarted" >&2
     shot "$cause-went-on"
+    # Its chat is in the channel it went on in.
+    for name in "Stopped for $cause" "Unstarted for $cause"; do
+        grep -q "Open channel $name, 1 chat," "$notes/$cause-went-on.txt" ||
+            fail "$name: its new channel doesn't show its chat"
+    done
     "$ne" drive click "Back to Stopped for $cause" >/dev/null || :
     sleep 1
-    "$ne" drive click 'Back to Automations' >/dev/null || :
+    "$ne" drive click 'Back to the automation list' >/dev/null || :
     sleep 1
     for said in "Write the $cause notes while running." "Write the $cause notes from the start."; do
         echo "sent: $said $("$ne" env sh -c 'grep -rlF -- "$1" "$HOME/.codex/sessions" 2>/dev/null | wc -l' sh "$said") conversations," \

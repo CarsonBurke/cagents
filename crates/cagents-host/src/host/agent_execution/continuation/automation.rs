@@ -8,6 +8,7 @@
 //! for a sign-in and for capacity too, for as long as that takes and only
 //! while an agent slot is free for it, and that its firing says so.
 
+use super::super::{publish_automation_pane, registry};
 use super::{
     After, Attempt, Continuations, HeldRun, Kept, LimitWait, Outcome, RETRY, SharedHost, Turn,
     account_selection::{self, AccountSelection, ReservationGuard},
@@ -574,6 +575,24 @@ impl Attempt<'_> {
                 tracing::warn!(%run, %error, "cannot give an automation's run a new channel");
                 Some(Outcome::refused())
             }
+        }
+    }
+
+    /// Shows an automation's conversation again where its channel was deleted
+    /// while its run waited. One that is shown, that the person closed or that
+    /// its automation keeps in the background is left as it is.
+    pub(super) fn shows_automation(&self) {
+        let Some(run) = self.wait.run else { return };
+        let shown = registry(self.host).and_then(|registry| {
+            let agent = {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.agent_run(run)?.agent
+            };
+            publish_automation_pane(self.host, &registry, agent, run)
+        });
+        // It is tried again as the run ends.
+        if let Err(error) = shown {
+            tracing::warn!(%run, %error, "cannot show the automation's conversation");
         }
     }
 
