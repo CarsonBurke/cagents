@@ -84,7 +84,7 @@ if arguments[0] == "metadata":
         # target-scoped, and mismatched rename).
         packages[1]["dependencies"] = [{"name": "cagents", "path": str(root)},
             {"name": "cagents-chat-host", "path": str(root / "crates/cagents-chat-host")},
-            {"name": "cagents-chat-host", "kind": "dev", "path": str(root / "crates/cagents-chat-host"), "features": ["dev-extra"]},
+            {"name": "cagents-chat-host", "kind": "dev", "path": str(root / "crates/cagents-chat-host"), "features": ["dev-extra", "test-support"]},
             {"name": "tokio", "kind": None, "features": ["rt-multi-thread"]},
             {"name": "tokio", "kind": "dev", "features": ["test-util"]},
             {"name": "dev-only", "kind": "dev", "features": ["extra"]},
@@ -106,6 +106,9 @@ if arguments[0] == "metadata":
             if name != "cagents-ui":
                 packages[1]["dependencies"].append({"name": name, "path": str(path)})
                 features["test-support"] = []
+            # The daemon's tests use the fixtures of one of the two.
+            if name == "cagents-terminal-host":
+                packages[1]["dependencies"].append({"name": name, "kind": "dev", "path": str(path), "features": ["test-support"]})
             packages.append({"name": name, "version": "0.0.0", "id": f"{name}-id",
                 "manifest_path": str(path / "Cargo.toml"), "targets": [
                 {"name": name.replace("-", "_"), "kind": ["lib"]}], "features": features})
@@ -277,8 +280,8 @@ elif arguments[0] in ("test", "t"):
             "--bin", "cagents", "--message-format=json-render-diagnostics"])
         self.assertEqual(events[2], {"args": arguments, "helper": str(self.product)})
 
-    def test_the_daemons_helper_has_test_support_in_its_native_chat_too(self):
-        # The daemon's tests enable test-support on each crate of its own.
+    def test_the_daemons_helper_has_test_support_in_the_crates_its_tests_do(self):
+        # With it in another, such as cagents-git-watch here, Cargo would build the daemon a second time.
         arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "-p", "cagents-chat-host",
                      "-p", "cagents-host", "--features", "cagents/host", "--test", "account_default_contract"]
         result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "chat-split"})
@@ -286,7 +289,7 @@ elif arguments[0] in ("test", "t"):
         self.assertEqual(compiled(events)[0]["args"], ["build", "--locked", "--no-default-features",
             "--features", "cagents/host", "--profile", "test", "--features", "cagents/test-support",
             "--features", "cagents-chat-host/test-support", "--features", "cagents-terminal-host/test-support",
-            "--features", "cagents-git-watch/test-support", "--features", "aliased-pkg?/alias-feat",
+            "--features", "aliased-pkg?/alias-feat",
             "--features", "tokio?/test-util",
             "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
             "--bin", "cagents", "--message-format=json-render-diagnostics"])

@@ -851,6 +851,7 @@ impl Runtime {
                 && !self.snapshot.compacting
                 && !self.snapshot.stopping()
                 && !self.snapshot.waits_on_background_work()
+                && !chat::is_trying_again(&self.snapshot.detail)
                 && !self.snapshot.detail.is_empty() =>
             {
                 Some(self.snapshot.detail.as_str())
@@ -1363,7 +1364,7 @@ impl Runtime {
         let stamp = self.finished_stamp.as_ref()?;
         let caption = self.closing_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = self.runs_again();
         // What failed it is drawn right above, and says so.
         if again.is_none() && self.failure_closes() {
             return None;
@@ -1491,7 +1492,7 @@ impl Runtime {
     /// doesn't read as a push to resume what they just stopped.
     #[cfg(test)]
     pub(in crate::app::chat_ui) fn unknown_outcome_text(&self, when: &str) -> String {
-        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        let again = self.runs_again();
         self.unknown_outcome_text_with_again(when, again.as_deref())
     }
 
@@ -1511,6 +1512,11 @@ impl Runtime {
             text = format!("{text} This chat {again}.");
         }
         text
+    }
+
+    /// When the provider runs the chat again by itself, as "runs again at 9".
+    pub(in crate::app::chat_ui) fn runs_again(&self) -> Option<String> {
+        schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
     }
 
     /// How the last turn ended, for the stamp that closes a settled
@@ -3502,12 +3508,18 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(Action::Latest(target))));
                     }
                     // Home and End are for the draft while there is one, and
-                    // with Ctrl for the conversation all the same.
+                    // with Ctrl, or Cmd on macOS, for the conversation all the
+                    // same.
                     if !viewing
                         && !press.modifiers.shift()
-                        && !press.modifiers.alt()
-                        && !press.modifiers.logo()
-                        && (press.modifiers.control() || self.composer.is_empty())
+                        && (crate::settings::primary_alone(
+                            press.modifiers.control(),
+                            press.modifiers.alt(),
+                            press.modifiers.logo(),
+                        ) || (self.composer.is_empty()
+                            && !(press.modifiers.control()
+                                || press.modifiers.alt()
+                                || press.modifiers.logo())))
                         && matches!(
                             press.key,
                             keyboard::Key::Named(

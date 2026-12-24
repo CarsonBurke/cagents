@@ -139,18 +139,13 @@ fn read_failure(failure: ReadFailure, doing: &str) -> String {
 }
 
 /// Why the device wouldn't list the folder at `path`, in a person's terms.
-/// The device sends the filesystem's own words, which arrive framed as a
-/// rejected request; those are in the log, and an error a folder doesn't
-/// usually give keeps them here too.
+/// The device sends the filesystem's own words; those are in the log, and an
+/// error a folder doesn't usually give keeps them here too.
 fn folder_refusal(path: &Path, message: &str) -> String {
     tracing::warn!(path = %path.display(), %message, "the device could not list a folder");
-    let reason = message
-        .strip_prefix("daemon rejected the request (")
-        .and_then(|framed| framed.split_once("): "))
-        .map_or(message, |(_, reason)| reason);
     // The number is the same on every device the daemon runs on, whatever
     // language its words are in.
-    let failed = |error: &str| reason.ends_with(error);
+    let failed = |error: &str| message.ends_with(error);
     if failed("(os error 2)") {
         "This folder can't be found. It may have been moved or deleted.".to_owned()
     } else if failed("(os error 13)") || failed("(os error 1)") {
@@ -158,7 +153,7 @@ fn folder_refusal(path: &Path, message: &str) -> String {
     } else if failed("(os error 20)") {
         "This is a file, not a folder.".to_owned()
     } else {
-        format!("This folder can't be opened: {reason}")
+        format!("This folder can't be opened: {message}")
     }
 }
 
@@ -246,19 +241,19 @@ mod tests {
     fn a_folder_the_device_cannot_list_says_why_plainly() {
         for (message, shown) in [
             (
-                "daemon rejected the request (InvalidRequest): No such file or directory (os error 2)",
+                "No such file or directory (os error 2)",
                 "This folder can't be found. It may have been moved or deleted.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Permission denied (os error 13)",
+                "Permission denied (os error 13)",
                 "You don't have permission to open this folder.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Not a directory (os error 20)",
+                "Not a directory (os error 20)",
                 "This is a file, not a folder.",
             ),
             (
-                "daemon rejected the request (InvalidRequest): Input/output error (os error 5)",
+                "Input/output error (os error 5)",
                 "This folder can't be opened: Input/output error (os error 5)",
             ),
             (

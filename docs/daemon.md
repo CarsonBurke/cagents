@@ -22,9 +22,11 @@ daemon's state, or an action's result for a few seconds, and how many hosted
 agents are working or waiting for you. Stopping a daemon that still hosts
 terminals or agent work asks for a counted confirmation first.
 
-On Linux the daemon starts with the `PATH` from your login shell, so
-terminals can find tools such as those in `~/.local/bin` even after a desktop
-or SSH launch with a shorter `PATH`. [Devices](devices.md) describes how
+The daemon starts with the `PATH` from your login shell, so terminals can
+find tools such as those in `~/.local/bin`, and Homebrew's `gh` on macOS, even
+after a desktop or SSH launch with a shorter `PATH`. A window opened from the
+Dock or Finder does the same, starting from what the shell told the window
+before it. [Devices](devices.md) describes how
 startup combines the two paths.
 
 Accounts and new native provider processes read login and interactive shell

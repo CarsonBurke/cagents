@@ -34,8 +34,14 @@ permissions:
 
 concurrency:
   # A started main run finishes, and GitHub replaces one that is only queued
-  # with the newest. A dispatched run waits for, and replaces, no other.
-  group: rust-${{ github.event_name == 'push' && 'main' || github.run_id }}
+  # with the newest. Runs of main take turns by number in two groups, so that
+  # while one tests, what landed since already compiles. A dispatched run waits
+  # for, and replaces, no other.
+  group: >-
+    rust-${{ github.event_name != 'push' && github.run_id
+    || (endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4')
+    || endsWith(github.run_number, '6') || endsWith(github.run_number, '8')) && 'main-even'
+    || 'main-odd' }}
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0

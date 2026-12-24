@@ -200,6 +200,12 @@ other Linux text fields. libcosmic's `text_input` does the same.
 Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
 when upstream's `TextEditor` handles the primary selection.
 
+## Command and an arrow up or down on macOS
+
+`TextEditor` took Cmd+Left and Cmd+Right to the ends of the line but moved one
+line for Cmd+Up and Cmd+Down, which go to the ends of the text in every other
+Mac editor. Remove this when upstream maps them.
+
 ## A container with no content layout raises no overlay
 
 `Container::overlay` returns `None` instead of panicking when its layout has no

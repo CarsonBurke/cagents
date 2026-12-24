@@ -213,6 +213,13 @@ response arrives, and a single-file or folder dialog that returns no selection
 reads as cancelled rather than panicking in `url()`. The `async-std` feature,
 which upstream removes, maps to ashpd's renamed `async-io` runtime.
 
+# The open dialog starts in the directory it is given
+
+`open::Dialog::directory` reached only the `rfd` backend; the portal's request
+now carries it as `current_folder`, which ashpd 0.13 exposes. Without it GTK's
+chooser opens on "Recent", which is empty for someone new and never lists
+folders.
+
 # A dismissed file dialog is a cancel
 
 The portal answers a file dialog with response code 1 when the person presses
@@ -267,6 +274,13 @@ visible part of a list with the list left where it was (cagents #2652).
 none by default. cagents and ceditor return
 `cagents_ui_kit::interaction::reveal_focused`, which scrolls every list around
 the focused control to it.
+
+# Command edits by the line on macOS
+
+`text_input` knew Option for words on macOS and nothing for Command, so
+Cmd+Left and Cmd+Right moved by one character and Cmd+Backspace deleted one.
+Command and a sideways arrow now go to the ends of the text, and Command with
+Backspace or Delete deletes up to them, as iced's own `text_input` does.
 
 # A button with no content layout raises no overlay
 
