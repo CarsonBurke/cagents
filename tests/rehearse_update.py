@@ -4362,6 +4362,52 @@ class UnfinishedWork(unittest.TestCase):
         self.assertEqual(self.unfinished.missing(before, before), [])
         self.assertEqual(self.unfinished.missing(before, {"channels": ["One"], "agents": []}),
                          ["channels missing: Two", "agents missing: chat-alpha"])
+        before["steward queue"] = ["marked"]
+        self.assertEqual(self.unfinished.missing(before, {**before, "steward queue": []}), ["steward queue missing: marked"])
+        self.assertEqual(self.unfinished.missing(before, {**before, "steward queue": []}, without=("steward queue",)), [])
+
+
+class AutomationWork(unittest.TestCase):
+    """An automation with a waiting run, and work marked for the steward queue."""
+
+    def setUp(self):
+        import rehearse_update_automations as automations
+        self.automations = automations
+        self.saved = {"id": "a", "enabled": True, "definition": automations.definition("/alpha")}
+        self.seeded = {"settings": automations.settings(self.saved), "firing": "f"}
+
+    def rehearsal(self, *states, automation=None, requests=({"id": "r", "actions": [{"id": "allow"}]},), answer=0):
+        asked, states = [], list(states)
+
+        def cli(*args, **_):
+            asked.append(args)
+            if args[:2] == ("automation", "list"):
+                return 0, {"data": {"automations": [automation or self.saved]}}
+            if args[:2] == ("automation", "run"):
+                state = states.pop(0) if len(states) > 1 else states[0]
+                return 0, {"data": {"run": {"firing": {"state": "running"}, "agent": {"id": "agent"}, "run": {"state": state}}}}
+            if args[:2] == ("agent", "requests"):
+                return 0, {"data": {"requests": list(requests)}}
+            return answer, {"ok": not answer}
+
+        return SimpleNamespace(cli=cli), asked
+
+    def test_a_waiting_run_must_take_its_answer(self):
+        rehearsal, asked = self.rehearsal("Waiting", "Succeeded")
+        self.assertEqual(self.automations.verify(rehearsal, self.seeded, timeout=0)[1], [])
+        self.assertIn(("agent", "answer", "agent", "r", "allow"), asked)
+        for rehearsal, problem in ((self.rehearsal("Waiting", answer=1), "took no answer"),
+                                   (self.rehearsal("Waiting", requests=()), "waits on nothing"),
+                                   (self.rehearsal("Waiting", "Failed"), "took its answer but is failed")):
+            self.assertIn(problem, self.automations.verify(rehearsal[0], self.seeded, timeout=0)[1][0])
+
+    def test_an_ended_run_is_no_loss_but_a_changed_automation_is(self):
+        self.assertEqual(self.automations.verify(self.rehearsal("Cancelled")[0], self.seeded, timeout=0)[1], [])
+        newer = {**self.saved, "definition": {**self.saved["definition"], "steward_queue": None}}
+        self.assertEqual(self.automations.verify(self.rehearsal("Succeeded", automation=newer)[0], self.seeded)[1], [])
+        off = {**self.saved, "enabled": False}
+        self.assertIn("the automation changed", self.automations.verify(
+            self.rehearsal("Succeeded", automation=off)[0], self.seeded)[1][0])
 
 
 class CarriedWork(unittest.TestCase):

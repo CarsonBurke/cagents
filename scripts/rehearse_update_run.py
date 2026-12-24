@@ -26,6 +26,7 @@ import uuid
 
 sys.dont_write_bytecode = True
 from fixture_home import atomic_fixture_write, require_fixture_home
+import rehearse_update_automations as automations
 import rehearse_update_carried as carried
 import rehearse_update_queued as queued
 import rehearse_update_reviewer as reviewer
@@ -2439,6 +2440,21 @@ class Rehearsal:
             self.notes += [f'held approval of {row["name"]}: '
                            + (f'still waiting, answered, {row["after"]["state"]}' if row['requests'] else f'gone, {row["after"]["state"]}')
                            for row in saved['held_updated']]
+        if saved.get('automation'):
+            alpha = str(self.root/'home/src/alpha')
+            if label == 'updated':
+                saved['automation_updated'], errors = automations.verify(self, saved['automation'])
+                errors += automations.mark(self, alpha)
+                saved['marked'] = automations.marked(self)
+                self.notes.append(f'the automation\'s waiting run: {json.dumps(saved["automation_updated"].get("answered") or saved["automation_updated"].get("run"))}')
+            else:
+                errors = []
+                kept = automations.listed(self)
+                if kept is None or automations.settings(kept) != saved['automation']['settings']:
+                    errors.append(f'the automation is not as it was ({label})')
+                if (left := automations.marked(self)) != saved['marked']:
+                    errors.append(f'the steward queue holds {left} instead of {saved["marked"]} ({label})')
+            self.errors += errors
         unfinished.write(self.root, saved)
 
     def hold_modifier(self, *, tui=False):
@@ -2795,6 +2811,10 @@ class Rehearsal:
         if args.held_approval:
             held, errors = unfinished.seed_approvals(self, seed, alpha, codex=not args.no_codex)
             unfinished.write(self.root, {**unfinished.read(self.root), 'held': held})
+            self.errors += errors
+        if args.automation_work:
+            waiting, errors = automations.seed(self, alpha)
+            unfinished.write(self.root, {**unfinished.read(self.root), 'automation': waiting})
             self.errors += errors
         # After the Codex startup check: seeding takes minutes, longer than its turn.
         if args.scale_chats:
@@ -3386,6 +3406,8 @@ def seed_options(parser):
                         help=f'also open {carried.SUBAGENT_CHAT}, a Claude chat whose busy first turn starts two background agents (#5571)')
     parser.add_argument('--held-approval',action='store_true',
                         help='also open a Claude and a Codex chat whose turns wait for the person to allow a command; after the update each must still take the answer, or say that it stopped')
+    parser.add_argument('--automation-work',action='store_true',
+                        help='also create a scheduled automation with a run in the background that waits for the person; after the update both must be there and the run must take the answer. A branch then marked for the steward queue must stay marked through --restart-after-update and --go-back unconverted')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
                         help=f'each turn {queued.AGENT} starts, the first included, ends by itself after SECONDS unless interrupted')
 
@@ -3411,7 +3433,7 @@ def seed_flags(args):
         flags += ['--scale-chats',str(args.scale_chats),'--scale-entries',str(args.scale_entries),
                   '--scale-bytes',str(args.scale_bytes)]
     for flag in ('no_codex','no_console','no_child','ignore_term','no_init','exit_mid_turn','uncarryable','unreachable','ended_provider',
-                 'background_agents','permission_reviewer','held_approval'):
+                 'background_agents','permission_reviewer','held_approval','automation_work'):
         if getattr(args,flag):
             flags.append('--'+flag.replace('_','-'))
     return flags
@@ -3435,7 +3457,7 @@ def main():
     run.add_argument('--restart-after-update',action='store_true',help="after the update close every window, stop NEW's daemon and reopen the windows, as after a reboot: they must still show no failure, and a Complete update must stay Complete")
     run.add_argument('--unsent-text',action='store_true',help='type into a chat in each window before the update and send nothing; the text must still be there after it, and after --restart-after-update and --go-back')
     run.add_argument('--go-back',choices=('converted','unconverted'),
-                     help="after the update, run OLD again: converted follows docs/daemon.md and converts the shared store first; unconverted only selects OLD, then selects NEW again")
+                     help="after the update, run OLD again: converted follows docs/daemon.md and converts the shared store first; unconverted only selects OLD. Either then selects NEW again")
     run.add_argument('--answer',default='yes')
     run.add_argument('--yes',action='store_true')
     run.add_argument('--working',default='',help='typed at the working-agents choice; empty waits for them')
@@ -3523,9 +3545,9 @@ def main():
         parser.error('--stall-suppress-flush, --stall-under-lock and --stall-resume-after require --stall-window-after-flush')
     if args.command == 'run' and args.restart_after_update and (args.expect_refusal or args.fail_new_daemon or args.ceditor):
         parser.error('--restart-after-update requires a successful update without --ceditor, whose own service would outlive the restart')
-    if args.command == 'run' and (args.unsent_text or args.held_approval or args.go_back) and (
+    if args.command == 'run' and (args.unsent_text or args.held_approval or args.automation_work or args.go_back) and (
             args.expect_refusal or args.fail_new_daemon or args.successor_fault):
-        parser.error('--unsent-text, --held-approval and --go-back check a completed update')
+        parser.error('--unsent-text, --held-approval, --automation-work and --go-back check a completed update')
     if args.command == 'run' and args.go_back and (args.ceditor or args.new_terminal_after_restore):
         parser.error('--go-back stops the daemon that --ceditor and --new-terminal-after-restore use')
     if args.command == 'run' and args.bundled_ceditor and (args.expect_refusal or args.fail_new_daemon or args.expect_terminal_restart_failure):

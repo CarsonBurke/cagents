@@ -4365,14 +4365,23 @@ longer waits must have ended its run; a run that still reads as waiting, with
 nothing left to answer, fails the rehearsal. The report's Notes say which
 happened to each.
 
+`--automation-work` creates an automation that is on, runs in the background
+and has one run waiting for the person to allow a command. After the update the
+automation must have the same prompt and schedule and still be on, and the run
+must succeed once `agent answer` answers it, or have ended. A branch is then
+marked for the steward queue on NEW. It must still be marked after
+`--restart-after-update`, and after `--go-back unconverted` once NEW runs
+again. A converted store has no place for the queue, so
+`--go-back converted` empties it.
+
 `--go-back` returns to OLD once the update has been checked. `--go-back
 converted` follows [Daemon](daemon.md#failure-and-rollback): it closes the
 windows, stops NEW's daemon, runs NEW's `daemon downgrade-store` with the
 schema OLD's store had, and selects OLD, which must then serve every seeded
-agent and channel. `--go-back unconverted` leaves the conversion out. It
-records what OLD's windows show, selects NEW again and requires everything to
-be back. All three options record what
-they found in `unfinished.json`.
+agent, channel and automation. `--go-back unconverted` leaves the conversion
+out and records what OLD's windows show. Either then selects NEW again and
+requires everything to be back. All these options record what they found in
+`unfinished.json`.
 
 `--permission-reviewer` rehearses the Permission reviewer becoming a built-in
 automation (#7964). Use it with a source that still has the reviewer's own
