@@ -143,8 +143,9 @@ pub(in crate::app) struct Flow {
     /// Refused for want of a project, so the one chosen next is where it
     /// runs.
     seeks_project: bool,
-    /// Why Open agent did nothing yet.
-    note: Option<&'static str>,
+    /// The agent Open agent was pressed for before this window heard of it,
+    /// to open as soon as it does.
+    awaited: Option<AgentId>,
 }
 
 impl Flow {
@@ -269,7 +270,7 @@ impl Flow {
             stage: Stage::Asking(None),
             unconfirmed: None,
             seeks_project: false,
-            note: None,
+            awaited: None,
         }
     }
 
@@ -379,6 +380,7 @@ pub(super) fn detail(command: &Summary, context: &Context) -> String {
         (Accepts::PullRequest, Some(number)) => Some(format!("PR #{number}")),
         (Accepts::PullRequest, None) => Some("Needs a pull request".into()),
         (Accepts::Issue, _) => Some("Needs an issue".into()),
+        (Accepts::Nothing, _) if context.project.is_none() => Some("Needs a project".into()),
         (Accepts::Nothing, _) => context.label.clone(),
     };
     let asks = command
@@ -450,11 +452,9 @@ fn refusal(
                 back(),
             ],
         ),
-        RunError::CommandUnavailable { .. } => (
-            "This command was removed or renamed.".into(),
-            None,
-            vec![back()],
-        ),
+        RunError::CommandUnavailable { .. } => {
+            ("This command was removed.".into(), None, vec![back()])
+        }
         RunError::UnknownRepository { repository } => (
             format!(
                 "Open a project for {}/{} to run this.",
@@ -966,14 +966,9 @@ impl Cagents {
             Action::OpenAgent(agent) => {
                 // The daemon answers before this window hears of the agent;
                 // until it has, the palette stays to say so.
-                if !self
-                    .workspace_model
-                    .agents
-                    .iter()
-                    .any(|known| known.id == agent)
-                {
+                if !self.knows_agent(agent) {
                     if let Some(flow) = &mut self.palette.command_run {
-                        flow.note = Some("It's still opening. Try again in a moment.");
+                        flow.awaited = Some(agent);
                     }
                     return Task::none();
                 }
@@ -981,6 +976,33 @@ impl Cagents {
                 self.open_agent_tab(&agent.to_string())
             }
         }
+    }
+
+    fn knows_agent(&self, agent: AgentId) -> bool {
+        self.workspace_model
+            .agents
+            .iter()
+            .any(|known| known.id == agent)
+    }
+
+    /// Opens the agent Open agent was pressed for once this window has heard
+    /// of it, while the palette still shows its run.
+    pub(in crate::app) fn open_awaited_agent(&mut self) -> Task<Message> {
+        let Some(agent) = self
+            .palette
+            .command_run
+            .as_ref()
+            .and_then(|flow| flow.awaited)
+            .filter(|agent| self.knows_agent(*agent))
+        else {
+            return Task::none();
+        };
+        if let Some(flow) = &mut self.palette.command_run {
+            flow.awaited = None;
+        }
+        cosmic::task::message(Message::Palette(super::Action::SavedCommand(
+            Action::OpenAgent(agent),
+        )))
     }
 
     /// Runs the command as it now is, asking first if it now takes more.
@@ -1304,8 +1326,11 @@ impl Cagents {
                 if let Some(routing) = routing {
                     column.push(design::caption(routing.as_str()).into());
                 }
-                if let Some(note) = flow.note {
-                    column.push(design::caption(note).into());
+                if flow.awaited.is_some() {
+                    column.push(
+                        design::caption("It's still opening. Its tab will open when it's ready.")
+                            .into(),
+                    );
                 }
                 let mut buttons = Vec::new();
                 match Self::open_action(outcome) {

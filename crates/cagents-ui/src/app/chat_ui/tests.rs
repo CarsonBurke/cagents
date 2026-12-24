@@ -40690,6 +40690,34 @@ fn a_permission_choice_racing_a_codex_turn_explains_the_wait() {
     assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
 }
 
+/// The picker opens during a Codex turn, to say when the mode can change.
+#[test]
+fn a_codex_turn_opens_the_permission_picker_without_its_modes() {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some("choices"));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    snapshot.capabilities.permission_modes = vec!["workspaceWrite".into(), "readOnly".into()];
+    snapshot.permission_mode = Some("workspaceWrite".into());
+
+    drop(app.open_chat_control(crate::workspace_widget::GlobalShortcut::ChatPermissions));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.permission_picker);
+    assert_eq!(runtime.composer_note(), None);
+    assert_eq!(
+        runtime.permission_controls(true),
+        [card_control_id(card, "chat-permission-close")],
+        "no mode takes the keyboard during the turn"
+    );
+
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = false;
+    assert_eq!(
+        chat_runtime(&app, card).permission_controls(true).len(),
+        3,
+        "the modes are offered once the turn ends"
+    );
+}
+
 #[test]
 fn a_choice_from_an_old_model_catalog_explains_what_changed() {
     let (mut app, card, target) = live_app(Some("choices"));
