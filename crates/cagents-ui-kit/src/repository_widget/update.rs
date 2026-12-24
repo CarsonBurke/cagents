@@ -597,8 +597,7 @@ impl RepositoryRuntime {
                     {
                         document.history = retained.history;
                         document.saved_history_revision = document.history.revision();
-                        document.reload_undo = retained.reload_undo;
-                        document.recovered_edits = retained.recovered_edits;
+                        document.file_basis = retained.file_basis;
                     }
                     if opening && let Some(unsaved) = unsaved {
                         let edits = document.recover_unsaved(unsaved);
@@ -1473,11 +1472,10 @@ impl RepositoryRuntime {
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
                             document.saved_snapshot = ticket.snapshot_source;
+                            if let Some(basis) = ticket.basis {
+                                basis.choose_over(&document.file_basis);
+                            }
                             document.refresh_dirty();
-                            let undone = document
-                                .disk_version
-                                .as_ref()
-                                .is_some_and(|version| version.origin == DiskVersionOrigin::Undone);
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
                             if matches!(document.disk_problem, Some(DiskProblem::Relinked { .. })) {
@@ -1489,19 +1487,10 @@ impl RepositoryRuntime {
                             // was waiting to be chosen.
                             document.resolve_disk_state();
                             self.disk_comparison = None;
-                            if undone && document.dirty {
-                                // Undone past this save while it was written:
-                                // the buffer is still text the reader took
-                                // back from the file, and must not be saved
-                                // over it unasked.
-                                document.conflict = true;
-                                document.disk_version = Some(DiskVersion {
-                                    text: document.saved_text.clone(),
-                                    disk_hash: content_hash,
-                                    device_revision: document.device_revision,
-                                    origin: DiskVersionOrigin::Undone,
-                                });
-                            }
+                            // Stepped back past this save while it was
+                            // written: the buffer is older text again, and
+                            // must not be saved over the file unasked.
+                            document.ask_if_older();
                             document.durability_warning = match durability {
                                 SaveDurability::Durable => None,
                                 SaveDurability::Unconfirmed { error } => Some(error),

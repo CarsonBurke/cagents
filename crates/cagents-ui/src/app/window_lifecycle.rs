@@ -423,7 +423,7 @@ impl Cagents {
     pub(super) fn resolve_terminal_notices(&mut self, card: CardId) {
         self.resolve_notice(NoticeKey::TerminalStart(card));
         self.resolve_close_kept_if(card, CloseKeptCondition::TerminalStarting);
-        for topic in TerminalTopic::ALL {
+        for topic in TerminalTopic::RECOVERABLE {
             self.resolve_notice(NoticeKey::Terminal(card, topic));
         }
         self.clear_refused_terminal_theme(card);
