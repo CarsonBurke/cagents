@@ -33,8 +33,10 @@
 //! one such thread runs at a time. Writes that never meet this mutex need no
 //! turn, and reads never wait for a WAL writer.
 //!
-//! A commit made while holding this mutex, or whose guard holds it, doesn't
-//! wait for the disk there: `LateSync` has it synced once both are unlocked.
+//! A commit made while holding this mutex, or whose guard holds it, leaves
+//! the wait for the disk to `LateSync`, which syncs and checkpoints once both
+//! are unlocked. Only the first commit after a checkpoint emptied the log still
+//! syncs its header there.
 //!
 //! In debug builds, `write_order` watches every connection opened through
 //! `Registry::at` and reports a thread that, without the turn, begins or uses

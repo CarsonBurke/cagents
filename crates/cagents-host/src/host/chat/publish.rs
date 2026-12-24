@@ -1769,7 +1769,11 @@ pub(super) fn start_publishing(
         state.inventory_changed();
         drop(state);
         drop(retired);
-        drop(publication_store);
+        let saved = publication_store
+            .map_or(Ok(()), super::super::model::HostWrites::settle)
+            .inspect_err(|error| {
+                tracing::error!(%id, %error, "Could not sync the published conversation");
+            });
         // Reopening a previously stopped/parked conversation withdraws any
         // deliberate-close record so a later unexpected loss is still caught (#8051).
         let mut extra = Vec::new();
@@ -1789,9 +1793,12 @@ pub(super) fn start_publishing(
         } else {
             reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
         };
+        // A power loss would bring back a binding that didn't reach the disk,
+        // and it needs these settings.
         if let Some(previous) = previous_park
-            && let Err(error) =
+            && let Err(error) = saved.and_then(|()| {
                 crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+            })
         {
             tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
         }

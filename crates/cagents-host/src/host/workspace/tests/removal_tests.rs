@@ -657,7 +657,14 @@ fn stale_window_update_terminal_source_cannot_regress_live_hint_and_merges_exit(
         .unwrap()
         .session
         .resume_hint = Some("codex resume live-newer".into());
+    // The host is locked for this commit, but not while it reaches the disk.
+    let host_was_free = std::rc::Rc::new(std::cell::Cell::new(false));
+    crate::host::model::pause_at(crate::host::model::Pause::BeforeSync, {
+        let (host, host_was_free) = (host.clone(), host_was_free.clone());
+        move || host_was_free.set(host.try_lock().is_ok())
+    });
     super::super::terminal_metadata::refresh(&host, source.id).unwrap();
+    assert!(host_was_free.get());
 
     let ModelEdit::ChangeView { scope, .. } = removal else {
         unreachable!()
