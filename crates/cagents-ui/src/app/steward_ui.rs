@@ -155,11 +155,17 @@ impl Cagents {
                         self.read_steward_queue()
                     }
                 }
-                Err(error) => self.steward_change_failed(place, error),
+                Err(error) => self.steward_change_failed(
+                    place,
+                    "The steward queue couldn’t be changed.",
+                    error,
+                ),
             },
             Action::Stopped { place, result } => match result {
                 Ok(()) => self.read_steward_queue(),
-                Err(error) => self.steward_change_failed(place, error),
+                Err(error) => {
+                    self.steward_change_failed(place, "The run couldn’t be stopped.", error)
+                }
             },
         }
     }
@@ -176,15 +182,17 @@ impl Cagents {
         }
     }
 
-    fn steward_change_failed(&mut self, place: Place, error: String) -> Task<Message> {
+    fn steward_change_failed(
+        &mut self,
+        place: Place,
+        what: &'static str,
+        error: String,
+    ) -> Task<Message> {
         match place {
             Place::Candidates => {
                 self.status = Some(
-                    TransientNotice::warning(
-                        Raised::Asked,
-                        "The steward queue couldn’t be changed.",
-                    )
-                    .with_details(design::failure_cause(&error)),
+                    TransientNotice::warning(Raised::Asked, what)
+                        .with_details(design::failure_cause(&error)),
                 );
             }
             Place::Candidate(visit) => {

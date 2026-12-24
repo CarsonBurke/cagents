@@ -391,16 +391,16 @@ mod steward {
         let refused = queue.registry.move_in_steward_queue(a, None);
         assert!(refused.is_err());
         assert!(queue.registry.move_in_steward_queue(b, Some(a)).is_err());
-        assert!(queue.registry.remove_from_steward_queue(&[b, a]).is_err());
-        assert_eq!(queue.waiting(), ["b", "c"], "all or none");
+        assert!(queue.registry.remove_from_steward_queue(&[a]).is_err());
         let again = queue
             .registry
             .mark_for_steward(&[queue.item("a")], Mode::Merge, queue.now);
         assert!(again.is_err());
         assert_eq!(queue.entry("a").mode, Mode::Soft);
-        queue.registry.remove_from_steward_queue(&[b]).unwrap();
+        queue.registry.remove_from_steward_queue(&[b, a]).unwrap();
         queue.registry.remove_from_steward_queue(&[b]).unwrap();
         assert_eq!(queue.waiting(), ["c"]);
+        assert_eq!(queue.entry("a").state, State::Running, "taken meanwhile");
 
         // Done, it can be queued again, after what waits.
         placement_finish(&mut queue.registry, running, queue.now + 1);
@@ -527,6 +527,10 @@ mod steward {
             .registry
             .block_automation_release(stuck.id, "It can't be closed".into(), queue.now)
             .unwrap();
+        // What waits names it, and is told what keeps it from its turn.
+        let stewards = queue.registry.stewards().unwrap();
+        assert!(stewards[0].blocked && !stewards[0].has_room);
+        assert!(queue.entry("c").automation.is_some());
         queue.let_go(runs[0].run.id, runs[0].agent.id);
         assert!(blocked(&queue), "the other is still stuck");
         queue.let_go(runs[1].run.id, runs[1].agent.id);
@@ -545,12 +549,12 @@ mod steward {
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else"], Some(attempt))
+            .steward_items_unsay(&["Something else"])
             .unwrap();
         assert_eq!(queue.entry("a").note.as_deref(), Some("Waits"));
         queue
             .registry
-            .steward_items_unsay(&["Something else", "Waits"], None)
+            .steward_items_unsay(&["Something else", "Waits"])
             .unwrap();
         assert_eq!(queue.entry("a").note, None);
         queue

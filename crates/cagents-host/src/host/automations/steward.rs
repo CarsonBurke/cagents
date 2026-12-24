@@ -44,7 +44,7 @@ pub(super) fn tick(
     let mut stewards = registry().stewards()?;
     if stewards.is_empty() {
         // What they waited for means nothing with no automation to start.
-        registry().steward_items_unsay(&WAITS, None)?;
+        registry().steward_items_unsay(&WAITS)?;
         return Ok((false, None));
     }
     let waiting = registry().waiting_for_steward()?;
@@ -74,11 +74,9 @@ pub(super) fn tick(
             continue;
         }
         if !steward.has_room {
-            if steward.blocked {
-                registry().steward_item_says(item.attempt, Some(AUTOMATION_BLOCKED))?;
-            } else {
-                registry().steward_items_unsay(&WAITS, Some(item.attempt))?;
-            }
+            // Without that, only its turn is missing, whatever it said before.
+            let why = steward.blocked.then_some(AUTOMATION_BLOCKED);
+            registry().steward_item_says(item.attempt, why)?;
             // A run ending wakes this through the automations changing; the
             // slow look is only in case that wake is missed.
             again(BUSY_FALLBACK);
@@ -91,7 +89,7 @@ pub(super) fn tick(
             && let Some(why) = occupied(board, &item.item)
         {
             registry().steward_item_says(item.attempt, Some(why))?;
-            // Its chat finishing changes the board, which wakes this.
+            // Its chat finishing wakes this.
             again(BUSY_FALLBACK);
             continue;
         }
@@ -181,7 +179,8 @@ const WAITS: [&str; 7] = [
 ];
 
 /// Why an item whose work isn't over can't start in its worktree yet: an
-/// agent there is in the middle of what it was asked.
+/// agent there is in the middle of what it was asked. One without a worktree
+/// runs where its automation does, which starts beside other agents there.
 fn occupied(board: &Board, item: &ItemRef) -> Option<&'static str> {
     let card = find(&board.items, item).filter(|card| finished(card, item).is_none())?;
     card.worktree.as_ref()?;
