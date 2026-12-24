@@ -1504,13 +1504,14 @@ impl Cagents {
             if let Some(dismiss) = self.pane_escape() {
                 return (self.dispatch(dismiss), Projection::Full);
             }
-            if let Some(task) = self.return_to_review_row() {
-                return (task, Projection::Full);
-            }
-            if let Some(task) = self.return_to_file_row() {
-                return (task, Projection::Full);
-            }
-            if let Some(task) = self.return_to_file_search() {
+            // Only from the pane itself: on a control of the toolbar or the
+            // sidebar the key isn't about what the pane shows.
+            if !self.input_focus.input_trace.escaped_outside_panes()
+                && let Some(task) = self
+                    .return_to_review_row()
+                    .or_else(|| self.return_to_file_row())
+                    .or_else(|| self.return_to_file_search())
+            {
                 return (task, Projection::Full);
             }
         }

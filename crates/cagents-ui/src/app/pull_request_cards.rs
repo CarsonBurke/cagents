@@ -1427,6 +1427,52 @@ mod tests {
         }
     }
 
+    /// Presses Escape on a control in `pane`, or outside every pane, as the
+    /// window delivers it.
+    fn escape_on(app: &mut Cagents, pane: Option<CardId>) {
+        use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+        let escape = super::super::tests::KeyPress::named(keyboard::key::Named::Escape);
+        let control = widget::Id::new("the control in use");
+        let button: Element<'_, ()> = widget::button::text("Press")
+            .id(control.clone())
+            .on_press(())
+            .into();
+        let button = match pane {
+            Some(card) => {
+                widget::id_container(button, workspace_widget::card_widget_id(card)).into()
+            }
+            None => button,
+        };
+        let mut window = crate::input_trace::observe(button, &app.input_focus.input_trace);
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 300.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(control),
+        );
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(escape.clone().event()),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        drop(app.update(escape.message(false)));
+    }
+
     /// Each pane gives the keyboard back to its own list, whatever was opened
     /// in another since.
     #[test]
