@@ -515,6 +515,16 @@ class Profiles(unittest.TestCase):
             for card in leading:
                 self.assertTrue(card["kind"]["session_id"], card["title"])
 
+    def test_no_two_open_conversations_or_channels_share_a_title(self):
+        planner = self.plan("website")
+        chats = [card["title"] for card in planner.cards
+                 if card["kind"]["type"] == "chat" and card["closed_at_ms"] is None
+                 and card["kind"]["session_id"]]
+        channels = [channel["title"] for channel in planner.channels]
+        self.assertGreater(len(chats), 3)
+        self.assertEqual(sorted(set(chats)), sorted(chats))
+        self.assertEqual(sorted(set(channels)), sorted(channels))
+
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")
         doubled = profiles.resolve("small", scale=2)
