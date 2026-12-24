@@ -214,6 +214,7 @@ impl SidebarProjectsProps {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            known_pull_request: false,
             steward: self.steward_queue,
         }
     }
@@ -5225,7 +5226,11 @@ pub(super) fn worktree_view(
             true,
             worktree.branch.is_some(),
             github,
-            ProjectMenus { primary, ..menus },
+            ProjectMenus {
+                primary,
+                known_pull_request: worktree.pull_request().is_some(),
+                ..menus
+            },
             selection_count,
             RowOffers {
                 unread: row_state.unread,

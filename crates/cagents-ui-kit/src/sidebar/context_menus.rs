@@ -128,6 +128,9 @@ pub(super) struct ProjectMenus<'a> {
     pub(super) device: Option<&'a str>,
     /// The row is the project's main checkout, which can't be deleted.
     pub(super) primary: bool,
+    /// The row's worktree has a pull request, which opens though GitHub refuses
+    /// new ones.
+    pub(super) known_pull_request: bool,
     /// The daemon keeps a steward queue to put a worktree's work on.
     pub(super) steward: bool,
 }
@@ -283,6 +286,7 @@ pub(super) fn context_controls_with_display<'a>(
     let editors = menus.editors.to_vec();
     let device = menus.device.map(str::to_owned);
     let (primary, steward) = (menus.primary, menus.steward);
+    let known_pull_request = menus.known_pull_request;
     if modal_open || selection_count.is_none() {
         return content.into();
     }
@@ -296,6 +300,7 @@ pub(super) fn context_controls_with_display<'a>(
                 editors: &editors,
                 device: device.as_deref(),
                 primary,
+                known_pull_request,
                 steward,
             },
             selection_count,
@@ -339,9 +344,9 @@ pub(super) fn context_controls_with_display<'a>(
                         | ProjectCommand::NewWorktreeFromBranch
                         | ProjectCommand::PullRequest
                 );
-            let refusal = github
-                .refusal(device.as_deref())
-                .filter(|_| has_branch && *command == ProjectCommand::PullRequest);
+            let refusal = github.refusal(device.as_deref()).filter(|_| {
+                has_branch && !known_pull_request && *command == ProjectCommand::PullRequest
+            });
             let item = if detached || refusal.is_some() {
                 Item::ButtonDisabled
             } else {

@@ -8625,6 +8625,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 editors: &editors,
                 device,
                 primary: false,
+                known_pull_request: false,
                 steward: false,
             },
             Some(1),
@@ -8770,7 +8771,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     const PULL_REQUEST: &str = "Open or create pull request…";
     const REASON: &str = "Sign in with gh auth login";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
-    let checkout = |has_branch, github, device| {
+    let checkout = |has_branch, github, device, known_pull_request| {
         context_controls(
             widget::Space::new().width(900).height(900),
             project,
@@ -8781,6 +8782,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             github,
             ProjectMenus {
                 device,
+                known_pull_request,
                 ..ProjectMenus::default()
             },
             Some(1),
@@ -8794,26 +8796,36 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
     ] {
         for text in [PULL_REQUEST, &reason] {
             assert_eq!(
-                chosen_in_menu(checkout(true, refused, device), text),
+                chosen_in_menu(checkout(true, refused, device, false), text),
                 Some(Vec::new()),
                 "{text}"
             );
         }
     }
     // A checkout without a branch has its own reason.
-    assert_eq!(chosen_in_menu(checkout(false, refused, None), REASON), None);
     assert_eq!(
-        chosen_in_menu(checkout(true, GitHubOffer::Absent, None), PULL_REQUEST),
+        chosen_in_menu(checkout(false, refused, None, false), REASON),
         None
     );
     assert_eq!(
-        chosen_in_menu(checkout(true, GitHubOffer::Ready, None), PULL_REQUEST),
-        Some(vec![SidebarAction::ProjectCommand {
-            project_id: project,
-            worktree_id: Some(worktree),
-            command: ProjectCommand::PullRequest,
-        }])
+        chosen_in_menu(
+            checkout(true, GitHubOffer::Absent, None, false),
+            PULL_REQUEST
+        ),
+        None
     );
+    // A pull request already known opens whatever became of gh.
+    for (github, known) in [(GitHubOffer::Ready, false), (refused, true)] {
+        assert_eq!(
+            chosen_in_menu(checkout(true, github, None, known), PULL_REQUEST),
+            Some(vec![SidebarAction::ProjectCommand {
+                project_id: project,
+                worktree_id: Some(worktree),
+                command: ProjectCommand::PullRequest,
+            }]),
+            "{github:?}"
+        );
+    }
 }
 
 #[test]
