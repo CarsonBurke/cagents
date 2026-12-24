@@ -3652,6 +3652,31 @@ mod context_menus {
     }
 
     #[test]
+    fn an_open_menu_whose_submenu_changes_dismisses_itself() {
+        let row = |inner: usize| -> Element<'static, Act> {
+            let button = |index: usize| {
+                widget::menu::Item::Button(format!("Item {index}"), None, Act::Item(index))
+            };
+            let entries = vec![
+                button(0),
+                widget::menu::Item::Folder("More".to_owned(), (1..=inner).map(button).collect()),
+            ];
+            context_menu(
+                bare_row(),
+                widget::menu::items(&std::collections::HashMap::new(), entries),
+            )
+        };
+        for changed in [4, 6] {
+            let mut frames = Frames::new();
+            frames.frame(row(5), &[], ANCHOR);
+            frames.frame(row(5), &right_click(), ANCHOR);
+            frames.frame(row(5), &[redraw()], ANCHOR);
+            assert!(frames.menu_is_open(row(5)));
+            assert!(!frames.menu_is_open(row(changed)));
+        }
+    }
+
+    #[test]
     fn a_row_that_loses_its_menu_entirely_can_get_it_back() {
         // Sidebar and file rows drop the whole wrapper when a modal opens
         // or the host forbids the commands, so the menu leaves and returns.

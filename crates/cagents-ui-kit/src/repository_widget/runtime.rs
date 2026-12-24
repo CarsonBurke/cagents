@@ -113,6 +113,7 @@ impl RepositoryRuntime {
             document_watch: None,
             document_reading: false,
             document_reload_pending: false,
+            document_discards: 0,
             diffs: Vec::new(),
             working_diff: WorkingDiffRefresh::default(),
             next_diff_request: 0,

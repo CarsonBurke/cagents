@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many reads in a row are dropped because the file changed meanwhile.
+/// The next is shown, and the change it missed reads the file again.
+const MAX_DOCUMENT_DISCARDS: u8 = 3;
+
 impl RepositoryRuntime {
     pub fn update(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
@@ -328,10 +332,13 @@ impl RepositoryRuntime {
                 let watched = result.as_ref().ok().and_then(|read| read.watch_revision);
                 if let (Some(revision), Some(watch)) = (watched, &self.document_watch)
                     && revision != watch.revision()
+                    && self.document_discards < MAX_DOCUMENT_DISCARDS
                 {
+                    self.document_discards += 1;
                     self.document_reload_pending = true;
                     return Task::none();
                 }
+                self.document_discards = 0;
                 // A device pane has no watch, and reads in the background
                 // only to learn what a conflicting save found.
                 let background = (self.document_watch.is_some() || !self.host.is_local())
@@ -1112,10 +1119,13 @@ impl RepositoryRuntime {
                 // without assuming either order, and without consulting a
                 // global whose own update is a separate command.
                 let pending = active.pending.or_else(|| {
-                    (chosen_tone.is_none() && drawn.tone != intended).then_some(PdfView {
-                        tone: intended,
-                        ..drawn
-                    })
+                    (chosen_tone.is_none() && drawn.tone != intended)
+                        .then_some(PdfView {
+                            tone: intended,
+                            ..drawn
+                        })
+                        // It just failed, and would again without end.
+                        .filter(|next| *next != active.requested)
                 });
                 let Some(next) = pending else {
                     (*page, *tone, *zoom) = (drawn.page, drawn.tone, drawn.zoom);
