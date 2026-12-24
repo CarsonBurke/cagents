@@ -7,15 +7,46 @@ use crate::{
     file_watch::{self, HOLD, Observed, Target, Watched, paths::PathWatch},
     process::CancellationToken,
 };
-use std::{path::Path, sync::mpsc};
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+};
 
 /// Changes that come together, such as a file's new contents and its new
 /// name, are told together.
 const TOGETHER: Duration = Duration::from_millis(60);
 
-/// How often a checkout that keeps changing is told of. Each telling has the
-/// window read its status again.
-const CHECKOUT_PACE: Duration = Duration::from_secs(1);
+/// How often something that keeps changing, such as a log or a checkout an
+/// agent works in, is told of. Each telling has the window read it again.
+const PACE: Duration = Duration::from_secs(1);
+
+/// Searches under way at once. Each walks a folder, and a window that types
+/// on ends the one before.
+const MAX_SEARCHES: usize = 8;
+static SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// One of the [`MAX_SEARCHES`], until it is dropped.
+struct SearchSlot;
+
+impl SearchSlot {
+    fn take() -> Option<Self> {
+        SEARCHES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |running| {
+                (running < MAX_SEARCHES).then_some(running + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for SearchSlot {
+    fn drop(&mut self) {
+        SEARCHES.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn refused(message: String) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
@@ -46,6 +77,9 @@ pub(super) fn search(
 ) -> Result<String, ProtocolError> {
     let request = file_search::Request::decode(request).map_err(refused)?;
     admit(host, client_id, request.root())?;
+    let _slot = SearchSlot::take().ok_or_else(|| {
+        refused("This computer is already searching as much as it can. Try again shortly.".into())
+    })?;
     abandonment::while_connected(stream, |cancel| file_search::carry_out(&request, cancel))
         .and_then(|reply| reply.encode())
         .map_err(refused)
@@ -98,64 +132,86 @@ fn wait(
     let checkouts: Vec<_> = targets
         .iter()
         .map(|watched| match &watched.target {
-            Target::Checkout(root) => Some(watches.watch(root, wake.clone(), cancel)),
+            Target::Checkout(root) => Some(watches.watch(root, wake.clone())),
             Target::File(_) | Target::Folder(_) => None,
         })
         .collect();
     loop {
         let unwatched = paths.error();
-        // `None` for a checkout whose folders are still being found.
-        let observed: Option<Vec<_>> = targets
+        let observed: Vec<_> = targets
             .iter()
             .zip(&checkouts)
             .map(|(watched, checkout)| match (checkout, &unwatched) {
                 (Some(Ok(checkout)), _) => checkout.observed(),
-                (Some(Err(error)), _) | (None, Some(error)) => {
-                    Some(Observed::Unwatched(error.clone()))
-                }
-                (None, None) => Some(file_watch::stamp(watched.target.path())),
+                (Some(Err(error)), _) | (None, Some(error)) => Observed::Unwatched(error.clone()),
+                (None, None) => file_watch::stamp(watched.target.path()),
             })
             .collect();
         let now = Instant::now();
-        let until = match observed {
-            Some(observed) => {
-                let moved = |(watched, observed): (&Watched, &Observed)| {
-                    watched.seen.as_ref() != Some(observed)
-                };
-                let news = targets.iter().zip(&observed).any(moved);
-                // Nothing but a checkout the window already shows.
-                let paced = news
-                    && !targets
-                        .iter()
-                        .zip(&observed)
-                        .filter(|pair| moved(*pair))
-                        .any(|(watched, _)| {
-                            watched.seen.is_none() || !matches!(watched.target, Target::Checkout(_))
-                        });
-                let answer_at = match (news, paced) {
-                    (false, _) => until,
-                    (true, false) => now,
-                    (true, true) => until.min(asked + CHECKOUT_PACE),
-                };
-                if now >= answer_at || cancel.is_cancelled() {
-                    return observed;
-                }
-                answer_at
-            }
-            None if now >= until || cancel.is_cancelled() => {
-                return targets
-                    .iter()
-                    .map(|_| Observed::Unwatched("It took too long to watch.".into()))
-                    .collect();
-            }
-            None => until,
-        };
+        let answer_at = answer_at(targets, &observed, asked, until);
+        if now >= answer_at || cancel.is_cancelled() {
+            return observed;
+        }
         if woken
-            .recv_timeout(until.saturating_duration_since(now))
+            .recv_timeout(answer_at.saturating_duration_since(now))
             .is_ok()
             && !cancel.is_cancelled()
         {
             std::thread::sleep(TOGETHER);
         }
+    }
+}
+
+/// When to answer a request made at `asked` with `observed`, unless more
+/// happens. At once for a target the window knows nothing of, no more often
+/// than every [`PACE`] for one that changed, and `until` for no news.
+fn answer_at(
+    targets: &[Watched],
+    observed: &[Observed],
+    asked: Instant,
+    until: Instant,
+) -> Instant {
+    targets
+        .iter()
+        .zip(observed)
+        .filter(|(watched, observed)| watched.seen.as_ref() != Some(observed))
+        .map(|(watched, _)| match watched.seen {
+            None => asked,
+            Some(_) => until.min(asked + PACE),
+        })
+        .min()
+        .unwrap_or(until)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_is_told_at_once_the_first_time_and_then_at_a_pace() {
+        let asked = Instant::now();
+        let until = asked + HOLD;
+        let at = |version: &str| Observed::At(version.into());
+        let answered = |seen: &[Option<Observed>], observed: &[Observed]| {
+            let targets: Vec<_> = seen
+                .iter()
+                .map(|seen| Watched {
+                    target: Target::File("/project/log".into()),
+                    seen: seen.clone(),
+                })
+                .collect();
+            answer_at(&targets, observed, asked, until) - asked
+        };
+        assert_eq!(answered(&[Some(at("1"))], &[at("1")]), HOLD);
+        assert_eq!(answered(&[Some(at("1"))], &[at("2")]), PACE);
+        assert_eq!(
+            answered(&[Some(at("1")), None], &[at("2"), Observed::Waiting]),
+            Duration::ZERO
+        );
+        // A checkout that is still being looked at holds nothing up.
+        assert_eq!(
+            answered(&[Some(Observed::Waiting)], &[Observed::Waiting]),
+            HOLD
+        );
     }
 }

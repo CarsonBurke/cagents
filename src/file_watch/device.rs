@@ -21,8 +21,10 @@ const ARMED_WITHIN: Duration = Duration::from_secs(5);
 
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 const RETRY_LAST: Duration = Duration::from_secs(30);
-/// How soon after a read lost the device it is asked again.
+/// How soon after a read lost the device it is asked again. A file that the
+/// link never carries in time is read less and less often.
 const RETRY_MISSED: Duration = Duration::from_secs(5);
+const RETRY_MISSED_LAST: Duration = Duration::from_secs(5 * 60);
 /// Only an update of the device's cagents changes what it can do.
 const RETRY_REFUSED: Duration = Duration::from_secs(10 * 60);
 
@@ -52,6 +54,20 @@ struct Entry {
     targets: BTreeSet<Target>,
     /// Its pane read before the device said what a target was.
     read_unarmed: bool,
+    /// Reads in a row that lost the device, and the last one.
+    missed: Option<(u32, Instant)>,
+}
+
+impl Entry {
+    /// How long to leave the device alone after another read lost it.
+    fn miss(&mut self, now: Instant) -> Duration {
+        let before = self
+            .missed
+            .filter(|(_, at)| now.saturating_duration_since(*at) < RETRY_MISSED_LAST * 2)
+            .map_or(0, |(times, _)| times);
+        self.missed = Some((before.saturating_add(1), now));
+        (RETRY_MISSED * 2_u32.pow(before.min(8))).min(RETRY_MISSED_LAST)
+    }
 }
 
 /// Why the last request had no answer.
@@ -228,7 +244,11 @@ impl DeviceWatches {
             held,
             ..
         } = &mut *state;
-        let Some(targets) = watches.get(&watch.id).map(|entry| entry.targets.clone()) else {
+        let now = Instant::now();
+        let Some((targets, wait)) = watches
+            .get_mut(&watch.id)
+            .map(|entry| (entry.targets.clone(), entry.miss(now)))
+        else {
             return;
         };
         // What the device says of them next is news to whoever shows them.
@@ -239,7 +259,7 @@ impl DeviceWatches {
         // The read found out before the request that is held.
         failure.get_or_insert(Failure {
             attempts: 1,
-            retry_at: Instant::now() + RETRY_MISSED,
+            retry_at: now + wait,
         });
         if let Some(held) = held.take() {
             held.cancel();
@@ -249,17 +269,22 @@ impl DeviceWatches {
 
     fn arm(self: &Arc<Self>, watch: &Arc<Watch>, targets: BTreeSet<Target>) {
         let mut state = self.state();
+        let missed = state
+            .watches
+            .get(&watch.id)
+            .and_then(|entry| entry.missed.filter(|_| entry.targets == targets));
         state.watches.insert(
             watch.id,
             Entry {
                 watch: Arc::downgrade(watch),
                 targets: targets.clone(),
                 read_unarmed: false,
+                missed,
             },
         );
         // What couldn't be watched is tried again when someone reads it.
         state.known.retain(|target, observed| {
-            matches!(observed, Observed::At(_)) || !targets.contains(target)
+            !matches!(observed, Observed::Unwatched(_)) || !targets.contains(target)
         });
         let known = |state: &State| {
             targets
@@ -412,7 +437,8 @@ impl State {
                 None => {
                     first.insert(target);
                 }
-                Some(before) if before != observed => {
+                // Told once it is watched again, whatever happened meanwhile.
+                Some(before) if before != observed && matches!(observed, Observed::At(_)) => {
                     moved.insert(target);
                 }
                 Some(_) => {}

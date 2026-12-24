@@ -54,6 +54,8 @@ impl Target {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Observed {
     At(String),
+    /// It isn't watched yet, or not again yet. What it is follows.
+    Waiting,
     /// No change to it would be noticed, for this reason.
     Unwatched(String),
 }

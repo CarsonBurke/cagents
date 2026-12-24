@@ -4,10 +4,8 @@
 //! after its last one, because starting to watch one walks its folders.
 
 use crate::{
-    file_watch::Observed,
-    model::ProjectId,
-    process::CancellationToken,
-    repository::{RepositoryService, WorktreeRecord},
+    file_watch::Observed, model::ProjectId, process::CancellationToken,
+    repository::RepositoryService,
 };
 use cagents_git_watch::{self as git_watch, Interest, Monitor};
 use std::{
@@ -24,8 +22,10 @@ use std::{
 /// its link asks again within this.
 const KEPT: Duration = Duration::from_secs(3 * 60);
 
-/// How long until a checkout that couldn't be watched is tried again.
-const RETRY: Duration = Duration::from_secs(5 * 60);
+/// How long until a checkout that was lost again and again is tried again,
+/// and how long one has to stay watched for its losses to be forgotten.
+const RETRY_LAST: Duration = Duration::from_secs(5 * 60);
+const RETRY_FIRST: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(in crate::host) struct CheckoutWatches(Arc<Mutex<State>>);
@@ -43,25 +43,68 @@ struct Running {
 }
 
 struct Checkout {
-    record: WorktreeRecord,
-    plan: Arc<git_watch::Project>,
+    /// What the monitor was told to watch, once its folders were found.
+    plan: Option<Arc<git_watch::Project>>,
     /// Tells this watch from an earlier one of the same checkout, whose
     /// count says nothing about this one's.
     epoch: uuid::Uuid,
     changes: u64,
-    /// `None` until its folders are watched.
+    /// `None` until its folders are watched, also again after a loss.
     watched: Option<Result<(), String>>,
-    planned_at: Instant,
+    /// When to find its folders and tell the monitor.
+    due: Option<Instant>,
+    losses: u32,
+    lost_at: Instant,
     asked_at: Instant,
     waiting: BTreeMap<uuid::Uuid, SyncSender<()>>,
 }
 
 impl Checkout {
-    fn observed(&self) -> Option<Observed> {
-        Some(match self.watched.as_ref()? {
-            Ok(()) => Observed::At(format!("{}:{}", self.epoch, self.changes)),
-            Err(reason) => Observed::Unwatched(reason.clone()),
-        })
+    fn new(now: Instant) -> Self {
+        Self {
+            plan: None,
+            epoch: uuid::Uuid::new_v4(),
+            changes: 0,
+            watched: None,
+            due: Some(now),
+            losses: 0,
+            lost_at: now,
+            asked_at: now,
+            waiting: BTreeMap::new(),
+        }
+    }
+
+    fn observed(&self) -> Observed {
+        match &self.watched {
+            None => Observed::Waiting,
+            Some(Ok(())) => Observed::At(format!("{}:{}", self.epoch, self.changes)),
+            Some(Err(reason)) => Observed::Unwatched(reason.clone()),
+        }
+    }
+
+    fn is_watched(&self) -> bool {
+        matches!(self.watched, Some(Ok(())))
+    }
+
+    /// Its changes go unseen. The first time that is put right at once and
+    /// not worth a word: a folder that was removed takes its watch with it.
+    /// A checkout that keeps being lost is tried less and less often.
+    fn lose(&mut self, reason: String, recoverable: bool, now: Instant) {
+        if now.saturating_duration_since(self.lost_at) >= RETRY_LAST {
+            self.losses = 0;
+        }
+        self.lost_at = now;
+        self.losses = self.losses.saturating_add(1);
+        let first = recoverable && self.losses == 1;
+        let wait = if first {
+            Duration::ZERO
+        } else if recoverable {
+            (RETRY_FIRST * 2_u32.pow((self.losses - 2).min(8))).min(RETRY_LAST)
+        } else {
+            RETRY_LAST
+        };
+        self.due = Some(now + wait);
+        self.watched = (!first).then_some(Err(reason));
     }
 
     fn notify(&self) {
@@ -84,14 +127,11 @@ pub(in crate::host) struct Watching {
 }
 
 impl Watching {
-    /// What is known of the checkout, once it is watched or can't be.
-    pub(in crate::host) fn observed(&self) -> Option<Observed> {
-        match lock(&self.state).checkouts.get(&self.root) {
-            Some(checkout) => checkout.observed(),
-            None => Some(Observed::Unwatched(
-                "This checkout is no longer watched.".into(),
-            )),
-        }
+    pub(in crate::host) fn observed(&self) -> Observed {
+        lock(&self.state)
+            .checkouts
+            .get(&self.root)
+            .map_or(Observed::Waiting, Checkout::observed)
     }
 }
 
@@ -103,75 +143,40 @@ impl Drop for Watching {
             checkout.asked_at = Instant::now();
         }
         // Its expiry starts now.
-        if let Some(running) = &state.running {
-            let _ = running.wake.try_send(());
-        }
+        state.wake();
     }
 }
 
 impl CheckoutWatches {
     /// Watches the checkout at `root`, and signals `wake` when what is known
-    /// of it changes.
+    /// of it changes. Its folders are found on a thread of its own: that
+    /// takes a while in a large checkout.
     pub(in crate::host) fn watch(
         &self,
         root: &Path,
         wake: SyncSender<()>,
-        cancel: &CancellationToken,
     ) -> Result<Watching, String> {
         let root = root.canonicalize().map_err(|error| error.to_string())?;
         let id = uuid::Uuid::new_v4();
-        let watching = || Watching {
-            state: Arc::clone(&self.0),
-            root: root.clone(),
-            id,
-        };
-        if lock(&self.0).join(&root, id, &wake) {
-            return Ok(watching());
-        }
-        // Reads the index, which takes a moment in a large checkout. Two
-        // windows that ask at once both read it, and the later one joins.
-        let git = RepositoryService::system("git");
-        let common = git
-            .common_dir(&root, cancel)
-            .map_err(|error| error.to_string())?;
-        let record = git
-            .list_worktrees(&common, cancel)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|record| record.path.canonicalize().is_ok_and(|path| path == root))
-            .ok_or_else(|| format!("{} is not a Git checkout.", root.display()))?;
-        let plan = plan(ProjectId::new(), &common, &record, None, cancel)?;
         let mut state = lock(&self.0);
-        if state.join(&root, id, &wake) {
-            return Ok(watching());
-        }
         if state.running.is_none() {
             state.running = Some(self.start()?);
         }
-        let now = Instant::now();
-        let mut waiting = state
+        state
             .checkouts
-            .remove(&root)
-            .map(|replaced| replaced.waiting)
-            .unwrap_or_default();
-        waiting.insert(id, wake);
-        state.checkouts.insert(
-            root.clone(),
-            Checkout {
-                record,
-                plan: Arc::new(plan),
-                epoch: uuid::Uuid::new_v4(),
-                changes: 0,
-                watched: None,
-                planned_at: now,
-                asked_at: now,
-                waiting,
-            },
-        );
-        state.configure();
-        Ok(watching())
+            .entry(root.clone())
+            .or_insert_with(|| Checkout::new(Instant::now()))
+            .waiting
+            .insert(id, wake);
+        state.wake();
+        Ok(Watching {
+            state: Arc::clone(&self.0),
+            root,
+            id,
+        })
     }
 
+    /// Caller holds the lock, which the new thread waits for.
     fn start(&self) -> Result<Running, String> {
         let (wake, woken) = mpsc::sync_channel(1);
         let monitor = Monitor::start({
@@ -190,31 +195,39 @@ impl CheckoutWatches {
     }
 }
 
-/// How to watch one checkout, for a window that shows its untracked files.
-fn plan(
-    id: ProjectId,
-    common: &Path,
-    record: &WorktreeRecord,
-    previous: Option<&git_watch::Project>,
-    cancel: &CancellationToken,
-) -> Result<git_watch::Project, String> {
+/// How to watch the checkout at `root`, for a window that shows its untracked
+/// files.
+fn plan(root: &Path, previous: Option<&git_watch::Project>) -> Result<git_watch::Project, String> {
+    let cancel = CancellationToken::new();
+    let git = RepositoryService::system("git");
+    let common = git
+        .common_dir(root, &cancel)
+        .map_err(|error| error.to_string())?;
+    let record = git
+        .list_worktrees(&common, &cancel)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|record| record.path.canonicalize().is_ok_and(|path| path == root))
+        .ok_or_else(|| format!("{} is not a Git checkout.", root.display()))?;
     git_watch::Project::read_changed_with_interest(
-        id,
-        common.to_owned(),
-        std::slice::from_ref(record),
-        cancel,
+        previous.map_or_else(ProjectId::new, |previous| previous.id),
+        common,
+        std::slice::from_ref(&record),
+        &cancel,
         previous,
         &BTreeSet::from([record.id]),
         &|_| Interest::Inspected,
     )
 }
 
-/// Runs while any checkout is watched. Nothing is read on a timer: it sleeps
-/// until the monitor saw something, a request left, or a checkout expires.
-fn settle(state: &Mutex<State>, woken: &mpsc::Receiver<()>) {
+/// Runs while any checkout is watched. It sleeps until the monitor saw
+/// something, a request came or left, or a checkout expires or is due to be
+/// tried again.
+fn settle(shared: &Mutex<State>, woken: &mpsc::Receiver<()>) {
     loop {
-        let expires_at = {
-            let mut state = lock(state);
+        let (due, next) = {
+            let mut state = lock(shared);
+            state.take_changes();
             let now = Instant::now();
             let before = state.checkouts.len();
             state.checkouts.retain(|_, checkout| {
@@ -230,67 +243,30 @@ fn settle(state: &Mutex<State>, woken: &mpsc::Receiver<()>) {
             if state.checkouts.len() != before {
                 state.configure();
             }
-            state
-                .checkouts
-                .values()
-                .filter(|checkout| checkout.waiting.is_empty())
-                .map(|checkout| checkout.asked_at + KEPT)
-                .min()
+            (state.take_due(now), state.next())
         };
-        let woke = match expires_at {
+        if let Some((root, previous)) = due {
+            let planned = plan(&root, previous.as_deref());
+            lock(shared).planned(&root, planned);
+            continue;
+        }
+        let woke = match next {
             Some(at) => woken.recv_timeout(at.saturating_duration_since(Instant::now())),
             None => woken.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         if woke == Err(RecvTimeoutError::Disconnected) {
             return;
         }
-        let replan = lock(state).take_changes();
-        for (root, record, plan_before) in replan {
-            let planned = plan(
-                plan_before.id,
-                &plan_before.common_dir,
-                &record,
-                Some(&plan_before),
-                &CancellationToken::new(),
-            );
-            let mut state = lock(state);
-            let Some(checkout) = state
-                .checkouts
-                .get_mut(&root)
-                .filter(|checkout| Arc::ptr_eq(&checkout.plan, &plan_before))
-            else {
-                continue;
-            };
-            match planned {
-                Ok(planned) => {
-                    checkout.plan = Arc::new(planned);
-                    checkout.planned_at = Instant::now();
-                    state.configure();
-                }
-                Err(error) => {
-                    checkout.watched = Some(Err(error));
-                    checkout.planned_at = Instant::now();
-                    checkout.notify();
-                }
-            }
-        }
     }
 }
 
-type Replan = (PathBuf, WorktreeRecord, Arc<git_watch::Project>);
+type Due = (PathBuf, Option<Arc<git_watch::Project>>);
 
 impl State {
-    /// Adds a request to a checkout that is watched, or isn't worth trying
-    /// again yet.
-    fn join(&mut self, root: &Path, id: uuid::Uuid, wake: &SyncSender<()>) -> bool {
-        let Some(checkout) = self.checkouts.get_mut(root) else {
-            return false;
-        };
-        if matches!(checkout.watched, Some(Err(_))) && checkout.planned_at.elapsed() >= RETRY {
-            return false;
+    fn wake(&self) {
+        if let Some(running) = &self.running {
+            let _ = running.wake.try_send(());
         }
-        checkout.waiting.insert(id, wake.clone());
-        true
     }
 
     fn configure(&self) {
@@ -298,60 +274,219 @@ impl State {
             running.monitor.configure(
                 self.checkouts
                     .values()
-                    .map(|checkout| Arc::clone(&checkout.plan))
+                    .filter_map(|checkout| checkout.plan.clone())
                     .collect(),
             );
         }
     }
 
-    /// Counts what the monitor saw, and answers the checkouts whose folders
-    /// have to be found again.
-    fn take_changes(&mut self) -> Vec<Replan> {
+    /// A checkout whose folders are to be found now.
+    fn take_due(&mut self, now: Instant) -> Option<Due> {
+        let (root, checkout) = self
+            .checkouts
+            .iter_mut()
+            .find(|(_, checkout)| checkout.due.is_some_and(|due| due <= now))?;
+        checkout.due = None;
+        Some((root.clone(), checkout.plan.clone()))
+    }
+
+    /// When something is due without anything happening.
+    fn next(&self) -> Option<Instant> {
+        self.checkouts
+            .values()
+            .flat_map(|checkout| {
+                let expires = checkout
+                    .waiting
+                    .is_empty()
+                    .then_some(checkout.asked_at + KEPT);
+                [checkout.due, expires]
+            })
+            .flatten()
+            .min()
+    }
+
+    fn planned(&mut self, root: &Path, planned: Result<git_watch::Project, String>) {
+        let Some(checkout) = self.checkouts.get_mut(root) else {
+            return;
+        };
+        match planned {
+            Ok(planned) => {
+                // The monitor answers each registration, and one that fails
+                // is due again: the same plan is registered again only when
+                // the last registration was lost.
+                if checkout.is_watched() && checkout.plan.as_deref() == Some(&planned) {
+                    return;
+                }
+                checkout.plan = Some(Arc::new(planned));
+                self.configure();
+            }
+            Err(error) => {
+                checkout.lose(error, false, Instant::now());
+                checkout.notify();
+            }
+        }
+    }
+
+    /// Counts what the monitor saw.
+    fn take_changes(&mut self) {
         let Some(running) = &self.running else {
-            return Vec::new();
+            return;
         };
         let mut changes = running.monitor.drain();
-        let mut replan = Vec::new();
-        for (root, checkout) in &mut self.checkouts {
-            let Some(change) = changes.remove(&checkout.plan.id) else {
+        let now = Instant::now();
+        for checkout in self.checkouts.values_mut() {
+            let Some(change) = checkout
+                .plan
+                .as_ref()
+                .and_then(|plan| changes.remove(&plan.id))
+            else {
                 continue;
             };
             let known = checkout.observed();
-            if change.references
-                || change.configuration
-                || change.rescan
-                || change.topology
-                || change.membership
-                || !change.worktrees.is_empty()
-                || !change.untracked.is_empty()
-            {
-                checkout.changes += 1;
-            }
-            if let Some(covered) = change.coverage {
-                let files_unwatched = change
-                    .unwatched
-                    .as_ref()
-                    .is_none_or(|unwatched| unwatched.contains(&checkout.record.id));
-                checkout.watched = Some(if covered || !files_unwatched {
-                    Ok(())
-                } else {
-                    Err(change
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "It has too many folders to watch.".into()))
-                });
-            }
-            if change.topology || change.membership || change.rescan {
-                replan.push((
-                    root.clone(),
-                    checkout.record.clone(),
-                    Arc::clone(&checkout.plan),
-                ));
-            }
+            checkout.saw(change, now);
             if checkout.observed() != known {
                 checkout.notify();
             }
         }
-        replan
+    }
+}
+
+impl Checkout {
+    fn saw(&mut self, change: git_watch::Change, now: Instant) {
+        let moved = change.topology || change.membership || change.rescan;
+        if moved
+            || change.references
+            || change.configuration
+            || !change.worktrees.is_empty()
+            || !change.untracked.is_empty()
+        {
+            self.changes += 1;
+        }
+        // The one checkout of its plan is all that can be left out.
+        let files_unwatched = change
+            .unwatched
+            .as_ref()
+            .is_none_or(|unwatched| !unwatched.is_empty());
+        match change.coverage {
+            Some(false) if files_unwatched => {
+                let reason = change
+                    .error
+                    .unwrap_or_else(|| "It has too many folders to watch.".into());
+                self.lose(reason, change.recoverable, now);
+                return;
+            }
+            Some(_) => self.watched = Some(Ok(())),
+            None => {}
+        }
+        // Folders came or went. One that isn't watched is due already.
+        if moved && self.is_watched() {
+            self.due = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(checkout: &mut Checkout, now: Instant, change: git_watch::Change) -> Observed {
+        checkout.saw(change, now);
+        checkout.observed()
+    }
+
+    fn lost(recoverable: bool) -> git_watch::Change {
+        git_watch::Change {
+            topology: true,
+            coverage: Some(false),
+            recoverable,
+            error: Some("no watches left".into()),
+            ..Default::default()
+        }
+    }
+
+    fn covered() -> git_watch::Change {
+        git_watch::Change {
+            coverage: Some(true),
+            unwatched: Some(BTreeSet::new()),
+            ..Default::default()
+        }
+    }
+
+    /// A removed folder takes its watch with it, which no window hears of; a
+    /// checkout lost right after each try says so and is tried less often.
+    #[test]
+    fn a_lost_checkout_is_put_right_once_and_then_ever_less_often() {
+        let now = Instant::now();
+        let mut checkout = Checkout::new(now);
+        assert_eq!(checkout.observed(), Observed::Waiting);
+        checkout.due = None;
+        let first = seen(&mut checkout, now, covered());
+        assert!(matches!(first, Observed::At(_)));
+        assert_eq!(checkout.due, None);
+
+        assert_eq!(seen(&mut checkout, now, lost(true)), Observed::Waiting);
+        assert_eq!(checkout.due, Some(now));
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            // Registering works each time and is lost again at once.
+            checkout.due = None;
+            seen(&mut checkout, now, covered());
+            assert_eq!(
+                seen(&mut checkout, now, lost(true)),
+                Observed::Unwatched("no watches left".into())
+            );
+            waits.push((checkout.due.unwrap() - now).as_secs());
+        }
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300, 300]);
+
+        let later = now + RETRY_LAST;
+        assert_eq!(seen(&mut checkout, later, lost(true)), Observed::Waiting);
+    }
+
+    #[test]
+    fn a_checkout_too_large_to_watch_says_so_and_is_not_tried_at_once() {
+        let now = Instant::now();
+        let mut checkout = Checkout::new(now);
+        let told = seen(
+            &mut checkout,
+            now,
+            git_watch::Change {
+                error: None,
+                ..lost(false)
+            },
+        );
+        assert_eq!(
+            told,
+            Observed::Unwatched("It has too many folders to watch.".into())
+        );
+        assert_eq!(checkout.due, Some(now + RETRY_LAST));
+    }
+
+    #[test]
+    fn folders_that_come_or_go_are_found_again_and_other_changes_only_counted() {
+        let now = Instant::now();
+        let mut checkout = Checkout::new(now);
+        checkout.due = None;
+        let first = seen(&mut checkout, now, covered());
+        let edited = seen(
+            &mut checkout,
+            now,
+            git_watch::Change {
+                references: true,
+                ..Default::default()
+            },
+        );
+        assert_ne!(edited, first);
+        assert_eq!(checkout.due, None);
+        let moved = seen(
+            &mut checkout,
+            now,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+        );
+        assert_ne!(moved, edited);
+        assert_eq!(checkout.due, Some(now));
     }
 }

@@ -95,6 +95,10 @@ impl FileHost {
                             read => read,
                         }
                     });
+                // A lost read says nothing of the file, so it isn't one of it.
+                if let Err(lost @ FileIoError::DeviceLost(_)) = result {
+                    return Err(lost);
+                }
                 Ok(FileRead::from_device(worktree, result))
             }
         }

@@ -12,6 +12,8 @@ struct Files {
     holding: usize,
     down: bool,
     outdated: bool,
+    /// What it doesn't watch yet.
+    starting: BTreeSet<Target>,
 }
 
 impl Device {
@@ -57,6 +59,9 @@ impl Device {
                 .targets
                 .iter()
                 .map(|watched| {
+                    if files.starting.contains(&watched.target) {
+                        return Observed::Waiting;
+                    }
                     let version = files.versions.get(&watched.target).copied();
                     Observed::At(version.unwrap_or_default().to_string())
                 })
@@ -178,4 +183,60 @@ fn a_device_too_old_to_watch_says_so_once() {
     changed.recv_timeout(SOON).unwrap();
     assert_eq!(notes.error(), None);
     assert!(notes.live());
+}
+
+/// A checkout takes the device a while to watch. Files opened meanwhile are
+/// followed at once, and whoever shows the checkout reads it again after.
+#[test]
+fn a_checkout_that_is_not_watched_yet_holds_no_file_up() {
+    let device = Arc::new(Device::default());
+    let project = Target::Checkout("/project".into());
+    device.change(|files| {
+        files.starting.insert(project.clone());
+    });
+    let watches = device.watches();
+    let (changes, changed) = watch(&watches);
+    changes.arm(vec![project.clone()]);
+    assert!(!changes.live());
+    assert_eq!(changes.error(), None);
+
+    let started = Instant::now();
+    let (notes, _) = watch(&watches);
+    notes.arm(vec![file("notes.md")]);
+    assert!(notes.live());
+    assert!(started.elapsed() < ARMED_WITHIN);
+    assert!(changed.try_recv().is_err());
+
+    device.change(|files| {
+        files.starting.clear();
+    });
+    changed.recv_timeout(SOON).unwrap();
+    assert!(changes.live());
+    // Lost for a moment, it is told of again once it is watched again.
+    let revision = changes.revision();
+    device.change(|files| {
+        files.starting.insert(project);
+    });
+    while changes.live() {
+        std::thread::yield_now();
+    }
+    assert_eq!(changes.revision(), revision);
+    device.change(|files| files.starting.clear());
+    changed.recv_timeout(SOON).unwrap();
+    assert_eq!(changes.error(), None);
+}
+
+#[test]
+fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
+    let now = Instant::now();
+    let mut entry = Entry {
+        watch: Weak::new(),
+        targets: BTreeSet::new(),
+        read_unarmed: false,
+        missed: None,
+    };
+    let waits: Vec<_> = (0..8).map(|_| entry.miss(now).as_secs()).collect();
+    assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+    let later = now + RETRY_MISSED_LAST * 2;
+    assert_eq!(entry.miss(later), RETRY_MISSED);
 }
