@@ -316,6 +316,7 @@ impl Renderer {
     }
     fn logical_identity(&self, start: usize) -> selectable_prose::Logical {
         selectable_prose::Logical::new(selection::logical_identity(&self.item, &self.path), start)
+            .of(&self.item)
     }
     fn items<'a>(
         &self,

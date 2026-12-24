@@ -1766,6 +1766,7 @@ pub(super) fn paint(
     inlines: Option<&markdown::Inlines>,
     room: f32,
     matches: &[std::ops::Range<usize>],
+    at_match: bool,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
     position: iced::Point,
@@ -1794,11 +1795,11 @@ pub(super) fn paint(
         }
     });
     let formulas = super::selectable_prose::formula_bytes(spans, inlines);
-    for (ranges, color) in [
-        (matches, design::accent_wash(theme)),
+    for (ranges, (color, border)) in [
+        (matches, crate::text_selection::find_mark(theme, at_match)),
         (
             std::slice::from_ref(&selection),
-            design::selection_wash(theme),
+            (design::selection_wash(theme), iced::Border::default()),
         ),
     ] {
         let ranges = super::selectable_prose::whole_formulas(ranges, &formulas);
@@ -1806,6 +1807,7 @@ pub(super) fn paint(
             renderer.fill_quad(
                 iced::advanced::renderer::Quad {
                     bounds: bounds + translation,
+                    border,
                     ..Default::default()
                 },
                 color,
@@ -2444,6 +2446,7 @@ fn projected_selection_and_find_keep_native_ligature_caret_regions() {
                 None,
                 f32::INFINITY,
                 if find { &ranges } else { &[] },
+                false,
                 if find { 0..0 } else { start..end },
                 iced::Pixels(32.0),
                 iced::Point::ORIGIN,
@@ -2453,7 +2456,7 @@ fn projected_selection_and_find_keep_native_ligature_caret_regions() {
             );
             let pixels = renderer.screenshot(iced::Size::new(400, 100), 1.0, iced::Color::WHITE);
             let color = if find {
-                design::accent_wash(&cosmic::theme::active())
+                design::find_match_wash(&cosmic::theme::active())
             } else {
                 design::selection_wash(&cosmic::theme::active())
             }
@@ -2519,6 +2522,7 @@ fn projected_decorations_stay_above_selection_and_find() {
                 None,
                 f32::INFINITY,
                 if mode == 2 { &ranges } else { &[] },
+                false,
                 if mode == 1 {
                     0..prepared.plain.len()
                 } else {
@@ -2586,6 +2590,7 @@ fn projected_lines_land_on_the_same_device_pixels_at_any_first_row() {
             None,
             f32::INFINITY,
             &[],
+            false,
             0..0,
             iced::Pixels(14.0),
             iced::Point::ORIGIN,

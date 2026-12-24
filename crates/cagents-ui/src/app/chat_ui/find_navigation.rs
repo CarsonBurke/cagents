@@ -37,6 +37,8 @@ pub(super) struct State {
     search: Arc<AtomicU64>,
     pending: Option<Pending>,
     raw: RawState,
+    /// The [`owner`] of the match the reader is at, or zero.
+    marked: Arc<AtomicU64>,
     pub(super) whole: whole::Whole,
 }
 impl State {
@@ -99,6 +101,11 @@ impl State {
     fn fall_short(&mut self) {
         self.cancel_navigation();
         self.whole.fell_short();
+    }
+    /// Has the match the reader is at painted apart from the others.
+    fn mark(&self) {
+        let current = self.whole.current().map_or(0, |hit| owner(&hit.item));
+        self.marked.store(current, Ordering::Release);
     }
     /// Resumes the pending navigation in a frame's time, once however many
     /// ask for it.
@@ -207,6 +214,18 @@ fn match_items<'a>(runtime: &'a Runtime, key: &str, item: &str) -> Vec<&'a Arc<c
 /// An item's own ID, whether or not it is drawn in parts.
 fn canonical(id: &str) -> &str {
     chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+}
+/// What text drawn from the item `id` is marked by where Find is at it,
+/// whichever part of the item draws it. Never zero, which marks nothing.
+pub(super) fn owner(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = crate::fingerprint::hasher();
+    ("find-match", canonical(id)).hash(&mut hash);
+    hash.finish().max(1)
+}
+/// Whether Find in `target` is at the item whose text is marked by `owner`.
+pub(super) fn at_match(target: Target, owner: u64) -> bool {
+    highlight_context(target).is_some_and(|context| context.marked.load(Ordering::Acquire) == owner)
 }
 /// The launch whose row holds the report `item`.
 fn report_holder(runtime: &Runtime, item: &str) -> Option<String> {
@@ -522,6 +541,7 @@ impl Cagents {
         }
         runtime.find = Some(query);
         runtime.find_navigation.whole.begin();
+        runtime.find_navigation.mark();
         runtime.refresh_find();
         self.find_wanted(target)
     }
@@ -559,6 +579,9 @@ impl Cagents {
     fn follow_whole_find(&mut self, target: Target) -> Task<Message> {
         let ask = self.ask_whole_find(target);
         let go = self.go_to_match(target);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.mark();
+        }
         Task::batch([ask, go])
     }
     fn ask_whole_find(&mut self, target: Target) -> Task<Message> {
@@ -2174,6 +2197,8 @@ impl Cagents {
 struct HighlightContext {
     clock: Arc<AtomicU64>,
     epoch: u64,
+    /// [`State::marked`], read as text is painted.
+    marked: Arc<AtomicU64>,
     render_revision: u64,
     plan: RawOutput,
     tools: Vec<(u64, Weak<str>)>,
@@ -2225,6 +2250,7 @@ fn register_highlights(runtime: &mut Runtime) {
             Arc::new(HighlightContext {
                 clock,
                 epoch,
+                marked: runtime.find_navigation.marked.clone(),
                 render_revision,
                 plan: result.clone(),
                 tools,

@@ -1037,7 +1037,7 @@ fn retained_flow_draw_paints_late_async_find_marks_without_element_rebuild() {
             .any(|node| node.node().value() == Some(notice) || node.node().label() == Some(notice))
     );
     let theme = cosmic::theme::active();
-    let wash = iced::Background::Color(design::accent_wash(&theme));
+    let wash = iced::Background::Color(design::find_match_wash(&theme));
     let quads = |renderer: &mut cosmic::Renderer| {
         let cosmic::Renderer::Secondary(renderer) = renderer else {
             panic!("headless renderer must use tiny-skia")
@@ -1192,6 +1192,81 @@ fn retained_flow_draw_paints_late_async_find_marks_without_element_rebuild() {
     );
 }
 
+#[test]
+fn the_match_the_reader_is_at_is_painted_apart_from_the_others() {
+    use iced::advanced::{Layout, layout, renderer::Renderer as _, widget::Tree};
+    let (mut app, target, _) = runtime("needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let theme = cosmic::theme::active();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 100.0));
+    // Kept from one draw to the next, as a transcript row is: what says which
+    // match the reader is at is read as it is painted.
+    let mut leaves: Vec<_> = ["source", "another"]
+        .into_iter()
+        .map(|item| {
+            let mut element = selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new("a needle")].into(),
+                iced::Pixels(14.0),
+                iced::Font::default(),
+                target,
+                Some("needle"),
+                selectable_prose::Logical::new(1, 0).of(item),
+            );
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            (element, tree, node)
+        })
+        .collect();
+    let mut strong = |index: usize| {
+        let (element, tree, node) = &mut leaves[index];
+        renderer.reset(viewport);
+        element.as_widget().draw(
+            tree,
+            &mut renderer,
+            &theme,
+            &iced::advanced::renderer::Style::default(),
+            Layout::new(node),
+            iced::mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let cosmic::Renderer::Secondary(renderer) = &mut renderer else {
+            panic!("headless renderer must use tiny-skia")
+        };
+        let marks: Vec<_> = renderer
+            .layers()
+            .iter()
+            .flat_map(|layer| layer.quads.iter())
+            .map(|(quad, background)| (*background, quad.border.width))
+            .collect();
+        let [mark] = marks[..] else {
+            panic!("one word is marked: {marks:?}")
+        };
+        assert!(
+            mark == (design::find_current_wash(&theme).into(), 1.0)
+                || mark == (design::find_match_wash(&theme).into(), 0.0)
+        );
+        mark.1 > 0.0
+    };
+    assert!(strong(0), "the match the reader was brought to");
+    assert!(!strong(1), "a match in another message");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .find_navigation
+        .marked
+        .store(owner("another"), Ordering::Release);
+    assert!(!strong(0), "the reader has gone on from it");
+    assert!(strong(1));
+    assert_eq!(
+        owner("another"),
+        owner("another:native-part:1:layout:0-9:0-0"),
+        "every part of a long message reads as one"
+    );
+}
 #[test]
 fn two_mounted_common_match_leaves_keep_full_per_leaf_budget_and_refuse_stale_source() {
     let (mut app, target, _) = runtime("needle");

@@ -1,6 +1,6 @@
 //! Owned selectable rich text: selection uses the same shaped paragraph as prose.
 use super::*;
-use crate::text_selection::{hit, keyboard_owner, paint_ranges};
+use crate::text_selection::{hit, keyboard_owner, paint_find_marks, paint_ranges};
 use iced::advanced::Renderer as _;
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::{
@@ -509,6 +509,9 @@ pub(super) struct Logical {
     /// physical lines need it for word/paragraph boundaries and final carets
     /// before the selection catalog is ready.
     pub block: Option<Arc<str>>,
+    /// Which message or step the text belongs to; see
+    /// [`find_navigation::owner`].
+    owner: Option<u64>,
 }
 
 impl Logical {
@@ -517,7 +520,14 @@ impl Logical {
             identity,
             start,
             block: None,
+            owner: None,
         }
+    }
+    /// Text of `item`, whose matches read as the current one while Find is
+    /// at it.
+    pub(super) fn of(mut self, item: &str) -> Self {
+        self.owner = Some(find_navigation::owner(item));
+        self
     }
 }
 
@@ -1000,7 +1010,7 @@ impl Selectable {
                         background: if selected {
                             design::selection_wash(&cosmic::theme::active())
                         } else {
-                            design::accent_wash(&cosmic::theme::active())
+                            design::find_match_wash(&cosmic::theme::active())
                         }
                         .into(),
                         border: iced::Border::default(),
@@ -1015,6 +1025,17 @@ impl Selectable {
 
     fn hit(&self, state: &State, position: Point) -> usize {
         state.hit(position)
+    }
+
+    /// Whether Find is at the message or step this text belongs to. Read as
+    /// it is painted, so stepping to another match rebuilds nothing.
+    fn at_match(&self) -> bool {
+        self.find_enabled
+            && self
+                .logical
+                .as_ref()
+                .and_then(|logical| logical.owner)
+                .is_some_and(|owner| find_navigation::at_match(self.target, owner))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1076,6 +1097,7 @@ impl Selectable {
                         .shape
                         .map_or(f32::INFINITY, |shape| shape.bounds.width),
                     matches,
+                    self.at_match(),
                     selection,
                     self.size,
                     layout.position(),
@@ -1164,6 +1186,7 @@ fn paint_shaped(
     spans: &[Span<'static, markdown::Uri>],
     inlines: Option<&markdown::Inlines>,
     matches: &[std::ops::Range<usize>],
+    at_match: bool,
     selection: std::ops::Range<usize>,
     size: iced::Pixels,
     shape: Option<Shape>,
@@ -1193,12 +1216,13 @@ fn paint_shaped(
         }
     }
     let formulas = formula_bytes(spans, inlines);
-    paint_ranges(
+    paint_find_marks(
         renderer,
+        theme,
         paragraph,
         &whole_formulas(matches, &formulas),
         translation,
-        design::accent_wash(theme),
+        at_match,
     );
     if !selection.is_empty() {
         paint_ranges(
@@ -1632,6 +1656,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         spans,
                         inlines.as_deref(),
                         &[],
+                        false,
                         0..0,
                         self.size,
                         state.shape,
@@ -1692,6 +1717,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             &self.spans,
             self.inlines.as_deref(),
             &self.matches,
+            self.at_match(),
             state.anchor.min(state.end)..state.anchor.max(state.end),
             self.size,
             state.shape,
