@@ -17,6 +17,7 @@ use std::{
 };
 
 mod adapter;
+mod approvals;
 mod background;
 mod deliveries;
 mod parse;
@@ -2090,6 +2091,11 @@ impl Omp {
             "select" | "confirm" | "input" | "editor" => {
                 if id.is_empty() {
                     return Err("OMP interaction is missing its request ID.".into());
+                }
+                if let Some(request) = approvals::request(&id, frame) {
+                    self.requests.insert(request.id.clone(), request.clone());
+                    step.events.push(Event::Request(request));
+                    return Ok(step);
                 }
                 let choices = frame["options"]
                     .as_array()

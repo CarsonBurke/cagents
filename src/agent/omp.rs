@@ -86,8 +86,8 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_modes: &["always-ask", "write", "yolo"],
     permission_mode_aliases: &[],
     permission_sandboxes: &[],
-    // Its tool approvals arrive as extension confirmations, the same
-    // requests its other questions use.
+    // Its tool approvals arrive as extension requests, the same its other
+    // questions use, and only one in a form cagents knows is told apart.
     approves_through_questions: true,
     acp: None,
     #[cfg(feature = "host")]

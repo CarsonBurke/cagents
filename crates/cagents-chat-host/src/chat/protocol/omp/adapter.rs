@@ -1,6 +1,10 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
+        approvals::line(request)
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Interrupt)?;
         // Keep attribution separate from the provider's abort and its
@@ -324,6 +328,10 @@ impl Adapter for Omp {
             Command::Answer{request_id,action,answers} => {
                 let request=self.requests.get(&request_id).ok_or("This OMP request is no longer pending.")?;
                 let response=if action=="cancel" {json!({"type":"extension_ui_response","id":request_id,"cancelled":true})}
+                else if request.kind == chat::RequestKind::Approval {
+                    let option = approvals::answer(&action).ok_or("Unknown OMP interaction response.")?;
+                    json!({"type":"extension_ui_response","id":request_id,"value":option})
+                }
                 else if action!="submit" {return Err("Unknown OMP interaction response.".into());}
                 else if request.fields.is_empty() {json!({"type":"extension_ui_response","id":request_id,"confirmed":true})}
                 else {json!({"type":"extension_ui_response","id":request_id,"value":answer_value(&answers)})};
