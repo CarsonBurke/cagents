@@ -1091,13 +1091,27 @@ impl Cagents {
     pub(super) fn work_summary(&self, card: CardId) -> WorkSummary {
         let mut summary = self.conversation_work_summary(card);
         // A pane whose channel's worktree was removed runs in another
-        // checkout; it has no worktree of its own to show.
+        // checkout; it has no worktree of its own to show. An editor on a
+        // worktree that is still there does.
         if summary.scope == WorkScope::Focus
             && let Some(missing) = self.card_missing_checkout(card)
+            && !self.edits_listed_worktree(card, &missing.path)
         {
             summary.scope = WorkScope::Removed(Box::new(missing));
         }
         summary
+    }
+
+    /// Whether `card` is an editor on a worktree Projects lists, other than
+    /// the one its channel is `missing`: a channel held in this window is
+    /// missing a worktree that may still be listed.
+    fn edits_listed_worktree(&self, card: CardId, missing: &Path) -> bool {
+        let Some(CardKind::Repository(view)) = self.card_state(card).map(|card| &card.kind) else {
+            return false;
+        };
+        self.lists_worktree(&view.worktree)
+            && view.worktree != missing
+            && !self.known_worktree_roots.is_alias(missing, &view.worktree)
     }
 
     fn conversation_work_summary(&self, card: CardId) -> WorkSummary {

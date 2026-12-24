@@ -385,5 +385,55 @@ mod tests {
             "The page's saved copy changed after it was shown."
         );
         assert!(record(&directory, shown.id).is_ok());
+        assert_eq!(
+            kept::shown_page(&directory, &shown).unwrap_err(),
+            kept::NotKept::Unreadable("The page's saved copy changed after it was shown.".into())
+        );
+    }
+
+    /// A card's ID, title and size are what a command printed, so an ID
+    /// alone opens nothing: the page kept under it must be the card's.
+    #[test]
+    fn a_card_reads_back_only_the_page_it_names() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        // Sizes a label keeps, rounds within its unit, and rounds to 1 MB.
+        for size in [840, 24 * 1024 + 1, MAX_PAGE_BYTES as usize - 1] {
+            let body = vec![b'a'; size];
+            let shown = save(&directory, page(&body)).unwrap();
+            let card = super::super::read_shown(&super::super::shown_lines(&shown)).unwrap();
+            for shown in [&shown, &card] {
+                let kept = kept::shown_page(&directory, shown).unwrap();
+                assert_eq!(kept.record.id, shown.id);
+                assert_eq!(kept.bytes, body, "{size} bytes");
+            }
+        }
+
+        let mine = save(&directory, page(b"<p>mine</p>")).unwrap();
+        let other = save(
+            &directory,
+            Page {
+                title: "Another page",
+                ..page(b"<p>other page</p>")
+            },
+        )
+        .unwrap();
+        for named in [
+            // Another page's ID under this card's title and size.
+            Shown {
+                id: other.id,
+                ..mine.clone()
+            },
+            // The right title over a page of another size.
+            Shown {
+                bytes: mine.bytes + 1,
+                ..mine.clone()
+            },
+        ] {
+            assert_eq!(
+                kept::shown_page(&directory, &named).unwrap_err(),
+                kept::NotKept::Another
+            );
+        }
     }
 }

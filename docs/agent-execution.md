@@ -675,7 +675,9 @@ button, wherever its provider ran it, including in a transcript read back
 later. Open opens the kept copy, never the agent's file: in a browser pane
 when the integrated browser runs the separate CEF host and links open in
 panes, and in the system browser otherwise, since the page is the agent's
-and doesn't run in the application's process. A terminal agent's command
+and doesn't run in the application's process. A page kept on this computer
+opens only when its record has the card's title and size and its bytes are
+unchanged; otherwise Open says why. A terminal agent's command
 keeps the same copy; its terminal shows the confirmation and the copy's path.
 
 Above its title, the card shows the top of the page: a snapshot, laid out

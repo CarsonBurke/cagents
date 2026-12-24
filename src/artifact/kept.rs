@@ -7,7 +7,7 @@
 //! the store wrote. Its bytes must be the ones its record names, by length
 //! and SHA-256, so a copy changed or swapped since it was kept is refused.
 
-use super::{Kind, MAX_PAGE_BYTES, Record, page_name};
+use super::{Kind, MAX_PAGE_BYTES, Record, Shown, page_name};
 use crate::digest::sha256_hex;
 use crate::fs_safety::{self, Root};
 use std::{os::unix::fs::MetadataExt, path::Path};
@@ -36,6 +36,27 @@ pub fn page(directory: &Path, id: Uuid) -> Result<Kept, String> {
         return Err("The page's saved copy changed after it was shown.".into());
     }
     Ok(Kept { record, bytes })
+}
+
+/// Why a card's page can't be shown from its copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotKept {
+    /// The copy kept under the card's ID is of another page.
+    Another,
+    /// The copy or its record can't be read, or changed since it was kept.
+    Unreadable(String),
+}
+
+/// The page a card shows, as [`page`] reads it, when the copy kept under its
+/// ID has the card's title and size. A card is read from what a command
+/// printed, which can name any page's ID.
+pub fn shown_page(directory: &Path, shown: &Shown) -> Result<Kept, NotKept> {
+    let kept = page(directory, shown.id).map_err(NotKept::Unreadable)?;
+    if kept.record.describes(shown) {
+        Ok(kept)
+    } else {
+        Err(NotKept::Another)
+    }
 }
 
 pub(super) fn record_name(id: Uuid) -> String {

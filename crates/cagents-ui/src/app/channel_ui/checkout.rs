@@ -2730,6 +2730,103 @@ mod tests {
         );
     }
 
+    /// An editor names the worktree its file is from, which may still be
+    /// there when its channel's own isn't: its inspector shows that
+    /// worktree's changes, not that the channel's was removed. A terminal in
+    /// the same channel, and an editor whose own worktree is gone or can't
+    /// be confirmed, still say so.
+    #[test]
+    fn an_editor_in_a_removed_worktrees_channel_shows_its_own_worktree() {
+        use super::super::super::pull_request_ui::WorkScope;
+        let mut fixture = fixture();
+        let linked = fixture.linked.path().to_path_buf();
+        let gone = PathBuf::from("/nonexistent/feature-two");
+        let missing = fixture.channel(1, Some(&gone));
+        let held = fixture.channel(2, Some(&linked));
+        let (project, repository) = (fixture.project, fixture.main.path().join(".git"));
+        let editor = |worktree: &Path| {
+            let mut pane = strip_pane(worktree);
+            pane.kind = CardKind::Repository(crate::model::RepositoryView {
+                project,
+                repository: repository.clone(),
+                worktree: worktree.to_path_buf(),
+                selected_file: Some("src/main.rs".into()),
+                reveal: None,
+            });
+            pane
+        };
+        let shown = editor(&linked);
+        let stale = editor(&gone);
+        let unlisted = editor(Path::new("/nonexistent/feature-three"));
+        let terminal = strip_pane(&linked);
+        let refused = editor(&linked);
+        let durable = Arc::make_mut(&mut fixture.app.durable);
+        for (id, cards) in [
+            (missing, vec![shown.id, stale.id, unlisted.id, terminal.id]),
+            (held, vec![refused.id]),
+        ] {
+            durable
+                .channels
+                .iter_mut()
+                .find(|channel| channel.id == id)
+                .unwrap()
+                .cards = cards;
+        }
+        durable.active_channel = Some(missing);
+        durable.focused = Some(shown.id);
+        durable.cards = vec![
+            shown.clone(),
+            stale.clone(),
+            unlisted.clone(),
+            terminal.clone(),
+            refused.clone(),
+        ]
+        .into();
+        // The registry holds the second channel's worktree, though it is
+        // listed.
+        fixture.app.shared_views.refused_saved_checkouts.insert(
+            crate::workspace_model::views::Scope::Channel(held),
+            crate::app::shared_views::CheckoutRefusal::Failed {
+                error: "not confirmed".into(),
+                present: true,
+            },
+        );
+        fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);
+        drop(fixture.app.workspace.resize_viewport(1600.0));
+        fixture.app.index_cards();
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+
+        assert_eq!(
+            fixture.app.work_summary(shown.id).scope,
+            WorkScope::Focus,
+            "the editor's worktree is listed"
+        );
+        for (pane, of) in [
+            (&stale, missing),
+            (&unlisted, missing),
+            (&terminal, missing),
+            (&refused, held),
+        ] {
+            assert!(
+                matches!(
+                    fixture.app.work_summary(pane.id).scope,
+                    WorkScope::Removed(ref removed) if removed.channel == of
+                ),
+                "{:?}",
+                pane.kind
+            );
+        }
+
+        // The channel still binds nothing; the editor's inspector pins its
+        // own worktree over that.
+        assert_eq!(
+            fixture.app.sidebar_focus(),
+            crate::sidebar::SidebarFocus::Removed
+        );
+        fixture.app.open_pane_inspector_now(shown.id);
+        assert_eq!(fixture.app.inspector_panel_pin(), Some(linked));
+    }
+
     /// A listing records each worktree's branch, so it outlives the worktree.
     #[test]
     fn a_listing_remembers_each_worktrees_branch() {
