@@ -108,9 +108,7 @@ impl PreparedCheckout {
             return Ok(());
         }
         if self.existing_worktree.is_some() {
-            return Err(
-                "Existing checkout has no verified reconciliation plan; prepare it again.".into(),
-            );
+            return Err("Prepare the existing worktree again before opening it.".into());
         }
         if require_pr_consent && self.creation_consent.is_none() {
             return Err(
@@ -200,9 +198,7 @@ pub fn verified_existing_path(
         || receipt.branch() != &request.branch
         || receipt.upstream() != upstream.as_deref()
     {
-        return Err(
-            "The checkout receipt no longer matches this review. Prepare checkout again.".into(),
-        );
+        return Err("The worktree no longer matches this review. Prepare it again.".into());
     }
     Ok(receipt.path().to_owned())
 }
@@ -817,7 +813,7 @@ mod tests {
         };
         assert_eq!(
             base.clone().into_plan(true).unwrap_err(),
-            "Existing checkout has no verified reconciliation plan; prepare it again."
+            "Prepare the existing worktree again before opening it."
         );
 
         let no_consent = PreparedCheckout {

@@ -226,7 +226,7 @@ pub fn escape_dismisses<'a, Message: Clone + 'a>(
     )
 }
 
-fn is_escape(event: &cosmic::iced::keyboard::Event) -> bool {
+pub(crate) fn is_escape(event: &cosmic::iced::keyboard::Event) -> bool {
     matches!(
         event,
         cosmic::iced::keyboard::Event::KeyPressed {

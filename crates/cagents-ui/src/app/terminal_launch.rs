@@ -495,7 +495,7 @@ pub(super) fn initial_terminal_attachment(
         || !proof.is_complete()
         || !terminal.session.continuity.can_resume_live(proof)
     {
-        return Err("The initial terminal has ambiguous or unconfirmed issued ownership".into());
+        return Err("cagents can't confirm which terminal belongs to this pane".into());
     }
     Ok(Some(terminal.session.clone()))
 }

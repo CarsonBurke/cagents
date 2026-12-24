@@ -8,6 +8,9 @@
 #   tests/fixtures/mobile-computers-scene.sh on NAME ARGS...   # mobile-pair-fixture ARGS on one
 #   tests/fixtures/mobile-computers-scene.sh stop
 #
+# workstation and laptop share a project, "journal", and have branches and
+# pull requests in progress, which an offline GitHub answers for.
+#
 # To pair one: `on NAME code`, open the code in the emulator, then
 # `on NAME allow`. `on NAME pause` and `resume` take one off the network and
 # back. They live under $CAGENTS_COMPUTERS (default
@@ -62,9 +65,51 @@ working() {
         {_sleep: 3600}'
 }
 
+# branch COMPUTER PROJECT BRANCH SUBJECT: one with a commit of its own, in a worktree.
+branch() {
+    local path=$root/$1/home/$2 tree=$root/$1/home/$2/.worktrees/${3//\//-}
+    [ ! -e "$tree" ] || return 0
+    printf '.worktrees/\n' >"$path/.git/info/exclude"
+    GIT_CONFIG_GLOBAL=/dev/null git -C "$path" worktree add --quiet -b "$3" "$tree" main
+    printf '%s\n' "$4" >"$tree/${3//\//-}.md"
+    git -C "$tree" add --all
+    GIT_CONFIG_GLOBAL=/dev/null git -C "$tree" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet --message "$4"
+}
+
+# forge COMPUTER PROJECT...: gives it an offline GitHub, where these projects are.
+forge() {
+    local home=$root/$1/home each
+    install -m 755 "$here/tests/fixtures/fixture-gh.sh" "$root/$1/bin/gh"
+    mkdir -p "$home/.config"
+    : >"$home/.config/fixture-forge"
+    for each in "${@:2}"; do
+        git -C "$home/$each" remote add origin "https://github.com/fixture/$each" 2>/dev/null || true
+        git -C "$home/$each" update-ref refs/remotes/origin/main main
+        git -C "$home/$each" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+    done
+    jq -n --arg now "$(date -u +%FT%TZ)" '
+        def pr($repo; $number; $title; $head; $more):
+            {id: "PR_\($repo)\($number)", headRefOid: ("1" * 40), baseRefOid: ("0" * 40), number: $number, url: "https://github.com/fixture/\($repo)/pull/\($number)", title: $title, state: "OPEN", isDraft: false,
+             headRefName: $head, baseRefName: "main", createdAt: $now, updatedAt: $now, mergeStateStatus: "CLEAN", reviewDecision: "", labels: [], statusCheckRollup: [], author: {login: "fixture"}, body: $title,
+             additions: 48, deletions: 12, changedFiles: 3, mergeable: "MERGEABLE",
+             headRepositoryOwner: {login: "fixture"}, headRepository: {name: $repo}} + $more;
+        def check($name; $conclusion):
+            {__typename: "CheckRun", name: $name, workflowName: "CI", status: "COMPLETED", conclusion: $conclusion,
+             startedAt: $now, completedAt: $now, detailsUrl: "https://github.com/fixture/ci/actions/runs/1"};
+        [pr("journal"; 31; "Keep the last row of a Markdown export"; "fix/markdown-export"; {reviewDecision: "APPROVED", statusCheckRollup: [check("tests"; "SUCCESS")]}),
+         pr("journal"; 28; "Search entries by tag"; "feat/tag-search"; {statusCheckRollup: [check("tests"; "FAILURE")]}),
+         pr("billing-service"; 104; "Round invoices once, at the total"; "fix/invoice-rounding"; {isDraft: true}),
+         pr("ferry"; 12; "Resume a ferry after a crash"; "fix/crash-on-resume"; {reviewDecision: "REVIEW_REQUIRED", statusCheckRollup: [check("tests"; "SUCCESS")]})]' \
+        >"$home/.config/fixture-forge-prs.json"
+}
+
 seed_workstation() {
     project workstation billing-service
     project workstation journal
+    forge workstation billing-service journal
+    branch workstation journal fix/markdown-export 'Keep the last row of a Markdown export'
+    branch workstation billing-service fix/invoice-rounding 'Round invoices once, at the total'
+    branch workstation billing-service spike/tax-tables 'Try yearly tax tables'
     finished 'Fixed: the loop stopped one page early. The export tests pass.' |
         agent workstation journal 'Markdown export' 'Fix the Markdown export dropping its last row'
     working 'Rounding once at the total, then I will run the tax export.' |
@@ -74,6 +119,12 @@ seed_workstation() {
 }
 seed_laptop() {
     project laptop ferry
+    project laptop journal
+    forge laptop ferry journal
+    branch laptop journal feat/tag-search 'Search entries by tag'
+    branch laptop journal draft/reading-streaks 'Count reading streaks'
+    finished 'Tags match by prefix now, and the list keeps its order.' |
+        agent laptop journal 'Tag search' 'Search journal entries by tag'
     jq -cn '
         {type: "control_request", request_id: "c-question-@TURN@", request: {subtype: "can_use_tool", tool_name: "AskUserQuestion",
             tool_use_id: "c-question-tool-@TURN@", input: {questions: [{question: "Which crash report should I start with?", header: "Report",

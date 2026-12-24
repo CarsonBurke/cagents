@@ -47,8 +47,7 @@ data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwa
 
 /**
  * What the app shows across the computers it follows, and what is the
- * phone's own: which computer Projects and Work show, one Attention list,
- * pairing, and the key the phone signs in with. Each computer's own screens
+ * phone's own: which computer was used last, one Attention list, pairing, and the key the phone signs in with. Each computer's own screens
  * have a [MainViewModel], kept for as long as the computer is.
  */
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -72,7 +71,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.Main.immediate) { graph.computers.all.collect(::hold) }
     }
 
-    /** The computer Projects and Work show; null before any is set up. */
+    /** The computer used last, where a new chat starts out; null before any is set up. */
     val current: StateFlow<MainViewModel?> = combine(computers, graph.settings.computers) { all, saved -> shown(all, saved.current) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, shown(computers.value, graph.settings.computers.value.current))
 
@@ -91,6 +90,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal val attention: StateFlow<MergedAttention> = standings
         .map(MergedAttention::of)
         .stateIn(viewModelScope, SharingStarted.Eagerly, MergedAttention.of(standings.value))
+
+    /** The projects several of them have; see [LocalRepeatedProjects]. */
+    val repeated: StateFlow<Set<String>> = standings
+        .map { all -> repeatedProjects(all.map { one -> one.link.projects.orEmpty().map { it.name } }) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
+
+    private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
+    private val _showsBranches = MutableStateFlow(workPrefs.getBoolean("branches", false))
+
+    /** Whether Work shows the branches no pull request names, rather than the pull requests. */
+    val showsBranches: StateFlow<Boolean> = _showsBranches.asStateFlow()
+
+    fun showBranches(show: Boolean) {
+        _showsBranches.value = show
+        workPrefs.edit().putBoolean("branches", show).apply()
+    }
 
     /** Has one [MainViewModel] for each of [links], and lets go of the rest. */
     private fun hold(links: List<ComputerLink>) {
@@ -120,8 +135,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() = held.forEach(::letGo)
 
-    /** Shows [computer]'s projects and work. */
-    fun show(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
+    /** A chat was started on [computer], where the next one starts out too. */
+    fun usedLast(computer: String) = graph.computers.update { all -> all.byId(computer)?.let { all.choosing(it.key) } ?: all }
 
     /** Calls [computer] [name] on this phone. */
     fun rename(computer: String, name: String) = graph.computers.update { all -> all.byId(computer)?.let { all.naming(it.key, name) } ?: all }

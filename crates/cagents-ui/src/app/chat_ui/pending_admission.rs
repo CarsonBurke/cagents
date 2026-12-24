@@ -577,7 +577,7 @@ impl Cagents {
                     .map_err(|error| chat::StartFailure::retry(error.to_string()))?
                     .ok_or("Update this device's background service to rejoin the saved chat.")?;
                 if !exact_reopening_successor(&source, &resolved, &proof) {
-                    return Err("The retained actor no longer matches the saved pane".into());
+                    return Err("The running chat no longer matches the saved pane".into());
                 }
                 // The attachment obtains its own resolution grant for this
                 // exact pair. A different daemon or actor cannot use it.
@@ -939,7 +939,7 @@ impl Cagents {
         let receipt = self
             .session
             .as_ref()
-            .ok_or_else(|| ChatRebindError::Failed("Session storage is unavailable".into()))
+            .ok_or_else(|| ChatRebindError::Failed("cagents can't save right now".into()))
             .and_then(|writer| writer.rebind_authenticated_chat_upgrade(target.card, recovery));
         cosmic::task::future(async move {
             Message::ChatUi(Action::ReopeningCommitted(
@@ -1315,7 +1315,7 @@ impl Cagents {
                 Ok(receipt) => tokio::task::spawn_blocking(move || {
                     receipt
                         .recv()
-                        .map_err(|error| format!("Session writer disconnected: {error}"))?
+                        .map_err(|error| format!("Saving stopped: {error}"))?
                 })
                 .await
                 .map_err(|error| error.to_string())
