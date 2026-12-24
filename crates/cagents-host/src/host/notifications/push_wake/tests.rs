@@ -293,16 +293,16 @@ fn a_request_answered_before_its_wake_goes_sends_none() {
     assert_eq!(fixture.poll(&mut wakes, due + HOUR, false, ok).0, []);
 
     // When what was already shown is read meanwhile too, only the clear
-    // goes, at normal urgency.
+    // goes, at normal urgency and once more reading has had time to join it.
     let answered = fixture.record(Kind::Waiting);
     let later = due + HOUR;
     fixture.poll(&mut wakes, later, false, ok);
     fixture.journal.acknowledge(answered.id).unwrap();
     fixture.journal.acknowledge(shown.id).unwrap();
+    let read = later + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, read, false, ok).0, []);
     assert_eq!(
-        fixture
-            .poll(&mut wakes, later + URGENT_COALESCE, false, ok)
-            .0,
+        fixture.poll(&mut wakes, read + QUIET_COALESCE, false, ok).0,
         [Wake::Clear]
     );
     assert_eq!(fixture.urgencies, [Urgency::Normal]);
