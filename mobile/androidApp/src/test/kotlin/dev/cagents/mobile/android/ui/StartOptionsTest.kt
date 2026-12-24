@@ -60,6 +60,15 @@ class StartOptionsTest {
         asked[1].second.complete(shop)
         renewals[1].second.completeExceptionally(IllegalStateException("Busy"))
         assertEquals(OptionsState(OptionsPlace("shop", null), shop), state)
+        // Once connected again, only the list it missed is asked for, once.
+        options.load("shop", null)
+        options.load("shop", null)
+        assertEquals(2 to 3, asked.size to renewals.size)
+        assertTrue(state.answers("shop", null))
+        renewals[2].second.complete(newer)
+        assertEquals(newer, state.options)
+        options.load("shop", null)
+        assertEquals(2 to 3, asked.size to renewals.size)
     }
 
     @Test
