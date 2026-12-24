@@ -258,6 +258,13 @@ fn one_hundred_overlaps_keep_waiting_owner_and_one_exact_skip_group_after_reopen
             .unwrap();
         assert!(claim.accepted.is_none());
         assert!(claim.created);
+        // The reader is told of the first, and of none after it.
+        let untold = registry.untold_wait(occurrence.due_ms).unwrap();
+        assert_eq!(untold.is_some(), index == 1);
+        if let Some(told) = untold {
+            assert_eq!(told.skipped, Some(crate::automations::SkipReason::Overlap));
+            registry.told_of_wait(&told).unwrap();
+        }
         assert_eq!(
             claim.firing.name, original_name,
             "group retains first immutable presentation snapshot"

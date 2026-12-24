@@ -20599,11 +20599,11 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
     );
 }
 
-/// Automations counts the automations paused until the user acts, which no
-/// channel row can show, in its badge and its name, in either sidebar mode, and says nothing at
-/// zero.
+/// Automations counts the automations that stopped, wait or skipped a run,
+/// which no channel row can show, in its badge and its name, in either sidebar
+/// mode, and says nothing at zero.
 #[test]
-fn automations_counts_automations_paused_until_the_user_acts() {
+fn automations_counts_the_automations_that_need_a_look() {
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
     for mode in [SidebarMode::Expanded, SidebarMode::Compact] {
         let mut state = SidebarState::default();
@@ -20619,7 +20619,7 @@ fn automations_counts_automations_paused_until_the_user_acts() {
         assert!(!state.set_automation_attention(2), "unchanged");
         let named = names(&state);
         assert!(
-            named.contains(&"Automations, 2 paused until you act".to_owned()),
+            named.contains(&"Automations, 2 need a look".to_owned()),
             "{mode:?}: {named:?}"
         );
         // The pill only repeats the name's count, so it adds no node of its
@@ -20627,7 +20627,7 @@ fn automations_counts_automations_paused_until_the_user_acts() {
         let renamed: Vec<_> = named
             .iter()
             .map(|name| {
-                if name == "Automations, 2 paused until you act" {
+                if name == "Automations, 2 need a look" {
                     "Automations".to_owned()
                 } else {
                     name.clone()

@@ -5640,6 +5640,7 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         let mut model = std::mem::take(&mut app.workspace_model).into_model();
         model.agents = vec![agent.clone()];
         let deleted = Scope::Channel(destination);
+        let deleted_scope = deleted.clone();
         model.views.push(View {
             revision: 1,
             panes: vec![pane.clone()],
@@ -5669,11 +5670,14 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
         } else {
             ModelUpdate::Read(model.clone())
         };
+        assert!(app.shared_views.holds_as_shared(&deleted_scope, pane.id));
         drop(app.apply_workspace_model_update(removed));
         assert!(app.card_state(pane.id).is_none());
         assert!(!app.cards.contains_key(&pane.id));
         assert!(!app.shared_views.closed.contains(&pane.id));
+        assert!(!app.shared_views.holds_as_shared(&deleted_scope, pane.id));
 
+        let published = intercept_publishes(&mut app);
         model.sequence += 1;
         agent.placement = Scope::Channel(replacement);
         model.agents = vec![agent];
@@ -5692,6 +5696,12 @@ fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
             .find(|row| row.id == replacement)
             .unwrap();
         assert_eq!(owner.cards, [pane.id]);
+        // The registry moved it: the window has no move of its own to publish.
+        drop(app.reconcile_workspace_model());
+        assert!(drain(&published).iter().all(|edit| !matches!(
+            edit,
+            ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
+        )));
     }
 }
 

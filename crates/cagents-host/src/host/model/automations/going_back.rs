@@ -1,0 +1,61 @@
+//! Automation runs that wait, for a daemon from before they could.
+
+use rusqlite::Transaction;
+
+use super::{decode, fail_unsent_run, read_automation, write_automation, write_firing};
+use crate::automations::{Firing, FiringState};
+
+/// Fails each automation's run that is accepted and not dispatched: never
+/// sent, or held for its account. A daemon from before those takes one for a
+/// run whose outcome was lost, and stops the automation until someone clears
+/// it. One that waits before it has a run starts there by itself, and one
+/// that an update or the end of its process stopped is settled with those.
+pub(in crate::host::model) fn settle_unsent(tx: &Transaction<'_>) -> Result<(), String> {
+    let now_ms = crate::chat::now_ms().unwrap_or(0);
+    let waiting = tx
+        .prepare(
+            "SELECT f.record, l.result FROM automations a
+             JOIN automation_firings f ON f.id = a.active_firing
+             JOIN agent_runs r ON r.id = f.run_id
+             LEFT JOIN agent_run_limits l ON l.run = r.id
+             WHERE r.state = 'accepted'
+               AND COALESCE(l.cut, 0) = 0
+               AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
+               AND (l.run IS NOT NULL OR NOT EXISTS(
+                   SELECT 1 FROM agent_run_update_resumptions u WHERE u.run = r.id))",
+        )
+        .and_then(|mut query| {
+            query
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?;
+    for (firing, result) in &waiting {
+        let mut firing: Firing = decode(firing)?;
+        let mut automation = read_automation(tx, firing.automation)?;
+        let result = result.as_deref().map(decode).transpose()?;
+        let diagnostic = if result.is_some() {
+            "The run waited for its account when cagents went back to an older version, which can't carry it on."
+        } else {
+            "The run hadn't started when cagents went back to an older version, which can't start it later."
+        };
+        fail_unsent_run(tx, &mut automation, &firing, result, diagnostic, now_ms)?;
+        firing.state = FiringState::Failed;
+        firing.finished_ms = Some(now_ms);
+        firing.diagnostic = Some(diagnostic.into());
+        automation.active_firing = None;
+        automation.updated_ms = now_ms;
+        write_firing(tx, &firing)?;
+        write_automation(tx, &automation)?;
+    }
+    if !waiting.is_empty() {
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}

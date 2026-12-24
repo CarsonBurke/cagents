@@ -126,22 +126,22 @@ fn a_run_says_in_one_sentence_which_account_it_went_to_and_why() {
     let ended = FiringState::Succeeded;
     assert_eq!(
         says(ended, true, Some(Some(LeftBecause::Usage))),
-        "Ran on Work with 60% left, because Personal was out of usage."
+        "Ran on Work with 60% left when it started, because Personal was out of usage."
     );
     assert_eq!(
         says(FiringState::Running, true, Some(Some(LeftBecause::SignIn))),
-        "Running on Work with 60% left, because Personal was signed out."
+        "Running on Work with 60% left when it started, because Personal was signed out."
     );
     assert_eq!(
         says(ended, false, Some(None)),
-        "Ran on Work with 60% left, because Personal could take no more work."
+        "Ran on Work with 60% left when it started, because Personal could take no more work."
     );
     assert_eq!(
         says(FiringState::Accepted, true, None),
-        "On Work with 60% left, which would most likely have gone unused."
+        "On Work with 60% left when it started, which would most likely have gone unused."
     );
     assert_eq!(
         says(ended, false, None),
-        "Ran on Work with 60% left. Every account may run out, and this one holds up the least work."
+        "Ran on Work with 60% left when it started. Every account may run out, and this one holds up the least work."
     );
 }

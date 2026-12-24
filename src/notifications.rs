@@ -473,6 +473,11 @@ impl Event {
                             .key
                             .starts_with(&format!("automation:{id}:{what}:"))
                     }),
+                    // Its schedule skipped a run.
+                    Kind::Failed => self
+                        .evidence
+                        .key
+                        .starts_with(&format!("automation:{id}:skipped:")),
                     _ => false,
                 }
                 || self.source_session.is_some()

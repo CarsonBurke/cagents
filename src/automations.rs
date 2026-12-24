@@ -1239,7 +1239,7 @@ impl RunAccount {
                 ..
             }) => {
                 says.push_str(&format!(
-                    " with {}% left",
+                    " with {}% left when it started",
                     (remaining_basis_points + 50) / 100
                 ));
                 Some(*safe)

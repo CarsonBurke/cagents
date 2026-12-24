@@ -1407,6 +1407,7 @@ impl<'a> Attempt<'a> {
         let Some((source, original)) = open else {
             return Outcome::refused();
         };
+        self.shows_automation();
         match go {
             Go::Elsewhere(choice) => self.move_to(&source, &original, choice, &kept),
             Go::Here | Go::Nowhere(_) => {

@@ -1622,6 +1622,12 @@ impl Cagents {
         {
             local.cards.retain(|card| !panes.contains(card));
         }
+        // The registry took them out of the view it removed. Still listed as
+        // that view's, one shown in another channel later would be published
+        // as this window's own move out of it, which the registry refuses.
+        if let Some(shared) = self.shared_views.baseline.get_mut(&Scope::Channel(channel)) {
+            shared.retain(|pane| !panes.contains(&pane.id));
+        }
     }
 
     /// Drops this window's unanswered edits of `panes` in `scope`, which the

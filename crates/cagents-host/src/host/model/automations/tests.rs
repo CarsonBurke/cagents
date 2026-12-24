@@ -1188,6 +1188,145 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
     }
 }
 
+/// The reader hears of an automation's missed runs once a day, unless the
+/// latest of them still runs, or its automation is gone.
+#[test]
+fn a_missed_run_makes_one_notice_a_day() {
+    use crate::automations::SkipReason;
+    const HOUR: u64 = 60 * 60 * 1_000;
+    let at = |hour: u64| Occurrence {
+        due_ms: hour * HOUR,
+        local: format!("hour {hour}"),
+    };
+    let (mut registry, _directory, definition) = fixture();
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let id = automation.id;
+    let enabled = registry
+        .set_automation_enabled(id, 1, Some(at(1)), true, 200)
+        .unwrap();
+    let miss = |registry: &mut Registry, due, next, now| {
+        registry
+            .skip_automation_deadlines(id, enabled.execution_revision, &at(due), at(next), now)
+            .unwrap()
+    };
+    miss(&mut registry, 1, 3, 3 * HOUR + 1);
+    assert_eq!(registry.untold_wait(3 * HOUR + 1).unwrap(), None);
+
+    let missed = miss(&mut registry, 3, 5, 4 * HOUR);
+    let told = registry.untold_wait(4 * HOUR).unwrap().expect("a notice");
+    assert_eq!(told.automation, id);
+    assert_eq!(told.skipped, Some(SkipReason::MissedDeadline));
+    assert_eq!(
+        told.evidence_key(),
+        format!("automation:{id}:skipped:{}:{}", missed.id, 4 * HOUR)
+    );
+    registry.told_of_wait(&told).unwrap();
+    miss(&mut registry, 5, 7, 6 * HOUR);
+    assert_eq!(registry.untold_wait(6 * HOUR).unwrap(), None);
+    // Nothing but the reader ends it.
+    assert!(registry.wait_notices_over().unwrap().is_empty());
+    assert!(
+        !registry
+            .automation_attention_resolved(id, told.sequence)
+            .unwrap()
+    );
+
+    miss(&mut registry, 7, 40, 28 * HOUR);
+    let again = registry.untold_wait(28 * HOUR).unwrap().expect("a notice");
+    assert_ne!(again.evidence_key(), told.evidence_key());
+    let revision = registry.automation(id).unwrap().revision;
+    registry.remove_automation(id, revision, 29 * HOUR).unwrap();
+    assert_eq!(registry.untold_wait(29 * HOUR).unwrap(), None);
+}
+
+/// A daemon from before a run could wait unsent would take it for one whose
+/// outcome was lost, and stop its automation.
+#[test]
+fn going_back_a_release_settles_a_run_that_was_never_sent() {
+    let run = went_back(|_, _| {});
+    assert_eq!(run.result.text, "");
+}
+
+/// So would it one its account stopped, which had started. What that run said
+/// is kept.
+#[test]
+fn going_back_a_release_settles_a_run_that_waits_for_its_account() {
+    let run = went_back(|registry, claimed| {
+        let mut firing = claimed.firing.clone();
+        firing.state = FiringState::Running;
+        let result = crate::agent_execution::ResultSummary {
+            text: "Half of the notes.".into(),
+            ..Default::default()
+        };
+        let db = &registry.db;
+        db.execute(
+            "UPDATE automation_firings SET state = ?2, record = ?3 WHERE id = ?1",
+            params![
+                firing.id.to_string(),
+                encode(&firing.state).unwrap(),
+                encode(&firing).unwrap()
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO agent_run_limits(run, session, stopped_ms, stops, result, prompt)
+             VALUES (?1, ?2, 300, 1, ?3, NULL)",
+            params![
+                firing.run.unwrap().to_string(),
+                Uuid::new_v4().to_string(),
+                encode(&result).unwrap()
+            ],
+        )
+        .unwrap();
+    });
+    assert_eq!(run.result.text, "Half of the notes.");
+}
+
+/// The run an automation accepted, as `arrange` left it, once the registry
+/// went back a release: it failed, and the automation is free to go on.
+fn went_back(arrange: impl FnOnce(&Registry, &super::Claimed)) -> crate::agent_execution::Run {
+    let (mut registry, directory, definition) = fixture();
+    let id = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap()
+        .id;
+    let claimed = registry
+        .claim_automation(
+            id,
+            1,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            200,
+        )
+        .unwrap();
+    let run = claimed.accepted.as_ref().expect("a run").run.id;
+    arrange(&registry, &claimed);
+    drop(registry);
+
+    let path = directory.path().join("model.sqlite3");
+    super::super::schema::downgrade(&path, 65).unwrap();
+    let registry = Registry::at(&path).unwrap();
+    let firing = registry
+        .automation_run_detail(claimed.firing.id)
+        .unwrap()
+        .firing;
+    assert_eq!(firing.state, FiringState::Failed);
+    assert!(firing.finished_ms.is_some());
+    let run = registry.agent_run(run).unwrap();
+    assert_eq!(run.state, crate::agent_execution::State::Failed);
+    let automation = registry.automation(id).unwrap();
+    assert_eq!(automation.active_firing, None);
+    assert_eq!(automation.blocked, None);
+    run
+}
+
 #[test]
 fn missed_interval_is_one_durable_record_before_the_latest_claim() {
     let (mut registry, _directory, definition) = fixture();

@@ -803,9 +803,9 @@ impl Cagents {
     }
 
     /// Counts on Automations the automations the system paused until the
-    /// user acts, or that wait for a sign-in, which nobody has looked at and
-    /// no channel or pane row can show: one per automation, however often it
-    /// happened. The Automations list marks the paused ones. The daemon
+    /// user acts, that wait for a sign-in or that skipped a scheduled run,
+    /// which nobody has looked at and no channel or pane row can show: one per
+    /// automation, however often it happened. The Automations list marks the paused ones. The daemon
     /// retires their notices once the automation is edited, enabled or removed,
     /// and opening the automation in the list acknowledges them; see
     /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
