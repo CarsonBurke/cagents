@@ -1040,6 +1040,10 @@ impl Application for Editor {
                         RepositoryAction::FindOptionsChanged { .. }
                             | RepositoryAction::PreserveCaseChanged { .. }
                     );
+                    let ignore_whitespace = match &action {
+                        RepositoryAction::SetDiffIgnoreWhitespace { ignore, .. } => Some(*ignore),
+                        _ => None,
+                    };
                     let basis_resolved =
                         matches!(action, RepositoryAction::DiffBasisResolved { .. });
                     let editor_interaction = matches!(
@@ -1214,6 +1218,15 @@ impl Application for Editor {
                             tasks.push(repository_task(
                                 tab.runtime
                                     .update_find_preferences(tab.id, options, preserve),
+                            ));
+                        }
+                        tasks.push(self.save_settings(false));
+                    }
+                    if let Some(ignore) = ignore_whitespace {
+                        self.settings.diff_ignore_whitespace = ignore;
+                        for tab in &mut self.tabs {
+                            tasks.push(repository_task(
+                                tab.runtime.update_diff_ignore_whitespace(tab.id, ignore),
                             ));
                         }
                         tasks.push(self.save_settings(false));
@@ -1897,6 +1910,8 @@ impl Application for Editor {
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime.set_syntax_theme(self.settings.syntax_theme());
                         tab.review.set_syntax_theme(self.settings.syntax_theme());
+                        tab.runtime
+                            .set_diff_ignore_whitespace(self.settings.diff_ignore_whitespace);
                     }
                     let options = self.settings.editor_find_options;
                     let preserve = self.settings.editor_replace_preserve_case;
