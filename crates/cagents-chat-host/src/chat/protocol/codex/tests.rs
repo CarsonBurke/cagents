@@ -12073,6 +12073,17 @@ fn a_file_change_too_large_to_show_says_so() {
 }
 
 #[test]
+fn a_file_change_without_a_line_to_show_says_so() {
+    let mut codex = adapter();
+    let item = json!({"id":"one","type":"fileChange","status":"inProgress","changes":[
+        {"path":"/work/a.rs","kind":{"type":"update"},"diff":""}]});
+    assert_eq!(
+        file_change_asked(&mut codex, "thread-exact", &item, json!({})),
+        "/work/a.rs\n\n```diff\n/work/a.rs: its patch shows no line that changes\n```"
+    );
+}
+
+#[test]
 fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() {
     let mut codex = adapter();
     let mut discovered = Step::default();

@@ -1,6 +1,6 @@
 //! A file change approval as one text.
 
-use crate::chat::{self, ChangeKind, FileChange};
+use crate::chat::{self, ChangeKind, FileChange, subject::Undrawn};
 
 /// What asking to write a whole file leaves open: an agent calls the file new
 /// without saying whether there is one at its path already.
@@ -12,6 +12,18 @@ pub(super) fn may_replace(changes: &[FileChange]) -> Option<&'static str> {
             [_] => "If the file already exists, this replaces all of it.",
             _ => "A new file here replaces any file already at its path.",
         })
+}
+
+pub(super) const LINE_BREAKS_UNSEEN: &str =
+    "This also changes line breaks, which the patch doesn\u{2019}t show.";
+
+/// Whether making `before` into `after` changes how lines end. A patch is made
+/// of lines, so it doesn't show that; see [`LINE_BREAKS_UNSEEN`].
+pub(super) fn unseen_line_breaks(before: &str, after: &str) -> bool {
+    !before.is_empty()
+        && !after.is_empty()
+        && (before.ends_with('\n') != after.ends_with('\n')
+            || before.contains('\r') != after.contains('\r'))
 }
 
 /// What a file change approval asks, in the shape every surface reads a
@@ -43,17 +55,20 @@ pub(super) fn file_change_description(
     let mut patch = String::new();
     for change in changes {
         let path = name(&change.path);
+        let undrawn = change.undrawn();
         let becomes = match &change.kind {
             ChangeKind::Added => Some(format!("{path} (new file)")),
             ChangeKind::Deleted => Some(format!("{path} (deleted)")),
             ChangeKind::Renamed { from } => Some(format!("{} \u{2192} {path}", name(from))),
-            ChangeKind::Updated => (changes.len() > 1 || change.patch_too_large).then_some(path),
+            ChangeKind::Updated => (changes.len() > 1 || undrawn.is_some()).then_some(path),
         };
         if let Some(heading) = becomes {
             patch.push_str(&heading);
-            if change.patch_too_large {
-                patch.push_str(": its patch is too large to show here");
-            }
+            patch.push_str(match undrawn {
+                Some(Undrawn::TooLarge) => ": its patch is too large to show here",
+                Some(Undrawn::NothingToShow) => ": its patch shows no line that changes",
+                None => "",
+            });
             patch.push('\n');
         }
         patch.push_str(change.diff.trim_end_matches('\n'));

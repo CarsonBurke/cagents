@@ -63,6 +63,8 @@ struct CallBody {
     diffs_left_out: usize,
     /// How many parts of its content have nothing this can show as text.
     unread: usize,
+    /// Whether its changes do something to line breaks that no patch shows.
+    line_breaks_unseen: bool,
     locations: Vec<String>,
     /// How many more files the call names than `locations` has.
     locations_left_out: usize,
@@ -237,6 +239,13 @@ impl Calls {
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
             body.unread = unread;
+            body.line_breaks_unseen = content.iter().any(|block| {
+                block["type"] == "diff"
+                    && change_description::unseen_line_breaks(
+                        block["oldText"].as_str().unwrap_or_default(),
+                        block["newText"].as_str().unwrap_or_default(),
+                    )
+            });
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
@@ -519,6 +528,11 @@ impl Calls {
             subject
                 .notes
                 .extend(change_description::may_replace(diffs).map(str::to_owned));
+            if body.line_breaks_unseen {
+                subject
+                    .notes
+                    .push(change_description::LINE_BREAKS_UNSEEN.into());
+            }
             // A command may come with the changes it is expected to make.
             subject.literal = command.map(|(line, _)| line).unwrap_or_default();
             subject.detail(

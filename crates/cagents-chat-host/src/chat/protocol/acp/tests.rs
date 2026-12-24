@@ -6576,6 +6576,15 @@ fn an_approval_says_what_the_agent_left_out() {
         "6 more of the files it names can\u{2019}t be shown here."
     );
     assert!(!main);
+    // A patch is made of lines, so it doesn't show how they end.
+    for (before, after, notes) in [("a\n", "b\n", 0), ("a\n", "b", 1), ("a\r\n", "b\n", 1)] {
+        let (edit, _) = asked(
+            json!({"toolCallId": "ends", "kind": "edit", "title": "Edit",
+            "status": "pending", "content": [{"type": "diff", "path": "/work/a",
+            "oldText": before, "newText": after}]}),
+        );
+        assert_eq!(edit.notes.len(), notes, "{before:?} {after:?}");
+    }
 }
 
 /// What a call would do is stated in full or said to be missing, on the card
