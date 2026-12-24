@@ -104,6 +104,7 @@ import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.startAttachmentsHint
 import dev.cagents.mobile.client.startChoicesHint
+import dev.cagents.mobile.client.unnamed
 import dev.cagents.mobile.client.worktreeBranch
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Feature
