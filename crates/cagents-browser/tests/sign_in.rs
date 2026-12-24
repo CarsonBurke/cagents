@@ -403,3 +403,85 @@ fn an_agent_isnt_asked() {
     host.open(format!("{base}/private/"), Some(profile));
     opened(&host, "denied");
 }
+
+#[test]
+fn an_agent_never_gets_what_the_person_gave() {
+    const AGENTS: PaneId = PaneId(PANE.0 + 1);
+    let base = serve();
+    let late = format!("{base}/private/late");
+    let host = Host::start("sign-in-inherited");
+    // Waits until the agent's page in `pane` is titled `title`, without the
+    // server having known it or the person having been asked.
+    let reaches = |pane: PaneId, title: &str| {
+        host.until(|event| match event {
+            Event::Dialog {
+                dialog: Some(dialog),
+                ..
+            } => panic!("it asked {dialog:?}"),
+            Event::Title {
+                pane: of,
+                title: Some(now),
+            } if *of == pane => {
+                assert!(!now.starts_with("inside"), "the agent is signed in");
+                (now == title).then_some(())
+            }
+            _ => None,
+        });
+    };
+    let agent_goes = |url: String| {
+        host.send(Request::Navigate {
+            pane: AGENTS,
+            url,
+            fresh: false,
+        });
+    };
+    let profile = agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap();
+    host.open_in(AGENTS, format!("{base}/plain"), Some(profile));
+    reaches(AGENTS, "plain");
+
+    // While the person's answer waits for the server to ask for it, the agent
+    // opens that very address.
+    host.open(late.clone(), None);
+    sign_in(&host, &asked(&host), "engine");
+    agent_goes(late.clone());
+    let (mut inside, mut denied) = (false, false);
+    host.until(|event| {
+        match event {
+            Event::Dialog {
+                dialog: Some(dialog),
+                ..
+            } => panic!("it asked {dialog:?}"),
+            Event::Title {
+                pane: AGENTS,
+                title: Some(now),
+            } => {
+                assert!(!now.starts_with("inside"), "the agent is signed in");
+                denied |= now == "denied";
+            }
+            Event::Title {
+                pane: PANE,
+                title: Some(now),
+            } => inside |= now == "inside 200",
+            _ => {}
+        }
+        (inside && denied).then_some(())
+    });
+
+    // Nor once they are signed in, however often it tries.
+    for _ in 0..2 {
+        agent_goes(format!("{base}/plain"));
+        reaches(AGENTS, "plain");
+        agent_goes(late.clone());
+        reaches(AGENTS, "denied");
+    }
+
+    // Nor does a profile that is new since.
+    let later = agent::Profile::new("1c9f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap();
+    let pane = PaneId(AGENTS.0 + 1);
+    host.open_in(pane, late, Some(later));
+    reaches(pane, "denied");
+
+    // The person still is.
+    go(&host, format!("{base}/private/"));
+    opened(&host, "inside 200");
+}
