@@ -310,6 +310,9 @@ pub(super) fn run(agent: AgentId) -> Result<CommandOutput, AppError> {
                             .after_timeout(&socket, &error)
                             .map_err(protocol_error)?
                         {
+                            eprintln!(
+                                "It may still arrive. Look for it here before sending it again."
+                            );
                             client = reconnected;
                         }
                     }
