@@ -2266,7 +2266,9 @@ fn dispatch(
             "The exact provider changed before prompt dispatch".into(),
         ));
     }
-    if accepted.agent.spec.surface == Surface::Terminal && accepted.agent.console.is_none() {
+    if accepted.agent.spec.surface == Surface::Terminal
+        && consoles::lacks(host, &registry, &accepted.agent, &session)
+    {
         let preserve_output =
             consoles::keeps_output(&registry, &accepted.agent, accepted.run.id).map_err(before)?;
         create_console(
@@ -4507,6 +4509,7 @@ fn create_console(
     handle: &chat::runtime::Handle,
     preserve_output: bool,
 ) -> Result<(), ConsoleError> {
+    super::chat::end_unpaired_console(host, session.id, agent)?;
     let program = super::chat::matched_cli()?;
     let recipe = crate::model::LaunchRecipe {
         program: program
@@ -4607,9 +4610,7 @@ fn create_console(
             .agent(agent)?
             .session
             .ok_or("Provider binding disappeared")?;
-        let in_pane = host.execution().pane_lacks_console(agent);
-        registry.bind_agent_console(agent, &expected, descriptor.session.clone(), in_pane)?;
-        host.execution().set_pane_lacks_console(agent, false);
+        registry.bind_agent_console(agent, &expected, descriptor.session.clone())?;
         Ok::<_, String>(())
     })();
     if let Err(error) = publish {
@@ -5110,5 +5111,7 @@ pub(super) fn usage_limited(
     .is_some()
 }
 
+#[cfg(test)]
+mod console_crash_tests;
 #[cfg(test)]
 pub(super) mod tests;

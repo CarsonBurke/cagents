@@ -1479,6 +1479,104 @@ fn closed_pane_fixture() -> (
     (registry, directory, accepted, pane)
 }
 
+/// Only a helper that had the recorded console itself can say that it ended.
+#[test]
+fn only_the_helper_that_had_a_console_drops_it() {
+    use crate::{
+        chat::Session,
+        model::{CardKind, HostIncarnation, TerminalContinuity, TerminalSession},
+    };
+    let (mut registry, _directory, accepted, mut pane) = closed_pane_fixture();
+    let id = accepted.agent.id;
+    let bound = registry.agent(id).unwrap().session.unwrap();
+    let HostedSession::Chat(alone) = &bound else {
+        unreachable!()
+    };
+    let opened_by = |incarnation: Option<&str>| {
+        let mut proof = alone.proof.clone().unwrap();
+        if let Some(incarnation) = incarnation {
+            proof.host_incarnation = HostIncarnation::new(incarnation);
+        }
+        let mut launch = alone.launch.recipe.clone();
+        launch.arguments = vec!["agent".into(), "console".into(), id.to_string()];
+        TerminalSession {
+            id: alone.id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: proof.host_session_id,
+                boot_id: proof.boot_id,
+                host_incarnation: proof.host_incarnation,
+            },
+        }
+    };
+    let with = |console: TerminalSession| Session {
+        terminal: Some(Box::new(console)),
+        ..alone.clone()
+    };
+    let console = opened_by(None);
+    registry
+        .bind_agent_console(id, &bound, console.clone())
+        .unwrap();
+    pane.kind = CardKind::Terminal(console.clone());
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: accepted.agent.placement.clone(),
+            panes: vec![pane],
+            closed: vec![],
+        })
+        .unwrap();
+
+    let mut unrelated = with(console.clone());
+    unrelated.launch.recipe.program = "/another/provider".into();
+    for (retained, released) in [
+        // It never had one, had another, or runs another provider.
+        (vec![alone.clone()], alone.clone()),
+        (
+            vec![alone.clone(), with(opened_by(Some("another daemon")))],
+            alone.clone(),
+        ),
+        (vec![unrelated], alone.clone()),
+        // It has one.
+        (vec![with(console.clone())], with(console.clone())),
+    ] {
+        let retained: Vec<_> = retained.into_iter().map(HostedSession::Chat).collect();
+        assert!(
+            !registry
+                .drop_released_console(&retained, &released)
+                .unwrap()
+        );
+        assert_eq!(registry.agent(id).unwrap().console, Some(console.clone()));
+    }
+    let mut other = opened_by(None);
+    other.launch.arguments.push("--other".into());
+    for named in [None, Some(Box::new(other))] {
+        let successor = Session {
+            terminal: named,
+            ..alone.clone()
+        };
+        let refused = registry
+            .adopt_authenticated_agent_session(
+                std::slice::from_ref(&bound),
+                &HostedSession::Chat(successor),
+            )
+            .unwrap_err();
+        assert!(refused.contains("does not match"), "{refused}");
+    }
+
+    let retained = [bound.clone(), HostedSession::Chat(with(console))];
+    assert!(registry.drop_released_console(&retained, alone).unwrap());
+    let agent = registry.agent(id).unwrap();
+    assert_eq!((agent.console, agent.session), (None, Some(bound.clone())));
+    let model = registry.model().unwrap();
+    let mut panes = model.views.iter().flat_map(|view| &view.panes);
+    assert_eq!(panes.next().unwrap().kind, CardKind::Chat(alone.clone()));
+}
+
 fn console_pane_fixture() -> (
     Registry,
     tempfile::TempDir,
@@ -1507,7 +1605,7 @@ fn console_pane_fixture() -> (
         },
     };
     registry
-        .bind_agent_console(accepted.agent.id, &retained, console.clone(), false)
+        .bind_agent_console(accepted.agent.id, &retained, console.clone())
         .unwrap();
     pane.kind = crate::model::CardKind::Terminal(console);
     (registry, directory, accepted, pane)

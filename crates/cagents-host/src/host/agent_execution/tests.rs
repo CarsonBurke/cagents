@@ -2555,12 +2555,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
             },
         };
         let agent = store
-            .bind_agent_console(
-                agent.id,
-                agent.session.as_ref().unwrap(),
-                terminal.clone(),
-                false,
-            )
+            .bind_agent_console(agent.id, agent.session.as_ref().unwrap(), terminal.clone())
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
@@ -2989,7 +2984,7 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
             },
         };
         let agent = store
-            .bind_agent_console(accepted.agent.id, &current, terminal.clone(), false)
+            .bind_agent_console(accepted.agent.id, &current, terminal.clone())
             .unwrap();
         let scope = agent.placement.clone();
         let pane = crate::workspace_model::views::Pane {
