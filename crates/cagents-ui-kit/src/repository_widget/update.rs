@@ -1476,6 +1476,7 @@ impl RepositoryRuntime {
                             // The buffer now is the file, whichever version
                             // was waiting to be chosen.
                             document.resolve_disk_state();
+                            document.recovered_edits = None;
                             self.disk_comparison = None;
                             if undone && document.dirty {
                                 // Undone past this save while it was written:

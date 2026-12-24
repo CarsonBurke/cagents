@@ -831,7 +831,7 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
     }
     let copies = tempfile::tempdir().unwrap();
     crate::editor::unsaved::keep_in(copies.path().join("unsaved"));
-    for between in [None, Some("third")] {
+    for (between, stepped) in [(None, false), (Some("third"), false), (Some("third"), true)] {
         let root = retained_save_tests::Checkout::new();
         let path = root.path().join("live.txt");
         crate::editor::unsaved::leave_for_test(
@@ -858,6 +858,15 @@ async fn recovered_edits_of_an_older_file_stay_a_choice_when_it_comes_back() {
             })
             .await
             .unwrap();
+            if stepped {
+                for action in [
+                    RepositoryAction::Undo { card },
+                    RepositoryAction::Redo { card },
+                ] {
+                    drop(runtime.update(action));
+                }
+                assert_eq!(runtime.editor_text().as_deref(), Some("my text"));
+            }
         } else {
             std::fs::remove_file(&path).unwrap();
             until_missing(card, &mut runtime).await;

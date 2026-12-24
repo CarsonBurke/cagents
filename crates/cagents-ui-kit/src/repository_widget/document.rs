@@ -773,14 +773,16 @@ impl EditorDocument {
             });
         } else if redo
             && self.dirty
-            && !self.conflict
             && let Some(recovered) = self.recovered_edits
             && (recovered.revision, recovered.over) == (self.history.revision(), self.disk_hash)
         {
             // Undoing them took the file's text, so they are again edits of
-            // an older version than the one they would be saved over.
+            // an older version than the one they would be saved over, also
+            // once a still newer one the reader is asked about is gone again.
             self.superseded = Some(recovered.base);
-            self.ask_about_recovered();
+            if !self.conflict {
+                self.ask_about_recovered();
+            }
         } else if !self.dirty
             && self
                 .disk_version
