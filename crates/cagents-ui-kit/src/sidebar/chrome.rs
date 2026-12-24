@@ -326,7 +326,7 @@ pub(super) fn status_summary(
     match dirty {
         Some(dirty) if dirty.is_dirty() => parts.push(dirty_label(dirty, untracked_omitted)),
         Some(_) if untracked_omitted => parts.push("no tracked changes".to_owned()),
-        Some(_) => parts.push("clean".to_owned()),
+        Some(_) => parts.push("no changes".to_owned()),
         None => parts.push("status unavailable".to_owned()),
     }
     if detached {

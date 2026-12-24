@@ -2378,6 +2378,46 @@ impl Editor {
         self.git_command_reporting(id, kind, run, move |result| Message::Mutation(id, result))
     }
 
+    /// Reads the last commit's message for a tab's draft that is to amend it
+    /// and has none of its own.
+    pub(super) fn load_amended_message(&mut self, id: CardId) -> Task<Message> {
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        let Some(source) = tab.sidebar.source_control.as_ref() else {
+            return Task::none();
+        };
+        let Some(head) = tab.navigation.wants_amended_message(source) else {
+            return Task::none();
+        };
+        let Ok(oid) = Oid::parse_object(&head) else {
+            return Task::none();
+        };
+        let key = source.key.clone();
+        cosmic::task::future(async move {
+            let worktree = key.canonical_path.clone();
+            let message = tokio::task::spawn_blocking(move || {
+                HistoryMutations::new(&RepositoryService::system("git")).message(
+                    &worktree,
+                    &oid,
+                    &CancellationToken::default(),
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()))
+            .inspect_err(|error| {
+                tracing::warn!(%error, "could not read the message of the commit to amend");
+            })
+            .ok()
+            .map(|message| message.trim_end().to_owned());
+            Message::AmendedMessageRead(
+                id,
+                SidebarAction::AmendedMessageRead { key, head, message },
+            )
+        })
+    }
+
     /// A Git step that may commit the tab's draft, `submitted`: the draft
     /// is settled once the step is applied, as a commit's is.
     pub(super) fn git_step(

@@ -179,7 +179,7 @@ fn private_default_preferences_persist_and_cli_respects_inherited_authority() {
                 }
                 let error: serde_json::Value = serde_json::from_slice(&output.stderr)
                     .map_err(|_| "delegated CLI did not return structured error JSON")?;
-                let expected_message = "daemon rejected the request (PermissionDenied): This agent session authority is no longer registered";
+                let expected_message = "This agent session authority is no longer registered";
                 if error["ok"] != false
                     || error["error"]["kind"] != "protocol"
                     || error["error"]["details"]

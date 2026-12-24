@@ -1007,7 +1007,7 @@ fn shared_agent_rows_attach_from_their_descriptor_when_the_daemon_has_no_registr
         window
             .app
             .apply_workspace_model_update(ModelUpdate::Unavailable(
-                "daemon rejected the request (Internal): registry is unavailable".into(),
+                "registry is unavailable".into(),
             )),
     );
     assert!(window.app.terminal_start_in_flight(card));

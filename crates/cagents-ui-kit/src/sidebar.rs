@@ -69,7 +69,7 @@ mod rail;
 mod source_control;
 pub use source_control::{
     IndexClicks, MutationOperation, MutationReport, MutationReportOutcome, commit_report,
-    join_mutation_failures, mutation_report, push_report,
+    failure_text, join_mutation_failures, mutation_report, push_report,
 };
 mod state;
 mod worktree_panel;
@@ -1515,6 +1515,18 @@ impl SidebarProject {
                     worktree_id: worktree.id,
                     canonical_path: worktree.path.clone(),
                 })
+        })
+    }
+
+    /// Whether an open pull request merges into `branch`, going by the last
+    /// list read while GitHub gives no newer one.
+    pub fn pull_requests_target(&self, branch: &str) -> bool {
+        self.display_pull_requests().iter().any(|pull_request| {
+            pull_request.base_ref == branch
+                && matches!(
+                    pull_request.state,
+                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+                )
         })
     }
 

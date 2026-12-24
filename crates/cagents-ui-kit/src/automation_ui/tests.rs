@@ -1223,6 +1223,48 @@ fn saved_confirmation_retires_only_after_edit_enters_a_draft() {
     assert_unsaved_form(&state);
 }
 
+/// What needs the person stands at a row's end, where a long folder name or
+/// schedule can't push it out of sight, and isn't said among the facts again.
+#[test]
+fn a_row_ends_with_what_needs_the_person() {
+    use crate::automations::FiringState;
+    let texts = |enabled: bool, last: FiringState, unseen: bool| {
+        let mut automation = automation();
+        automation.enabled = enabled;
+        let mut row = automation.summary(None);
+        row.last_state = Some(last);
+        let mut state = State {
+            rows: vec![row].into(),
+            list_status: ListStatus::Loaded,
+            ..Default::default()
+        };
+        if unseen {
+            state.set_unseen_pauses(BTreeSet::from([automation.id]));
+        }
+        Outline::of(&state, 900.0, 700.0)
+            .texts
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<Vec<_>>()
+    };
+    let facts = |texts: &[String]| {
+        let line = texts.iter().find(|text| text.contains(" · "));
+        line.cloned().unwrap_or_default()
+    };
+    for enabled in [true, false] {
+        let asks = texts(enabled, FiringState::Waiting, false);
+        assert!(asks.contains(&"Waiting for input".to_owned()), "{asks:?}");
+        assert!(!facts(&asks).contains("Waiting for input"), "{asks:?}");
+        assert_eq!(facts(&asks).contains("Paused"), !enabled, "{asks:?}");
+    }
+    let failed = texts(true, FiringState::Failed, false);
+    assert!(failed.contains(&"Failed".to_owned()), "{failed:?}");
+    // Its mark says it was paused, so how it ended comes before the words.
+    let stopped = facts(&texts(false, FiringState::Failed, true));
+    let (outcome, pause) = (stopped.find("Failed"), stopped.find(UNSEEN_PAUSE));
+    assert!(outcome.is_some() && outcome < pause, "{stopped:?}");
+}
+
 /// A pause the system made that nobody has looked at is marked on its
 /// row, in its name too, and opening that automation is reported once.
 #[test]

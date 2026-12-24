@@ -688,6 +688,12 @@ a branch that exists already, here or on a remote. A base such as `main` means
 your local branch. If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one.
 
+What the new branch started from is also what its changes are compared with
+afterwards. Once another branch shares a later commit with it, such as `main`
+after the branch beneath a stacked one was merged there, that one is used, so
+that only the branch's own changes show. The name is kept as
+`branch.<name>.cagents-base` in the repository's Git configuration.
+
 New worktrees go under `.worktrees/` in the repository by default; Settings
 accepts an absolute or repository-relative parent, and the creation dialog accepts an explicit
 destination. Creation adds a clone-local Git exclude rule when needed, leaving
@@ -1282,7 +1288,12 @@ cagents work rm fix/login --discard --yes    # delete unsaved changes
 cagents work rm fix/login --delete-branch --yes  # landed work only
 cagents work rm fix/login --fetch --dry-run  # fetch remotes before judging
 cagents work snapshots                       # what earlier removals kept
+cagents work restore 1767225600000-0123456789ab  # bring one back
 ```
+
+The plan is bound to the content it judged. `--dry-run --json` returns its
+token, and `--token` makes the removal refuse if anything changed since that
+plan.
 
 ### Remove every landed worktree
 
@@ -1314,11 +1325,18 @@ left behind, go with a worktree, as they do when Git removes one.
 
 ### Restore what a removal kept
 
-A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. Restore
-one with `git stash apply --index REF` in any worktree of the project, on the
-device it was taken on. The plan is bound to the content it judged.
-`--dry-run --json` returns its token, and `--token` makes the removal refuse if
-anything changed since that plan.
+`cagents work restore SNAPSHOT` makes the removed worktree again at the same
+path, with its staged, changed and new files; `cagents work snapshots` lists the
+names. It is on its branch again, which is made anew if it went too. If the branch
+has moved on or is checked out elsewhere, the worktree is on the commit it was on
+and on no branch. Nothing happens if something is at the path now. Ignored files,
+such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
+`post-checkout` hook doesn't run, since it could get in the way of your files.
+Only you can restore a worktree, not an agent.
+
+A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
+work into another worktree of the project, run `git stash apply --index REF` there,
+on the device it was taken on.
 
 While a removal runs, no session can start inside the worktree. It is refused
 when a terminal, chat or agent works there, an automation run is in progress
@@ -1969,6 +1987,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
+- Unsaved edits are kept in a private file on this computer while you type. If
+  the app or the computer goes down, opening the file again brings them back as
+  unsaved edits, and you choose between them and the file.
+- A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
@@ -2817,6 +2839,13 @@ it, and provider session storage remains the source for resumed history.
 
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
+
+### After the computer restarts
+
+A shell or command pane that starts again, by itself or with **Retry**, first
+shows the end of what it last printed, above a line that says where it started
+again. The programs that ran in it are not started again. Output is recorded
+for this in a private log per terminal, which keeps the newest 1 MiB at most.
 
 ### Search a finished terminal
 

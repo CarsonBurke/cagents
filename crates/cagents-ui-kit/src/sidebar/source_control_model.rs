@@ -712,6 +712,8 @@ pub struct SourceControlModel {
     /// pushed. The label the header shows is separate and may be lossy.
     pub branch: Option<ValidatedBranchName>,
     pub detached: bool,
+    /// What Git said is checked out, for an action to be held to.
+    pub head: HeadState,
     /// The commit `HEAD` names, or `None` when `HEAD` is unborn or could not be
     /// read. History is a walk from `HEAD`, so a `HEAD` that moved invalidates
     /// every page already loaded.
@@ -743,6 +745,8 @@ pub struct SourceControlModel {
     pub staged_count: usize,
     /// The merge, rebase, cherry-pick or revert the worktree stopped in.
     pub operation: Option<InProgressOperation>,
+    /// Too many untracked files to list, so their group is empty.
+    pub(super) untracked_overflow: bool,
     /// See [`crate::repository::RepositorySnapshot::upstream_replaced`].
     pub upstream_replaced: u64,
     pub files: Vec<FileRow>,

@@ -1949,7 +1949,13 @@ impl Snapshot {
     /// apart from its background children: the states in which it takes no
     /// prompt, and which no usage limit from an earlier turn stops.
     pub fn turn_accepted(&self) -> bool {
-        self.busy || self.waiting || !self.requests.is_empty()
+        self.busy || self.waiting || !self.open_requests().is_empty()
+    }
+    /// The requests an answer can still reach. One whose provider exited
+    /// stays among `requests` for its reader, with whatever they typed for
+    /// it, but nothing waits on it any more.
+    pub fn open_requests(&self) -> &[Request] {
+        if self.exited { &[] } else { &self.requests }
     }
     /// Whether closing the conversation now would end or abandon something:
     /// its turn, a question to the user, or a subagent working or waiting on
@@ -3172,6 +3178,20 @@ pub const CHECK_AND_CONTINUE: &str = "Your last turn ended without reporting whe
 /// working one, so it is part of the wire contract: changing it leaves an
 /// older client offering Send now to a turn that cannot take it.
 pub const TURN_STOPPING: &str = "Stopping";
+
+/// A snapshot's `detail` while the provider makes a request again that failed:
+/// `why` it did, and which attempt of `most` comes next. As with
+/// [`TURN_STOPPING`], clients know it by its words.
+pub fn trying_again(why: &str, attempt: u64, most: u64) -> String {
+    format!("{why}{TRYING_AGAIN}{attempt} of {most})")
+}
+
+const TRYING_AGAIN: &str = ". Trying again (";
+
+/// Whether `detail` is [`trying_again`]'s.
+pub fn is_trying_again(detail: &str) -> bool {
+    detail.contains(TRYING_AGAIN)
+}
 
 /// Where the person stopped a turn: a quiet marker in the timeline, in place
 /// of the provider's own record of the interruption, which reads as a

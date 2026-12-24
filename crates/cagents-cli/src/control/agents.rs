@@ -2129,7 +2129,7 @@ fn with_retry_key(mut error: AppError, key: &str) -> AppError {
     if !refused(&error) {
         error.message = format!(
             "{}; retry with --idempotency-key {key} to avoid starting the work twice",
-            error.message
+            error.message.trim_end_matches('.')
         );
     }
     with_detail(&mut error, "idempotency_key", json!(key));

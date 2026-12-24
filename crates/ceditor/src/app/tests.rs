@@ -993,6 +993,43 @@ fn git_actions_commit_publish_and_push_through_the_sidebar() {
     assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
     assert!(app.tab(id).unwrap().mutation.is_none());
 
+    let made = git(root, &["rev-parse", "HEAD"]);
+    sidebar_action(
+        &mut app,
+        SidebarAction::AmendChanged {
+            key: key.clone(),
+            amend: true,
+        },
+    );
+    assert_eq!(
+        app.tab(id).unwrap().navigation.commit_message(),
+        "Keep my message",
+        "amending starts from the last commit's message"
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::CommitMessageChanged {
+            key: key.clone(),
+            message: "Reworded".into(),
+        },
+    );
+    sidebar_action(
+        &mut app,
+        SidebarAction::Commit {
+            key: key.clone(),
+            message: "Reworded".into(),
+            amend: true,
+        },
+    );
+    assert!(app.notice.is_none(), "{:?}", app.notice);
+    assert_eq!(
+        git(root, &["log", "--format=%s"]),
+        "Reworded\nInitial",
+        "the last commit is replaced, not added to"
+    );
+    assert_ne!(git(root, &["rev-parse", "HEAD"]), made);
+    assert!(app.tab(id).unwrap().navigation.commit_message().is_empty());
+
     let branch = cagents::repository::ValidatedBranchName::parse("main").unwrap();
     sidebar_action(
         &mut app,
@@ -8477,6 +8514,7 @@ fn changes_snapshot(
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        created_base: None,
     }
 }
 
