@@ -175,21 +175,33 @@ impl Submissions {
         if self.unsettled {
             return Vec::new();
         }
+        self.told(false)
+    }
+
+    /// The refusals held, told without the queue's word. The turn's first
+    /// message may be one that left the queue, so it is left unnamed rather
+    /// than taken for one sent after it. With none held, a later refusal
+    /// asks the queue again.
+    fn unlisted(&mut self) -> Vec<(Refusal, Option<Submission>)> {
+        if self.held.is_empty() {
+            return Vec::new();
+        }
+        let unnamed = std::mem::take(&mut self.unsettled);
+        self.told(unnamed)
+    }
+
+    fn told(&mut self, mut unnamed: bool) -> Vec<(Refusal, Option<Submission>)> {
         let taken = self.ended.as_mut().unwrap_or(&mut self.taken);
         let told = std::mem::take(&mut self.held)
             .into_iter()
             .map(|refusal| {
-                let message = (refusal.first && !taken.is_empty()).then(|| taken.remove(0));
+                let named = refusal.first && !std::mem::take(&mut unnamed);
+                let message = (named && !taken.is_empty()).then(|| taken.remove(0));
                 (refusal, message)
             })
             .collect();
         self.ended = None;
         told
-    }
-
-    /// The queue can't be read, so nothing will say what left it.
-    fn unlisted(&mut self) {
-        self.unsettled = false;
     }
 }
 
@@ -255,42 +267,51 @@ impl Codex {
             if self.queue_available {
                 return self.read_queue(step);
             }
-            self.submissions.unlisted();
+            return self.queue_unlisted(step);
         }
         self.tell_blocked_messages(step)
     }
 
-    /// The queue's listing failed.
+    /// Nothing will say what left the queue: its listing failed, or the
+    /// thread closed.
     pub(super) fn queue_unlisted(&mut self, step: &mut Step) -> Result<(), String> {
-        self.submissions.unlisted();
-        self.tell_blocked_messages(step)
+        let told = self.submissions.unlisted();
+        blocked_messages(told, step)
     }
 
-    /// Codex keeps nothing of a message a hook blocked, so the text the
-    /// person wrote is shown from what was sent.
     pub(super) fn tell_blocked_messages(&mut self, step: &mut Step) -> Result<(), String> {
-        for (refusal, message) in self.submissions.settled() {
-            let mut blocked = MESSAGE_BLOCKED;
-            match message.map(|message| message.input) {
-                Some(Some(input)) => {
-                    let message = json!({
-                        "type": "userMessage",
-                        "id": format!("blocked-{}", uuid::Uuid::new_v4()),
-                        "content": input,
-                    });
-                    step.events.extend(
-                        parse_item(&message, true, &refusal.turn)?
-                            .into_iter()
-                            .map(Event::Item),
-                    );
-                }
-                Some(None) => blocked = "A hook blocked a message from another agent",
-                None => {}
-            }
-            step.events.push(sentence(blocked, &refusal.reasons));
-        }
-        Ok(())
+        let told = self.submissions.settled();
+        blocked_messages(told, step)
     }
+}
+
+/// Codex keeps nothing of a message a hook blocked, so the text the person
+/// wrote is shown from what was sent.
+fn blocked_messages(
+    told: Vec<(Refusal, Option<Submission>)>,
+    step: &mut Step,
+) -> Result<(), String> {
+    for (refusal, message) in told {
+        let mut blocked = MESSAGE_BLOCKED;
+        match message.map(|message| message.input) {
+            Some(Some(input)) => {
+                let message = json!({
+                    "type": "userMessage",
+                    "id": format!("blocked-{}", uuid::Uuid::new_v4()),
+                    "content": input,
+                });
+                step.events.extend(
+                    parse_item(&message, true, &refusal.turn)?
+                        .into_iter()
+                        .map(Event::Item),
+                );
+            }
+            Some(None) => blocked = "A hook blocked a message from another agent",
+            None => {}
+        }
+        step.events.push(sentence(blocked, &refusal.reasons));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -457,6 +478,10 @@ mod tests {
         codex
             .queue_page(&json!({"data":entries}), &mut step)
             .unwrap();
+        texts(step)
+    }
+
+    fn texts(step: Step) -> Vec<String> {
         step.events
             .into_iter()
             .filter_map(|event| match event {
@@ -511,6 +536,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The first message refused may be one the queue would have named, so
+    /// the one steered after it is not shown in its place.
+    #[test]
+    fn a_failed_listing_blames_no_message_it_cannot_name() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        turn(&mut codex, "turn/started");
+        send(&mut codex, "steered", PromptMode::Steer);
+        let failed = |codex: &mut Codex| {
+            let mut step = Step::default();
+            codex.queue_unlisted(&mut step).unwrap();
+            texts(step)
+        };
+        // One that fails before the refusal leaves it to ask again.
+        assert!(failed(&mut codex).is_empty());
+        started(&mut codex);
+        assert!(hook(&mut codex, "userPromptSubmit", "blocked", json!([])).is_empty());
+        assert_eq!(failed(&mut codex), ["A hook blocked this message."]);
+        assert_eq!(blocked(&mut codex).as_deref(), Some("steered"));
+    }
+
+    #[test]
+    fn a_thread_closing_still_says_what_was_refused() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        turn(&mut codex, "turn/started");
+        started(&mut codex);
+        assert!(hook(&mut codex, "userPromptSubmit", "blocked", json!([])).is_empty());
+        let closed = codex
+            .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+            .unwrap();
+        assert!(texts(closed).contains(&"A hook blocked this message.".to_owned()));
     }
 
     #[test]

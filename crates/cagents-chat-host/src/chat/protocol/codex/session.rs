@@ -1980,6 +1980,9 @@ impl Codex {
         self.activity.end_turn();
         self.activity.set_reserved(false);
         // Nothing more comes of what it had under way.
+        if let Err(error) = self.queue_unlisted(step) {
+            tracing::debug!(%error, "Could not show a message a Codex hook blocked");
+        }
         self.submissions = Default::default();
         self.stop_active_items(step);
         self.compaction_starting = false;

@@ -1803,10 +1803,12 @@ fn omp_hub(input: &str, output: &str) -> Option<Coordination> {
                 return None;
             }
             // What came back is said by the messages read out of it, and the
-            // agents' own rows say which still run. No row says so of a
-            // command, or that one ended without a word.
-            outcome.agent_states =
-                !outcome.messages.is_empty() && !output.contains("` [bash] — ") && !silent;
+            // agents' own rows say which still run. No row says so of any
+            // other job, or that one ended without a word.
+            let others_run = output.lines().any(|line| {
+                line.starts_with("- `") && line.contains("] — ") && !line.contains("` [task] — ")
+            });
+            outcome.agent_states = !outcome.messages.is_empty() && !others_run && !silent;
             (
                 Kind::Act(Act::Wait {
                     agents: agents.clone(),
@@ -3321,11 +3323,16 @@ mod tests {
             ]
         );
         assert!(waited.output_is_agent_states());
-        // A command still running is said only by the report.
-        let report = "## Completed (1)\n\n### bg_1 [bash] — completed\nLabel: ls\n```\na\n```\n\n\
-             ## Still Running (1)\n\n- `bg_2` [bash] — sleep";
-        let input = serde_json::json!({"op":"wait","ids":["Parser","bg_1","bg_2"]});
-        assert!(!hub(input, report).unwrap().output_is_agent_states());
+        // Only the report says that anything but an agent still runs.
+        for (kind, said_elsewhere) in [("bash", false), ("eval", false), ("task", true)] {
+            let report = format!(
+                "## Completed (1)\n\n### bg_1 [bash] — completed\nLabel: ls\n```\na\n```\n\n\
+                 ## Still Running (1)\n\n- `other` [{kind}] — sleep"
+            );
+            let input = serde_json::json!({"op":"wait","ids":["Parser","bg_1","other"]});
+            let waited = hub(input, &report).unwrap();
+            assert_eq!(waited.output_is_agent_states(), said_elsewhere, "{kind}");
+        }
         let message = hub(
             serde_json::json!({"op":"wait"}),
             "[a1b2] Parser (reply to c3d4): Two: done",
