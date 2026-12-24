@@ -58,6 +58,14 @@ impl Worker {
                 move |_terminal| effects.borrow_mut().push(Effect::Bell)
             })
             .map_err(|error| format!("register bell effect: {error}"))?;
+        // A program that asks for a notification wants the person's eye, as
+        // one that rings the bell does.
+        terminal
+            .on_desktop_notification({
+                let effects = Rc::clone(&effects);
+                move |_terminal| effects.borrow_mut().push(Effect::Bell)
+            })
+            .map_err(|error| format!("register notification effect: {error}"))?;
         terminal
             .on_title_changed({
                 let effects = Rc::clone(&effects);

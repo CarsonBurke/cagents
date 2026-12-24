@@ -2720,6 +2720,9 @@ it, and provider session storage remains the source for resumed history.
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
 
+A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
+marks its pane as having something new until you look at it.
+
 ### Search a finished terminal
 
 Press Ctrl+F in a finished terminal to search its output, including scrollback.
