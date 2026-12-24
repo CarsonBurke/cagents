@@ -35,6 +35,8 @@ pub mod automations;
 pub mod browser_agent;
 pub mod candidates;
 pub mod chat;
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
+pub mod chat_pictures;
 pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;

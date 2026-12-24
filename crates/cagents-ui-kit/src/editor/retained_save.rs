@@ -18,6 +18,9 @@ use crate::{
 pub enum RetainedSaveError {
     #[error("{0}")]
     Io(String),
+    /// Nothing is at the save target's path; see [`recreate_file_at`].
+    #[error("{0}")]
+    Missing(String),
     #[error("{message}")]
     Recovery {
         message: String,
@@ -28,7 +31,7 @@ impl RetainedSaveError {
     pub fn recovery_authority(&self) -> Option<&RecoveryAuthority> {
         match self {
             Self::Recovery { authority, .. } => Some(authority),
-            Self::Io(_) => None,
+            Self::Io(_) | Self::Missing(_) => None,
         }
     }
 }
@@ -153,6 +156,81 @@ pub(crate) fn save_file_at(
         fs_safety::sync_directory,
     )
 }
+
+/// Whether nothing is at `relative_path` beneath the original read root, so
+/// that a save which failed can be answered by [`recreate_file_at`].
+pub(crate) fn target_is_missing(root: &Root, relative_path: &Path) -> bool {
+    root.is_current()
+        && fs_safety::metadata_beneath(root, relative_path).is_err_and(|error| error.is_not_found())
+}
+
+/// Creates the save target again after it was deleted, with the folders
+/// above it that went with it.
+///
+/// Nothing is replaced, so there is no earlier content to take recovery
+/// custody of: a file that has appeared at the path meanwhile is a conflict,
+/// and stays as it is.
+pub(crate) fn recreate_file_at(
+    root: &Root,
+    relative_path: &Path,
+    text: &str,
+) -> Result<RetainedSaveOutcome, RetainedSaveError> {
+    let _protection = crate::worktree_cleanup::protect(root.path()).map_err(io_error)?;
+    validate_repo_path(relative_path).map_err(io_error)?;
+    if text.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+        return Err(io_error("The edited file exceeds the save size limit"));
+    }
+    if !root.is_current() {
+        return Err(io_error(
+            "The folder this file was opened from no longer exists, so the file can't be created again there.",
+        ));
+    }
+    let parent = create_parents(root, relative_path).map_err(io_error)?;
+    let name = relative_path
+        .file_name()
+        .expect("a validated path has a final name");
+    let (mut temporary, temporary_name) =
+        fs_safety::create_temporary_in(&parent, 0o666).map_err(resolve_error)?;
+    let published = temporary
+        .write_all(text.as_bytes())
+        .and_then(|()| temporary.sync_all())
+        .map_err(|error| ResolveError::io(&parent.path().join(name), &error))
+        .and_then(|()| fs_safety::rename_new_within(&parent, &temporary_name, name));
+    if let Err(error) = published {
+        let cleanup = fs_safety::unlink_within(&parent, &temporary_name);
+        if error.is_already_exists()
+            && cleanup.is_ok()
+            && let Ok(mut file) = fs_safety::open_beneath(&parent, Path::new(name))
+            && let Ok(bytes) = fs_safety::read_bounded(&mut file, MAX_EDITABLE_FILE_BYTES)
+        {
+            return Ok(RetainedSaveOutcome {
+                outcome: SaveOutcome::Conflict {
+                    disk_hash: blake3::hash(&bytes),
+                },
+                recovery: None,
+                published_revision: None,
+            });
+        }
+        return Err(io_error(match cleanup {
+            Ok(()) => error.to_string(),
+            Err(cleanup) => format!("{error}; could not remove partial save: {cleanup}"),
+        }));
+    }
+    Ok(RetainedSaveOutcome {
+        outcome: SaveOutcome::Saved {
+            content_hash: blake3::hash(text.as_bytes()),
+            durability: match fs_safety::sync_directory(&parent) {
+                Ok(()) => super::SaveDurability::Durable,
+                Err(error) => super::SaveDurability::Unconfirmed {
+                    error: error.to_string(),
+                },
+            },
+        },
+        recovery: None,
+        published_revision: fs_safety::FileRevision::of(&temporary).ok(),
+    })
+}
+
 fn save_file_with_hooks(
     root: &Root,
     relative_path: &Path,

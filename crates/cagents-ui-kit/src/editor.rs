@@ -283,6 +283,9 @@ pub enum FileIoError {
     OutsideWorktree,
     #[error("file operation failed: {0}")]
     Io(String),
+    /// Nothing is at the path.
+    #[error("file operation failed: {0}")]
+    Missing(String),
     /// A device window's read or save that the device refused or could not
     /// be asked, in words for the person who asked.
     #[error("{0}")]
@@ -1609,6 +1612,7 @@ fn sync_published_directory(parent: &Root) {
 fn resolve_error(error: ResolveError) -> FileIoError {
     match error {
         ResolveError::Escaped { .. } => FileIoError::OutsideWorktree,
+        error if error.is_not_found() => FileIoError::Missing(error.to_string()),
         error => FileIoError::Io(error.to_string()),
     }
 }
