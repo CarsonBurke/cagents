@@ -272,6 +272,9 @@ impl Scope {
                     .into(),
             );
         }
+        super::chat::retained_actor::release_abandoned_startups(host, |directory| {
+            self.contains(directory)
+        })?;
         let hosted = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let mut hosted: Vec<(&'static str, PathBuf)> = Vec::new();

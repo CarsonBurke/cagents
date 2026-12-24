@@ -395,6 +395,10 @@ WebP dimensions and update the origin if the pane moves.
 | Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
 | Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
 
+At output scale 2, click by pixel (`drive click 2300,1000`), because coordinates taken from
+accessibility names are doubled. A chat pane keeps an outline until someone has seen it, so click
+each pane once first.
+
 Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
@@ -495,6 +499,8 @@ starts and reaches a second daemon, with its own state and image store, over
 the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
 options are accepted and every SSH stream runs on its own; a window carries
 its daemon connections over one such stream, as it does with a real device.
+`ssh -W localhost:PORT` reaches that port on the build host, so a link to
+`localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
