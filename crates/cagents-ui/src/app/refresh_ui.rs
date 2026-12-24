@@ -24,6 +24,9 @@ const RECONCILIATION_RETRY: Duration = Duration::from_secs(10);
 /// copied into place or a disk is mounted, waits twice as long after each
 /// failed read, up to this.
 const MAX_RETURN_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// How often the folders of folder projects are looked for. Git's reads find
+/// out that a Git project's is gone; nothing else reads a plain folder.
+const FOLDER_LOOK_INTERVAL: Duration = Duration::from_secs(60);
 /// How long after a watched change to the Changes panel's checkout the panel
 /// reads it again, and the least time between one such read ending and the
 /// next beginning. An agent's edits come in bursts, and every change of one
@@ -151,6 +154,12 @@ pub(super) struct State {
     /// a read of it succeeds again. Nothing else reads them meanwhile, unless
     /// someone presses Try again.
     pub(super) gone: HashMap<ProjectId, Gone>,
+    /// When the readable folder projects are next looked for; see
+    /// [`FOLDER_LOOK_INTERVAL`].
+    folder_look_due: Option<Instant>,
+    /// Those with a look out. One on a disk that doesn't answer is not asked
+    /// about again until it does.
+    folder_looks: HashSet<ProjectId>,
     /// The next retry for consumers which have no completion-driven wake.
     /// This is state, rather than a fresh `now + interval` in
     /// `subscription()`, so unrelated messages preserve the timer identity.
@@ -440,6 +449,7 @@ impl State {
     pub(super) fn forget_project(&mut self, project: ProjectId) {
         self.schedule.forget(project);
         self.gone.remove(&project);
+        self.folder_looks.remove(&project);
     }
 
     /// Request a one-shot reconciliation wake. Hooks which run outside the
@@ -535,14 +545,14 @@ pub enum Action {
     /// A pull request link's state stopped holding. Every update relabels
     /// what its time says; this one only makes an idle window have one.
     LabelsLapsed,
-    /// Whether the folder of a project that could not be read is there.
+    /// Whether the folder a project is registered by is there.
     RootChecked {
         project: ProjectId,
         present: bool,
     },
 }
 
-/// Looks for the folder an unreadable project is registered by.
+/// Looks for the folder a project is registered by.
 fn root_check_task(project: ProjectId, repository: PathBuf) -> Task<Message> {
     cosmic::task::future(async move {
         let present = tokio::task::spawn_blocking(move || {
@@ -830,6 +840,7 @@ impl Cagents {
 
         include(self.refresh_ui.git.fallback_refresh_deadline(now));
         include(self.shared_project_recovery.retry_deadline());
+        include(self.refresh_ui.folder_look_due);
 
         include(self.project_refresh_deadline(now, false));
         deadline
@@ -906,18 +917,64 @@ impl Cagents {
         Task::batch(looks)
     }
 
+    /// This computer's folder projects, but for those already known to be
+    /// unreadable.
+    fn readable_folders(&self) -> impl Iterator<Item = &SidebarProject> {
+        self.sidebar_model.projects.iter().filter(|project| {
+            project.kind == ProjectKind::Folder
+                && project.unreachable.is_none()
+                && !self.project_elsewhere(project.id)
+        })
+    }
+
+    /// Looks whether the readable folder projects are still there, when that
+    /// is due.
+    fn look_for_folders(&mut self, now: Instant) -> Task<Message> {
+        if self.refresh_ui.folder_look_due.is_none_or(|due| now < due) {
+            return Task::none();
+        }
+        // The next is due an interval after this update.
+        self.refresh_ui.folder_look_due = None;
+        let looks = self
+            .readable_folders()
+            .filter(|project| !self.refresh_ui.folder_looks.contains(&project.id))
+            .map(|project| (project.id, project.repository.clone()))
+            .collect::<Vec<_>>();
+        self.refresh_ui
+            .folder_looks
+            .extend(looks.iter().map(|(project, _)| *project));
+        Task::batch(
+            looks
+                .into_iter()
+                .map(|(project, repository)| root_check_task(project, repository)),
+        )
+    }
+
     fn project_root_checked(&mut self, project: ProjectId, present: bool) -> Task<Message> {
         if let Some(gone) = self.refresh_ui.gone.get_mut(&project) {
             gone.looking = false;
         }
-        // A read under way, or one that has succeeded since, settles it.
+        self.refresh_ui.folder_looks.remove(&project);
+        // A read under way settles it.
         let Some(row) = self
             .sidebar_model
             .project(project)
-            .filter(|row| row.unreachable.is_some() && !row.reloading)
+            .filter(|row| !row.reloading)
         else {
             return Task::none();
         };
+        if row.unreachable.is_none() {
+            // A Git project's own reads say when its folder is gone.
+            if present || row.kind != ProjectKind::Folder {
+                return Task::none();
+            }
+            let reason = project_path_error(
+                &row.repository,
+                Some(row.kind),
+                std::io::ErrorKind::NotFound.into(),
+            );
+            return self.project_root_gone(project, reason);
+        }
         if !present {
             self.refresh_ui.gone.insert(project, Gone::default());
             return Task::none();
@@ -967,6 +1024,13 @@ impl Cagents {
         );
         let needed = self.reconciliation_refresh_needed();
         self.refresh_ui.reconcile_deadline(needed);
+        if self.readable_folders().next().is_some() {
+            self.refresh_ui
+                .folder_look_due
+                .get_or_insert(now + FOLDER_LOOK_INTERVAL);
+        } else {
+            self.refresh_ui.folder_look_due = None;
+        }
         self.refresh_ui.pull_requests_due = if self.refresh_ui.watching()
             && !self.modal_is_open()
             && !self.window_exit.update_prepared
@@ -1376,6 +1440,7 @@ impl Cagents {
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
         tasks.push(self.look_for_gone_projects());
+        tasks.push(self.look_for_folders(now));
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {
@@ -2346,6 +2411,77 @@ mod tests {
         assert_eq!(row.unreachable, None);
         assert_eq!(row.worktrees.len(), 1);
         assert!(app.refresh_ui.gone.is_empty());
+    }
+
+    /// Nothing reads a plain folder, so it is looked for now and then while
+    /// the window is in view, and its row says when it is gone.
+    #[test]
+    fn a_folder_project_that_goes_says_so_on_its_row() {
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let [notes, away, checkout] = projects();
+        for (project, path, kind) in [
+            (notes, folder.clone(), ProjectKind::Folder),
+            (away, folder.clone(), ProjectKind::Folder),
+            (checkout, directory.path().join("moved"), ProjectKind::Git),
+        ] {
+            app.sidebar_model.projects.push(
+                SidebarProject::new(
+                    project,
+                    RepositoryId::new(),
+                    "Project".into(),
+                    path,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .with_kind(kind),
+            );
+        }
+        // Another device's folder is not on this computer's disk.
+        app.project_devices.assign(
+            away,
+            crate::device::DeviceKey::Device(uuid::Uuid::new_v4().to_string().parse().unwrap()),
+        );
+        app.sync_refresh_reconciliation_deadline();
+        let due = app.refresh_ui.folder_look_due.unwrap();
+        assert!(due > Instant::now() + FOLDER_LOOK_INTERVAL / 2);
+        assert!(
+            app.refresh_deadline(Instant::now())
+                .is_some_and(|deadline| deadline <= due)
+        );
+        assert_eq!(app.look_for_folders(Instant::now()).units(), 0, "not due");
+
+        // Out of view, it is only owed.
+        app.refresh_ui.folder_look_due = Some(Instant::now());
+        app.refresh_ui.focused = false;
+        assert_eq!(app.refresh(false).units(), 0);
+        assert!(app.refresh_ui.folder_look_due.is_some());
+
+        let look = |app: &mut Cagents| {
+            app.refresh_ui.folder_look_due = Some(Instant::now());
+            let look = app.look_for_folders(Instant::now());
+            assert_eq!(look.units(), 1, "only this computer's folder");
+            app.refresh_ui.folder_look_due = Some(Instant::now());
+            let again = app.look_for_folders(Instant::now());
+            assert_eq!(again.units(), 0, "one look at a time");
+            let Message::RefreshUi(action) = super::super::tests::task_app_message(look) else {
+                panic!("expected a look for the folder");
+            };
+            drop(app.update_refresh(action));
+        };
+        look(&mut app);
+        assert_eq!(app.sidebar_model.project(notes).unwrap().unreachable, None);
+
+        std::fs::remove_dir(&folder).unwrap();
+        look(&mut app);
+        let row = app.sidebar_model.project(notes).unwrap();
+        let reason = row.unreachable.as_deref().unwrap();
+        assert!(reason.starts_with("No folder found at "), "{reason}");
+        assert!(app.refresh_ui.gone.contains_key(&notes));
+        app.sync_refresh_reconciliation_deadline();
+        assert_eq!(app.refresh_ui.folder_look_due, None, "nothing left to miss");
     }
 
     #[test]

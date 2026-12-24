@@ -1391,7 +1391,11 @@ impl Cagents {
 
     /// Says on `project`'s row that its folder is gone, and stops reading and
     /// watching it. Its next read waits for the folder, or for Try again.
-    fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
+    pub(super) fn project_root_gone(
+        &mut self,
+        project: ProjectId,
+        reason: String,
+    ) -> Task<Message> {
         let name = self.git_notice_project(project);
         self.refresh_ui.git.forget(project);
         if self.sidebar_model.project(project).is_none() {
