@@ -207,15 +207,13 @@ impl Cagents {
         // A named card keeps its own title current beneath the name, which
         // clearing the name shows.
         if self.given_pane_name(id).is_none() {
-            let presentation = if self
+            let presentation = self
                 .card_state(id)
-                .is_some_and(|card| matches!(card.kind, CardKind::Browser(_)))
-            {
-                browser_host::TITLE
-            } else {
-                &title
-            };
-            let _ = self.workspace.rename_card(id, presentation.to_owned());
+                .map_or(title.as_str(), |card| {
+                    browser_host::presentation_title(&card.kind, &title)
+                })
+                .to_owned();
+            let _ = self.workspace.rename_card(id, presentation);
         }
         if self
             .card_state(id)
@@ -1137,10 +1135,10 @@ impl Cagents {
         }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated
-            // agent's pane is.
-            return self
-                .browser_agent_title(session.id)
-                .unwrap_or(browser_host::TITLE);
+            // agent's pane is, and any other for the site it shows.
+            return self.browser_agent_title(session.id).unwrap_or_else(|| {
+                browser_host::site(self.browser_stand_in(card.id).unwrap_or(session))
+            });
         }
         if let CardKind::Chat(session) = &card.kind {
             return self.chat_title(card, session, &card.title, leads());

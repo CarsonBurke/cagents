@@ -14,13 +14,24 @@ use iced_accessibility::{
 /// Page-controlled titles can contain a credential URL or arbitrary secret
 /// text. Bounding or attempting to recognize URL-shaped substrings does not
 /// establish a safe presentation boundary. Preserve them in navigation state,
-/// but use a fixed host title and SanitizedLocation in application chrome.
+/// but name a page by its site and use SanitizedLocation in application chrome.
 pub(super) const TITLE: &str = "Browser";
-pub(super) fn presentation_title<'a>(kind: &CardKind, title: &'a str) -> &'a str {
-    if matches!(kind, CardKind::Browser(_)) {
-        TITLE
-    } else {
-        title
+
+/// The site a pane is on, as its address names it without what may be private
+/// there, or [`TITLE`] on a page that has none.
+pub(super) fn site(session: &crate::model::BrowserSession) -> &str {
+    let url = &session.current_url;
+    if !matches!(url.scheme(), "http" | "https") {
+        return TITLE;
+    }
+    let site = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    site.strip_prefix("www.").unwrap_or(site)
+}
+
+pub(super) fn presentation_title<'a>(kind: &'a CardKind, title: &'a str) -> &'a str {
+    match kind {
+        CardKind::Browser(session) => site(session),
+        _ => title,
     }
 }
 
@@ -825,9 +836,15 @@ mod tests {
     fn browser_page_titles_are_private_to_state_in_every_chrome_presenter() {
         let raw = "https://alice:password@example.test/page?secret=oauth#token";
         let (mut app, card, _) = app(raw);
-        assert_eq!(app.card_display_title(app.card_state(card).unwrap()), TITLE);
+        assert_eq!(
+            app.card_display_title(app.card_state(card).unwrap()),
+            "example.test"
+        );
         app.workspace = Cagents::rebuild_workspace(&app.durable);
-        assert_eq!(app.workspace.card(card).unwrap().accessible_name, TITLE);
+        assert_eq!(
+            app.workspace.card(card).unwrap().accessible_name,
+            "example.test"
+        );
         drop(app.sync_chrome());
         let chrome = &app.card_chrome[&card];
         for presented in [
@@ -845,7 +862,7 @@ mod tests {
         assert_eq!(app.card_state(card).unwrap().title, raw);
         assert_eq!(
             presentation_title(&app.card_state(card).unwrap().kind, raw),
-            TITLE
+            "example.test"
         );
         app.chrome_ui
             .user_titles
@@ -865,6 +882,37 @@ mod tests {
             &Message::OpenBrowserInSystem(card)
         ));
     }
+    #[test]
+    fn a_page_is_named_by_its_site() {
+        for (address, name) in [
+            (
+                "https://www.example.test/guide?key=secret#token",
+                "example.test",
+            ),
+            ("http://alice:password@localhost:5173/", "localhost:5173"),
+            ("https://example.test:443/", "example.test"),
+            ("about:blank", TITLE),
+            ("data:text/plain,secret", TITLE),
+            ("file:///home/alice/secret.html", TITLE),
+        ] {
+            let (app, card, _) = app(address);
+            let card = app.card_state(card).unwrap();
+            assert_eq!(app.card_display_title(card), name, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_pane_takes_the_name_of_the_site_it_goes_to() {
+        let (mut app, card, _) = app("https://example.test/");
+        drop(app.sync_chrome());
+        let to = Url::parse("http://localhost:5173/").unwrap();
+        drop(app.handle_browser_event(card, crate::browser::BrowserEvent::UrlChanged(to)));
+        drop(app.sync_chrome());
+        assert_eq!(app.card_chrome[&card].title, "localhost:5173");
+        let pane = app.workspace.card(card).unwrap();
+        assert_eq!(pane.accessible_name, "localhost:5173");
+    }
+
     #[test]
     fn missing_protocol_is_exact_in_host_semantics_without_registry_payloads() {
         let missing = crate::capability::MissingWaylandProtocols::from_advertised([
