@@ -92,8 +92,14 @@ impl Transfer {
                 }
             }
             for (notice, run) in failures {
-                if registry.automation_failure_is_past(run)? {
-                    notifications.acknowledge(notice);
+                // One that can't be read waits for the person, and holds up
+                // no other notice.
+                match registry.automation_failure_is_past(run) {
+                    Ok(true) => notifications.acknowledge(notice),
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::debug!(%run, %error, "cannot tell whether a failed run is past");
+                    }
                 }
             }
         }

@@ -1431,6 +1431,9 @@ pub struct State {
     /// The automation the user last opened from the list, until the
     /// application takes it; see [`State::take_opened`].
     opened: Option<Uuid>,
+    /// The runs listed since the application last took them; see
+    /// [`State::take_listed_runs`].
+    listed_runs: Vec<crate::model::RunId>,
     /// The selected automation's decisions about permission prompts, when
     /// one starts it.
     decisions: Option<Decisions>,
@@ -2504,6 +2507,13 @@ impl State {
         self.opened.take()
     }
 
+    /// The runs a page the user opened has just listed with how each ended.
+    /// Those that only join it while it is open are left out: nobody need be
+    /// looking then.
+    pub fn take_listed_runs(&mut self) -> Vec<crate::model::RunId> {
+        std::mem::take(&mut self.listed_runs)
+    }
+
     /// The reads expected to follow the one in flight, which the application
     /// makes at the same time, to have their replies on the way by when they
     /// are asked for. On a link with a long round trip an automation and its
@@ -3047,6 +3057,8 @@ impl State {
                             .refresh_older_history(newest, more)
                             .or_else(|| self.read_after_history());
                     }
+                    self.listed_runs
+                        .extend(page.firings.iter().filter_map(|firing| firing.run));
                     if !matches!(pending, Pending::History { append: true }) {
                         self.history.clear();
                     }

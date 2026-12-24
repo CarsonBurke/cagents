@@ -108,9 +108,8 @@ struct AttentionUpdates {
     /// For each card whose news says a run failed or ended without an
     /// outcome, the worst it says.
     concerns: BTreeMap<CardId, crate::sidebar::UpdateConcern>,
-    /// The notices of failed runs that no card shows, each with the automation
-    /// that ran it, or with the run itself when its automation isn't known.
-    background_failures: BTreeMap<uuid::Uuid, uuid::Uuid>,
+    /// The notices of failed runs that no card shows, each with its run.
+    background_failures: BTreeMap<uuid::Uuid, RunId>,
 }
 
 struct ViewedRun {
@@ -253,7 +252,7 @@ pub(super) struct State {
     visible_acknowledged: bool,
     acknowledged: BTreeSet<uuid::Uuid>,
     /// See [`AttentionUpdates::background_failures`].
-    background_failures: BTreeMap<uuid::Uuid, uuid::Uuid>,
+    background_failures: BTreeMap<uuid::Uuid, RunId>,
     shown_merged_worktrees: BTreeSet<uuid::Uuid>,
     /// Whether a test notification is waiting on the desktop's answer.
     pub testing: bool,
@@ -823,15 +822,16 @@ impl Cagents {
         self.refresh_automation_attention();
     }
 
-    /// Counts on Automations the automations the system paused until the
-    /// user acts, that wait for a sign-in, that skipped a scheduled run or
-    /// whose run failed, which nobody has looked at and no channel or pane row
-    /// can show: one per automation, however often it happened. The Automations
-    /// list marks the paused ones. The daemon retires their notices once the
+    /// Counts on Automations what nobody has looked at and no channel or pane
+    /// row can show: the automations the system paused until the user acts,
+    /// that wait for a sign-in or that skipped a scheduled run, each once
+    /// however often it happened, and the runs that failed. The Automations
+    /// list marks the paused ones. The daemon retires the first once the
     /// automation is edited, enabled or removed, and opening the automation in
     /// the list acknowledges them; see [`Self::acknowledge_automation_pauses`].
-    /// Opening a historical receipt doesn't. A failed run counts until it is
-    /// opened, or a later run of its automation ends.
+    /// Opening a historical receipt doesn't. It retires a failed run once a
+    /// later one of the same work ends, and seeing the run listed or opening
+    /// it acknowledges it; see [`Self::acknowledge_listed_failures`].
     fn refresh_automation_attention(&mut self) {
         let state = &self.notification_ui;
         let unseen = state
@@ -846,17 +846,11 @@ impl Cagents {
             .collect::<BTreeSet<_>>();
         let failed = state
             .background_failures
-            .iter()
-            .filter(|(notice, _)| !state.acknowledged.contains(notice))
-            .map(|(_, automation)| *automation);
-        self.sidebar_state.set_automation_attention(
-            unseen
-                .iter()
-                .copied()
-                .chain(failed)
-                .collect::<BTreeSet<_>>()
-                .len(),
-        );
+            .keys()
+            .filter(|notice| !state.acknowledged.contains(*notice))
+            .count();
+        self.sidebar_state
+            .set_automation_attention(unseen.len() + failed);
         self.automation_ui.set_unseen_pauses(unseen);
     }
 
@@ -944,6 +938,27 @@ impl Cagents {
                     && matches!(notice.event.target, Target::Automation { id, .. } if id == automation)
             })
             .map(|notice| notice.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.notification_ui.acknowledge(id);
+        }
+        self.refresh_automation_attention();
+    }
+
+    /// Seeing `runs` listed with how each ended is seeing those that failed,
+    /// where no pane shows them.
+    pub(super) fn acknowledge_listed_failures(&mut self, runs: &[RunId]) {
+        let ids: Vec<_> = self
+            .notification_ui
+            .background_failures
+            .iter()
+            .filter(|(notice, run)| {
+                runs.contains(run) && !self.notification_ui.acknowledged.contains(*notice)
+            })
+            .map(|(notice, _)| *notice)
             .collect();
         if ids.is_empty() {
             return;
@@ -1847,16 +1862,15 @@ impl Cagents {
             if notice.acknowledged || self.notification_ui.acknowledged.contains(&notice.id) {
                 continue;
             }
-            let session = notice.event.source_session();
-            let Some(card) = session.and_then(|session| cards.get(&session).copied().flatten())
+            let Some(card) = notice
+                .event
+                .source_session()
+                .and_then(|session| cards.get(&session).copied().flatten())
             else {
                 if let Target::AgentRun(run) = notice.event.target
                     && matches!(notice.event.evidence.kind, Kind::Failed | Kind::Interrupted)
                 {
-                    let automation = session.and_then(|session| self.automation_of(session));
-                    updates
-                        .background_failures
-                        .insert(notice.id, automation.unwrap_or(run.as_uuid()));
+                    updates.background_failures.insert(notice.id, run);
                 }
                 continue;
             };
@@ -1873,23 +1887,6 @@ impl Cagents {
                 .or_insert(concern);
         }
         updates
-    }
-
-    /// The automation whose agent holds `session`, when the workspace lists it.
-    fn automation_of(&self, session: TerminalId) -> Option<uuid::Uuid> {
-        self.workspace_model
-            .agents
-            .iter()
-            .filter(|agent| {
-                agent
-                    .session
-                    .as_ref()
-                    .is_some_and(|owner| owner.id() == session)
-            })
-            .find_map(|agent| match agent.origin {
-                crate::agent_execution::Origin::Automation { id } => Some(id),
-                _ => None,
-            })
     }
 
     /// Journal and workspace-model watches are independent. Reconsider retained

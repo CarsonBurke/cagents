@@ -750,6 +750,23 @@ fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
         [newer.id],
         "a complete page that no longer lists a settled run drops it"
     );
+
+    // A run that joined an open page may have gone unseen, unlike those the
+    // user asks for.
+    assert!(state.take_listed_runs().is_empty());
+    newer.run = Some(crate::model::RunId::new());
+    let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
+        panic!("history request expected");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
+            firings: vec![newer.clone()],
+            next: None,
+        }))),
+    });
+    assert_eq!(state.take_listed_runs(), newer.run.as_slice());
+    assert!(state.take_listed_runs().is_empty());
 }
 
 #[test]

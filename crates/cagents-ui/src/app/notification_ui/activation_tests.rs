@@ -246,6 +246,13 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
     app.notification_ui.acknowledge(failed.id);
     drop(app.update_notifications(Action::Snapshot(snapshot)));
     assert_eq!(app.sidebar_state.automation_attention(), 2);
+
+    // Seen among its automation's runs, one is read as well. A pane's own
+    // news stays with the pane.
+    let listed = [11, 14].map(|id| RunId::from_uuid(uuid::Uuid::from_u128(id)));
+    app.acknowledge_listed_failures(&listed);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    no_ack(&app, notice(14).id);
 }
 
 /// Opening a paused automation in the Automations list is the user seeing
