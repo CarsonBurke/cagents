@@ -934,18 +934,18 @@ class StartWorkTest {
             WorkOptions(listOf(twoAccounts.copy(id = provider, accounts = listOf(personal, work), defaultAccount = null, preferredAccount = personal.id))),
         )
         val shown = starting(personal, work)
-        assertEquals("Automatic (Personal)", shown.automaticAccountLabel)
+        assertEquals("Default (Personal)", shown.automaticAccountLabel)
         assertEquals("Moves to another account if Personal runs out", shown.automaticAccountDetail)
         // Naming it would keep the agent there.
         assertNull(shown.request(PROJECT, "c1", "", "", "Fix it.")?.account)
         assertNull(shown.automaticAccountProblem)
         // One that may have started may have done so on another.
-        assertEquals("Automatic", shown.fixedTo(AgentChoice(Surface.Chat, "claude")).automaticAccountLabel)
+        assertEquals("Default", shown.fixedTo(AgentChoice(Surface.Chat, "claude")).automaticAccountLabel)
         assertEquals("Stays on the account it starts on", starting(personal, work, "antigravity").automaticAccountDetail)
         // Another is promised only where the computer knows one to have usage left.
         val spare = work.copy(allowance = Allowance("Weekly", 40))
         val out = personal.copy(limited = true)
-        assertEquals("Automatic", starting(out, spare).automaticAccountLabel)
+        assertEquals("Default", starting(out, spare).automaticAccountLabel)
         assertEquals("Personal has run out, so another account starts it", starting(out, spare).automaticAccountProblem)
         assertEquals("Personal is signed out, so another account starts it", starting(personal.copy(signedOut = true), spare).automaticAccountDetail)
         val stuck = "Personal has run out, and no other account is known to have usage left"
