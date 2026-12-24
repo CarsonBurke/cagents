@@ -335,28 +335,30 @@ downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
 Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
-tests included, and `check` runs all three. Before it lands, a change needs to
-compile once in the lane it mainly changes; [`main`'s runs](#rust-lanes-in-ci)
-cover the rest. A lane's test task, without arguments, does the
+tests included, and `check` runs all three. Test targets and examples turn on
+their dev-dependencies' features, such as the shared library's `test-support`,
+for everything in their build, so code can compile there that the executables
+lack. Each of these therefore ends with the lane's `--lib --bins` alone, as they
+ship, in the build slot it already has. A reviewed change
+[lands without them](#landing-a-pull-request); [`main`'s runs](#rust-lanes-in-ci)
+compile and test it. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
-fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+fail the task as the check's do. Once the tests pass, a second build checks
+`--lib --bins` as they ship. `test:host` and `test:ui` add the opt-in
 targets their checks add, the Codex qualification and the timing workloads,
 whose tests are ignored unless asked for. Every lane's test task passes
 `--no-fail-fast`, as the main test sentinel does, so one run reports every
 failing test target in the lane rather than stopping at the first. Run `test:cli`, `test:host` or
 `test:ui` in place of the matching check, not after it: the check would compile
-everything again, after another wait for the build host. A narrowed test task
-still checks the lane's library, binaries and examples afterwards.
+everything again. A narrowed test task ends with the same second build.
 On fw16, Clippy added about a fifth to a library's type checking and two fifths
 to its test harness's; a separate check costs that compile again plus another
 lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
-rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
-for tests (`cfg(test)` or its `test-support` feature) should also run
-`mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
-library as the daemon ships it.
-Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features. `mise.toml` defines the package lists. The host and UI lanes include
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build.
+`mise run check:host -- --lib --bins` runs only the check of what ships, which is
+main's `daemon` lane.
+Each task runs `scripts/cargo-gate clippy --locked` with its lane's features. `mise.toml` defines the package lists. The host and UI lanes include
 `cagents-git-watch`. The daemon's Work board and ADE
 Git view link that package, while native chat uses only the shared filesystem
 revision probe. Run the watcher's unit tests on their own with the shared
@@ -403,10 +405,10 @@ artifacts in the same slot if Cargo still finds them fresh. A focused
 `test:lib` run can select different dependency features, including
 `test-support`, and compile a different shared-library harness.
 
-Run the affected checks once on the final head before review. A library built
+When you check a lane yourself, check what ships too. A library built
 only under `cfg(test)` can hide warnings in production code (#3006, fixed by
 #3035). A narrowed lane task such as `mise run test:ui -- --lib` follows a
-passing test run with Clippy on the lane's library, binaries and examples. Add
+passing test run with Clippy on the lane's libraries and executables. Add
 `--clippy` to `test:lib` for the same follow-up. It uses one build slot for the
 tests and lint on a build host, with separate memory admission for each compile.
 The regular all-target check still covers test targets outside that focused
@@ -419,10 +421,10 @@ library. `mise run check:ui` checks the shared library, the kit and the
 application.
 
 Changes to ceditor, to the kit, or to shared UI, editor, or notification public
-contracts also require the standalone editor check above. It is the lane that
-lints the kit as it ships: the application's tests enable the kit's
-`test-support` feature, and Cargo unifies it into every build `check:ui`
-makes. The workspace defaults select the shared library and CLI. Select the
+contracts also require the standalone editor check above. The application's
+tests enable the kit's `test-support` feature for the whole of the first build
+`check:ui` makes, so that build can't lint the kit as it ships; the second,
+of `--lib --bins`, does. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
@@ -1068,7 +1070,8 @@ bundles and the executables native evidence uses.
 | Checked on `main` | Where |
 | --- | --- |
 | `cli`, `editor`, `ui` and `host`: all targets with the opt-in test code, linted without warnings, and tested | GitHub |
-| `daemon`, `ui` and `transcript`: code as it ships, without test code's features | fw16 |
+| `cagents`, `ceditor`, `cagents-ui` and `cagentsd`: each as a release builds it, without test code's features | GitHub |
+| `daemon`, `ui` and `transcript`: libraries, and `cagentsd`, as they ship | fw16 |
 | `dictate` and `cef`: linted, and tested with their engines | fw16 |
 | Apple Silicon, as it ships and its test code | fw16 |
 | No lane resolves another's dependency graph | fw16 |
@@ -1092,9 +1095,13 @@ commands. See `LANES` in `scripts/main-build-sentinel` for the package selection
 The dictation and CEF lanes select their engines.
 
 GitHub's lanes check all targets at once, and test targets turn on features
-such as the shared library's `test-support` for the whole build. A warning in
-code that only those features use shows only in a build without them.
-The `daemon` lane therefore checks `--lib --bins` for the host packages, and
+such as the shared library's `test-support` for the whole build. Code that only
+those features have, or a warning in it, shows only in a build without them. So
+each lane on GitHub also checks its executable with `cargo check --package
+PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
+code without debug assertions, as a release does, so code that needs an item
+under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
+targets too, but with debug assertions. The `daemon` lane therefore checks `--lib --bins` for the host packages, and
 `mise run check:host -- --lib --bins` runs the same check locally. The `ui` lane
 checks the shared library with that feature alone, and the `transcript` lane checks the chat pane's rendering leaves with
 `-p cagents-ui-transcript --lib`. `scripts/test-lib ui-transcript --clippy`
@@ -1337,8 +1344,7 @@ sentinel's last report. Other successful commits need no GitHub API call.
 Notification failures retain the completed result for retry without rebuilding;
 rate limits defer attempts until the reset from `gh api rate_limit`. Other
 notification attempts wait at least two minutes. A main force-push resets the
-baseline to its new tip. This detects failures after merge; it does not replace
-checking an up-to-date branch before merge.
+baseline to its new tip.
 
 The offline regression uses disposable Git history and stand-ins for the gate
 and GitHub: `python3 -I -B tests/main_build_sentinel.py -v`. It does not compile
@@ -2690,7 +2696,8 @@ for integration targets, broader suites and explicit ignored-test workflows.
 and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
 `dictate` and `cef` lanes, native evidence and every measurement still need
 fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
-runs, so it also fails on a warning from the workspace's crates. The `host` lane
+runs, so it also fails on a warning from the workspace's crates. It then checks
+the lane's executable as a release builds it, which the verdict calls `shipped`. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
 state with another program's. The artifact described below has a log for each part,
@@ -2698,10 +2705,11 @@ state with another program's. The artifact described below has a log for each pa
 
 Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
 changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. One run goes at a time
-and always finishes. Pushes made meanwhile wait as one: GitHub keeps only the
-newest queued run, so it tests everything that landed since the last. A failure
-therefore belongs to one of the commits after the last run that passed.
+reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
+time, even and odd by number, so one compiles what landed while the other tests,
+and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
+newest queued run of each kind, so it tests everything that landed before it. A
+failure therefore belongs to one of the commits after the last run that passed.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -3309,15 +3317,19 @@ Logs stay in `.git/merge-train/UNION/`. Offline coverage:
 
 ### Landing a pull request
 
-Land a PR once its reviewer agrees with the concept and the overall
-implementation. Smaller findings can follow in another PR. There is no CI to
-wait for: `main` is built and tested [after it lands](#watching-main-after-merges).
+Land a PR once an independent reviewer approves its exact final head, having read
+its Rust as the compiler would. Smaller findings can follow in another PR. There
+is no CI to wait for and no build to make: `main` is compiled and tested
+[after it lands](#watching-main-after-merges), and the author follows up there.
+Compile first, with one narrow check or test, only a data migration, a change that
+deletes or rewrites a person's data, one to a permission or security boundary, or
+one to shutdown or update.
 
 ```sh
-scripts/land-pr 1234 -R CarsonBurke/cagents
+scripts/land-pr 1234 -R CarsonBurke/cagents --expect-head FULL_SHA
 ```
 
-When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
@@ -3963,8 +3975,8 @@ scripts/native-evidence stop
   build slot and target as `mise run dev` does, so what you already built for
   the change is reused while that slot is free; the three executables then go from here to the task,
   sent as differences from the task's previous ones. Any other revision builds
-  in a shared slot on the host. Capture the before side at the start of the
-  work, while the tip you capture it from is still among the six.
+  in a shared slot on the host. Take each side from one of those six commits
+  where one will do, and it compiles nothing.
 - **One After build for several tasks.** `pair --after SOURCE --after-from TASK`,
   or `build SIDE SOURCE --from TASK`, copies the executables that TASK's after
   side already holds on the host instead of compiling. It takes only a

@@ -238,24 +238,11 @@ fn enter_keeps_the_indentation_and_opens_a_level_after_a_bracket() {
     edit(&mut spaced, Edit::Enter);
     assert_eq!(spaced.content.text(), "fn a() {\n    \n}\n");
 
-    // A line's carriage-return ending stays with it.
+    // A file written with CRLF stays one.
     let mut crlf = document_named("a.rs", "fn a() {\r\n}\r\n");
     place(&mut crlf, at(0, 8), None);
     edit(&mut crlf, Edit::Enter);
-    let mut native = text_editor::Content::<cosmic::Renderer>::with_text("fn a() {\r\n}\r\n");
-    native.set_cursor(Cursor {
-        position: at(0, 8),
-        selection: None,
-    });
-    native.perform(Action::Edit(Edit::Enter));
-    let native = native.text();
-    let break_end = native.find('\n').expect("a line break") + 1;
-    assert_eq!(
-        crlf.content.text(),
-        format!("{}    {}", &native[..break_end], &native[break_end..]),
-        "the break is the one native Enter makes"
-    );
-    assert!(crlf.content.text().ends_with("}\r\n"));
+    assert_eq!(crlf.content.text(), "fn a() {\r\n    \r\n}\r\n");
 
     // Enter within the indentation moves the line down as it is.
     let mut within = document_named("a.rs", "    x\n");
@@ -273,6 +260,41 @@ fn enter_keeps_the_indentation_and_opens_a_level_after_a_bracket() {
     place(&mut python, at(0, 8), None);
     edit(&mut python, Edit::Enter);
     assert_eq!(python.content.text(), "def a():\n    \n    pass\n");
+}
+
+#[test]
+fn new_lines_take_the_endings_the_file_is_written_with() {
+    let paste = |text: &str| Edit::Paste(std::sync::Arc::new(text.to_owned()));
+
+    let mut crlf = document_named("a.txt", "one\r\ntwo\r\n");
+    place(&mut crlf, at(0, 3), None);
+    edit(&mut crlf, paste("\na\nb"));
+    assert_eq!(crlf.content.text(), "one\r\na\r\nb\r\ntwo\r\n");
+    // Text already written that way is not doubled.
+    edit(&mut crlf, paste("\r\nc"));
+    assert_eq!(crlf.content.text(), "one\r\na\r\nb\r\nc\r\ntwo\r\n");
+    // The last line has no ending; the one above it answers.
+    place(&mut crlf, at(5, 0), None);
+    edit(&mut crlf, Edit::Enter);
+    edit(&mut crlf, paste("d\n"));
+    assert!(
+        crlf.content.text().ends_with("two\r\n\r\nd\r\n"),
+        "{:?}",
+        crlf.content.text()
+    );
+    while crlf.step_history(false).is_some() {}
+    assert_eq!(crlf.content.text(), "one\r\ntwo\r\n");
+
+    let mut lf = document_named("a.txt", "one\ntwo\n");
+    place(&mut lf, at(0, 3), None);
+    edit(&mut lf, paste("\r\na"));
+    assert_eq!(lf.content.text(), "one\na\ntwo\n");
+
+    // One line says nothing, so what was pasted stands.
+    let mut single = document_named("a.txt", "one");
+    place(&mut single, at(0, 3), None);
+    edit(&mut single, paste("\r\ntwo"));
+    assert_eq!(single.content.text(), "one\r\ntwo");
 }
 
 fn document_named(name: &str, text: &str) -> EditorDocument {

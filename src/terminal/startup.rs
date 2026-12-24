@@ -99,7 +99,7 @@ pub enum HostedTerminalStartError {
     HostExited { path: PathBuf, status: ExitStatus },
     /// A daemon in another runtime directory serves this instance's data.
     #[error("{0}")]
-    StateServedElsewhere(crate::instance::state_claim::StateInUse),
+    StateServedElsewhere(#[source] crate::instance::state_claim::StateInUse),
     #[error(
         "Cagents can't reach its background service. Try again in a moment. (could not connect to the daemon socket at {path}: {source})"
     )]

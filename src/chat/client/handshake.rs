@@ -253,7 +253,7 @@ pub(super) fn switch_unasked(error: HandshakeError) -> StartFailure {
 /// stays open, while a switch it had already admitted finishes and is
 /// answered as usual on a connection that then closes.
 #[derive(Clone, Debug, Default)]
-pub struct SwitchCancel(Arc<Mutex<SwitchRequest>>);
+pub struct SwitchCancel(pub(super) Arc<Mutex<SwitchRequest>>);
 
 #[derive(Debug, Default)]
 pub(super) struct SwitchRequest {
@@ -307,6 +307,12 @@ impl SwitchCancel {
             recovery: crate::chat::Recovery::NotAdmitted,
         })?);
         Ok(SwitchAsked(self))
+    }
+
+    /// The answer read was not the last: the switch will be asked for again,
+    /// and until then cancelling keeps it from being asked.
+    pub(super) fn ask_again(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).answered = false;
     }
 
     pub(super) fn cancelled(&self) -> bool {

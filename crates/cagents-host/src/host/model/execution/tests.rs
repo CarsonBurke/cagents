@@ -1733,7 +1733,7 @@ fn hand_message(
         idempotency_key: format!("{}{}", super::super::MESSAGE_RUN_KEY, message.id),
     };
     registry
-        .hand_message_to_agent(message.id, source.id(), &agent.origin, &request, now)
+        .hand_message_to_agent(message.id, source.id(), &agent.origin, &request, false, now)
         .unwrap()
 }
 
@@ -2111,6 +2111,98 @@ fn a_message_waits_for_a_free_agent_slot_then_becomes_a_run() {
     };
     assert_eq!(run.agent.id, accepted.agent.id);
     assert_eq!(message_state(&registry, &message), Mail::Delivered);
+}
+
+/// A follow-up isn't lost to its caller because every slot is taken: it waits
+/// without one, with what comes after it, and takes one once it is free.
+#[test]
+fn a_follow_up_waits_for_a_free_agent_slot() {
+    let (mut registry, directory, mut request) = fixture();
+    let idle = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    finish_capacity_run(&mut registry, &idle);
+    let mut others = Vec::new();
+    for index in 0..concurrency::DEFAULT_TOTAL {
+        request.idempotency_key = format!("other-{index}");
+        others.push(registry.submit_agent(&Origin::User, &request, 3).unwrap());
+    }
+    let submit = |registry: &mut Registry, key: &str| {
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &follow_up(idle.agent.id, key),
+                Selection {
+                    waits_for_slot: true,
+                    ..Default::default()
+                },
+                None,
+                4,
+            )
+            .unwrap()
+    };
+    let first = submit(&mut registry, "first");
+    let second = submit(&mut registry, "second");
+    for waiting in [&first, &second] {
+        assert_eq!(waiting.run.state, State::Accepted);
+        assert_eq!(
+            waiting.run.result.diagnostic.as_deref(),
+            Some(crate::agent_execution::WAITS_FOR_SLOT)
+        );
+    }
+    let retry = submit(&mut registry, "first");
+    assert!(!retry.created);
+    assert_eq!(retry.run, first.run);
+    assert!(!registry.take_agent_slot(first.run.id).unwrap());
+    // Nor is either sent without one, whoever asks, as an agent's console or
+    // a finished sign-in does for the run it accepted.
+    for waiting in [&first, &second] {
+        assert!(!registry.claim_agent_dispatch(waiting, 5).unwrap());
+        assert!(registry.agent_run_is_queued(waiting.run.id).unwrap());
+    }
+
+    // A new agent is still refused, and what waits is not among the holders.
+    request.idempotency_key = "one-more".into();
+    let AcceptanceError::LimitReached(refusal) = registry
+        .submit_agent(&Origin::User, &request, 5)
+        .unwrap_err()
+    else {
+        panic!("a new agent is refused");
+    };
+    assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
+    assert!(
+        refusal
+            .holders
+            .iter()
+            .all(|holder| holder.agent != idle.agent.id)
+    );
+
+    // The courier finds it, after a restart too.
+    drop(registry);
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    assert!(
+        registry
+            .queued_agent_runs()
+            .unwrap()
+            .iter()
+            .any(|queued| queued.run.id == first.run.id)
+    );
+    finish_capacity_run(&mut registry, &others[0]);
+    assert!(registry.take_agent_slot(first.run.id).unwrap());
+    for waiting in [&first, &second] {
+        let run = registry.agent_run(waiting.run.id).unwrap();
+        assert_eq!(run.result.diagnostic, None);
+    }
+    let ready = Accepted {
+        run: registry.agent_run(first.run.id).unwrap(),
+        ..first.clone()
+    };
+    assert!(registry.claim_agent_dispatch(&ready, 6).unwrap());
+    // It holds the slot it took, so the next is refused again.
+    assert!(matches!(
+        registry
+            .submit_agent(&Origin::User, &request, 6)
+            .unwrap_err(),
+        AcceptanceError::LimitReached(_)
+    ));
 }
 
 #[test]

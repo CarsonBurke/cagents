@@ -806,8 +806,12 @@ impl Acp {
                         .as_ref()
                         .zip(self.session.as_deref());
                     let waited = self.calls.foreground_live();
-                    if let Some((id, content)) = self.calls.merge(true, update, questions) {
+                    if let Some((id, mut content)) = self.calls.merge(true, update, questions) {
                         self.segment = None;
+                        if self.profile.subagents {
+                            self.subagents
+                                .address(self.session.as_deref(), &mut content);
+                        }
                         events.push(Event::Item(tool_item(id, content)));
                     }
                     // Antigravity runs the calls a model response made once

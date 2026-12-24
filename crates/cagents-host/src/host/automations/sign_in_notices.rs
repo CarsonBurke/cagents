@@ -5,6 +5,7 @@
 //! registry's lock, and what the journal hasn't confirmed is sent again after
 //! a restart.
 use std::{
+    borrow::Cow,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -30,16 +31,11 @@ const REFUSED: &str =
 const FAILED: &str = "Its run failed before its agent started. Its history says why.";
 
 /// What a notice says of a run that was skipped for `reason`.
-fn skipped(reason: &SkipReason) -> &'static str {
+fn skipped(reason: &SkipReason) -> Cow<'static, str> {
+    let why = reason.why();
     match reason {
-        SkipReason::MissedDeadline => {
-            "cagents couldn't start it in time, as when this computer is asleep or off. You can run it now."
-        }
-        SkipReason::Overlap => "The run before it hadn't finished.",
-        SkipReason::Capacity => "Too many automations were running their first command at once.",
-        SkipReason::PrecheckExit | SkipReason::DefinitionChanged | SkipReason::Disabled => {
-            "Its history says why."
-        }
+        SkipReason::MissedDeadline => format!("{why} You can run it now.").into(),
+        _ => why.into(),
     }
 }
 
@@ -163,11 +159,11 @@ fn event(untold: &Untold, name: &str) -> Event {
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(match &untold.missed {
+            preview: presentation::plain_preview(&match &untold.missed {
                 Some(Missed::Skipped(reason)) => skipped(reason),
-                Some(Missed::Failed) => FAILED,
-                None if untold.is_refused_start() => REFUSED,
-                None => SIGNED_OUT,
+                Some(Missed::Failed) => FAILED.into(),
+                None if untold.is_refused_start() => REFUSED.into(),
+                None => SIGNED_OUT.into(),
             }),
             request: None,
         }),

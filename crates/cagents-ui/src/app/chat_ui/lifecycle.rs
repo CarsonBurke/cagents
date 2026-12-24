@@ -84,7 +84,10 @@ impl Cagents {
         else {
             return None;
         };
-        if modifiers.alt() || modifiers.shift() || modifiers.logo() {
+        let primary =
+            crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo());
+        let chord = modifiers.control() || modifiers.alt() || modifiers.logo();
+        if modifiers.shift() || (chord && !primary) {
             return None;
         }
         let card = self.workspace.focused()?;
@@ -101,16 +104,14 @@ impl Cagents {
         use keyboard::key::Named;
         let id = card_control_id(card, "chat-transcript");
         let task = match key {
-            Named::PageUp | Named::PageDown if !modifiers.control() => {
-                iced::widget::scrollable::scroll_by(
-                    id,
-                    iced::widget::scrollable::AbsoluteOffset {
-                        x: 0.0,
-                        y: runtime.active_scroll().page_height()
-                            * if *key == Named::PageUp { 1.0 } else { -1.0 },
-                    },
-                )
-            }
+            Named::PageUp | Named::PageDown if !chord => iced::widget::scrollable::scroll_by(
+                id,
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: 0.0,
+                    y: runtime.active_scroll().page_height()
+                        * if *key == Named::PageUp { 1.0 } else { -1.0 },
+                },
+            ),
             // End of a window that is not the conversation's newest is not
             // the end: it is the newest history the reader wants.
             Named::End if runtime.selected_subagent.is_none() && runtime.snapshot.has_later => {
@@ -600,6 +601,7 @@ impl Cagents {
                 && runtime.choosing()
                 && runtime.composer.is_empty()
                 && runtime.attachments.is_empty()
+                && !runtime.attachment_inserts.owes_device()
                 && runtime.commands.is_idle())
             && !self.chat_start_pending(card)
     }
@@ -951,6 +953,12 @@ impl Cagents {
             channel.focused = channel.focused.filter(|card| !defaults.contains(card));
         }
         Arc::new(saved)
+    }
+
+    /// Makes `card` an ordinary pane if it is an unused default chat, so it
+    /// no longer gives way to the next pane that opens.
+    pub(in crate::app) fn keep_default_chat(&mut self, card: CardId) {
+        self.chat_ui.default_chats.remove(&card);
     }
 
     /// Runs `change` without its discarding any of `cards` as an unused
@@ -1901,6 +1909,9 @@ impl Cagents {
         if let Some(attachments) = self.chat_ui.draft_attachments.remove(&card) {
             runtime.replace_attachments(attachments);
         }
+        if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&card) {
+            runtime.attachment_inserts.unsent = Some(unsent);
+        }
         // Told until the conversation shows the message, just below or later.
         if sending_on_close.is_some() || delivery.is_some() {
             runtime.note_may_have_arrived(
@@ -2096,12 +2107,16 @@ impl Cagents {
         let sending = self.chat_ui.sending_on_close.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
+        let unsent = self.chat_ui.unsent_attachments.remove(&from);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
             if let Some(text) = text {
                 runtime.replace_draft(text_editor::Content::with_text(&text));
             }
             if let Some(attachments) = attachments {
                 runtime.replace_attachments(attachments);
+            }
+            if unsent.is_some() {
+                runtime.attachment_inserts.unsent = unsent;
             }
             if sending.is_some() || delivery.is_some() {
                 runtime.note_may_have_arrived(
@@ -2126,6 +2141,9 @@ impl Cagents {
         }
         if let Some(attachments) = attachments {
             self.chat_ui.draft_attachments.insert(to, attachments);
+        }
+        if let Some(unsent) = unsent {
+            self.chat_ui.unsent_attachments.insert(to, unsent);
         }
         if let Some(sending) = sending {
             self.chat_ui.sending_on_close.insert(to, sending);
@@ -2277,6 +2295,11 @@ impl Cagents {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
                 self.chat_ui.draft_attachments.insert(card, attachments);
+            }
+            if let Some(unsent) = runtime.attachment_inserts.left_unsent() {
+                self.chat_ui.unsent_attachments.insert(card, unsent);
+            } else {
+                self.chat_ui.unsent_attachments.remove(&card);
             }
             if draft.is_empty() {
                 self.chat_ui.drafts.remove(&card);
