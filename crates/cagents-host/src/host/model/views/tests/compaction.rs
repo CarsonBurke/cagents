@@ -493,3 +493,56 @@ fn a_scopes_operations_are_found_by_index() {
         "{query}: {plan:?}"
     );
 }
+
+#[test]
+fn whatever_would_open_in_a_directory_names_it() {
+    let (mut registry, root, repository) = fixture(ProjectKind::Folder);
+    let checkout = |name: &str| repository.join(name);
+    let names = |registry: &Registry, name: &str| {
+        registry
+            .names_directory(&[&checkout("unrelated"), &checkout(name)])
+            .unwrap()
+    };
+    registry
+        .apply_delta(&seed_edit(
+            &worktree(&repository, "paned"),
+            vec![pane()],
+            vec![],
+        ))
+        .unwrap();
+    registry
+        .apply_delta(&seed_edit(
+            &worktree(&repository, "emptied"),
+            vec![],
+            vec![CardId::new()],
+        ))
+        .unwrap();
+    assert!(names(&registry, "paned"));
+    assert!(!names(&registry, "emptied"));
+
+    let agent = open_placed_agent(&registry, &repository, &worktree(&repository, "placed"));
+    assert!(names(&registry, "placed"));
+    registry.close_agent(&Origin::User, agent).unwrap();
+    assert!(!names(&registry, "placed"));
+
+    // An automation that is turned off, and works below the checkout.
+    let automation = registry
+        .create_automation(
+            definition(spec(&repository, checkout("daily").join("nested"), None)),
+            1,
+            DirectoryIdentity {
+                device: 1,
+                inode: 1,
+            },
+        )
+        .unwrap();
+    assert!(!automation.enabled);
+    assert!(names(&registry, "daily"));
+    // A longer name that starts alike is another checkout.
+    assert!(!names(&registry, "dail"));
+    registry
+        .remove_automation(automation.id, automation.revision, 2)
+        .unwrap();
+    assert!(!names(&registry, "daily"));
+    drop(root);
+}

@@ -1459,6 +1459,16 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
+/// A reader of about the last `bytes` of a saved Claude conversation. It fails
+/// rather than show a page that needs anything earlier; [`create_history`]
+/// reads those.
+pub fn create_claude_history_ending(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+}
+
 pub fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {

@@ -13,6 +13,7 @@ use crate::fs_safety::{self, ResolveError, Root};
 mod image_load;
 pub mod language;
 pub mod retained_save;
+pub mod unsaved;
 
 /// Rasterizing a page happens in a child process, so the reader's document
 /// lives behind the same module boundary either way: `load_file` opens one on
@@ -395,6 +396,14 @@ pub enum ReadOrigin {
 pub struct FileRead {
     pub(crate) watch_revision: Option<u64>,
     pub(crate) local_revision: Option<fs_safety::FileRevision>,
+    /// Whether anyone may run the editable file read here, as the bits of
+    /// its mode that say so.
+    pub(crate) executable: u32,
+    /// Text for this file that a window which is gone never saved.
+    pub(crate) unsaved: Option<unsaved::Recovered>,
+    /// The file a link refused for leaving the worktree leads to, for a pane
+    /// that shows this one file, whose directory says nothing.
+    pub(crate) outside: Option<PathBuf>,
     /// The indentation `.editorconfig` gives an editable file. A device's
     /// worktree is not read for one.
     pub(crate) editorconfig: crate::editor_indent::EditorConfig,
@@ -439,6 +448,9 @@ impl FileRead {
         Self {
             watch_revision: None,
             local_revision: None,
+            executable: 0,
+            unsaved: None,
+            outside: None,
             editorconfig: crate::editor_indent::EditorConfig::default(),
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
@@ -467,16 +479,53 @@ pub(crate) fn read_file_at(
         Ok((loaded, revision)) => (Ok(loaded), revision),
         Err(error) => (Err(error), None),
     };
-    let editorconfig = match &result {
+    let (editorconfig, executable) = match &result {
         Ok(LoadedFile {
             source,
             content: FileContent::Editable { .. },
-        }) => crate::editor_indent::read_editorconfig(&root, source),
-        _ => crate::editor_indent::EditorConfig::default(),
+        }) => (
+            crate::editor_indent::read_editorconfig(&root, source),
+            fs_safety::metadata_beneath(&root, source).map_or(0, |metadata| {
+                std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111
+            }),
+        ),
+        _ => (crate::editor_indent::EditorConfig::default(), 0),
+    };
+    let outside = match &result {
+        Ok(LoadedFile {
+            content:
+                FileContent::ReadOnly(ReadOnlyReason::Symlink {
+                    refusal: LinkRefusal::LeavesWorktree,
+                    ..
+                }),
+            ..
+        }) => fs::canonicalize(worktree.join(relative))
+            .ok()
+            .filter(|target| target.is_file()),
+        _ => None,
+    };
+    // A file that is gone takes nothing back unless it is asked for by the
+    // name its text was kept under.
+    let unsaved = match &result {
+        Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { text, .. },
+        }) => unsaved::find(&worktree.join(source)).and_then(|unsaved| {
+            if unsaved.text == *text {
+                unsaved.discard();
+                return None;
+            }
+            Some(unsaved)
+        }),
+        Err(FileIoError::Missing(_)) => unsaved::find(&worktree.join(relative)),
+        _ => None,
     };
     Ok(FileRead {
         watch_revision: None,
         local_revision,
+        executable,
+        unsaved,
+        outside,
         editorconfig,
         worktree: worktree.to_owned(),
         origin: ReadOrigin::Local(root),

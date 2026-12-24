@@ -121,6 +121,7 @@ impl SourceControlModel {
             folder,
             branch: None,
             detached: false,
+            head: HeadState::Unknown,
             head_oid: None,
             unborn: false,
             upstream: None,
@@ -134,6 +135,7 @@ impl SourceControlModel {
             error: None,
             staged_count: 0,
             operation: None,
+            untracked_overflow: false,
             upstream_replaced: 0,
             files: Vec::new(),
             ignored_directory_errors: BTreeMap::new(),
@@ -235,6 +237,7 @@ impl SourceControlModel {
         Self {
             data_state: SidebarDataState::Ready,
             detached: matches!(snapshot.status.head, HeadState::Detached { .. }),
+            head: snapshot.status.head.clone(),
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
@@ -251,6 +254,7 @@ impl SourceControlModel {
             error: None,
             staged_count,
             operation: snapshot.operation.clone(),
+            untracked_overflow: snapshot.status.untracked_overflow,
             upstream_replaced: snapshot.upstream_replaced,
             files,
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
@@ -764,6 +768,23 @@ impl SourceControlModel {
             && self.staged_count == 0
     }
 
+    /// The checkout as it is shown, for a commit to be held to.
+    pub fn shown_checkout(&self) -> crate::repository::ShownCheckout {
+        crate::repository::ShownCheckout {
+            head: self.head.clone(),
+            operation: self.operation.as_ref().map(|operation| operation.kind),
+        }
+    }
+
+    /// The step the operation in progress is shown at.
+    pub fn shown_step(&self) -> Option<crate::repository::ShownStep> {
+        let operation = self.operation.as_ref()?;
+        Some(crate::repository::ShownStep {
+            head: self.head_oid.as_deref().map(str::to_owned),
+            progress: operation.progress,
+        })
+    }
+
     /// Whether the commit box commits through `--continue` rather than
     /// `git commit`. A rebase step is committed by the rebase, which keeps
     /// the replayed commit's author, and then goes on to the next step; so
@@ -1113,8 +1134,17 @@ impl Cause {
             }
             _ => return Self::said(failure.to_string()),
         }
-        let lead = summary.len();
         let refusal = push_refusal(&lines);
+        if refusal.is_none()
+            && let Some(remedy) = crate::repository::git_remedy(failure)
+        {
+            return Self {
+                output: Some(lines.join("\n")),
+                git_exited,
+                ..Self::said(remedy)
+            };
+        }
+        let lead = summary.len();
         let behind = refusal == Some(PushRefusal::Behind);
         match refusal {
             Some(PushRefusal::Behind) => {
@@ -1153,6 +1183,11 @@ impl Cause {
             behind,
         }
     }
+}
+
+/// Why a mutation failed, for a surface that has its own words for which one.
+pub fn failure_text(failure: &crate::repository::MutationFailure) -> String {
+    Cause::of(failure).summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1310,6 +1345,9 @@ impl MutationReport {
                 };
                 match self.operation {
                     MutationOperation::Commit => format!("Committed{in_loc}, {suffix}."),
+                    MutationOperation::Push => format!(
+                        "Published{in_loc}, but this branch isn’t linked to the remote one yet. Publish again to link it."
+                    ),
                     MutationOperation::Discard if !self.paths.is_empty() => format!(
                         "Discarded {}{in_loc}, {suffix}.",
                         file_count(self.paths.len())
@@ -1648,7 +1686,14 @@ pub fn push_report(
 ) -> Option<MutationReport> {
     use crate::repository::{MutationFailure, PushOutcome};
     match outcome {
-        Ok(PushOutcome::Pushed { .. }) => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) if warnings.is_empty() => None,
+        Ok(PushOutcome::Pushed { warnings, .. }) => Some(MutationReport::new(
+            MutationOperation::Push,
+            MutationReportOutcome::SucceededWithWarnings {
+                warnings: warnings.len(),
+            },
+            Cause::of_all(&warnings),
+        )),
         Ok(PushOutcome::NotPushed { failure }) => Some(MutationReport::new(
             MutationOperation::Push,
             MutationReportOutcome::Failed,
@@ -1784,6 +1829,38 @@ mod report_tests {
             failed_commit("").cause,
             "Git exited with status 1 without saying why."
         );
+    }
+
+    #[test]
+    fn a_lock_left_by_a_crash_is_named_and_a_publish_it_kept_unfollowed_is_not_a_failure() {
+        let said = "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                    Another git process seems to be running in this repository, or the lock file may be stale\n";
+        let locked = failed_commit(said);
+        assert!(
+            locked.cause.contains("delete /srv/demo/.git/index.lock"),
+            "{}",
+            locked.cause
+        );
+        assert!(locked.output.unwrap().contains("Unable to create"));
+
+        let published = push_report(Ok(PushOutcome::Pushed {
+            remote: "origin".into(),
+            remote_ref: crate::repository::RemoteSideRef::parse("refs/heads/main").unwrap(),
+            oid: crate::repository::Oid::parse_object("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            warnings: vec![exited(
+                "",
+                "error: could not lock config file .git/config: File exists\n",
+            )],
+        }))
+        .unwrap();
+        assert!(!published.is_error());
+        assert!(
+            published.headline_for(None).starts_with("Published, but"),
+            "{}",
+            published.headline_for(None)
+        );
+        assert!(published.cause.contains("delete .git/config.lock"));
     }
 
     #[test]

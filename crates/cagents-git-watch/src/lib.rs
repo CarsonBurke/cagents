@@ -1218,19 +1218,25 @@ impl Registrations {
         // A project may share already-registered content after the traversal
         // budget is spent. Route the bounded desired paths through their root
         // ancestors, without scanning every project's entire census or every
-        // unrelated worktree for each watch.
-        for path in registrations.desired.keys() {
-            for &(id, worktree) in path
-                .ancestors()
-                .filter_map(|ancestor| roots.get(ancestor))
-                .flatten()
+        // unrelated worktree for each watch. Paths sort after the roots that
+        // hold them and beside each other, so one walk over both finds them.
+        let mut roots = roots.into_iter().peekable();
+        let mut holding: Vec<(&Path, Vec<(ProjectId, &Worktree)>)> = Vec::new();
+        for (path, owners) in &mut registrations.owners {
+            while holding
+                .last()
+                .is_some_and(|(root, _)| !path.starts_with(root))
             {
+                holding.pop();
+            }
+            while let Some(root) = roots.next_if(|(root, _)| *root <= path.as_path()) {
+                if path.starts_with(root.0) {
+                    holding.push(root);
+                }
+            }
+            for &(id, worktree) in holding.iter().flat_map(|(_, worktrees)| worktrees) {
                 if worktree.tracks(path) == Some(Tracked::Directory) {
-                    registrations
-                        .owners
-                        .entry(path.clone())
-                        .or_default()
-                        .insert(id);
+                    owners.insert(id);
                 }
             }
         }
@@ -1266,21 +1272,17 @@ impl Registrations {
     fn combine_overlapping_watches(&mut self) -> BTreeMap<PathBuf, PathBuf> {
         // Choose the outermost recursive root, which is the one that actually
         // survives pruning. Its priority and recovery include every owner
-        // whose own registration is replaced by that watch.
-        let overlaps = self
-            .desired
-            .keys()
-            .filter_map(|path| {
-                let root = path
-                    .ancestors()
-                    .skip(1)
-                    .filter(|ancestor| {
-                        self.desired.get(*ancestor) == Some(&RecursiveMode::Recursive)
-                    })
-                    .last()?;
-                Some((path.clone(), root.to_owned()))
-            })
-            .collect::<BTreeMap<_, _>>();
+        // whose own registration is replaced by that watch. Everything
+        // beneath a root directly follows it in path order.
+        let mut overlaps = BTreeMap::new();
+        let mut outermost: Option<&Path> = None;
+        for (path, &mode) in &self.desired {
+            if let Some(root) = outermost.filter(|root| path.starts_with(root)) {
+                overlaps.insert(path.clone(), root.to_owned());
+            } else {
+                outermost = (mode == RecursiveMode::Recursive).then_some(path.as_path());
+            }
+        }
         for (path, root) in &overlaps {
             self.desired.remove(path);
             if self.metadata.remove(path) {
@@ -1771,14 +1773,29 @@ fn reconcile<W: Watcher>(
     let mut evicted = false;
     // Planning priority must survive the path-sorted map: content from an
     // earlier project must not consume native capacity before later metadata.
+    // Content is chosen after metadata may have evicted some of it.
     for priority in [true, false] {
-        let wanted = desired
-            .iter()
-            .filter(|(path, _)| {
-                metadata.contains(*path) == priority && !registered.contains_key(*path)
-            })
-            .map(|(path, &mode)| (path.clone(), mode))
-            .collect();
+        let mut wanted = Vec::new();
+        let mut want = |(path, &mode): (&PathBuf, &RecursiveMode)| {
+            if !registered.contains_key(path) {
+                wanted.push((path.clone(), mode));
+            }
+        };
+        if priority {
+            metadata
+                .iter()
+                .filter_map(|path| desired.get_key_value(path))
+                .for_each(&mut want);
+        } else {
+            let mut skipped = metadata.iter().peekable();
+            desired
+                .iter()
+                .filter(|(path, _)| {
+                    while skipped.next_if(|next| next < path).is_some() {}
+                    skipped.peek() != Some(path)
+                })
+                .for_each(&mut want);
+        }
         let results = watch_directories(watcher, wanted, &mut backend, |watcher, path| {
             if !priority || unadmitted.contains_key(path) {
                 return false;
@@ -1943,7 +1960,9 @@ fn watch_directories<W: Watcher>(
 ///
 /// - Every checkout when the owner has no registered baseline. Even a
 ///   checkout with only metadata watches may have changed since a status
-///   read that ran before registration.
+///   read that ran before registration. The Work board, which reads them
+///   first to decide what to watch, passes over those it asks no file
+///   watches for.
 /// - One whose plan asks for it ([`Worktree::needs_read_after`]).
 /// - One whose files are watched only now, because the budget reached it:
 ///   an edit made while it was unwatched would otherwise never show.
