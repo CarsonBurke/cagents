@@ -1374,8 +1374,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
         } else {
             journal.state = WorktreeOperationState::OutcomeUnknown;
+            journal.detail = unfinished_detail(journal, &residual);
             journal.outcome = Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
-            journal.detail = "Partial or unowned state; inspect manually, do not retry".into();
         }
     }
 
@@ -1555,4 +1555,33 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// What a creation that stopped partway left, and the way on from it. The
+/// journal keeps this branch and folder together to itself, so either has to
+/// change. Git's reason comes from the warnings, which every settlement of the
+/// journal finds unchanged.
+fn unfinished_detail(journal: &WorktreeJournal, residual: &WorktreeResidualState) -> String {
+    let request = &journal.request;
+    let reason = journal
+        .warnings
+        .iter()
+        .skip(request.resolution_warnings.len())
+        .next_back()
+        .map(|failure| format!(" ({})", failure.reported_detail()))
+        .unwrap_or_default();
+    if residual.branch_exists
+        && residual.registered_worktree.is_none()
+        && residual.destination == DestinationResidualState::Absent
+    {
+        format!(
+            "The branch {} was left without a worktree. Create the worktree under another name, or choose another destination to use that branch.{reason}",
+            request.branch.as_str()
+        )
+    } else {
+        format!(
+            "The worktree wasn't finished. Check {} for anything you need, then create the worktree under another name.{reason}",
+            request.destination.display()
+        )
+    }
 }
