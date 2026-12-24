@@ -27,8 +27,8 @@
 //! # Lock order
 //!
 //! The record's mutex is a leaf: it is taken under `HostMutex<HostState>` or
-//! a `ChatStream` and holds neither those, a registry nor a watcher. SQLite
-//! is the writer thread's alone.
+//! a `ChatStream`, or a registry, and holds neither those nor a watcher.
+//! SQLite is the writer thread's alone.
 
 mod latest;
 mod store;
@@ -562,6 +562,9 @@ struct Inner {
     /// A chat last read as left unfinished has a coordinator, whose own work
     /// decides whether it shows.
     delegated: bool,
+    /// The chats last found to go on by themselves; see
+    /// [`Handle::going_on`].
+    going_on: BTreeSet<TerminalId>,
 }
 
 #[derive(Clone)]
@@ -855,13 +858,16 @@ impl Handle {
     /// Every agent whose console is disconnected, then every other chat that
     /// left something unfinished, hosted or not, newest first. A chat another
     /// agent started is left out while that agent is at work: what becomes of
-    /// it is still that agent's to say.
+    /// it is still that agent's to say. So is one that was cut off and goes on
+    /// by itself, which leaves nobody anything to do.
     pub(super) fn chats(&self, host: &SharedHost) -> Vec<Chat> {
+        let going_on = self.going_on(host);
         let mut chats: Vec<Chat> = self
             .lock()
             .record
             .entries
             .iter()
+            .filter(|(session, _)| !going_on.contains(session))
             .filter_map(|(&session, entry)| {
                 Some(Chat {
                     session,
@@ -888,6 +894,45 @@ impl Handle {
         chats.retain(|chat| all.iter().all(|held| held.session != chat.session));
         all.append(&mut chats);
         all
+    }
+
+    /// The chats whose agents were cut off and that cagents has go on by
+    /// themselves, as the registry has it now. The windows are told where that
+    /// differs from what was last found, so one that can't go on after all is
+    /// shown again. Without a courier nothing would start them, and where they
+    /// can't be read none is left out.
+    fn going_on(&self, host: &SharedHost) -> BTreeSet<TerminalId> {
+        let services = host.services();
+        let registry = services
+            .mailbox()
+            .and_then(|_| services.execution_registry());
+        let (going_on, changed) = {
+            // Held until what it says is kept, so that no reader puts an
+            // earlier answer in the place of a later one.
+            let registry = registry
+                .as_ref()
+                .map(|registry| registry.lock().unwrap_or_else(PoisonError::into_inner));
+            let going_on = registry
+                .as_ref()
+                .map_or_else(
+                    || Ok(BTreeSet::new()),
+                    |registry| registry.cut_off_sessions_going_on(),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "cannot read which agents go on after they were cut off");
+                    BTreeSet::new()
+                });
+            let mut inner = self.lock();
+            let changed = inner.going_on != going_on;
+            if changed {
+                inner.going_on.clone_from(&going_on);
+            }
+            (going_on, changed)
+        };
+        if changed {
+            host.watchers().notifications_changed();
+        }
+        going_on
     }
 
     pub(super) fn serve(&self, host: &SharedHost, request: Request) -> Reply {
@@ -982,6 +1027,15 @@ pub(super) fn activity(host: &HostLock, session: &Session, state: ActivityState)
         && unfinished.observe(session, Some(state.is_unfinished()), None)
     {
         host.watchers().notifications_changed();
+    }
+}
+
+/// Agents' runs changed, or the courier looks at them: tells the windows where
+/// that changes which agents that were cut off go on by themselves. The caller
+/// holds neither the host nor the registry.
+pub(super) fn runs_changed(host: &SharedHost) {
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.going_on(host);
     }
 }
 
