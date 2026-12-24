@@ -76,6 +76,41 @@ pub fn enabled() -> bool {
     }
 }
 
+/// Logs a line without waiting for it to be written.
+macro_rules! log {
+    ($($line:tt)*) => { write_line(format!($($line)*)) };
+}
+
+/// Hands a line to the thread that writes them. The UI thread writing them
+/// itself would wait whenever the disk or pipe behind stderr is busy, and the
+/// trace would report its own wait as a slow frame. Lines still queued when
+/// the process ends are lost.
+fn write_line(line: String) {
+    use std::io::Write as _;
+    use std::sync::{LazyLock, mpsc};
+
+    static LINES: LazyLock<Option<mpsc::Sender<String>>> = LazyLock::new(|| {
+        let (sender, lines) = mpsc::channel::<String>();
+        std::thread::Builder::new()
+            .name("ui-trace".to_owned())
+            .spawn(move || {
+                while let Ok(mut text) = lines.recv() {
+                    text.push('\n');
+                    for line in lines.try_iter() {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                    let _ = std::io::stderr().write_all(text.as_bytes());
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    if let Some(lines) = &*LINES {
+        let _ = lines.send(line);
+    }
+}
+
 /// Reads the setting before the shell starts, so that its frame clock finds
 /// the observer whichever traced call comes first.
 ///
@@ -278,7 +313,7 @@ pub fn latency_to_next_frame(label: &'static str, since: Instant) {
 /// MS`, to say where the time to a usable window goes.
 pub fn startup(label: &'static str) {
     if enabled() {
-        eprintln!(
+        log!(
             "ui-trace startup {label} {:.1} ms",
             process_started().elapsed().as_secs_f64() * 1e3
         );
@@ -498,7 +533,7 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
         .map(|since| ("key press queued", since));
     for (label, since) in AWAITING_FRAME.take().into_iter().chain(arrivals) {
         let elapsed = frame.presented_at.saturating_duration_since(since);
-        eprintln!(
+        log!(
             "ui-trace latency {label} {:.1} ms",
             elapsed.as_secs_f64() * 1e3
         );
@@ -506,7 +541,7 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
     let slow =
         FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_use()));
     if let Some(line) = slow {
-        eprintln!("{line}");
+        write_line(line);
     }
     RECORDER.with_borrow_mut(|recorder| {
         recorder.frames.push(frame.work);
@@ -558,7 +593,7 @@ impl Recorder {
         for (stage, read) in stages {
             let mut values: Vec<_> = self.presents.iter().filter_map(read).collect();
             if !values.is_empty() {
-                eprintln!(
+                log!(
                     "ui-trace   Present {stage} n={} {}",
                     values.len(),
                     quantiles(&mut values)
@@ -576,7 +611,7 @@ impl Recorder {
                 let rank = (quantile * layers.len() as f64).ceil() as usize;
                 layers[rank.clamp(1, layers.len()) - 1]
             };
-            eprintln!(
+            log!(
                 "ui-trace   Present layers n={} p50 {} p95 {} max {}",
                 layers.len(),
                 at(0.5),
@@ -606,7 +641,7 @@ impl Recorder {
             ..
         } = entry;
         if elapsed >= SLOW {
-            eprintln!(
+            log!(
                 "ui-trace slow {phase:?} {label} {:.1} ms",
                 elapsed.as_secs_f64() * 1e3
             );
@@ -647,16 +682,16 @@ impl Recorder {
         for (phase, stat) in phases {
             let _ = write!(line, " | {phase:?} {stat}");
         }
-        eprintln!("{line}");
+        write_line(line);
         if !self.frames.is_empty() {
-            eprintln!(
+            log!(
                 "ui-trace   Frames n={} work {}",
                 self.frames.len(),
                 quantiles(&mut self.frames)
             );
         }
         if !self.intervals.is_empty() {
-            eprintln!(
+            log!(
                 "ui-trace   Frames interval {}",
                 quantiles(&mut self.intervals)
             );
@@ -677,7 +712,7 @@ impl Recorder {
             if limit.is_some_and(|limit| *count > limit) {
                 continue;
             }
-            eprintln!("ui-trace   {phase:?} {label} {stat}");
+            log!("ui-trace   {phase:?} {label} {stat}");
         }
     }
 }
