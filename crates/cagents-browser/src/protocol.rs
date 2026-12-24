@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 27;
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -836,7 +836,8 @@ pub struct EditFlags {
     pub select_all: bool,
 }
 
-/// A dialog a page's script opened, which the page waits on.
+/// A dialog a page's script opened, or a question about the page itself,
+/// which the page waits on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dialog {
     pub id: u64,
@@ -867,6 +868,26 @@ pub enum DialogKind {
     Leave {
         reload: bool,
     },
+    /// Whether to open the page though its server's certificate can't be
+    /// verified. Asked only of the person, and only of a server on this
+    /// computer.
+    Certificate {
+        problem: CertificateProblem,
+        /// They let another certificate of this server's stand before.
+        changed: bool,
+    },
+}
+
+/// Why a certificate can't be verified.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CertificateProblem {
+    /// No authority this computer trusts issued it.
+    Issuer,
+    /// It is for another name.
+    Name,
+    /// It has expired, or isn't valid yet.
+    Date,
 }
 
 /// How a new document came to a pane's main frame.
@@ -1050,6 +1071,10 @@ pub enum Event {
     Document {
         pane: PaneId,
         arrival: Arrival,
+        /// Its server's certificate can't be verified, and the person let it
+        /// stand.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unverified: bool,
     },
     /// The pane's session history. `first` is the index in the browser's
     /// list of the first entry carried: a list too long for a message
@@ -1658,6 +1683,7 @@ mod tests {
         let document = Event::Document {
             pane: PaneId(7),
             arrival: Arrival::History,
+            unverified: false,
         };
         let text = serde_json::to_string(&document).unwrap();
         assert_eq!(text, r#"{"type":"document","pane":7,"arrival":"history"}"#);

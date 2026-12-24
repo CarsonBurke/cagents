@@ -294,6 +294,16 @@ pub(super) fn zoom_reset(card: CardId, percent: u32) -> Option<Element<'static, 
     })
 }
 
+/// Says, for as long as it shows, that the page's server couldn't be verified.
+pub(super) fn unverified_mark() -> Element<'static, Message> {
+    crate::interaction::tooltip_above(
+        crate::design::caption("Not verified"),
+        crate::interaction::RichTip::new(
+            "You opened this page though its certificate can't be verified",
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +370,10 @@ mod tests {
         report(
             &mut app,
             card,
-            BrowserEvent::DocumentStarted(DocumentArrival::Other),
+            BrowserEvent::DocumentStarted {
+                arrival: DocumentArrival::Other,
+                unverified: false,
+            },
         );
         assert!(find(&app, card).is_none());
     }

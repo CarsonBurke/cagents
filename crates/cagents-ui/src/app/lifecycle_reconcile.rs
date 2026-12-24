@@ -1423,7 +1423,13 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::DocumentStarted(arrival) => {
+            BrowserEvent::DocumentStarted {
+                arrival,
+                unverified,
+            } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.unverified = unverified;
+                }
                 // The page that asked is gone.
                 self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));

@@ -487,6 +487,11 @@ impl Cagents {
                     .into_iter()
                     .chain(
                         browser_runtime
+                            .filter(|browser| browser.unverified)
+                            .map(|_| browser_view::unverified_mark()),
+                    )
+                    .chain(
+                        browser_runtime
                             .filter(|browser| browser.document.is_none())
                             .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
                     )

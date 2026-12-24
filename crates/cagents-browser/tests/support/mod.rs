@@ -2,7 +2,7 @@
 //! does.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::PathBuf,
@@ -24,26 +24,31 @@ pub fn serve(page: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
     let base = format!("http://{}/", listener.local_addr().unwrap());
     let page = Arc::new(page);
     std::thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
+        for stream in listener.incoming().flatten() {
             let page = page.clone();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut asked = String::new();
-                let _ = reader.read_line(&mut asked);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
-                    line.clear();
-                }
-                let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
-                    page.len()
-                );
-            });
+            std::thread::spawn(move || answer(stream, &*page));
         }
     });
     base
+}
+
+/// Reads one request from `stream` and answers it with its page.
+pub fn answer(stream: impl Read + Write, page: &dyn Fn(&str) -> String) {
+    let mut reader = BufReader::new(stream);
+    let mut asked = String::new();
+    let _ = reader.read_line(&mut asked);
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+        line.clear();
+    }
+    let page = page(asked.split_whitespace().nth(1).unwrap_or("/"));
+    let stream = reader.get_mut();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let _ = stream.flush();
 }
 
 pub struct Host {
@@ -62,6 +67,18 @@ impl Host {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&profile);
+        Self::launch(profile)
+    }
+
+    /// Ends the host and starts it again on the same profile.
+    pub fn restart(&mut self) {
+        self.end();
+        // The old one's profile is the new one's now.
+        let profile = std::mem::take(&mut self.profile);
+        *self = Self::launch(profile);
+    }
+
+    fn launch(profile: PathBuf) -> Self {
         let (ours, theirs) = Channel::pair().unwrap();
         let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
@@ -166,8 +183,8 @@ impl Host {
     }
 }
 
-impl Drop for Host {
-    fn drop(&mut self) {
+impl Host {
+    fn end(&mut self) {
         let _ = self.channel.shutdown();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline && !matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -175,6 +192,14 @@ impl Drop for Host {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        self.end();
+        if !self.profile.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.profile);
+        }
     }
 }

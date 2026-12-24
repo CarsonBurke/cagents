@@ -1,5 +1,6 @@
-//! The dialogs a page's scripts open, `alert`, `confirm` and `prompt`, and
-//! the question before leaving a page that would lose what it holds.
+//! The dialogs a page's scripts open, `alert`, `confirm` and `prompt`, the
+//! question before leaving a page that would lose what it holds, and whether
+//! to open a server on this computer whose certificate can't be verified.
 //!
 //! The page waits on its dialog, so it is asked under the pane's toolbar,
 //! as the clipboard question is: the page can't draw over it, and the rest
@@ -14,7 +15,8 @@
 //! the person can have the rest dismissed unseen.
 
 use super::{browser_clipboard::shown, *};
-use cagents_browser::protocol::{Dialog, DialogKind};
+use cagents_browser::protocol::{CertificateProblem, Dialog, DialogKind};
+use std::borrow::Cow;
 
 /// How long a dialog waits, with nothing typed at it, before it can be
 /// answered. What is typed in a prompt later than that is its answer, and
@@ -28,6 +30,8 @@ const MESSAGE_HEIGHT: f32 = 160.0;
 #[derive(Debug)]
 pub(super) struct Asked {
     dialog: Dialog,
+    /// The device, and its port, that an address on this computer leads to.
+    device: Option<(String, u16)>,
     /// What the person typed for a prompt, once they changed what it offers.
     text: Option<String>,
     /// One of its controls has the keyboard.
@@ -103,22 +107,54 @@ impl Action {
 struct Wording {
     title: String,
     /// Its text where the page gives none.
-    body: Option<&'static str>,
+    body: Option<Cow<'static, str>>,
     accept: &'static str,
     cancel: Option<&'static str>,
 }
 
+/// Why the certificate of the server asked about can't be verified.
+fn certificate_text(
+    problem: CertificateProblem,
+    changed: bool,
+    device: Option<&(String, u16)>,
+) -> String {
+    let problem = match problem {
+        CertificateProblem::Issuer => {
+            "Its certificate isn't from an authority this computer trusts, as is usual for a development server."
+        }
+        CertificateProblem::Name => "Its certificate is for another name.",
+        CertificateProblem::Date => "Its certificate has expired, or isn't valid yet.",
+    };
+    let mut text = String::new();
+    if let Some((device, port)) = device {
+        text = format!("This address leads to port {port} on {device}. ");
+    }
+    if changed {
+        text.push_str("The certificate isn't the one you accepted before. ");
+    }
+    text + problem + " Open it only if you know this server."
+}
+
 /// The words around `dialog`, which name who asks: see [`shown`].
-fn wording(dialog: &Dialog) -> Wording {
+fn wording(dialog: &Dialog, device: Option<&(String, u16)>) -> Wording {
     let leave = |title: &str, accept| Wording {
         title: title.into(),
-        body: Some("Changes you made may not be saved."),
+        body: Some("Changes you made may not be saved.".into()),
         accept,
         cancel: Some("Stay"),
     };
     match dialog.kind {
         DialogKind::Leave { reload: false } => leave("Leave this page?", "Leave"),
         DialogKind::Leave { reload: true } => leave("Reload this page?", "Reload"),
+        DialogKind::Certificate { problem, changed } => Wording {
+            title: format!(
+                "Can't verify {}",
+                dialog.origin.as_deref().map_or("this server", shown)
+            ),
+            body: Some(certificate_text(problem, changed, device).into()),
+            accept: "Open anyway",
+            cancel: Some("Cancel"),
+        },
         DialogKind::Alert | DialogKind::Confirm | DialogKind::Prompt { .. } => Wording {
             title: match (&dialog.origin, &dialog.embedder) {
                 (Some(origin), Some(embedder)) => {
@@ -135,6 +171,18 @@ fn wording(dialog: &Dialog) -> Wording {
             cancel: (dialog.kind != DialogKind::Alert).then_some("Cancel"),
         },
     }
+}
+
+/// The device, and its port, that the address asked about leads to from this
+/// computer: see [`crate::device::loopback`].
+fn carried_from(dialog: &Dialog) -> Option<(String, u16)> {
+    if !matches!(dialog.kind, DialogKind::Certificate { .. }) {
+        return None;
+    }
+    let device = crate::device::selected()?;
+    let url = Url::parse(dialog.origin.as_deref()?).ok()?;
+    let port = crate::device::loopback::carried(device, &url)?;
+    Some((device.name.clone(), port))
 }
 
 fn input_id(card: CardId) -> widget::Id {
@@ -212,8 +260,10 @@ impl Cagents {
         let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
+        let device = carried_from(&dialog);
         let asked = browser.dialog.insert(Asked {
             dialog,
+            device,
             text: None,
             focused: false,
             seen: Since::default(),
@@ -357,11 +407,11 @@ fn view(card: CardId, asked: &Asked) -> Element<'_, Message> {
         body,
         accept,
         cancel,
-    } = wording(&asked.dialog);
+    } = wording(&asked.dialog, asked.device.as_ref());
     // A page can put its words, and the name of its host, in one long run.
     let wrapped = iced::widget::text::Wrapping::WordOrGlyph;
     let mut rows: Vec<Element<'_, Message>> = vec![design::heading(title).wrapping(wrapped).into()];
-    let words = body.unwrap_or(asked.dialog.message.as_str());
+    let words = body.unwrap_or(Cow::Borrowed(asked.dialog.message.as_str()));
     if !words.is_empty() {
         rows.push(
             widget::container(widget::scrollable(
@@ -481,6 +531,30 @@ mod tests {
                 since.settles_at = Some(Instant::now());
             }
         }
+    }
+
+    #[test]
+    fn a_certificate_question_names_the_server_and_where_it_is() {
+        let asks = |changed| Dialog {
+            origin: Some("https://localhost:5173".into()),
+            message: String::new(),
+            ..dialog(
+                1,
+                DialogKind::Certificate {
+                    problem: CertificateProblem::Issuer,
+                    changed,
+                },
+            )
+        };
+        let here = wording(&asks(false), None);
+        assert_eq!(here.title, "Can't verify localhost:5173");
+        assert!(here.cancel.is_some());
+        let here = here.body.unwrap();
+        assert!(!here.contains("leads to"), "{here}");
+        let device = ("build host".to_owned(), 5174);
+        let there = wording(&asks(true), Some(&device)).body.unwrap();
+        assert!(there.contains("port 5174 on build host"), "{there}");
+        assert!(there.contains("accepted before"), "{there}");
     }
 
     #[test]

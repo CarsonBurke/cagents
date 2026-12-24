@@ -2225,7 +2225,11 @@ impl Client {
             Event::Zoomed { percent, .. } => {
                 card.events.semantic(BrowserEvent::Zoomed(percent));
             }
-            Event::Document { arrival, .. } => {
+            Event::Document {
+                arrival,
+                unverified,
+                ..
+            } => {
                 let arrival = match arrival {
                     wire::Arrival::Reload => DocumentArrival::Reload,
                     wire::Arrival::Typed => DocumentArrival::Typed,
@@ -2233,7 +2237,10 @@ impl Client {
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
                 card.with_history(|history, restore| history.document_started(restore));
-                card.events.semantic(BrowserEvent::DocumentStarted(arrival));
+                card.events.semantic(BrowserEvent::DocumentStarted {
+                    arrival,
+                    unverified,
+                });
             }
             Event::Scrolled { scroll, .. } => {
                 card.with_history(|history, restore| history.scrolled(restore, scroll));

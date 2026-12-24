@@ -521,7 +521,11 @@ pub enum BrowserEvent {
     LoadStateChanged(String),
     /// The main frame began loading a new document, which ends the scripts
     /// of the one before it. Only CEF says so.
-    DocumentStarted(DocumentArrival),
+    DocumentStarted {
+        arrival: DocumentArrival,
+        /// The person let its server's certificate stand unverified.
+        unverified: bool,
+    },
     FocusChanged(bool),
     InputMethod(Option<InputMethodState>),
     /// The pointer's shape over the page changed.

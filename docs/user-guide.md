@@ -1988,6 +1988,11 @@ unsaved changes, waits while you answer under its toolbar: **Enter** accepts and
 **Escape** refuses. When a page keeps asking, **Block more dialogs** refuses the
 rest until it loads again. Closing the pane doesn't ask.
 
+A development server on this computer with a certificate of its own opens after
+you choose **Open anyway**, once for each server until you close the window. Its
+page is marked **Not verified**. Other sites whose certificate can't be verified
+don't open.
+
 ## Native agent chat
 
 A chat shows an agent's messages, tool activity and questions in the window,

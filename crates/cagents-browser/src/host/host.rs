@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::fd::{AsFd, OwnedFd},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use std::{
 use cagents_browser::{
     agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
     blitter_state::{BlitterRecovery, ReopenAction},
+    certificates::{Exceptions, Place},
     clipboard::{self, PRESS_FOCUSES},
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
@@ -350,9 +351,39 @@ struct HeldDialog {
     shown: Option<u64>,
 }
 
-/// A JavaScript dialog a page asks for.
+/// Who a question's answer goes to.
+#[derive(Clone)]
+enum Reply {
+    /// The page's script.
+    Script(JsdialogCallback),
+    /// The navigation that waits on its server's certificate.
+    Certificate {
+        callback: Callback,
+        place: Place,
+        certificate: Vec<u8>,
+    },
+}
+
+impl Reply {
+    fn give(self, accept: bool, text: Option<&CefString>) {
+        match self {
+            Self::Script(callback) => callback.cont(accept.into(), text),
+            Self::Certificate { callback, .. } if !accept => callback.cancel(),
+            Self::Certificate {
+                callback,
+                place,
+                certificate,
+            } => {
+                exceptions().allow(place, certificate);
+                callback.cont();
+            }
+        }
+    }
+}
+
+/// A JavaScript dialog a page asks for, or a question about the page.
 struct Question {
-    callback: JsdialogCallback,
+    reply: Reply,
     /// A prompt's holds the text it offers whole, however much of it the UI
     /// is shown.
     kind: wire::DialogKind,
@@ -367,6 +398,11 @@ impl Question {
     /// It asks whether to leave the page, which letting go of it allows.
     fn unload(&self) -> bool {
         matches!(self.kind, wire::DialogKind::Leave { .. })
+    }
+
+    /// The browser asks it, not the page, which can't be told to stop.
+    fn browsers(&self) -> bool {
+        self.unload() || matches!(self.reply, Reply::Certificate { .. })
     }
 }
 
@@ -616,6 +652,9 @@ pub fn post(request: Option<Request>) {
 
 /// Releases what the panes hold once the loop has stopped.
 pub fn stop() {
+    if has_exceptions() {
+        clear_exceptions();
+    }
     // Released outside the borrow: a held dialog's callback calls back into
     // its handler.
     let dialogs: Vec<_> = with_host(|host| {
@@ -1392,7 +1431,7 @@ pub fn hold_dialog(
     ask(
         pane,
         Question {
-            callback: callback.clone(),
+            reply: Reply::Script(callback.clone()),
             kind,
             origin,
             embedder,
@@ -1431,13 +1470,13 @@ fn ask(pane: PaneId, mut question: Question) -> bool {
         if let Some(earlier) = state.dialog.take() {
             return (false, Some(earlier), None);
         }
-        let unload = question.unload();
+        let browsers = question.browsers();
         let hold = !state.closing
             && if state.driven {
                 state.connected
             } else {
                 let leaving = state.leaving.is_some_and(|until| Instant::now() < until);
-                unload || !(state.silenced || leaving)
+                browsers || !(state.silenced || leaving)
             };
         if !hold {
             return (false, None, None);
@@ -1450,7 +1489,7 @@ fn ask(pane: PaneId, mut question: Question) -> bool {
             message: question.message.clone(),
             again: *question
                 .again
-                .get_or_insert_with(|| !unload && std::mem::replace(&mut state.asked, true)),
+                .get_or_insert_with(|| !browsers && std::mem::replace(&mut state.asked, true)),
         });
         state.dialog = Some(HeldDialog {
             question,
@@ -1471,11 +1510,11 @@ fn ask(pane: PaneId, mut question: Question) -> bool {
 /// has just ended, or refuses it if no one answers it any more.
 fn next_dialog(pane: PaneId) {
     while let Some(question) = with_host(|host| host.panes.get_mut(&pane)?.waiting.pop_front()) {
-        let callback = question.callback.clone();
+        let reply = question.reply.clone();
         if ask(pane, question) {
             return;
         }
-        callback.cont(0, None);
+        reply.give(false, None);
     }
 }
 
@@ -1527,14 +1566,14 @@ fn answer_dialog(pane: PaneId, id: u64, accept: bool, text: Option<String>, sile
         Some(dialog)
     });
     if let Some(dialog) = dialog {
-        let Question { callback, kind, .. } = dialog.question;
+        let Question { reply, kind, .. } = dialog.question;
         // Accepted untouched, a prompt gives back all it offered.
         let text = text.or(match kind {
             wire::DialogKind::Prompt { text } => Some(text),
             _ => None,
         });
         let text = text.map(|text| CefString::from(text.as_str()));
-        callback.cont(accept.into(), text.as_ref());
+        reply.give(accept, text.as_ref());
         watch_frames(pane);
         next_dialog(pane);
     }
@@ -1575,7 +1614,7 @@ fn dismiss_dialog(pane: PaneId, closing: bool) {
         dismiss(pane, dialog, closing);
         for question in waiting {
             let leaves = closing && question.unload();
-            question.callback.cont(leaves.into(), None);
+            question.reply.give(leaves, None);
         }
     }
 }
@@ -1589,10 +1628,170 @@ fn dismiss(pane: PaneId, dialog: HeldDialog, closing: bool) {
         send(Event::Dialog { pane, dialog: None }, Vec::new());
     }
     let leaves = dialog.question.unload() && (closing || !asked);
-    dialog.question.callback.cont(leaves.into(), None);
+    dialog.question.reply.give(leaves, None);
     if !closing {
         watch_frames(pane);
     }
+}
+
+/// What the person let stand of the certificates of servers on this
+/// computer. Read on CEF's IO thread too.
+static EXCEPTIONS: LazyLock<Mutex<Exceptions>> = LazyLock::new(Default::default);
+
+fn exceptions() -> std::sync::MutexGuard<'static, Exceptions> {
+    EXCEPTIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Has Chromium forget the exceptions it keeps itself, which are for any
+/// port and outlive the host. The person's own decide without them; a page
+/// open under one still loads more on the connections it has, and asks no
+/// one when it is reloaded.
+pub fn clear_exceptions() {
+    exceptions().cleared();
+    if let Some(context) = request_context_get_global_context() {
+        context.clear_certificate_exceptions(None);
+    }
+}
+
+/// Whether Chromium has an exception for a server on this computer.
+pub fn has_exceptions() -> bool {
+    exceptions().recorded()
+}
+
+/// Whether Chromium might load `url` from a server whose certificate the
+/// person was never asked about, since they let another port of its name
+/// stand.
+pub fn overreaching(url: &str) -> bool {
+    exceptions().overreach(url)
+}
+
+/// Whether the person's page may go to `url`, in its main frame or another.
+/// Only a main frame can ask about a certificate, which Chromium does once
+/// it has forgotten the exceptions it would take to cover it.
+pub fn may_browse(url: &str, main: bool) -> bool {
+    let overreaching = overreaching(url);
+    if overreaching && main {
+        clear_exceptions();
+    }
+    main || !overreaching
+}
+
+/// `certificate` as its server sent it.
+pub fn der(certificate: &X509Certificate) -> Option<Vec<u8>> {
+    let encoded = certificate.derencoded()?;
+    let mut bytes = vec![0; encoded.size()];
+    let read = encoded.data(Some(&mut bytes), 0);
+    (read > 0 && read == bytes.len()).then_some(bytes)
+}
+
+/// The server of `url`, which the person's `pane` is going to, sent a
+/// `certificate` that can't be verified. Whether the navigation waits on
+/// `callback`: for the person, whom the UI asks, or only until it goes on,
+/// if they let that certificate stand there before.
+pub fn certificate_refused(
+    pane: PaneId,
+    error: Errorcode,
+    url: &str,
+    certificate: Vec<u8>,
+    callback: &Callback,
+) -> bool {
+    let problem = match error {
+        Errorcode::CERT_AUTHORITY_INVALID
+        | Errorcode::CERT_NON_UNIQUE_NAME
+        | Errorcode::CERT_VALIDITY_TOO_LONG
+        | Errorcode::CERT_SELF_SIGNED_LOCAL_NETWORK => wire::CertificateProblem::Issuer,
+        Errorcode::CERT_COMMON_NAME_INVALID => wire::CertificateProblem::Name,
+        Errorcode::CERT_DATE_INVALID => wire::CertificateProblem::Date,
+        // Revoked, broken or weak: no development server's.
+        _ => return false,
+    };
+    let Some(place) = Place::of(url) else {
+        return false;
+    };
+    // An agent's pane stays its profile's, whoever drives it.
+    let persons = with_host(|host| {
+        host.panes
+            .get(&pane)
+            .is_some_and(|state| state.profile.is_none() && !state.driven && !state.closing)
+    });
+    if !persons {
+        return false;
+    }
+    if exceptions().allows(&place, &certificate) {
+        exceptions().allow(place, certificate);
+        callback.cont();
+        return true;
+    }
+    let changed = exceptions().replaced(&place, &certificate);
+    if changed {
+        clear_exceptions();
+    }
+    ask(
+        pane,
+        Question {
+            reply: Reply::Certificate {
+                callback: callback.clone(),
+                place,
+                certificate,
+            },
+            kind: wire::DialogKind::Certificate { problem, changed },
+            origin: page_origin(url),
+            embedder: None,
+            message: String::new(),
+            again: None,
+        },
+    )
+}
+
+/// Nothing loads in `pane` any more, so no navigation waits on a
+/// certificate: it was stopped, or went elsewhere.
+pub fn certificate_gone(pane: PaneId) {
+    let asks = |question: &Question| matches!(question.reply, Reply::Certificate { .. });
+    // Released outside the borrow: that cancels the navigation.
+    let gone = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let shown = state.dialog.take_if(|dialog| asks(&dialog.question));
+        let (gone, waiting): (VecDeque<_>, VecDeque<_>) = state.waiting.drain(..).partition(asks);
+        state.waiting = waiting;
+        (shown.is_some() || !gone.is_empty()).then_some((shown, gone))
+    });
+    let Some((shown, gone)) = gone else {
+        return;
+    };
+    drop(gone);
+    if let Some(dialog) = shown {
+        dismiss(pane, dialog, false);
+        next_dialog(pane);
+    }
+}
+
+/// Whether the page `browser` has just opened in the person's `pane` is one
+/// whose certificate they let stand.
+pub fn unverified(pane: PaneId, browser: &Browser) -> bool {
+    let Some((place, certificate)) = browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+        .and_then(|entry| {
+            let place = Place::of(&CefString::from(&entry.url()).to_string())?;
+            let certificate = der(&entry.sslstatus()?.x509_certificate()?)?;
+            Some((place, certificate))
+        })
+    else {
+        return false;
+    };
+    if exceptions().allows(&place, &certificate) {
+        return true;
+    }
+    // Chromium let it pass on an exception for another port of the same
+    // name, or the certificate would have been asked about.
+    if exceptions().replaced(&place, &certificate) {
+        clear_exceptions();
+        eprintln!("cagents-browser: pane {pane:?} loads again to ask about a changed certificate");
+        browser.reload_ignore_cache();
+    }
+    false
 }
 
 /// The pane's DevTools target was reported, or couldn't be.

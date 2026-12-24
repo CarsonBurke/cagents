@@ -13,6 +13,8 @@
 pub mod agent;
 #[cfg(feature = "engine")]
 pub mod blitter_state;
+#[cfg(any(feature = "engine", test))]
+pub mod certificates;
 #[cfg(feature = "engine")]
 pub mod clipboard;
 pub mod cookies;

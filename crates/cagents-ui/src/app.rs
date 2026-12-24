@@ -2793,6 +2793,7 @@ fn spawn_browser(
             opener: None,
             typing: None,
             address_error: false,
+            unverified: false,
             cursor: None,
             handle,
             ime: None,

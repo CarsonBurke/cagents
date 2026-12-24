@@ -122,6 +122,8 @@ pub(super) struct BrowserRuntime {
     /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
     pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
+    /// Its page's certificate can't be verified, and the person let it stand.
+    pub(super) unverified: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,

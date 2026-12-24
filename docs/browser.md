@@ -303,6 +303,23 @@ Chromium's subprocesses.
   when the pane is told to go elsewhere, after which the page asks nothing
   more, and with a pane that hibernates. An agent answers the dialogs of a
   pane it drives over DevTools; while it isn't connected they are dismissed.
+- The person can open an `https` server on this computer though its
+  certificate can't be verified, as a development server's own can't. The
+  same dialog asks, and names the device where the address leads to one. Only
+  `localhost`, names under it and loopback addresses are asked about: a public
+  name is refused, even one that resolves to loopback, as is a revoked or
+  broken certificate. An answer is for one name, one port and one certificate,
+  and lasts as long as the window; a changed certificate is asked about again.
+  The toolbar says **Not verified** while such a page shows. An agent's pane
+  neither asks nor uses the person's answers: it has a profile of its own.
+  Chromium records an exception for a name and a certificate on every port,
+  and in the profile, so the host keeps the list that decides. It clears
+  Chromium's when it starts and ends, and before a page opens on another port,
+  and refuses what a page loads from a port that wasn't allowed. It can't see
+  WebSockets or a service worker's requests: those reach another port of the
+  same name if it has the very certificate the person accepted. Clearing also
+  means that a page open under another exception may need a reload before it
+  loads more.
 - Chromium downloads a file in the person's pane itself, so the page's
   cookies, redirects and form posts apply. The host tells the UI the file's
   suggested name and size, then waits. The UI makes a private directory in
