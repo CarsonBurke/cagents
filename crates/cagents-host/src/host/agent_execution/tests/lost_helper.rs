@@ -55,7 +55,13 @@ impl AtWork {
     }
 
     fn prompt(&self, text: &str) -> RunId {
-        super::super::prompt(
+        self.prompt_after(text, None)
+    }
+
+    /// `seen`: the run without a proved outcome that whoever prompts it has
+    /// looked at.
+    fn prompt_after(&self, text: &str, seen: Option<RunId>) -> RunId {
+        super::super::accept_with_acknowledgment(
             &self.host,
             &Authority::default(),
             Submit {
@@ -65,6 +71,8 @@ impl AtWork {
                 ..self.request.clone()
             },
             false,
+            seen,
+            None,
         )
         .unwrap()
         .0
@@ -179,8 +187,8 @@ fn a_run_asked_to_stop_does_not_go_on_when_its_helper_dies() {
     );
     assert_eq!(prompts(&work.root), 2, "nothing is sent again");
 
-    // The agent takes the next prompt all the same.
-    let next = work.prompt("Go on with something else");
+    // The agent takes the next prompt once its owner has seen that.
+    let next = work.prompt_after("Go on with something else", Some(work.run));
     assert_eq!(settled(&work.host, next).state, State::Succeeded);
 }
 
