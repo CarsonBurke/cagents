@@ -40,8 +40,8 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** A short message for the person, and the web page it is about, if there is one to open. */
-data class ShortMessage(val text: String, val link: String? = null)
+/** A short message for the person, and the web page it is about, if there is one to open, or what [undo]es what it says was done. */
+data class ShortMessage(val text: String, val link: String? = null, val undo: (() -> Unit)? = null)
 
 data class PhoneKeyInfo(val openSsh: String, val fingerprint: String, val hardwareBacked: Boolean)
 

@@ -1548,7 +1548,9 @@ signed in there without naming them. A CLI's own login keeps its `id` when
 someone else signs in, and the change is then refused in the same way. After
 `outcome_unknown` it may have been made: read `accounts` to see.
 
-Say what the change does before asking for it. New chats and agents of the
+Say what the change did, and offer to undo it: that is the same request for
+what was chosen before, with the `revision` of the accounts as they are by
+then. New chats and agents of the
 provider on this computer start on that account, and where the provider has
 `shells`, so do new shell terminals. While the account is out of usage or
 signed out, new work starts on another. Agents that are open stay on the

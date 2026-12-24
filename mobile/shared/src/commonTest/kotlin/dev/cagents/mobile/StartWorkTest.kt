@@ -21,6 +21,8 @@ import dev.cagents.mobile.client.automaticAccountDetail
 import dev.cagents.mobile.client.automaticAccountLabel
 import dev.cagents.mobile.client.automaticAccountProblem
 import dev.cagents.mobile.client.branchProblem
+import dev.cagents.mobile.client.changes
+import dev.cagents.mobile.client.missing
 import dev.cagents.mobile.client.channelTitleInput
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.describe
@@ -814,6 +816,38 @@ class StartWorkTest {
         assertEquals("default" to "low", request.model to request.reasoning)
         // A model gone since falls back to the computer's.
         assertEquals("haiku", StartChoices(model = ModelPick("gone", "high")).resolve(choosable).model)
+    }
+
+    @Test
+    fun onlyWhatThePersonChangedIsNamed() {
+        fun changes(choices: StartChoices, title: String = "", branch: String = "") = choices.resolve(choosable).changes(choosable, title, branch)
+        assertEquals(emptyList(), changes(StartChoices()))
+        // The agent and kind show by themselves, and bring their own defaults.
+        assertEquals(emptyList(), changes(StartChoices(kind = Surface.Terminal, provider = "codex")))
+        val shown = StartChoices().resolve(choosable)
+        assertEquals(listOf("Opus 5.5"), changes(StartChoices().withModel(shown.offer.modelRow("opus"), shown)))
+        assertEquals(listOf("Effort: Default"), changes(StartChoices().withReasoning(null, shown)))
+        assertEquals(listOf("Ask before edits"), changes(StartChoices(permissionMode = "manual")))
+        // Choosing what it would be anyway changes nothing.
+        assertEquals(emptyList(), changes(StartChoices(permissionMode = "acceptEdits", account = "claude/system")))
+        assertEquals("Work", changes(StartChoices(account = "claude/work")).first { it == "Work" })
+        val away = choosable.copy(canCreateWorktrees = true, worktrees = listOf("feature/invoices"))
+        val worktree = StartChoices(checkout = CheckoutChoice.Worktree("feature/invoices")).resolve(away)
+        assertEquals(listOf("feature/invoices", "Totals"), worktree.changes(away, " Totals ", ""))
+        val new = StartChoices(checkout = CheckoutChoice.New).resolve(away)
+        assertEquals(listOf("fix/totals"), new.changes(away, "", "fix/totals"))
+    }
+
+    @Test
+    fun whatHasToBeChosenFirstIsNamed() {
+        assertNull(StartChoices().resolve(options).missing(""))
+        val new = StartChoices(checkout = CheckoutChoice.New).resolve(options)
+        assertEquals("Name the branch", new.missing(""))
+        assertEquals("Fix the branch name", new.missing("-totals"))
+        assertNull(new.missing("fix/totals"))
+        val freer = options.copy(providers = listOf(claude.copy(defaultPermissionMode = null, mustChoosePermissionMode = true)))
+        assertEquals("Choose permissions", StartChoices().resolve(freer).missing(""))
+        assertNull(StartChoices(permissionMode = "manual").resolve(freer).missing(""))
     }
 
     @Test
