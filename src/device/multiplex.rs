@@ -37,10 +37,13 @@ const OUTBOUND_LIMIT: usize = 1024 * 1024;
 /// take before no new stream is given to it.
 const PING_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const PING_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-/// How long a silent session keeps its connections once another has reached
-/// the device: the link may only have paused, and be about to deliver what
+/// How long a silent session keeps its connections once the device answers
+/// on another: the link may only have paused, and be about to deliver what
 /// it held up.
 const REPLACED_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+/// How long after one attempt to reach the device around a silent session
+/// the next may follow, until SSH itself gives the silent one up.
+const REPLACE_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -483,15 +486,36 @@ fn poll(descriptors: &mut [libc::pollfd], timeout: Option<Duration>) -> io::Resu
     Ok(())
 }
 
-/// Reads what the pipe has into `decoder`. Returns whether it ended.
-fn fill(reader: &mut File, decoder: &mut Decoder) -> io::Result<bool> {
+/// What one [`fill`] found in the pipe.
+struct Filled {
+    /// Whether it had any bytes, be they part of a frame or whole ones.
+    received: bool,
+    ended: bool,
+}
+
+/// Reads what the pipe has into `decoder`.
+fn fill(reader: &mut File, decoder: &mut Decoder) -> io::Result<Filled> {
     let mut buffer = [0u8; 64 * 1024];
+    let mut received = false;
     loop {
         match reader.read(&mut buffer) {
-            Ok(0) => return Ok(true),
-            Ok(count) => decoder.extend(&buffer[..count]),
+            Ok(0) => {
+                return Ok(Filled {
+                    received,
+                    ended: true,
+                });
+            }
+            Ok(count) => {
+                received = true;
+                decoder.extend(&buffer[..count]);
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(Filled {
+                    received,
+                    ended: false,
+                });
+            }
             Err(error) => return Err(error),
         }
     }
@@ -577,7 +601,7 @@ pub(super) fn serve(
             return Ok(());
         }
         if descriptors[0].revents != 0 {
-            input_done = fill(&mut input, &mut decoder)?;
+            input_done = fill(&mut input, &mut decoder)?.ended;
             while let Some(frame) = decoder.next()? {
                 if !greeted {
                     match check_hello(&frame) {
@@ -769,10 +793,11 @@ struct Session {
     moved: HashSet<u32>,
     ping: Option<(u64, Instant)>,
     next_ping: Instant,
-    /// When the device accepted the greeting.
-    greeted: Option<Instant>,
     /// When the device last sent anything.
     heard: Instant,
+    /// Since when the device has answered on a newer session while this one
+    /// stayed silent.
+    outlived: Option<Instant>,
     output_done: bool,
 }
 
@@ -818,8 +843,8 @@ impl Session {
             moved: HashSet::new(),
             ping: None,
             next_ping: Instant::now() + PING_INTERVAL,
-            greeted: None,
             heard: Instant::now(),
+            outlived: None,
             output_done: false,
         })
     }
@@ -842,10 +867,13 @@ impl Session {
     /// Reads what the device sent. Returns connections to send again
     /// elsewhere, as when the device's cagents was replaced.
     fn read(&mut self, device: &Device) -> io::Result<Vec<Waiting>> {
-        self.output_done = fill(&mut self.link.output, &mut self.decoder)?;
+        let filled = fill(&mut self.link.output, &mut self.decoder)?;
+        self.output_done = filled.ended;
+        if filled.received {
+            self.heard = Instant::now();
+        }
         let mut again = Vec::new();
         while let Some(frame) = self.decoder.next()? {
-            self.heard = Instant::now();
             if self.greeting != Greeting::Accepted {
                 if let Err(error) = check_hello(&frame) {
                     if error.kind() == io::ErrorKind::Unsupported {
@@ -854,7 +882,6 @@ impl Session {
                     return Err(error);
                 }
                 self.greeting = Greeting::Accepted;
-                self.greeted = Some(self.heard);
                 self.status.reach(Reached::BridgeStarted);
                 self.link.lifecycle.greeted();
                 continue;
@@ -956,7 +983,10 @@ impl Session {
     /// or that has not reached the device in the time its link allows.
     /// Returns the connections it had yet to open, which reached no daemon
     /// and so can be opened on another session.
-    fn keepalive(&mut self, now: Instant, token: u64) -> Vec<Waiting> {
+    ///
+    /// With `prove` the session is asked at once, even without streams: a
+    /// silent one lets go of its own only if the device answers here.
+    fn keepalive(&mut self, now: Instant, token: u64, prove: bool) -> Vec<Waiting> {
         if let Some((_, sent)) = self.ping
             && now >= sent + PING_DEADLINE
             && !self.retiring
@@ -974,8 +1004,7 @@ impl Session {
         }
         if self.greeting == Greeting::Accepted
             && self.ping.is_none()
-            && now >= self.next_ping
-            && !self.idle()
+            && (prove || (now >= self.next_ping && !self.idle()))
         {
             self.outbound.push(Kind::Ping, 0, &token.to_be_bytes());
             self.ping = Some((token, now));
@@ -1003,7 +1032,7 @@ impl Session {
 
     /// Retires a session that stopped answering, and returns the
     /// connections it had yet to open. Those already open stay, in case the
-    /// link recovers, until [`Self::replaced_at`].
+    /// link recovers, until [`Self::lets_go_at`].
     fn abandon(&mut self) -> Vec<Waiting> {
         self.retiring = true;
         self.link.lifecycle.unanswered();
@@ -1020,27 +1049,42 @@ impl Session {
     }
 
     /// When the device will have been silent for too long, while it has yet
-    /// to answer a ping.
+    /// to answer a ping. Anything it sends counts, so a slow link that is
+    /// still delivering is not silent. What this computer sends doesn't, since
+    /// SSH takes that in long after a link has died; a link that needs this
+    /// long to take one frame up looks silent too.
     fn silent_at(&self) -> Option<Instant> {
         self.ping
             .map(|(_, sent)| sent.max(self.heard) + PING_DEADLINE)
     }
 
-    /// When this retired session lets go of its connections, so that their
-    /// owners connect again through one of the `newer` sessions: SSH takes
-    /// most of a minute to notice a link that died without a word, and until
-    /// then they would show an old state as if it were current.
-    fn replaced_at(&self, newer: &[Session], now: Instant) -> Option<Instant> {
-        if !self.retiring || self.connected.is_empty() {
-            return None;
-        }
-        let silent = self.silent_at()?;
-        let reached = newer
-            .iter()
-            .filter(|session| session.silent_at().is_none_or(|at| now < at))
-            .filter_map(|session| session.greeted)
-            .min()?;
-        Some(silent.max(reached + REPLACED_GRACE))
+    /// Whether this retired session has connections that the device no
+    /// longer answers.
+    fn strands(&self, now: Instant) -> bool {
+        self.retiring && !self.connected.is_empty() && self.silent_at().is_some_and(|at| now >= at)
+    }
+
+    /// Notes whether the device answers on one of the `newer` sessions since
+    /// this one fell silent. What it said on them before proves nothing: the
+    /// whole network may have paused.
+    fn compare(&mut self, newer: &[Session], now: Instant) {
+        let silent = self.silent_at().filter(|_| self.strands(now));
+        self.outlived = silent.and_then(|silent| {
+            self.outlived.or_else(|| {
+                newer
+                    .iter()
+                    .any(|session| session.greeting == Greeting::Accepted && session.heard > silent)
+                    .then_some(now)
+            })
+        });
+    }
+
+    /// When this session lets go of its connections, so that their owners
+    /// connect again through the one the device answers on. SSH takes most of
+    /// a minute to notice a link that died without a word, and until then
+    /// they would show an old state as if it were current.
+    fn lets_go_at(&self) -> Option<Instant> {
+        self.outlived.map(|since| since + REPLACED_GRACE)
     }
 
     /// Close the stream before settling the carrier, without holding up
@@ -1170,9 +1214,9 @@ pub(super) fn run(
     // Since when the carrier has said to wait for another session's dial.
     let mut admitting_since: Option<std::time::SystemTime> = None;
     let mut queued: VecDeque<Waiting> = VecDeque::new();
-    // Whether connections on a session that stopped answering need another
-    // to find out if the device can still be reached.
-    let mut replace = false;
+    // When the device may next be tried for the sake of connections on a
+    // session that stopped answering.
+    let mut replace_after: Option<Instant> = None;
 
     let forward_legacy = |legacy: &mut Vec<thread::JoinHandle<()>>, stream: UnixStream| {
         let owned = transport.clone();
@@ -1203,6 +1247,9 @@ pub(super) fn run(
         if start_after.is_some_and(|after| now >= after) {
             start_after = None;
         }
+        if replace_after.is_some_and(|after| now >= after) {
+            replace_after = None;
+        }
         // Settled sessions report why their connections ended.
         let mut index = 0;
         while index < ending.len() {
@@ -1228,17 +1275,27 @@ pub(super) fn run(
                 (Ended::Failed, _) => {}
             }
         }
+        let unproven = sessions
+            .iter()
+            .any(|session| session.strands(now) && session.outlived.is_none());
         for session in &mut sessions {
-            let answered = !session.retiring;
-            queued.extend(session.keepalive(now, next_token));
-            replace |= answered && session.retiring && !session.connected.is_empty();
+            let prove = unproven && !session.retiring;
+            queued.extend(session.keepalive(now, next_token, prove));
             next_token += 1;
+        }
+        // Connections on a silent session need another, to find out whether
+        // the device can still be reached, even when nothing else asks.
+        let stranded = unsupported_until.is_none()
+            && sessions.iter().all(|session| session.retiring)
+            && sessions.iter().any(|session| session.strands(now));
+        let mut replace = stranded && replace_after.is_none();
+        if queued.is_empty() && !replace {
+            admitting_since = None;
         }
         // Connections waiting for a session go to the newest that takes
         // them, starting one if none does.
         while !queued.is_empty() || replace {
             if unsupported_until.is_some() {
-                replace = false;
                 let Some(waiting) = queued.pop_front() else {
                     break;
                 };
@@ -1268,6 +1325,7 @@ pub(super) fn run(
                         // process: say so at once rather than dial again.
                         admitting_since = None;
                         replace = false;
+                        replace_after = Some(now + REPLACE_RETRY);
                         let failure = StreamFailure {
                             unreachable: Some(reason),
                             ..StreamFailure::default()
@@ -1289,6 +1347,8 @@ pub(super) fn run(
                         break;
                     }
                 };
+                replace = false;
+                replace_after = Some(now + REPLACE_RETRY);
                 match Session::start(&transport, plan) {
                     Ok(session) => sessions.push(session),
                     Err(start) => {
@@ -1307,14 +1367,12 @@ pub(super) fn run(
                                 .store(false, std::sync::atomic::Ordering::Release);
                             let _ = waiting.socket.shutdown(std::net::Shutdown::Both);
                         }
-                        replace = false;
                         failures = failures.saturating_add(1);
                         start_after = Some(now + session_backoff(failures));
                         break;
                     }
                 }
             }
-            replace = false;
             let session = sessions.last_mut().unwrap();
             let Some(waiting) = queued.pop_front() else {
                 break;
@@ -1369,18 +1427,18 @@ pub(super) fn run(
         let mut wake = accept_after
             .into_iter()
             .chain(start_after.filter(|_| !queued.is_empty() || replace))
+            .chain(replace_after.filter(|_| stranded))
             .chain(
                 sessions
                     .iter()
                     .filter(|session| {
                         session.greeting == Greeting::Accepted
-                            && !session.retiring
-                            && !session.idle()
+                            && (session.ping.is_some() || !session.idle())
                     })
-                    .map(|session| {
-                        session
-                            .ping
-                            .map_or(session.next_ping, |(_, sent)| sent + PING_DEADLINE)
+                    .filter_map(|session| match session.ping {
+                        None => Some(session.next_ping),
+                        Some(_) if session.retiring => session.silent_at().filter(|&at| at > now),
+                        Some((_, sent)) => Some(sent + PING_DEADLINE),
                     }),
             )
             // A session that has yet to reach the device, by when it must.
@@ -1390,12 +1448,8 @@ pub(super) fn run(
                     .filter(|session| !session.retiring)
                     .filter_map(Session::reach_by),
             )
-            // A replaced session, by when it lets its connections go.
-            .chain(sessions.iter().enumerate().filter_map(|(index, session)| {
-                session
-                    .replaced_at(&sessions[index + 1..], now)
-                    .map(|at| at.max(now))
-            }))
+            // An outlived session, by when it lets its connections go.
+            .chain(sessions.iter().filter_map(Session::lets_go_at))
             // Recheck carriers that are still settling shortly.
             .chain(
                 ending
@@ -1502,13 +1556,13 @@ pub(super) fn run(
         // A retiring session ends once nothing uses it, or once another
         // reaches the device that it no longer does.
         let now = Instant::now();
-        for (index, session) in sessions.iter().enumerate() {
+        for index in 0..sessions.len() {
+            let (older, newer) = sessions.split_at_mut(index + 1);
+            let session = &mut older[index];
+            session.compare(newer, now);
             if session.retiring && session.idle() {
                 ended.insert(index);
-            } else if session
-                .replaced_at(&sessions[index + 1..], now)
-                .is_some_and(|at| now >= at)
-            {
+            } else if session.lets_go_at().is_some_and(|at| now >= at) {
                 tracing::info!(
                     device = transport.device.name,
                     "the device answers on another session; ending the connections of the silent one"
