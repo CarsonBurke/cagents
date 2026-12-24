@@ -14694,7 +14694,7 @@ async fn cancelling_from_the_panel_stops_the_running_hook() {
             },
             amend: false,
             amends: None,
-            branch: None,
+            shown: None,
         },
         |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
     );

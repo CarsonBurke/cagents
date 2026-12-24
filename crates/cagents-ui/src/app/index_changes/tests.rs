@@ -1,6 +1,6 @@
 use super::super::tests::{context_inspector_test_app, install_panel, source_control};
 use super::*;
-use crate::repository::RepoPath;
+use crate::repository::{HeadState, InProgressOperation, Oid, OperationKind, RepoPath, ShownStep};
 
 fn selection(path: &str) -> Vec<PathSelection> {
     vec![PathSelection::new(RepoPath::parse(path).unwrap())]
@@ -166,6 +166,46 @@ fn an_amend_keeps_to_the_commit_its_message_was_written_for() {
 
     head(&mut app, &second);
     assert_eq!(app.commit_to_amend(&key).unwrap().as_str(), first);
+}
+
+/// An agent may switch branches or continue a rebase before the click arrives.
+#[test]
+fn a_commit_and_a_continue_say_what_the_panel_showed() {
+    let (mut app, key) = panel();
+    let oid = "1111111111111111111111111111111111111111";
+    let detached = HeadState::Detached {
+        oid: Oid::parse_object(oid).unwrap(),
+    };
+    let source = app.sidebar_model.source_control.as_mut().unwrap();
+    source.head = detached.clone();
+    source.head_oid = Some(oid.into());
+    source.operation = Some(InProgressOperation {
+        kind: OperationKind::Rebase,
+        pending_commit: false,
+        sequence: false,
+        subject: None,
+        progress: Some((2, 5)),
+        message: None,
+    });
+    let RepositoryRequest::Commit { shown, amends, .. } =
+        app.commit_request(&key, "Subject".into(), false)
+    else {
+        panic!("a commit");
+    };
+    assert_eq!(shown, Some(detached));
+    assert_eq!(amends, None);
+    let RepositoryRequest::Continue { shown, .. } =
+        app.continue_request(&key, OperationKind::Rebase, None)
+    else {
+        panic!("a continue");
+    };
+    assert_eq!(
+        shown,
+        Some(ShownStep {
+            head: Some(oid.into()),
+            progress: Some((2, 5)),
+        })
+    );
 }
 
 #[test]

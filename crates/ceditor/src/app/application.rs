@@ -1423,15 +1423,11 @@ impl Application for Editor {
                                 .tab(id)
                                 .map(|tab| tab.navigation.commit_message().to_owned())
                                 .unwrap_or_default();
-                            // As Git prepared it, Git uses it unasked.
-                            let message = self
+                            let message = (kind == OperationKind::Rebase).then(|| draft.clone());
+                            let shown = self
                                 .tab(id)
-                                .filter(|_| kind == OperationKind::Rebase)
-                                .and_then(|tab| {
-                                    let key = tab.navigation.active_worktree()?;
-                                    tab.navigation.written_message_for(key)
-                                })
-                                .map(str::to_owned);
+                                .and_then(|tab| tab.sidebar.source_control.as_ref())
+                                .and_then(SourceControlModel::shown_step);
                             self.git_step(
                                 id,
                                 MutationKind::Continue,
@@ -1440,6 +1436,7 @@ impl Application for Editor {
                                     HistoryMutations::new(service).continue_operation(
                                         root,
                                         kind,
+                                        shown.as_ref(),
                                         message.as_deref(),
                                         &CancellationToken::default(),
                                     )
@@ -1505,9 +1502,10 @@ impl Application for Editor {
                             let shown = self.tab(id).and_then(|tab| {
                                 let source = tab.sidebar.source_control.as_ref()?;
                                 let amends = tab.navigation.commit_to_amend(source);
-                                Some((amends.filter(|_| amend), source.branch.clone()))
+                                Some((amends.filter(|_| amend), source.head.clone()))
                             });
-                            let (amends, branch) = shown.unwrap_or_default();
+                            let (amends, head) = shown.unzip();
+                            let amends = amends.flatten();
                             let Some(worktree) = self.begin_mutation(id, MutationKind::Commit)
                             else {
                                 return Task::none();
@@ -1520,7 +1518,7 @@ impl Application for Editor {
                                         &CommitRequest { worktree, message },
                                         amend,
                                         amends.as_ref(),
-                                        branch.as_ref(),
+                                        head.as_ref(),
                                         &CancellationToken::default(),
                                     )
                                 })
@@ -1809,7 +1807,8 @@ impl Application for Editor {
                     // Asked only where it can be answered; otherwise the
                     // refusal is reported instead of vanishing unseen.
                     if self.modal_open() || self.active != Some(id) {
-                        let refusal = MutationFailure::ConflictMarkers { paths }.to_string();
+                        let refusal =
+                            sidebar::failure_text(&MutationFailure::ConflictMarkers { paths });
                         return self.finish_mutation(id, Some(refusal));
                     }
                     let finished = self.finish_mutation(id, None);
@@ -1843,15 +1842,18 @@ impl Application for Editor {
                 Message::Mutation(id, result) => {
                     let notice = match result {
                         Ok(MutationOutcome::Applied { .. }) => None,
-                        Ok(MutationOutcome::NotApplied { failure }) => Some(failure.to_string()),
+                        Ok(MutationOutcome::NotApplied { failure }) => {
+                            Some(sidebar::failure_text(&failure))
+                        }
                         Ok(MutationOutcome::OutcomeUnknown { failure }) => {
-                            Some(format!("Git outcome is uncertain: {failure}"))
+                            let why = sidebar::failure_text(&failure);
+                            Some(format!("Git outcome is uncertain: {why}"))
                         }
                         Ok(MutationOutcome::PartiallyApplied { failures, .. }) => Some(format!(
                             "Some paths were not changed: {}",
                             failures
                                 .iter()
-                                .map(ToString::to_string)
+                                .map(sidebar::failure_text)
                                 .collect::<Vec<_>>()
                                 .join("; ")
                         )),

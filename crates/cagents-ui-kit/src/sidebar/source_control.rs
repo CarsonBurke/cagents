@@ -121,6 +121,7 @@ impl SourceControlModel {
             folder,
             branch: None,
             detached: false,
+            head: HeadState::Unknown,
             head_oid: None,
             unborn: false,
             upstream: None,
@@ -235,6 +236,7 @@ impl SourceControlModel {
         Self {
             data_state: SidebarDataState::Ready,
             detached: matches!(snapshot.status.head, HeadState::Detached { .. }),
+            head: snapshot.status.head.clone(),
             head_oid,
             unborn,
             upstream: upstream_push_target(snapshot),
@@ -718,6 +720,15 @@ impl SourceControlModel {
             && self.staged_count == 0
     }
 
+    /// The step the operation in progress is shown at.
+    pub fn shown_step(&self) -> Option<crate::repository::ShownStep> {
+        let operation = self.operation.as_ref()?;
+        Some(crate::repository::ShownStep {
+            head: self.head_oid.as_deref().map(str::to_owned),
+            progress: operation.progress,
+        })
+    }
+
     /// Whether the commit box commits through `--continue` rather than
     /// `git commit`. A rebase step is committed by the rebase, which keeps
     /// the replayed commit's author, and then goes on to the next step; so
@@ -1064,9 +1075,8 @@ impl Cause {
             _ => return Self::said(failure.to_string()),
         }
         let refusal = push_refusal(&lines);
-        if git_exited
-            && refusal.is_none()
-            && let Some(remedy) = crate::repository::git_remedy(&lines)
+        if refusal.is_none()
+            && let Some(remedy) = crate::repository::git_remedy(failure)
         {
             return Self {
                 output: Some(lines.join("\n")),
@@ -1113,6 +1123,11 @@ impl Cause {
             behind,
         }
     }
+}
+
+/// Why a mutation failed, for a surface that has its own words for which one.
+pub fn failure_text(failure: &crate::repository::MutationFailure) -> String {
+    Cause::of(failure).summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

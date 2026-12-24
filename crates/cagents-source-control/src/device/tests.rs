@@ -356,7 +356,7 @@ fn source_control_requests_are_answered_by_the_devices_git() {
         },
         amend: false,
         amends: None,
-        branch: None,
+        shown: None,
     });
     let RepositoryReply::Commit(CommitOutcome::Created { oid, warnings }) = commit else {
         panic!("expected a created commit, got {commit:?}");
@@ -559,7 +559,7 @@ fn a_device_github_request_runs_under_a_deadline() {
         },
         amend: false,
         amends: None,
-        branch: None,
+        shown: None,
     };
     let commit = DeadlineExecutor::for_request(&commit).unwrap();
     let budget = commit

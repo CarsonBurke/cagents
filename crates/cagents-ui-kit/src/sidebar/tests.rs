@@ -7859,15 +7859,10 @@ fn commit_messages_come_back_for_the_checkout_they_were_written_for() {
     state.adopt_operation_message(&merging);
     assert_eq!(state.commit_message(), "Merge branch 'side'");
     assert!(state.unsent_commits().is_empty(), "still Git's own");
-    assert_eq!(state.written_message_for(&main_key()), None);
     state.apply(&SidebarAction::CommitMessageChanged {
         key: main_key(),
         message: "Merge side\n\nKeeps both.".into(),
     });
-    assert_eq!(
-        state.written_message_for(&main_key()),
-        Some("Merge side\n\nKeeps both.")
-    );
     state.sync_active_worktree(&model, &focus_on(&fix_key()));
     let mut last = SourceControlModel::ready(fix_key(), &snapshot());
     last.head_oid = Some("1".repeat(40).into());

@@ -743,6 +743,44 @@ impl Cagents {
             .commit_to_amend(self.source_control_model(key)?)
     }
 
+    /// The commit of what is staged in `key`'s checkout, held to what the
+    /// panel shows of it.
+    pub(super) fn commit_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        message: String,
+        amend: bool,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: key.canonical_path.clone(),
+                message,
+            },
+            amend,
+            amends: self.commit_to_amend(key).filter(|_| amend),
+            shown: self
+                .source_control_model(key)
+                .map(|source| source.head.clone()),
+        }
+    }
+
+    /// The `--continue` of the step the panel shows `key`'s checkout at.
+    pub(super) fn continue_request(
+        &self,
+        key: &ActiveWorktreeKey,
+        kind: crate::repository::OperationKind,
+        message: Option<String>,
+    ) -> RepositoryRequest {
+        RepositoryRequest::Continue {
+            worktree: key.canonical_path.clone(),
+            kind,
+            message,
+            shown: self
+                .source_control_model(key)
+                .and_then(SourceControlModel::shown_step),
+        }
+    }
+
     /// Reads the last commit's message for a draft that is to amend it and
     /// has none of its own.
     pub(super) fn load_amended_message(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {

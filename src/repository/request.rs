@@ -56,10 +56,10 @@ pub enum RepositoryRequest {
         /// made since, isn't amended. A device from before this ignores it.
         #[serde(default)]
         amends: Option<Oid>,
-        /// The branch the person saw checked out: nothing is committed to
-        /// another. A device from before this ignores it.
+        /// What the person saw checked out: nothing is committed to another
+        /// branch. A device from before this ignores it.
         #[serde(default)]
-        branch: Option<ValidatedBranchName>,
+        shown: Option<HeadState>,
     },
     Push(PushRequest),
     /// [`RepositoryService::push_commit`]. A device from before this refuses
@@ -76,6 +76,10 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         kind: OperationKind,
         message: Option<String>,
+        /// The step the person saw, and wrote `message` for. A device from
+        /// before this ignores it.
+        #[serde(default)]
+        shown: Option<ShownStep>,
     },
     Skip {
         worktree: PathBuf,
@@ -707,6 +711,10 @@ mod tests {
                 worktree: "/srv/demo".into(),
                 kind: OperationKind::Rebase,
                 message: Some("resolved".into()),
+                shown: Some(ShownStep {
+                    head: None,
+                    progress: Some((2, 5)),
+                }),
             },
         ];
         for request in requests {

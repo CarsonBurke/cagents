@@ -246,8 +246,10 @@ impl Change for Desk {
                 request,
                 amend: false,
                 amends: None,
-                branch: _,
+                shown: Some(shown),
             } => {
+                let branch = git(&request.worktree, &["symbolic-ref", "--short", "HEAD"]);
+                assert_eq!(shown.branch(), Some(branch.as_str()));
                 let commit = service
                     .git_literal_mutation(&request.worktree, ["commit", "--quiet", "--message"])
                     .arg(&request.message);

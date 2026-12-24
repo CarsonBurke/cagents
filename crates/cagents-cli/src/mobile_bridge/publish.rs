@@ -775,7 +775,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             },
             amend: false,
             amends: None,
-            branch: Some(standing.branch.clone()),
+            shown: Some(standing.snapshot.status.head.clone()),
         };
         let outcome = self
             .reader
@@ -1029,8 +1029,14 @@ impl<R: Repository + Change> Steps<'_, R> {
             .map_err(|error| unsure("pushed it", &error))?;
         let place = format!("{}/{}", push.offer.remote, push.offer.remote_branch);
         match outcome {
-            PushOutcome::Pushed { .. } => Ok(api::WorkDone {
-                text: format!("Pushed to {place}."),
+            PushOutcome::Pushed { warnings, .. } => Ok(api::WorkDone {
+                text: match warnings.first() {
+                    None => format!("Pushed to {place}."),
+                    Some(warning) => format!(
+                        "Pushed to {place}, but Git couldn't note that the branch follows it: {}",
+                        reason(warning)
+                    ),
+                },
                 url: None,
             }),
             PushOutcome::NotPushed { failure } => Err(unavailable(&format!(
@@ -1340,14 +1346,15 @@ fn described(range: &WorkRange) -> (String, String) {
 fn reason(failure: &MutationFailure) -> String {
     match failure {
         MutationFailure::Process(process) => {
-            if let Some(remedy) = git_remedy(&process.output_lines()) {
-                return remedy;
-            }
             let said = process.stderr_excerpt(MAX_READ_REASON);
-            if said.trim().is_empty() {
+            let said = if said.trim().is_empty() {
                 process.reported_detail()
             } else {
                 ending(&said)
+            };
+            match git_remedy(process) {
+                Some(remedy) => format!("{remedy}\n\n{said}"),
+                None => said,
             }
         }
         failure => failure.to_string(),

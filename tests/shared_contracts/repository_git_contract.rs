@@ -27,9 +27,9 @@ use cagents::repository::{
     HistoryRequest, HistoryRevision, InProgressOperation, IndexPatchRequest, MutationFailure,
     MutationLocks, MutationOutcome, Oid, OperationKind, PathSelection, ProcessExecutor,
     ProcessFailure, ProcessFailureKind, ProcessOutput, PullRequestFetch, PushOutcome, PushRequest,
-    PushTarget, RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, SnapshotDigest,
-    SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor, TrackingState,
-    UnstageRequest, ValidatedBranchName, ValidatedRefName,
+    PushTarget, RemoteSideRef, RepoPath, RepositoryService, RepositorySnapshot, ShownStep,
+    SnapshotDigest, SnapshotOptions, SnapshotRead, StageRequest, SystemProcessExecutor,
+    TrackingState, UnstageRequest, ValidatedBranchName, ValidatedRefName,
 };
 use cagents_source_control::{HistoryMutations, Index};
 
@@ -6718,6 +6718,7 @@ fn abort_restores_the_pre_merge_state_and_continue_finishes_a_rebase() {
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
+            None,
             Some("theirs, reworded\n\nWith a body."),
             &cancel,
         )
@@ -6799,7 +6800,17 @@ fn a_skip_that_would_throw_changes_away_is_refused() {
     };
     let (_, theirs) = diverged(&fixture);
     fixture.write("h.txt", b"base\n");
-    fixture.commit_all("another file");
+    let sub = fixture.work().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fixture.run(&sub, &["init", "--quiet", "-b", "main", "."]);
+    let commit_in_sub = || {
+        fixture.run(
+            &sub,
+            &["commit", "--quiet", "--allow-empty", "-m", "nested"],
+        );
+    };
+    commit_in_sub();
+    fixture.commit_all("another file and a submodule");
     let service = fixture.service();
     let skip = |kind| {
         HistoryMutations::new(&service)
@@ -6826,6 +6837,8 @@ fn a_skip_that_would_throw_changes_away_is_refused() {
     assert_eq!(read("h.txt"), b"an agent's edit\n");
     fixture.git_in_work(&["checkout", "--", "h.txt"]);
     fixture.write("untracked.txt", b"stays\n");
+    // What a submodule has checked out stays as it is through a reset.
+    commit_in_sub();
     let skipped = skip(OperationKind::Rebase);
     assert!(
         matches!(skipped, MutationOutcome::Applied { .. }),
@@ -6894,22 +6907,20 @@ fn a_file_in_conflict_by_now_is_not_unstaged() {
     assert_eq!(fixture.text(&["ls-files", "--stage"]), before);
 }
 
-/// An agent may switch the checkout's branch between the panel showing one
-/// and the person committing to it.
+/// An agent may switch what is checked out between the panel showing it and
+/// the person committing to it.
 #[test]
 fn a_commit_goes_only_to_the_branch_that_was_shown() {
     let Some(fixture) = Fixture::new() else {
         return;
     };
-    fixture.write("f.txt", b"base\n");
-    fixture.commit_all("base");
-    let shown = ValidatedBranchName::parse("main").unwrap();
-    fixture.git_in_work(&["checkout", "--quiet", "-b", "another"]);
-    fixture.write("f.txt", b"edited\n");
-    fixture.git_in_work(&["add", "f.txt"]);
-    let before = fixture.head();
     let service = fixture.service();
-    let commit = || {
+    let cancel = CancellationToken::new();
+    let head = || {
+        let snapshot = service.snapshot(&fixture.work(), &cancel);
+        snapshot.expect("snapshot").status.head
+    };
+    let commit = |shown: &HeadState| {
         HistoryMutations::new(&service)
             .commit_shown(
                 &CommitRequest {
@@ -6918,27 +6929,129 @@ fn a_commit_goes_only_to_the_branch_that_was_shown() {
                 },
                 false,
                 None,
-                Some(&shown),
-                &CancellationToken::new(),
+                Some(shown),
+                &cancel,
             )
             .expect("commit")
     };
-    let refused = commit();
-    assert!(
-        matches!(
-            &refused,
-            CommitOutcome::NotCreated {
-                failure: MutationFailure::Rejected { reason }
-            } if reason.contains("main is no longer checked out")
-        ),
-        "{refused:?}"
-    );
-    assert_eq!(fixture.head(), before);
-    fixture.git_in_work(&["checkout", "--quiet", "main"]);
-    let created = commit();
+    let refused = |shown: &HeadState, says: &str| {
+        let before = fixture.text(&["for-each-ref"]);
+        let outcome = commit(shown);
+        assert!(
+            matches!(
+                &outcome,
+                CommitOutcome::NotCreated {
+                    failure: MutationFailure::Rejected { reason }
+                } if reason.contains(says)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(fixture.text(&["for-each-ref"]), before);
+    };
+    let edit = |contents: &[u8]| {
+        fixture.write("f.txt", contents);
+        fixture.git_in_work(&["add", "f.txt"]);
+    };
+
+    edit(b"first\n");
+    let unborn = head();
+    assert!(matches!(unborn, HeadState::Unborn { .. }), "{unborn:?}");
+    fixture.git_in_work(&["symbolic-ref", "HEAD", "refs/heads/elsewhere"]);
+    refused(&unborn, "main is no longer checked out; elsewhere is");
+    fixture.git_in_work(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let created = commit(&unborn);
     assert!(
         matches!(created, CommitOutcome::Created { .. }),
         "{created:?}"
+    );
+
+    let main = head();
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "another"]);
+    edit(b"second\n");
+    refused(&main, "main is no longer checked out; another is");
+    fixture.git_in_work(&["checkout", "--quiet", "--detach"]);
+    refused(&main, "no other branch is");
+    let detached = head();
+    assert!(
+        matches!(detached, HeadState::Detached { .. }),
+        "{detached:?}"
+    );
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    refused(&detached, "main is");
+    // A commit an agent made on the branch since is no reason to refuse.
+    fixture.git_in_work(&["commit", "--quiet", "--message", "an agent's"]);
+    edit(b"third\n");
+    let created = commit(&main);
+    assert!(
+        matches!(created, CommitOutcome::Created { .. }),
+        "{created:?}"
+    );
+}
+
+/// The message box holds the message of the step that was shown. An agent may
+/// have continued to the next one, which that message isn't about.
+#[test]
+fn a_continue_is_for_the_step_that_was_shown() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("f.txt", b"base\n");
+    fixture.commit_all("base");
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "side"]);
+    fixture.write("f.txt", b"side one\n");
+    fixture.commit_all("side one");
+    fixture.write("f.txt", b"side two\n");
+    fixture.commit_all("side two");
+    fixture.git_in_work(&["checkout", "--quiet", "main"]);
+    fixture.write("f.txt", b"main\n");
+    fixture.commit_all("main");
+    fixture.git_in_work(&["checkout", "--quiet", "side"]);
+    fixture.run_failing(&fixture.work(), &["rebase", "main"]);
+    let step = || ShownStep {
+        head: Some(fixture.head().as_str().to_owned()),
+        progress: operation(&fixture).and_then(|operation| operation.progress),
+    };
+    let go_on = |shown: &ShownStep, message: &str| {
+        fixture.write("f.txt", message.as_bytes());
+        fixture.git_in_work(&["add", "f.txt"]);
+        HistoryMutations::new(&fixture.service())
+            .continue_operation(
+                &fixture.work(),
+                OperationKind::Rebase,
+                Some(shown),
+                Some(message),
+                &CancellationToken::new(),
+            )
+            .expect("continue")
+    };
+    let first = step();
+    assert_eq!(first.progress, Some((1, 2)));
+    let continued = go_on(&first, "one, reworded");
+    assert!(
+        matches!(continued, MutationOutcome::Applied { .. }),
+        "{continued:?}"
+    );
+    let second = step();
+    assert_eq!(second.progress, Some((2, 2)));
+    let refused = go_on(&first, "one, again");
+    assert!(
+        matches!(
+            &refused,
+            MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected { reason }
+            } if reason.contains("has moved on")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(step(), second);
+    let continued = go_on(&second, "two, reworded");
+    assert!(
+        matches!(continued, MutationOutcome::Applied { .. }),
+        "{continued:?}"
+    );
+    assert_eq!(
+        fixture.text(&["log", "--format=%s", "-3"]),
+        "two, reworded\none, reworded\nmain"
     );
 }
 
@@ -6983,7 +7096,7 @@ fn a_publish_that_could_not_record_its_upstream_says_so() {
     let [MutationFailure::Process(failure)] = warnings.as_slice() else {
         panic!("{warnings:?}");
     };
-    let remedy = cagents::repository::git_remedy(&failure.output_lines());
+    let remedy = cagents::repository::git_remedy(failure);
     assert!(
         remedy
             .as_deref()
@@ -6992,6 +7105,50 @@ fn a_publish_that_could_not_record_its_upstream_says_so() {
     );
     fs::remove_file(&lock).unwrap();
     assert_eq!(publish(), []);
+}
+
+/// A clone of one branch keeps no tracking branch for another, which `git
+/// branch --set-upstream-to` insists on.
+#[test]
+fn a_commit_published_from_a_single_branch_clone_is_followed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("a.txt", b"one\n");
+    let first = fixture.commit_all("initial");
+    let origin = fixture.origin();
+    fixture.git_in_work(&["remote", "add", "origin", origin.to_str().unwrap()]);
+    fixture.git_in_work(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/main:refs/remotes/origin/main",
+    ]);
+    fixture.git_in_work(&["checkout", "--quiet", "-b", "feature"]);
+    let feature = ValidatedBranchName::parse("feature").unwrap();
+    let outcome = fixture
+        .service()
+        .push_commit(
+            &PushRequest {
+                worktree: fixture.work(),
+                branch: feature.clone(),
+                target: PushTarget::SetUpstream {
+                    remote: "origin".into(),
+                    remote_branch: feature,
+                },
+            },
+            &first,
+            &CancellationToken::new(),
+        )
+        .expect("publish");
+    assert!(
+        matches!(&outcome, PushOutcome::Pushed { warnings, .. } if warnings.is_empty()),
+        "{outcome:?}"
+    );
+    assert_eq!(remote_oid(&fixture, "refs/heads/feature"), first);
+    assert_eq!(
+        fixture.text(&["config", "--get-regexp", r"^branch\.feature\."]),
+        "branch.feature.remote origin\nbranch.feature.merge refs/heads/feature"
+    );
 }
 
 /// A Continue that commits one step and stops at the next step's conflict
@@ -7024,6 +7181,7 @@ fn a_continue_that_stops_at_the_next_conflict_is_progress() {
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
+            None,
             None,
             &CancellationToken::new(),
         )
@@ -7152,6 +7310,7 @@ fn a_continue_with_nothing_staged_leaves_later_messages_alone() {
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
+            None,
             Some("the box's message"),
             &CancellationToken::new(),
         )
@@ -7246,6 +7405,7 @@ fn a_continue_that_stops_for_another_reason_says_why() {
         .continue_operation(
             &fixture.work(),
             OperationKind::Rebase,
+            None,
             None,
             &CancellationToken::new(),
         )

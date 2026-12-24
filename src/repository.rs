@@ -1765,6 +1765,14 @@ pub struct DiscardRequest {
     pub confirmed: bool,
 }
 
+/// Where a stopped rebase, cherry-pick or revert was as a person saw it. Each
+/// step it commits moves `HEAD`; one a rebase drops only moves its count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownStep {
+    pub head: Option<String>,
+    pub progress: Option<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitRequest {
     pub worktree: PathBuf,

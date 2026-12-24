@@ -2133,6 +2133,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .map(|operation| operation.map(|operation| operation.kind))
     }
 
+    /// The step the current sequencer operation is at, of how many, where Git
+    /// counts them.
+    pub fn operation_progress(
+        &self,
+        worktree: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(u32, u32)>, RepositoryError> {
+        self.operation_state(worktree, false, cancellation)
+            .map(|operation| operation.and_then(|operation| operation.progress))
+    }
+
     pub(super) fn operation_state(
         &self,
         worktree: &Path,
@@ -2808,13 +2819,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if !request.target.sets_upstream() {
             return Ok(());
         }
-        let Some(branch) = destination.as_str().strip_prefix("refs/heads/") else {
-            return Ok(());
-        };
         // The push is done, so whoever cancelled it still has this done.
         let cancellation = &CancellationToken::new();
         let local = request.branch.as_str();
-        let recorded = |key: &str, value: &str| {
+        let upstream = [
+            ("remote", request.target.remote()),
+            ("merge", destination.as_str()),
+        ];
+        let recorded = |(key, value): (&str, &str)| {
             self.pr_values(
                 &request.worktree,
                 &format!("branch.{local}.{key}"),
@@ -2822,22 +2834,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )
             .is_ok_and(|values| values.last().is_some_and(|last| last == value))
         };
-        if recorded("merge", destination.as_str()) && recorded("remote", request.target.remote()) {
+        if upstream.into_iter().all(recorded) {
             return Ok(());
         }
-        let command = self.git_mutation(
-            &request.worktree,
-            [
-                "branch".to_owned(),
-                format!("--set-upstream-to={}/{branch}", request.target.remote()),
-                local.to_owned(),
-            ],
-        );
-        match self.run(&command, cancellation) {
-            Ok(output) if output.success => Ok(()),
-            Ok(output) => Err(git_failure(&command, output).into()),
-            Err(failure) => Err(failure.into()),
+        // `git branch --set-upstream-to` would need a tracking branch, which a
+        // clone of a single branch keeps for no other.
+        for (key, value) in upstream {
+            let command = self.git_mutation(
+                &request.worktree,
+                [
+                    "config".to_owned(),
+                    "--replace-all".to_owned(),
+                    format!("branch.{local}.{key}"),
+                    value.to_owned(),
+                ],
+            );
+            match self.run(&command, cancellation) {
+                Ok(output) if output.success => {}
+                Ok(output) => return Err(git_failure(&command, output).into()),
+                Err(failure) => return Err(failure.into()),
+            }
         }
+        Ok(())
     }
 
     /// A slash-containing argument can also name a local repository path.

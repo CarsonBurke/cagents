@@ -903,15 +903,13 @@ impl Cagents {
             SidebarAction::ContinueOperation { key, kind } => {
                 // A rebase step commits with the message in the commit box,
                 // which starts as the stopped commit's own; once the step is
-                // done, that draft is settled as a commit's is. Left as it
-                // started, Git uses it unasked.
-                let draft = &self.sidebar_state;
+                // done, that draft is settled as a commit's is.
                 let (message, revision) = if kind == cagents::repository::OperationKind::Rebase {
-                    let shown = draft.commit_message_for(&key);
-                    (
-                        draft.written_message_for(&key).map(str::to_owned),
-                        draft.submitted_commit_revision(&key, shown, false),
-                    )
+                    let message = self.sidebar_state.commit_message_for(&key).to_owned();
+                    let revision =
+                        self.sidebar_state
+                            .submitted_commit_revision(&key, &message, false);
+                    (Some(message), revision)
                 } else {
                     (None, None)
                 };
@@ -919,11 +917,7 @@ impl Cagents {
                 else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = RepositoryRequest::Continue {
-                    worktree: key.canonical_path.clone(),
-                    kind,
-                    message,
-                };
+                let request = self.continue_request(&key, kind, message);
                 let action = MutationOperation::Continue(Some(kind));
                 self.mutation_task(key, operation, action, request, move |reply| {
                     let outcome = reply.and_then(RepositoryReply::into_mutation);
@@ -986,19 +980,12 @@ impl Cagents {
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Commit, commit_revision) else {
                     return ControlFlow::Break(Task::none());
                 };
-                let request = CommitRequest {
-                    worktree: key.canonical_path.clone(),
-                    message,
-                };
-                let amends = self.commit_to_amend(&key).filter(|_| amend);
-                let branch = self
-                    .source_control_model(&key)
-                    .and_then(|source| source.branch.clone());
+                let request = self.commit_request(&key, message, amend);
                 self.mutation_task(
                     key,
                     operation,
                     MutationOperation::Commit,
-                    RepositoryRequest::Commit { request, amend, amends, branch },
+                    request,
                     |reply| commit_report(reply.and_then(RepositoryReply::into_commit)),
                 )
             }
