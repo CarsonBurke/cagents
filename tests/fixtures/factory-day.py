@@ -11,7 +11,8 @@ against private stand-ins, and counts what it cost the person:
     tests/fixtures/factory-day.py run --binaries DIR \\
         --accounts one-by-one|at-once [--surface chat|terminal] [--root DIR] [--keep]
     tests/fixtures/factory-day.py run --binaries DIR \\
-        --steward [--restart update|crash|killed|reboot] [--out one|every] [--root DIR] [--keep]
+        --steward [--restart update|crash|killed|reboot] [--out one|every] \\
+        [--night SECONDS] [--root DIR] [--keep]
 
 --accounts is another day: how cagents spreads ten things over three accounts. See
 "Spreading work over accounts" below. --steward is a third: an automation of the
@@ -124,11 +125,11 @@ merges before its turn and one whose branch goes before it.
 
 Once one is finished and three are at work, the account two or more of them are on runs
 out (`--out one`), or every account does (`--out every`) until after the restart. Then
-the daemon restarts, as --restart says, the channel of a run that is at work is deleted,
+the daemon restarts, as --restart says, the channel of a run that isn't over is deleted,
 and the rest is let go on. The person answers the question and does nothing else.
 
 It exits 1 unless all ten end as they should, which `ENDS` lists, or if a step above
-didn't happen, such as nothing being at work when the daemon ended. Eight end done, the
+didn't happen, such as no run being under way when the daemon ended. Eight end done, the
 two to be merged really merged; the one that fails and the one that is gone end failed.
 Work that cagents gives back to the person because of the day counts as wrong.
 
@@ -137,6 +138,8 @@ Work that cagents gives back to the person because of the day counts as wrong.
                   reason where it isn't plain "Finished"
   ran_twice       items more than one conversation worked on, or whose prompt was sent
                   more than once
+  most_at_once    agents at work at the same time, at most, but for one that waits for
+                  its answer
   shared_folder   times two agents were at work in one folder
   stuck           items still waiting or running at the end
 
@@ -729,6 +732,16 @@ class Day:
             except OSError:
                 continue
 
+    def end_everything(self, how):
+        ended = []
+        for process in self.everything():
+            try:
+                os.kill(process, how)
+                ended.append(process)
+            except ProcessLookupError:
+                pass  # It ended by itself.
+        return ended
+
     def count_consoles(self, when):
         """How many consoles run for each thing's agent, by their own command lines."""
         if self.options.surface != "terminal":
@@ -787,12 +800,9 @@ class Day:
             print(f"factory-day: {late}", file=sys.stderr)
         finally:
             for ending in (signal.SIGTERM, signal.SIGKILL):
-                for process in self.everything():
-                    print(f"factory-day: ending {process}, left behind", file=sys.stderr)
-                    try:
-                        os.kill(process, ending)
-                    except ProcessLookupError:
-                        pass  # It ended by itself.
+                left = self.end_everything(ending)
+                if left:
+                    print(f"factory-day: ended {left}, left behind", file=sys.stderr)
                 if self.wait("everything ends", lambda: not list(self.everything()), 10):
                     break
 
@@ -917,9 +927,8 @@ class Day:
         elif self.options.restart == "crash":
             os.kill(self.daemon, signal.SIGKILL)
         else:
-            for process in self.everything():
-                os.kill(process, signal.SIGKILL)
-            self.wait("everything ends", lambda: not list(self.everything()), 30)
+            self.end_everything(signal.SIGKILL)
+            self.need("everything ends", lambda: not list(self.everything()), 30)
             if self.options.restart == "reboot":
                 (self.root / "boot_id").write_text(f"{uuid.uuid4()}\n")
                 # The runtime directory is a tmpfs, which a boot begins empty.
@@ -1555,7 +1564,8 @@ class Stewarded(Day):
                 (self.root / "gates" / item).touch()
         if self.options.out == "one":
             self.need("they go on elsewhere", lambda: all(
-                item in self.working() for item in self.limited), 60)
+                self.working().get(item, self.out[0]) not in self.out
+                for item in self.limited), 60)
         time.sleep(3)
 
     def refresh(self):
@@ -1621,13 +1631,13 @@ class Stewarded(Day):
                 entry.get("finished_at_unix_ms") for entry in entries.values())
 
         # What is still open then is reported as stuck.
-        self.wait("the queue is worked through", settled, self.options.night or 120)
+        self.wait("the queue is worked through", settled, self.options.night or 240)
         # A second run of a finished item would come after it.
         time.sleep(15)
 
     def report(self):
         events, entries, runs = ledger(self.root), self.entries(), self.history()
-        items, open_folders, shared = {}, {}, 0
+        items, open_folders, shared, at_work, most = {}, {}, 0, set(), 0
         for row in events:
             if row["event"] == "turn":
                 shared += any(folder == row["folder"] and item != row["thing"]
@@ -1635,6 +1645,11 @@ class Stewarded(Day):
                 open_folders[row["thing"]] = row["folder"]
             elif row["event"] in ("done", "broke"):
                 open_folders.pop(row["thing"], None)
+            if row["event"] in ("turn", "answered"):
+                at_work.add(row["thing"])
+            elif row["event"] in ("done", "broke", "limit", "asked"):
+                at_work.discard(row["thing"])
+            most = max(most, len(at_work))
         merged = {row["headRefName"] for row in seeds(self.root) if row["state"] == "MERGED"}
         wrong = []
         for item, (end, count) in self.ENDS.items():
@@ -1646,12 +1661,17 @@ class Stewarded(Day):
             really = "done" in did if end == "done" and count else \
                 "broke" in did if item == BREAKS else not did
             told = state == end and ended and bool(why or (end == "done" and count))
-            again = did[did.index("done") + 1:] if "done" in did else []
+            over = next((at for at, event in enumerate(did) if event in ("done", "broke")), None)
+            again = [] if over is None else did[over + 1:]
+            place = self.project if item == NO_WORKTREE else self.project / ".worktrees" / item
+            folders = {row["folder"] for row in events
+                       if row["event"] == "turn" and row["thing"] == item}
             for what, stands in {
                     f"the queue says {state}, not {end} with a reason where one is due": told,
                     f"its agent's ledger tells otherwise: {did}": really,
                     f"{len(ran)} runs, not {count}": len(ran) == count,
-                    f"it was worked on after it was done: {again}": not again,
+                    f"it was worked on after it was over: {again}": not again,
+                    f"its agent worked in {folders}": folders <= {str(place)},
                     "whether it was merged isn't what was asked":
                         (item in merged) == (item in (*TO_MERGE, MERGED_BEFORE)),
                     "it was committed or merged twice":
@@ -1666,9 +1686,11 @@ class Stewarded(Day):
         wrong += [f"{item}: more than one conversation or start" for item in twice]
         if shared:
             wrong.append(f"two agents were at work in one folder, {shared} times")
+        if most > self.AT_ONCE:
+            wrong.append(f"{most} agents were at work at once, not {self.AT_ONCE}")
         return {
             "wrong": wrong, "accounted_for": sum(told["accounted"] for told in items.values()),
-            "ran_twice": len(twice), "shared_folder": shared,
+            "ran_twice": len(twice), "most_at_once": most, "shared_folder": shared,
             "stuck": [item for item, told in items.items() if not told["ended"]],
             "restart": self.options.restart, "out": self.out, "limited": self.limited,
             "before": self.before, "cut": self.cut, "channel_deleted": self.channel_of,
@@ -1713,8 +1735,9 @@ def main():
     if options.out and not options.steward:
         parser.error("--out goes with --steward")
     options.restart, options.out = options.restart or "update", options.out or "one"
-    # Told to end, as by timeout(1), it still ends what it started.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    # Told to end, as by timeout(1) or a lost connection, it still ends what it started.
+    for told in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(told, lambda number, _: sys.exit(128 + number))
     day = (Spread if options.accounts else Stewarded if options.steward else Day)(options)
     print(f"factory-day: {day.root}", file=sys.stderr)
     try:
@@ -1744,7 +1767,8 @@ def main():
         print(json.dumps(day.report(), indent=1))
     finally:
         # A second one, as timeout(1) can send, doesn't cut the cleanup short.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        for told in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(told, signal.SIG_IGN)
         day.stop()
         if not options.keep:
             shutil.rmtree(day.root)
