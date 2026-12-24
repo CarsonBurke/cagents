@@ -128,6 +128,18 @@ struct Selection {
     listed_identity: Option<Identity>,
 }
 
+impl Selection {
+    /// Where the chosen conversation is among `rows`.
+    fn position<'a>(&self, mut rows: impl Iterator<Item = &'a Row> + Clone) -> Option<usize> {
+        rows.clone()
+            .position(|row| row.card == self.card)
+            .or_else(|| {
+                let identity = self.listed_identity.as_ref()?;
+                rows.position(|row| row.identity.as_ref() == Some(identity))
+            })
+    }
+}
+
 impl State {
     fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
@@ -2316,17 +2328,15 @@ impl Cagents {
         state
             .rows
             .sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
-        let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
+        let chosen = selected
+            .as_ref()
+            .and_then(|selection| selection.position(state.rows.iter()));
+        let (visible, counts) =
+            resume_matches(&state.rows, &state.query, state.scope.as_ref(), chosen);
         state.visible = visible;
         state.counts = counts;
         state.selected = selected.and_then(|selection| {
-            let visible_rows = || state.visible.iter().map(|&index| &state.rows[index]);
-            visible_rows()
-                .position(|row| row.card == selection.card)
-                .or_else(|| {
-                    let identity = selection.listed_identity.as_ref()?;
-                    visible_rows().position(|row| row.identity.as_ref() == Some(identity))
-                })
+            selection.position(state.visible.iter().map(|&index| &state.rows[index]))
         });
     }
 
@@ -2387,7 +2397,8 @@ impl Cagents {
         let state = &mut self.resume_ui;
         state.results.reset();
         state.selected = None;
-        let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
+        let (visible, counts) =
+            resume_matches(&state.rows, &state.query, state.scope.as_ref(), None);
         state.visible = visible;
         state.counts = counts;
     }
@@ -3971,17 +3982,28 @@ fn missing_transcript_withdrawn(title: &str) -> String {
 }
 
 /// The rows `query` matches, best first, among those `scope` admits, and how
-/// many it matches at each reach.
-fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usize>, [usize; 3]) {
+/// many it matches at each reach. The row `chosen` stays listed though chats
+/// that have the word were found since.
+fn resume_matches(
+    rows: &[Row],
+    query: &str,
+    scope: Option<&Scope>,
+    chosen: Option<usize>,
+) -> (Vec<usize>, [usize; 3]) {
     let query = Query::new(query);
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter_map(|(index, row)| Some((query.fit(&row.keys)?, index)))
         .collect::<Vec<_>>();
+    let chosen = ranked
+        .iter()
+        .copied()
+        .find(|(_, index)| Some(*index) == chosen);
     // Before the scope, so that a chat elsewhere that has the word is pointed
     // to rather than one here that only has its letters.
     keep_written(&mut ranked, |(fit, _)| *fit);
+    let kept = chosen.filter(|chosen| !ranked.contains(chosen));
     let mut counts = [0; 3];
     ranked.retain(|(_, index)| {
         let directory = &rows[*index].directory;
@@ -3996,6 +4018,14 @@ fn resume_matches(rows: &[Row], query: &str, scope: Option<&Scope>) -> (Vec<usiz
         }
         scope.admits(scope.reach, directory)
     });
+    if let Some(kept) = kept {
+        let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
+        if scope.is_none_or(|scope| scope.admits(reach, &rows[kept.1].directory)) {
+            // Only here: looking elsewhere lists the rows anew, without it.
+            counts[reach.index()] += 1;
+            ranked.push(kept);
+        }
+    }
     // Stable, so equally good matches stay newest first.
     ranked.sort_by_key(|(fit, _)| *fit);
     (ranked.into_iter().map(|(_, index)| index).collect(), counts)
