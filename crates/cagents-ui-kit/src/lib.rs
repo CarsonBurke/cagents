@@ -23,7 +23,6 @@ use cagents_window_store as persistence;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
-pub mod agents_ui;
 pub mod automation_ui;
 pub mod candidates_ui;
 pub mod capability;
@@ -97,6 +96,7 @@ mod tooltip_audit;
 pub mod ui_controls;
 pub mod ui_memory;
 pub mod ui_trace;
+pub mod usage_limit;
 pub mod window_system;
 pub mod work_ui;
 pub mod workspace;

@@ -192,7 +192,6 @@ impl Cagents {
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
         projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
-        projection_stage!("agents_pane", self.sync_agents_panes());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
         // must not show the last binding for a frame.
@@ -1083,9 +1082,6 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
             return "Candidates";
         }
-        if card.kind == CardKind::Work && self.work_ui.shows_agents() {
-            return "Agents";
-        }
         // So is the Automations pane while it shows Commands.
         if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
             return "Commands";
@@ -1315,7 +1311,6 @@ impl Cagents {
                     self.work_ui.reset();
                     self.worktrees_ui.reset();
                     self.candidates_ui.reset();
-                    self.agents_ui.reset();
                 }
                 CardRuntime::Loading
                 | CardRuntime::Failed(_)

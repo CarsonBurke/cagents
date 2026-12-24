@@ -57,12 +57,6 @@ impl Cagents {
                 starting: "Loading candidates…",
                 unavailable: "Candidates unavailable",
             },
-            Some(CardKind::Work) if self.work_ui.shows_agents() => CardLabels {
-                type_label: "Agents",
-                icon: Icon::Agent,
-                starting: "Loading agents…",
-                unavailable: "Agents unavailable",
-            },
             _ => card_kind_labels(kind),
         }
     }

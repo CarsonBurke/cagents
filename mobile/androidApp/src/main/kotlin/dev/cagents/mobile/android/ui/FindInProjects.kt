@@ -88,7 +88,7 @@ internal class Finding(query: String = "", state: AgentState? = null, private va
     }
 }
 
-/** A state by the words of the desktop's Agents page. */
+/** A state by the words its chip shows. */
 internal fun agentStateLabel(state: AgentState): String = when (state) {
     AgentState.NeedsYou -> "Needs you"
     AgentState.NotFinished -> "Not finished"

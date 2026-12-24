@@ -2,8 +2,8 @@
 //! nothing else does.
 //!
 //! A chat has one title, which [`ChatNames`] picks for every place that shows
-//! it: its tab, the sidebar, Resume, notifications, the Agents page, the
-//! `cagents` listings and the phone. The first of these it has:
+//! it: its tab, the sidebar, Resume, notifications, the `cagents` listings and
+//! the phone. The first of these it has:
 //!
 //! 1. the name the person gave its pane, else the name an agent gave it;
 //! 2. the name the person gave the channel, for the channel's first chat;

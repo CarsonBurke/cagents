@@ -47,10 +47,6 @@ impl Unfinished {
             .filter(|chat| chat.provider == session.launch.provider)
     }
 
-    pub(in crate::app) fn settled(&self) -> &HashSet<TerminalId> {
-        &self.settled
-    }
-
     /// What the chat `card` shows left unfinished: itself, or an earlier
     /// session of its conversation. A terminal has only a disconnected console.
     pub(in crate::app) fn fact(&self, card: &CardState) -> Option<&Fact> {
