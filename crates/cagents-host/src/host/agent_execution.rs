@@ -2618,6 +2618,14 @@ pub(super) fn give_up_unsent(host: &SharedHost, run: &Run, why: String) -> Resul
     Ok(())
 }
 
+/// The refusal of a caller reading the status of another owner's agent. Its
+/// conversation is readable without owning it, so the refusal says how.
+fn unowned_status(agent: AgentId) -> String {
+    format!(
+        "This caller does not own the agent, so it can't read its status. `cagents transcript {agent}` reads its conversation"
+    )
+}
+
 pub(super) fn status(
     host: &SharedHost,
     authority: &Authority,
@@ -2628,7 +2636,7 @@ pub(super) fn status(
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry.agent(id)?;
     if agent.origin != origin {
-        return Err("This caller does not own the agent".into());
+        return Err(unowned_status(id));
     }
     let run = registry.standing_agent_run(id)?;
     Ok((agent, run))
@@ -3802,7 +3810,7 @@ pub(super) fn process(
                 (registry.agent(run.agent)?, run)
             };
             if agent.origin != origin {
-                return Err("This caller does not own the agent".into());
+                return Err(unowned_status(agent.id));
             }
             if run.state.is_terminal() {
                 owner_read_end(host, &agent, Some(id));
