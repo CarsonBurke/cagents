@@ -66,8 +66,9 @@ impl GitHubRepoKey {
     }
 
     /// Whether the host, owner and name hold only the characters GitHub allows
-    /// in them, and no more of them. A valid key can hold others, such as spaces and quotes, which
-    /// text for a shell or an agent must not take from it.
+    /// in them, and no more of them. A valid key can hold others, such as
+    /// spaces and quotes, which text for a shell or an agent must not take
+    /// from it.
     pub fn is_plain(&self) -> bool {
         let plain = |value: &str| {
             value
