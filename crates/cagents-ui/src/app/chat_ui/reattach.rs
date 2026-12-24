@@ -1063,7 +1063,8 @@ mod tests {
             };
             app.chat_ui.parked.insert(card, runtime);
             if lost {
-                drop(app.handle_chat_wake(target, Wake::Disconnected("fixture".into())));
+                let wake = Wake::Disconnected("fixture".into());
+                drop(app.handle_chat_ui(Action::Wake(target, wake)));
             }
             assert!(!app.chat_ui.reattach.tracks(card));
 
