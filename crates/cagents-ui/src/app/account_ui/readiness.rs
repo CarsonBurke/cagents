@@ -185,6 +185,7 @@ impl State {
     pub(super) fn begin_discovery(&mut self) -> u64 {
         self.discovery_generation = self.discovery_generation.wrapping_add(1);
         self.discovery_running = true;
+        self.discovery_failed = false;
         self.discovery_generation
     }
 

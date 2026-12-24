@@ -64,8 +64,9 @@ There is also a [Debian package](installation.md#debian-packages) and an
 The window lists the agents and how each stands. You need one that says **Ready**.
 If you already use one in a terminal, it is: cagents uses the sign-in it has.
 
-- **Install** runs the maker's own command in a terminal in the window. When it is
-  done, the terminal closes and the agent's row says **Sign in**.
+- **Install** runs the maker's own command in a terminal in the window. When the
+  agent is found, the terminal closes and its row says what is left, usually
+  **Sign in**. Otherwise the terminal stays open and offers **Try again**.
 - **Sign in** opens the agent's own sign-in, which continues in your browser.
 
 To install one yourself, follow the instructions for

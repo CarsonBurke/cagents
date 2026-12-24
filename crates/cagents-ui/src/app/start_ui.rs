@@ -305,7 +305,7 @@ impl Cagents {
         if page != Some(Page::Scoped) {
             // A sign-in started here is still part of the wait, as an install is.
             if self.start_ui.signing_in.is_none()
-                && !self.account_ui.has_installs()
+                && !self.an_install_is_part_of_the_wait()
                 && self.start_ui.waiting_in.is_some()
             {
                 self.start_ui.waiting_in = None;

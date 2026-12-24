@@ -145,7 +145,9 @@ pub(super) struct State {
     discovery_generation: u64,
     /// Whether the read `discovery_generation` counts has yet to answer.
     discovery_running: bool,
-    /// The installs started in this window whose tab is still open.
+    /// Whether that read's last answer was that it couldn't be done.
+    discovery_failed: bool,
+    /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
     focus_discovery_pending: bool,
@@ -310,6 +312,19 @@ impl State {
     pub(in crate::app) fn found_for_test(&mut self, provider: Provider, found: bool) {
         self.set_cli_for_test(provider, found);
         self.discovery_running = false;
+    }
+
+    /// Answers the look under way: it couldn't be done.
+    #[cfg(test)]
+    pub(in crate::app) fn look_failed_for_test(&mut self) {
+        self.discovery_running = false;
+        self.discovery_failed = true;
+    }
+
+    /// Leaves the open installs to be found, as after a restart.
+    #[cfg(test)]
+    pub(in crate::app) fn forget_installs_for_test(&mut self) {
+        self.installs.clear();
     }
 
     /// `provider`'s own account as it is while its home doesn't exist.
@@ -477,6 +492,7 @@ impl State {
             installed_provisional: false,
             discovery_generation: 0,
             discovery_running: false,
+            discovery_failed: false,
             installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
@@ -2118,8 +2134,6 @@ pub enum Action {
     SendAgainShown(Option<CardId>),
     /// Installs a provider's CLI, in a terminal that shows it.
     Install(Provider),
-    /// Runs the install in `CardId`'s terminal again.
-    InstallAgain(CardId),
     /// The CLI that `CardId`'s terminal installed was found.
     Installed(CardId),
     Tick,

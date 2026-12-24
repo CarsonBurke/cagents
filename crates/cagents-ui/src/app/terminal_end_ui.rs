@@ -78,6 +78,8 @@ pub(super) enum TerminalRelaunch {
     SignInAgain,
     /// An install that brought no agent runs again.
     InstallAgain,
+    /// The agent an install was to bring is looked for again.
+    LookAgain,
     /// A sign-in that worked goes back to the conversation it was for.
     BackToChat,
     /// A sign-in that worked, or that another one has settled, with no
@@ -95,6 +97,7 @@ impl TerminalRelaunch {
             Self::NewTerminal => "Open new terminal",
             Self::SignInAgain => "Try signing in again",
             Self::InstallAgain => "Try again",
+            Self::LookAgain => "Check again",
             Self::BackToChat => "Back to chat",
             Self::Done => "Done",
         }
@@ -125,6 +128,7 @@ impl TerminalRelaunch {
             ),
             Self::SignInAgain => "Start this sign-in over".into(),
             Self::InstallAgain => "Run this install again".into(),
+            Self::LookAgain => "See whether it is there now, without installing again".into(),
             Self::BackToChat => "Close this and go back to the chat you signed in for".into(),
             Self::Done => "Close this tab".into(),
         }
@@ -141,8 +145,9 @@ impl TerminalRelaunch {
             | Self::Resume
             | Self::Choose
             | Self::Restart
-            | Self::SignInAgain => Message::RetryCard(card),
-            Self::InstallAgain => Message::AccountUi(super::account_ui::Action::InstallAgain(card)),
+            | Self::SignInAgain
+            | Self::InstallAgain => Message::RetryCard(card),
+            Self::LookAgain => Message::Start(super::start_ui::Action::CheckAgain(None)),
             Self::BackToChat | Self::Done => {
                 Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
             }
@@ -227,6 +232,11 @@ impl TerminalEndReport {
                 format!("{name} wasn't installed"),
                 "Not finished",
                 TerminalOutcome::Failed,
+            ),
+            InstallEnd::Unknown => (
+                format!("Couldn't check whether {name} was installed"),
+                "Not checked",
+                TerminalOutcome::Unknown,
             ),
         };
         self.headline = headline;
@@ -651,7 +661,8 @@ impl Cagents {
         if let Some((_, end)) = self.install_end(card, session) {
             return match end {
                 InstallEnd::Installed => TerminalRelaunch::Done,
-                InstallEnd::Looking | InstallEnd::Missing => TerminalRelaunch::InstallAgain,
+                InstallEnd::Missing => TerminalRelaunch::InstallAgain,
+                InstallEnd::Looking | InstallEnd::Unknown => TerminalRelaunch::LookAgain,
             };
         }
         if self.completed_terminal_has_native_owner(card) {
@@ -705,7 +716,10 @@ impl Cagents {
                 self.update_terminal_failure(super::terminal_failure::Action::NewTerminal(card))
             }
             TerminalRelaunch::BackToChat | TerminalRelaunch::Done => self.leave_sign_in(card),
-            TerminalRelaunch::InstallAgain => self.install_again(card),
+            TerminalRelaunch::LookAgain => {
+                self.account_ui.look_again();
+                self.locate_accounts()
+            }
             _ => self.retry_card(card),
         }
     }

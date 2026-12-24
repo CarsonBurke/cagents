@@ -81,6 +81,13 @@ pub fn recipe(provider: Provider, mut shell: LaunchRecipe) -> LaunchRecipe {
         shell.program = "/bin/sh".into();
     }
     shell.arguments = arguments(provider).into();
+    // An ordinary terminal here isn't a login, so startup files that attach
+    // `tmux` or start a compositor on one would do it now.
+    shell.unset_environment.extend(
+        super::probe::login_path::LOGIN_SESSION_ENVIRONMENT
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
     // It would otherwise offer to start Codex there, and wait for the answer.
     if provider == Provider::Codex {
         shell
@@ -105,7 +112,6 @@ pub fn installs(recipe: &LaunchRecipe) -> Option<Provider> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn terminal(program: &str) -> LaunchRecipe {
         LaunchRecipe {
@@ -145,9 +151,19 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink(bash, tools.join("bash")).unwrap();
         if let Some(curl) = curl {
-            let path = tools.join("curl");
-            std::fs::write(&path, curl).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Written by another process, as a test forking beside this one
+            // would hold it open for writing, and it couldn't be run.
+            let written = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    r#"umask 077; printf '%s' "$2" > "$1" && /bin/chmod 700 "$1""#,
+                    "install-fixture-curl",
+                ])
+                .arg(tools.join("curl"))
+                .arg(curl)
+                .status()
+                .unwrap();
+            assert!(written.success());
         }
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", &script(Provider::Claude)])

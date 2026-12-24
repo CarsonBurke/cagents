@@ -186,6 +186,58 @@ fn an_install_ends_as_the_agent_is_found_or_not() {
     }
 }
 
+/// An install that ended is judged only by an answer: not by one from before a
+/// restart, nor by a look that failed. Neither runs the installer again.
+#[test]
+fn an_install_nobody_looked_for_is_not_called_missing() {
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::NeedsLogin)]);
+    app.account_ui.set_cli_for_test(Provider::Claude, false);
+    let card = press_install(&mut app, Provider::Claude);
+    app.retire_ended_terminal(card, 0, None, false);
+    app.account_ui.forget_installs_for_test();
+    let end = |app: &Cagents| {
+        let session = app.ended_terminal(card).expect("the ended install");
+        let (_, end) = app.install_end(card, session).expect("an install");
+        (end, app.terminal_relaunch(card, session))
+    };
+    let looking = (
+        account_ui::InstallEnd::Looking,
+        terminal_end_ui::TerminalRelaunch::LookAgain,
+    );
+
+    let _ = app.sync_installs();
+    assert!(app.account_ui.looking_for_test());
+    assert_eq!(end(&app), looking);
+
+    app.account_ui.look_failed_for_test();
+    let _ = app.sync_installs();
+    assert_eq!(
+        end(&app),
+        (
+            account_ui::InstallEnd::Unknown,
+            terminal_end_ui::TerminalRelaunch::LookAgain
+        )
+    );
+    assert!(!app.account_ui.installing(Provider::Claude));
+
+    let _ = app.update(Message::Start(Action::CheckAgain(None)));
+    assert_eq!(end(&app), looking);
+    app.account_ui.found_for_test(Provider::Claude, true);
+    let _ = app.sync_installs();
+    assert_eq!(end(&app).0, account_ui::InstallEnd::Installed);
+}
+
+/// A copy of an install's tab would run the installer again.
+#[test]
+fn an_install_is_not_duplicated() {
+    let mut app = app_with(&[]);
+    let card = press_install(&mut app, Provider::Claude);
+    let panes = app.workspace.order().count();
+    let source = app.card_state(card).cloned().expect("the install's card");
+    let _ = app.duplicate_pane(source);
+    assert_eq!(app.workspace.order().count(), panes);
+}
+
 /// Every agent the page can list has a command to run and a page to read.
 #[test]
 fn every_agent_can_be_installed_as_its_maker_says() {

@@ -337,7 +337,7 @@ pub(in crate::host) fn record_agent_search_path(launch: &mut chat::Launch) {
 pub(in crate::host) fn record_agent_login_path(
     launch: &mut chat::Launch,
 ) -> Result<(), ProtocolError> {
-    let Some(login) = crate::account::probe::shell_search_path() else {
+    let Some(login) = crate::account::probe::current_search_path() else {
         return Ok(());
     };
     let materialized = prepare_native_process_launch(

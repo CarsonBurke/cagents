@@ -601,7 +601,7 @@ pub(super) fn start_publishing(
         && restart_launch.is_none()
         && !saved_history_only
         && session.launch.session_id.is_none()
-        && let Some(login_path) = crate::account::probe::shell_search_path()
+        && let Some(login_path) = crate::account::probe::current_search_path()
         && let Some(path) = combined_login_search_path(&process_launch.recipe, &login_path)
     {
         process_launch

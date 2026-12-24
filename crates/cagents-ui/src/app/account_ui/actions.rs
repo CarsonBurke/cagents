@@ -1565,6 +1565,7 @@ impl Cagents {
                 let snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
+                        self.account_ui.discovery_failed = true;
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
@@ -2413,7 +2414,6 @@ impl Cagents {
                 Task::none()
             }
             Action::Install(provider) => self.install_agent(provider),
-            Action::InstallAgain(card) => self.install_again(card),
             Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {

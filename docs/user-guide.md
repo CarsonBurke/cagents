@@ -38,7 +38,8 @@ chat: **Open folder…**, and the agents with how each stands. An agent
 is **Ready** only once its CLI has confirmed a sign-in recently. Otherwise its
 row has what gets it there: **Sign in**, **Check again**, or **Install**, which
 runs its maker's own command in a terminal you can watch, then looks for the
-agent. Once it is found, that terminal's tab closes and the row says **Sign in**.
+agent. When it is found, the terminal closes and the row says what is left,
+usually **Sign in**. Otherwise the terminal stays open and offers **Try again**.
 Opening a folder with an agent ready starts a chat in it; without one,
 the chat opens as soon as an agent is. The latest saved chats
 are listed there too, if there are any.

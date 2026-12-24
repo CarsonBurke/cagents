@@ -1039,6 +1039,16 @@ impl Cagents {
     }
 
     pub(super) fn duplicate_pane(&mut self, source: CardState) -> Task<Message> {
+        if let CardKind::Terminal(session) = &source.kind
+            && crate::account::install::installs(&session.launch).is_some()
+        {
+            // It would download and run the installer's script once more.
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "An install can't be duplicated. Try again from its own tab.",
+            ));
+            return Task::none();
+        }
         let owner = self.card_worktree(&source).map(Path::to_path_buf);
         // A repository browser keeps its current file in window-local
         // navigation, not in the shared pane recipe. Snapshot the live view

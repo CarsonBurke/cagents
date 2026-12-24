@@ -878,7 +878,7 @@ pub async fn search_path() -> Option<OsString> {
 /// What [`search_path`] would answer now, without waiting for the shell:
 /// this process's own `PATH` until the shell has been asked.
 pub fn current_search_path() -> Option<OsString> {
-    shell_search_path().or_else(|| std::env::var_os("PATH"))
+    shell_search_path().or_else(|| std::env::var_os("PATH").map(with_own_programs))
 }
 
 /// Whether the shell has been asked for its `PATH`, so that
@@ -985,8 +985,10 @@ pub async fn launch_shell_search_path(
             daemon_config.as_deref()
         };
         if path != daemon_path.as_deref() || config != daemon_config.as_deref() {
-            return read_linux_search_path(path.map(OsStr::to_owned), config.map(OsStr::to_owned))
-                .await;
+            let path = path.map(OsStr::to_owned);
+            return read_linux_search_path(path.clone(), config.map(OsStr::to_owned))
+                .await
+                .or_else(|| path.map(with_own_programs));
         }
     }
     if refresh {
@@ -994,7 +996,7 @@ pub async fn launch_shell_search_path(
     } else {
         search_path().await;
     }
-    shell_search_path()
+    shell_search_path().or_else(|| daemon_path.map(with_own_programs))
 }
 
 /// The `PATH` `shell` sets up when started interactively, as a terminal

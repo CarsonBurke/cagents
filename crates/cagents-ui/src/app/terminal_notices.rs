@@ -220,6 +220,18 @@ pub(super) fn sign_in_notice(card: CardId, provider: crate::agent::Provider) -> 
     .with_key(key(card, TerminalTopic::Runtime))
 }
 
+/// Says so of an install that brought no agent, while its tab is out of view.
+pub(super) fn install_notice(card: CardId, provider: crate::agent::Provider) -> TransientNotice {
+    TransientNotice::error(
+        Raised::Asked,
+        format!(
+            "{} wasn't installed. Try again from its tab.",
+            crate::account::install::name(provider)
+        ),
+    )
+    .with_key(key(card, TerminalTopic::Runtime))
+}
+
 fn details(operation: &str, message: &str) -> String {
     format!("{operation}: {message}")
 }

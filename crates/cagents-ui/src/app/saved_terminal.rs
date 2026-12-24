@@ -1056,7 +1056,7 @@ impl Cagents {
             };
             let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
-                .name(if sign_in {
+                .name(if sign_in || install {
                     label
                 } else {
                     "Explicitly relaunch the saved terminal"
