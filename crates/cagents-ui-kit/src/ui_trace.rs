@@ -358,8 +358,19 @@ impl fmt::Display for Stat {
 #[derive(Default)]
 struct Filled {
     phases: HashMap<Phase, Stat>,
-    /// The thread's CPU time as the previous frame was presented.
-    cpu: Option<Duration>,
+    /// What the thread had used as the previous frame was presented.
+    thread: Option<ThreadUse>,
+}
+
+/// What the kernel counted of a thread so far.
+#[cfg(any(test, feature = "development"))]
+#[derive(Clone, Copy)]
+struct ThreadUse {
+    cpu: Duration,
+    /// Ready to run, waiting for a processor. Only Linux tells.
+    queued: Option<Duration>,
+    /// Page faults that read from disk.
+    disk_faults: u64,
 }
 
 #[cfg(any(test, feature = "development"))]
@@ -370,16 +381,17 @@ impl Filled {
 
     /// Starts over for the next frame. Says what filled this one if it was
     /// slow: each phase, longest first, then the time in none of them. Work
-    /// spread over a longer `interval` need not have blocked anything. CPU
-    /// time far below the frame's is time the thread waited or was preempted.
+    /// spread over a longer `interval` need not have blocked anything. Of a
+    /// frame's time beyond the CPU's, `queued` went to other threads on a busy
+    /// machine and the rest to waiting: for a lock, the display or the disk.
     fn finish(
         &mut self,
         work: Duration,
         interval: Option<Duration>,
-        cpu: Option<Duration>,
+        thread: Option<ThreadUse>,
     ) -> Option<String> {
         let phases = std::mem::take(&mut self.phases);
-        let before = std::mem::replace(&mut self.cpu, cpu);
+        let before = std::mem::replace(&mut self.thread, thread);
         if work < SLOW_FRAME {
             return None;
         }
@@ -387,11 +399,17 @@ impl Filled {
         if let Some(interval) = interval {
             let _ = write!(line, " in {:.1} ms", interval.as_secs_f64() * 1e3);
         }
-        if let Some(cpu) = cpu
-            .zip(before)
-            .and_then(|(cpu, before)| cpu.checked_sub(before))
-        {
+        if let Some((now, before)) = thread.zip(before) {
+            let cpu = now.cpu.saturating_sub(before.cpu);
             let _ = write!(line, " cpu {:.1} ms", cpu.as_secs_f64() * 1e3);
+            if let Some((now, before)) = now.queued.zip(before.queued) {
+                let queued = now.saturating_sub(before);
+                let _ = write!(line, " queued {:.1} ms", queued.as_secs_f64() * 1e3);
+            }
+            let faults = now.disk_faults.saturating_sub(before.disk_faults);
+            if faults > 0 {
+                let _ = write!(line, " disk faults {faults}");
+            }
         }
         let named: Duration = phases.values().map(|stat| stat.total).sum();
         let mut phases: Vec<_> = phases.into_iter().collect();
@@ -408,16 +426,52 @@ impl Filled {
     }
 }
 
-/// The calling thread's CPU time so far.
+/// What the calling thread has used so far.
 #[cfg(feature = "development")]
-fn thread_cpu() -> Option<Duration> {
+fn thread_use() -> Option<ThreadUse> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: the clock writes one timespec, which outlives the call.
     let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
-    (status == 0).then(|| Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    (status == 0).then(|| ThreadUse {
+        cpu: Duration::new(time.tv_sec as u64, time.tv_nsec as u32),
+        queued: queued(),
+        disk_faults: disk_faults(),
+    })
+}
+
+/// How long the calling thread was ready to run without a processor.
+#[cfg(all(feature = "development", target_os = "linux"))]
+fn queued() -> Option<Duration> {
+    // Time on a processor, time waiting for one, and turns, in nanoseconds.
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let nanos = stat.split_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(nanos))
+}
+
+#[cfg(all(feature = "development", not(target_os = "linux")))]
+fn queued() -> Option<Duration> {
+    None
+}
+
+#[cfg(all(feature = "development", target_os = "linux"))]
+fn disk_faults() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: the call fills the whole struct when it succeeds.
+    unsafe {
+        if libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()) == 0 {
+            usage.assume_init().ru_majflt as u64
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(all(feature = "development", not(target_os = "linux")))]
+fn disk_faults() -> u64 {
+    0
 }
 
 struct Recorder {
@@ -450,7 +504,7 @@ fn frame(frame: cosmic::iced::runtime::frame::Frame) {
         );
     }
     let slow =
-        FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_cpu()));
+        FILLED.with_borrow_mut(|filled| filled.finish(frame.work, frame.interval, thread_use()));
     if let Some(line) = slow {
         eprintln!("{line}");
     }
@@ -924,18 +978,25 @@ mod tests {
     #[test]
     fn a_slow_frame_says_what_filled_it() {
         let ms = Duration::from_millis;
+        let used = |cpu, queued, disk_faults| {
+            Some(ThreadUse {
+                cpu: ms(cpu),
+                queued: Some(ms(queued)),
+                disk_faults,
+            })
+        };
         let mut filled = Filled::default();
         filled.add(Phase::Layout, ms(30));
-        assert_eq!(filled.finish(ms(40), None, Some(ms(500))), None);
+        assert_eq!(filled.finish(ms(40), None, used(500, 10, 2)), None);
         filled.add(Phase::Update, ms(20));
         filled.add(Phase::Layout, ms(160));
         filled.add(Phase::Layout, ms(150));
         assert_eq!(
             filled
-                .finish(ms(350), Some(ms(900)), Some(ms(750)))
+                .finish(ms(350), Some(ms(900)), used(750, 70, 5))
                 .unwrap(),
-            "ui-trace frame 350.0 ms in 900.0 ms cpu 250.0 ms | Layout 310.0 ms n=2 max 160.0 ms | \
-             Update 20.0 ms n=1 max 20.0 ms | other 20.0 ms"
+            "ui-trace frame 350.0 ms in 900.0 ms cpu 250.0 ms queued 60.0 ms disk faults 3 | \
+             Layout 310.0 ms n=2 max 160.0 ms | Update 20.0 ms n=1 max 20.0 ms | other 20.0 ms"
         );
     }
 
