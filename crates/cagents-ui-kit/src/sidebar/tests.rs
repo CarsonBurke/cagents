@@ -19725,6 +19725,32 @@ fn attention_rows_hold_still_under_the_pointer() {
     assert!(!state.list_held());
 }
 
+/// The whole list shows the same rows held or not, so the pointer crossing it
+/// draws none of them again. The Attention list and the rail still take their
+/// holds, also when the reader turns to them with the pointer already there.
+#[test]
+fn the_pointer_crossing_the_whole_list_draws_no_row_again() {
+    let (model, mut state, row) = progress_hold_fixture();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
+    let settled = sidebar_props(&model, &state);
+    state.hover_list(&model, false, true);
+    assert!(state.list_held(), "the list has heard of the pointer");
+    assert_eq!(settled, sidebar_props(&model, &state));
+    state.hover_list(&model, false, false);
+    assert!(!state.list_held());
+    assert_eq!(settled, sidebar_props(&model, &state));
+
+    state.hover_list(&model, false, true);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert!(!state.list_held(), "its next move takes the hold");
+    state.hover_list(&model, false, true);
+    assert!(state.nav.held_in_progress(row));
+
+    state.set_filter(SidebarFilter::All);
+    state.hover_list(&model, true, true);
+    assert!(state.nav.list_hold.is_held(), "the rail holds its rows");
+}
+
 /// While the pointer holds the Attention list, a row whose news puts it there
 /// waits for it to leave, even one ordered above the row under
 /// the pointer, so that row keeps its place (#4770). A question still joins

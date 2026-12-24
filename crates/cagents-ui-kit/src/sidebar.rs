@@ -3650,11 +3650,6 @@ impl NavigationListState {
         !self.query.trim().is_empty()
     }
 
-    /// Whether the pointer holds the list still.
-    fn list_held(&self) -> bool {
-        self.list_hold.is_held()
-    }
-
     /// Whether the held list kept `row` in its Working section.
     fn held_in_progress(&self, row: SelectionRow) -> bool {
         self.list_hold
@@ -3989,6 +3984,9 @@ pub struct SidebarState {
     usage_waits: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
+    /// Whether the pointer is over the list, as the list last heard. Outside
+    /// `nav`, so its coming and going alone draws no row again.
+    list_hovered: bool,
     /// Keeps the strip's parts and height frozen while the pointer rests on
     /// the list so rows below never shift.
     held_decision_bar: Option<HeldDecisionBar>,
