@@ -2665,7 +2665,7 @@ fn named_chat<'a>(
 }
 
 /// What `agent` said after `run`'s own turn was over, as its provider saved
-/// it; see [`transcript::after_turn`]. It takes a while for a long
+/// it, before what the run says so far; see [`transcript::after_turn`]. It takes a while for a long
 /// conversation, so the caller holds no lock on the registry.
 pub(super) fn said_after(
     host: &SharedHost,
@@ -2676,7 +2676,7 @@ pub(super) fn said_after(
     let (Some(chat), Some(key)) = (hosted_chat(agent), run.provider_key.as_deref()) else {
         return Ok(None);
     };
-    transcript::after_turn(host, &named_chat(registry, chat)?, key)
+    transcript::after_turn(host, &named_chat(registry, chat)?, key, &run.result.text)
 }
 
 /// Reads the turn `run` was cut off in from the conversation its provider

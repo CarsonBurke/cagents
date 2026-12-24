@@ -5102,17 +5102,25 @@ fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
             .unwrap()
             .awaits_subagents()
     );
+    let mut expected = run.clone();
+    expected.result.text = "é".repeat(MAX_RESULT_BYTES / 2);
+    expected.result.truncated = true;
     registry
         .automation_said_last(firing.id, "é".repeat(MAX_RESULT_BYTES), 303)
         .unwrap();
-    let long = registry.agent_run(run.id).unwrap();
-    assert!(long.result.truncated && long.result.text.len() <= MAX_RESULT_BYTES);
-    registry
-        .automation_said_last(firing.id, "Two bugs.".into(), 304)
-        .unwrap();
-    let mut expected = run.clone();
-    expected.result.text = "Two bugs.".into();
     assert_eq!(registry.agent_run(run.id).unwrap(), expected);
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        None
+    );
+    registry
+        .automation_said_last(firing.id, "Once more".into(), 304)
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(run.id).unwrap(),
+        expected,
+        "a release tried again adds nothing"
+    );
 
     registry
         .automation_left_running(firing.id, &["npm test".into()], 305)

@@ -1454,8 +1454,9 @@ impl Registry {
     }
 
     /// Has a run that waited for its subagents show what its agent `said` once
-    /// they were done, unless a person has its chat by now. Its outcome stays
-    /// as it was, so its revision does too, which receipts are for.
+    /// they were done, and no longer that it waits for them, unless a person has
+    /// its chat by now. Its outcome stays as it was, so its revision does too,
+    /// which receipts are for.
     pub(crate) fn automation_said_last(
         &mut self,
         firing_id: Uuid,
@@ -1466,7 +1467,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let firing = read_firing(&tx, firing_id)?;
+        let mut firing = read_firing(&tx, firing_id)?;
         let mut automation = read_automation(&tx, firing.automation)?;
         let (Some(agent), Some(run)) = (firing.agent, firing.run) else {
             return Ok(());
@@ -1486,14 +1487,16 @@ impl Registry {
             .map_err(|error| error.to_string())?,
         )?;
         run.result.text = said;
-        run.result.truncated = false;
         run.result.bound();
         tx.execute(
             "UPDATE agent_runs SET record=?2 WHERE id=?1",
             params![run.id.to_string(), encode(&run)?],
         )
         .map_err(|error| error.to_string())?;
+        // With the reply, or a release tried again would add it once more.
+        subagents_done(&mut firing);
         automation.updated_ms = now_ms;
+        write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
         tx.commit().map_err(|error| error.to_string())
     }

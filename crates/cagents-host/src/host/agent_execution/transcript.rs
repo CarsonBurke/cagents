@@ -168,12 +168,14 @@ fn reply<'a>(items: impl Iterator<Item = &'a Item>) -> String {
 }
 
 /// What `chat`'s agent said once the turn of the run key `key` was over, as it
-/// was told what the subagents it had left at work found; see [`later_reply`].
-/// Only Claude tells its agent in turns of their own.
+/// was told what the subagents it had left at work found, before what its run
+/// `said` until then; see [`later_reply`]. Only Claude tells its agent in turns
+/// of their own.
 pub(super) fn after_turn(
     host: &SharedHost,
     chat: &chat::Session,
     key: &str,
+    said: &str,
 ) -> Result<Option<String>, String> {
     let Some(prompt) = key.strip_prefix("claude:") else {
         return Ok(None);
@@ -183,7 +185,7 @@ pub(super) fn after_turn(
         return Ok(None);
     };
     let recognizer = super::mailbox::recognizer(host, chat.id);
-    Ok(later_reply(&items, |item| {
+    Ok(later_reply(&items, said, |item| {
         crate::chat::internal_prompt(item).is_some()
             || recognizer
                 .as_ref()
@@ -191,16 +193,19 @@ pub(super) fn after_turn(
     }))
 }
 
-/// The replies in `items`, which follow a run's prompt, as one text: the last
-/// one, then the earlier ones, newest first. The last may only add to a fuller
-/// report before it, so none is left out. A reply ends where something was
-/// `delivered` to the agent.
+/// The replies in `items`, which follow the last prompt of a run that `said`
+/// something by the end of its own turn, as one text: the last reply, then the
+/// earlier ones, newest first, then what the run said. The last may only add to
+/// a fuller report before it, so none is left out. A reply ends where something
+/// was `delivered` to the agent.
 ///
-/// `None` if the agent said nothing after the first delivery, or a person
-/// wrote to it, whom it may have answered instead.
-fn later_reply(items: &[Item], delivered: impl Fn(&Item) -> bool) -> Option<String> {
+/// `None` if the agent said nothing after the run's own turn, or a person wrote
+/// to it, whom it may have answered instead.
+fn later_reply(items: &[Item], said: &str, delivered: impl Fn(&Item) -> bool) -> Option<String> {
     let mut turns = vec![Vec::new()];
-    for item in items {
+    // System items tell only the reader something, such as that the context was
+    // compacted or a request failed.
+    for item in items.iter().filter(|item| item.role != Role::System) {
         if matches!(item.content, ItemContent::Delivery { .. }) || delivered(item) {
             turns.push(Vec::new());
         } else if item.role == Role::User
@@ -214,18 +219,47 @@ fn later_reply(items: &[Item], delivered: impl Fn(&Item) -> bool) -> Option<Stri
             turn.push(item);
         }
     }
-    let mut replies = turns
+    let replies: Vec<_> = turns
         .into_iter()
-        .enumerate()
-        .map(|(turn, items)| (turn, reply(items.into_iter())))
-        .filter(|(_, reply)| !reply.trim().is_empty())
-        .rev();
-    let (_, mut said) = replies.next().filter(|(turn, _)| *turn > 0)?;
-    for (at, (_, earlier)) in replies.enumerate() {
-        said.push_str(if at == 0 { "\n\nEarlier:\n\n" } else { "\n\n" });
-        said.push_str(&earlier);
+        .map(|items| reply(items.into_iter()))
+        .collect();
+    // Something delivered during the run's own turn parts here what it said as
+    // one text.
+    let said = said.trim_end();
+    let mut own = 1;
+    let mut joined = String::new();
+    for (at, reply) in replies.iter().enumerate() {
+        if !joined.is_empty() && !reply.is_empty() {
+            joined.push_str("\n\n");
+        }
+        joined.push_str(reply);
+        if said.ends_with(joined.trim_end()) {
+            own = at + 1;
+        }
     }
-    Some(said)
+    let mut later = replies
+        .into_iter()
+        .skip(own)
+        .filter(|reply| !reply.trim().is_empty() && !says_only_a_limit(reply))
+        .rev();
+    let mut text = later.next()?;
+    let said = (!said.is_empty()).then(|| said.to_owned());
+    for (at, earlier) in later.chain(said).enumerate() {
+        text.push_str(if at == 0 { "\n\nEarlier:\n\n" } else { "\n\n" });
+        text.push_str(&earlier);
+    }
+    Some(text)
+}
+
+/// Whether `reply` is only Claude's word that a usage limit stopped it, where
+/// that wasn't saved as the failure it is.
+fn says_only_a_limit(reply: &str) -> bool {
+    use crate::chat::failure::{Failure, FailureKind};
+    let reply = reply.trim();
+    reply.starts_with("You've hit your ")
+        && !reply.contains('\n')
+        && Failure::parse(Provider::Claude, reply)
+            .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
 }
 
 /// The items after the message `prompt` of a Claude conversation, oldest
@@ -1791,7 +1825,8 @@ mod tests {
             };
             item(id, Role::User, content)
         };
-        let later = |items: &[Item]| later_reply(items, |item| item.id == "mail");
+        let after = |run: &str, items: &[Item]| later_reply(items, run, |item| item.id == "mail");
+        let later = |items: &[Item]| after("I started two agents.", items);
         let started = said("m1", "I started two agents.");
 
         assert_eq!(later(std::slice::from_ref(&started)), None);
@@ -1829,6 +1864,77 @@ mod tests {
             ]),
             None,
             "a person's exchange isn't what the run said"
+        );
+
+        let started = said("m1", "I started two agents.");
+        assert_eq!(
+            after(
+                "Read the code.\n\nI started two agents.",
+                &[started.clone(), notice("n1"), said("m2", "Two bugs.")]
+            )
+            .as_deref(),
+            Some("Two bugs.\n\nEarlier:\n\nRead the code.\n\nI started two agents."),
+            "what it said before a limit stopped it stays"
+        );
+        let in_its_turn = [
+            started.clone(),
+            notice("n1"),
+            said("m2", "One is done."),
+            notice("n2"),
+            said("m3", "Two bugs."),
+        ];
+        let own = "I started two agents.\n\nOne is done.";
+        assert_eq!(after(own, &in_its_turn[..3]), None, "its own turn");
+        assert_eq!(
+            after(own, &in_its_turn).as_deref(),
+            Some("Two bugs.\n\nEarlier:\n\nI started two agents.\n\nOne is done.")
+        );
+        assert_eq!(
+            after("", &[notice("n1"), said("m2", "Two bugs.")]).as_deref(),
+            Some("Two bugs.")
+        );
+
+        // Neither a failure nor what only its reader is told is a reply, or
+        // parts one.
+        let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+        let mut failed = said("m3", limit);
+        assert!(chat::failure::mark_provider_error(
+            Provider::Claude,
+            &mut failed
+        ));
+        for limited in [failed, said("m3", limit)] {
+            assert_eq!(
+                later(&[
+                    started.clone(),
+                    notice("n1"),
+                    said("m2", "Two bugs."),
+                    notice("n2"),
+                    limited,
+                ])
+                .as_deref(),
+                Some("Two bugs.\n\nEarlier:\n\nI started two agents.")
+            );
+        }
+        let mut compacted = notice("c1");
+        compacted.role = Role::System;
+        assert_eq!(
+            later(&[
+                started.clone(),
+                compacted.clone(),
+                said("m2", "Both still work."),
+            ]),
+            None
+        );
+        assert_eq!(
+            later(&[
+                started,
+                notice("n1"),
+                said("m2", "Two bugs:"),
+                compacted,
+                said("m3", "A and B."),
+            ])
+            .as_deref(),
+            Some("Two bugs:\n\nA and B.\n\nEarlier:\n\nI started two agents.")
         );
     }
 
