@@ -8,7 +8,8 @@
 //! wall time. Parsing and shaping, which the application hands to workers, run
 //! between the counts. Presenting to a compositor is not part of it: `draw`
 //! records into a headless renderer. Nor is what an update leaves for later,
-//! such as saving a draft: those tasks are dropped.
+//! whose tasks are dropped, unless a scene delivers it as the one that saves
+//! a draft does.
 //!
 //! ```sh
 //! mise run budget:ui
@@ -362,6 +363,23 @@ fn the_window_stays_within_its_budget() {
         "type a key, nothing else at work",
         |_, _| {},
         |window, _| key(window),
+    ));
+    // The save the first key deferred comes due within a second.
+    results.push(window.scene(
+        "save a message being written",
+        |window, _| key(window),
+        |window, _| {
+            assert_eq!(window.app.navigation_save, Some(DeferredSave::Snapshot));
+            let due = window.app.navigation_save_generation;
+            window.update(Message::NavigationSaveDue(due));
+            window.settle();
+            assert!(window.app.navigation_save.is_none(), "the save ran");
+            assert_eq!(
+                window.app.durable.chat_drafts.get(&typed.card),
+                Some(&chat_ui::draft_for_test(&window.app, typed.card)),
+                "the save holds what was typed"
+            );
+        },
     ));
     results.push(window.scene(
         "one of three visible chats says more",
