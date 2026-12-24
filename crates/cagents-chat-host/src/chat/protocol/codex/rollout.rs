@@ -1244,10 +1244,11 @@ fn parse_from(
                     represented: false,
                     finished: false,
                     opaque_exec: payload["type"] == "custom_tool_call" && payload["name"] == "exec",
-                    // Codex offers its own under these names, or under none.
+                    // Codex offers its own under these names, or under none,
+                    // which it also calls "functions".
                     own: matches!(
                         payload["namespace"].as_str().unwrap_or_default(),
-                        "" | "multi_agent_v1" | "collaboration"
+                        "" | "functions" | "multi_agent_v1" | "collaboration"
                     ),
                     returned: None,
                 });

@@ -127,6 +127,11 @@ pub(super) fn call(
             || text.starts_with("aborted before ")
     });
     let reason = refused.filter(|_| !stopped);
+    // Codex counts a wait as failed where an agent it waited for did.
+    let agent_failed = tool == "wait"
+        && states
+            .values()
+            .any(|state| matches!(state["status"].as_str(), Some("errored" | "notFound")));
     let unnamed = states.is_empty();
     if let Some(reason) = reason {
         if tool == "wait" {
@@ -158,7 +163,7 @@ pub(super) fn call(
         "tool": tool,
         "status": if stopped {
             "interrupted"
-        } else if reason.is_some() {
+        } else if reason.is_some() || agent_failed {
             "failed"
         } else {
             "completed"
@@ -342,6 +347,16 @@ mod tests {
             failed.outcome.agent_error.as_deref(),
             Some("agent with id thread-a not found")
         );
+        // So it is where it named no agent, as Codex's second version never
+        // does.
+        let limit = "timeout_ms must be at most 3600000";
+        let (refused, status) = told(call("wait_agent", "{}", Some(limit)).unwrap());
+        assert_eq!(status, ToolStatus::Failed);
+        assert_eq!(refused.outcome.agent_error.as_deref(), Some(limit));
+        // An agent that failed fails the wait for it, and says why itself.
+        let (failed, status) = wait(r#"{"status":{"thread-a":{"errored":"Out of quota"}}}"#);
+        assert_eq!(status, ToolStatus::Failed);
+        assert_eq!(failed.outcome.messages[0].body, "Out of quota");
         // Stop cuts a wait short, which is no failure and no answer.
         for aborted in [
             "aborted by user after 3.1s",

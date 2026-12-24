@@ -1632,8 +1632,10 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
     // Why an agent the call reached failed, where Codex said, which is the
     // one thing in the map a reader should see. A wait collects it as the
     // agent's last words instead, and says apart from them why the wait
-    // itself failed.
+    // itself failed. A call that failed before it reached any leaves its
+    // reason in the map's place.
     let wait = name == "wait";
+    let unreached = (agent_states && states.is_none()).then_some(output);
     let agent_error = states
         .as_ref()
         .and_then(Value::as_object)
@@ -1649,6 +1651,7 @@ fn codex(name: &str, input: &str, output: &str) -> Option<Coordination> {
         })
         // One line, as a failure's reason is, however many agents failed.
         .filter_map(|state| state[if wait { "waitError" } else { "message" }].as_str())
+        .chain(unreached)
         .map(|said| said.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|said| !said.is_empty())
         .collect::<Vec<_>>()

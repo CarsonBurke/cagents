@@ -1281,7 +1281,7 @@ mod tests {
         );
         assert_eq!(
             row("AskUserQuestion", json!({"questions":"Which one?"}), done),
-            "Asked"
+            "Asked a question"
         );
         assert_eq!(
             row("Skill", json!({"skill":"tab\tescaped","args":null}), done),
