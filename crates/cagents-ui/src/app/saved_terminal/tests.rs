@@ -383,6 +383,36 @@ fn inventory_failure_is_actionable_and_never_dormant_ready() {
     assert!(!app.terminal_start_in_flight(card));
 }
 
+/// A daemon that answers again is asked about the saved terminals it left
+/// unchecked, and not about one it already said it doesn't have.
+#[test]
+fn a_daemon_that_answers_again_is_asked_about_its_unchecked_saved_terminals() {
+    let (mut app, card, source) = fixture();
+    let request = pending(&mut app, card, &source);
+    drop(app.update_saved_terminal(complete(
+        card,
+        source.clone(),
+        request,
+        Err("the daemon did not answer".into()),
+    )));
+    assert!(app.saved_terminal_unavailable(card));
+    app.saved_terminals
+        .entries
+        .get_mut(&card)
+        .unwrap()
+        .authority = crate::agent_execution::Authority::default();
+    drop(app.recheck_unavailable_saved_terminals());
+    let entry = app.saved_terminal_current(card).unwrap();
+    assert!(matches!(entry.disposition, Disposition::Pending));
+    assert_ne!(entry.request, request);
+
+    let request = pending(&mut app, card, &source);
+    drop(app.update_saved_terminal(complete(card, source, request, Ok(None))));
+    drop(app.recheck_unavailable_saved_terminals());
+    let entry = app.saved_terminal_current(card).unwrap();
+    assert!(matches!(entry.disposition, Disposition::Dormant));
+}
+
 #[test]
 fn stale_and_duplicate_callbacks_cannot_install_dormancy_or_consume_a_new_worker() {
     let (mut app, card, source) = fixture();
