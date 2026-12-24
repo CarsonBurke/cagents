@@ -20474,6 +20474,45 @@ fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     assert_eq!(reviewed_number(&app, card), Some(8));
 }
 
+/// The panel that holds a review's files holds the pull requests to choose
+/// from once it closes, so hiding the files doesn't leave those hidden.
+#[test]
+fn closing_a_review_shows_the_pull_requests_its_hidden_files_covered() {
+    let (mut app, project) = pull_request_test_app(&[7, 8]);
+    drop(app.update(open_pull_request(project, 7)));
+    let card = pull_request_cards(&app)[0].0;
+    drop(app.update(Message::ReviewFilePanelToggle {
+        card,
+        collapsed: true,
+    }));
+    let choice = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("a pull request pane")
+        };
+        let saved = app.durable.cards.iter().find(|state| state.id == card);
+        let Some(CardKind::PullRequests(view)) = saved.map(|state| &state.kind) else {
+            panic!("a saved pull request pane")
+        };
+        assert_eq!(pane.file_panel_collapsed, view.file_panel_collapsed);
+        pane.file_panel_collapsed
+    };
+
+    drop(app.update(open_pull_request(project, 8)));
+    assert_eq!(reviewed_number(&app, card), Some(8));
+    assert_eq!(
+        choice(&app),
+        Some(true),
+        "the next review keeps its files hidden"
+    );
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: crate::pull_request_review::Action::Close,
+    }));
+    assert_eq!(reviewed_number(&app, card), None);
+    assert_eq!(choice(&app), None);
+}
+
 #[test]
 fn the_link_setting_keeps_pull_requests_in_the_browser() {
     let (mut app, project) = pull_request_test_app(&[7]);
