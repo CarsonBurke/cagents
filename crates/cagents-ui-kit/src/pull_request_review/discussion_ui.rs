@@ -32,6 +32,10 @@ pub enum Action {
     Composer(text_editor::Action),
     Preview,
     Cancel,
+    /// Takes up the comment that was last cancelled or deleted.
+    Undo,
+    /// Lets go of it.
+    Forget,
     Save,
     SaveNow,
     Reanchor,
@@ -100,6 +104,14 @@ impl Composer {
         self.markdown = crate::code_fence::parse(&self.content.text());
         self.fences.sync(theme, [&self.markdown]);
     }
+}
+
+/// A comment cancelled or deleted, kept while the review is open.
+struct Cancelled {
+    composer: Composer,
+    /// The version of the drafts it was in, so what another window has sent
+    /// since isn't sent again from here.
+    basis: Option<String>,
 }
 
 #[derive(Default)]
@@ -225,6 +237,9 @@ pub(super) struct DiscussionState {
     fences: crate::code_fence::Fences,
     expanded: BTreeSet<String>,
     composer: Option<Composer>,
+    cancelled: Option<Cancelled>,
+    /// The comment being deleted, with a draft of its text.
+    deleting: Option<(String, Composer)>,
     /// The submission surface is disclosed on demand rather than parked
     /// under every diff.
     review_open: bool,
@@ -274,6 +289,8 @@ impl Default for DiscussionState {
             fences: crate::code_fence::Fences::default(),
             expanded: BTreeSet::new(),
             composer: None,
+            cancelled: None,
+            deleting: None,
             review_open: false,
             discard_confirmation: None,
             submit_error: None,
@@ -552,6 +569,63 @@ impl State {
         })
     }
 
+    /// A new draft at `destination` of the review as it is now.
+    fn compose(&self, destination: Destination, body: &str) -> Composer {
+        let mut content = text_editor::Content::with_text(body);
+        content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        Composer {
+            authority: self.authority().expect("loaded review authority"),
+            range: self.range.clone(),
+            destination,
+            content,
+            preview: false,
+            markdown: Arc::default(),
+            fences: crate::code_fence::Fences::default(),
+        }
+    }
+
+    fn comment(
+        &self,
+        id: &str,
+    ) -> Option<(&PullRequestReviewThread, &crate::github::PullRequestComment)> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        conversation.threads.iter().find_map(|thread| {
+            let comment =
+                (thread.comments.iter()).find(|comment| comment.id.as_deref() == Some(id))?;
+            Some((thread, comment))
+        })
+    }
+
+    /// The text of comment `id` as a new draft where the comment is.
+    fn redraft(&self, id: &str) -> Option<Composer> {
+        let (thread, comment) = self.comment(id)?;
+        let destination = if thread.comments.len() > 1 {
+            Destination::Reply(thread.id.clone())
+        } else if let Some(line) = thread.line.filter(|_| !thread.outdated) {
+            Destination::Line(Anchor {
+                path: thread.path.clone(),
+                side: thread.side,
+                start_line: thread.start_line.unwrap_or(line),
+                line,
+            })
+        } else {
+            Destination::File(thread.path.clone())
+        };
+        Some(self.compose(destination, &comment.body))
+    }
+
+    /// Whether `composer` holds something GitHub doesn't.
+    fn is_written(&self, composer: &Composer) -> bool {
+        let text = composer.content.text();
+        let original = match &composer.destination {
+            Destination::Edit(id) => self
+                .comment(id)
+                .map_or("", |(_, comment)| comment.body.as_str()),
+            _ => "",
+        };
+        !text.trim().is_empty() && text.trim() != original.trim()
+    }
+
     /// Whether this review was verified against GitHub, so a comment can be
     /// anchored to it. A cached review read offline has no context yet.
     pub(crate) fn has_discussion_authority(&self) -> bool {
@@ -692,6 +766,7 @@ impl State {
         if matches!(
             &action,
             Action::Cancel
+                | Action::Undo
                 | Action::Begin(_)
                 | Action::BeginFile(_)
                 | Action::Reply(_)
@@ -705,6 +780,7 @@ impl State {
             || matches!(
                 &action,
                 Action::Cancel
+                    | Action::Undo
                     | Action::HandedOver(_)
                     | Action::Finished { .. }
                     | Action::Settle { .. }
@@ -772,6 +848,16 @@ impl State {
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
+                        // GitHub never said whether this one was deleted.
+                        if !self.discussion.busy
+                            && let Some((id, composer)) = self.discussion.deleting.take()
+                            && self.comment(&id).is_none()
+                        {
+                            self.discussion.cancelled = Some(Cancelled {
+                                composer,
+                                basis: None,
+                            });
+                        }
                     }
                     Err(error) => {
                         self.notice = Some(format!("Could not load review discussion. {error}"))
@@ -805,14 +891,21 @@ impl State {
                         if self.discussion.sent == Some(cache::Sent::Comment) {
                             self.discussion.comment = text_editor::Content::new();
                         }
-                        self.notice = Some(if self.discussion.submitting {
+                        self.notice = if self.discussion.submitting {
                             self.discussion.summary = text_editor::Content::new();
                             self.discussion.event = ReviewEvent::Comment;
                             self.discussion.review_open = false;
-                            "Review submitted to GitHub.".into()
+                            Some("Review submitted to GitHub.".into())
+                        } else if let Some((_, composer)) = self.discussion.deleting.take() {
+                            // The offer to undo it says so.
+                            self.discussion.cancelled = Some(Cancelled {
+                                composer,
+                                basis: None,
+                            });
+                            None
                         } else {
-                            self.discussion.write.applied.into()
-                        });
+                            Some(self.discussion.write.applied.into())
+                        };
                     }
                     // A refused submission is reported where it was made; the
                     // pane's notice would sit underneath the open popover.
@@ -834,6 +927,7 @@ impl State {
                         if self.discussion.discarding {
                             self.discussion.review_open = false;
                         }
+                        self.discussion.deleting = None;
                         self.notice = Some(message)
                     }
                     // Every review write is blocked until this is resolved,
@@ -963,7 +1057,43 @@ impl State {
             // Discarding a draft sends nothing, so a refresh does not hold it.
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
-            Action::Cancel if self.can_discard_draft() => self.discussion.composer = None,
+            Action::Cancel if self.can_discard_draft() => {
+                if let Some(composer) = self.discussion.composer.take()
+                    && self.is_written(&composer)
+                {
+                    self.discussion.cancelled = Some(Cancelled {
+                        composer,
+                        basis: self.discussion.cache_version.clone(),
+                    });
+                }
+            }
+            Action::Undo => {
+                if (self.discussion.composer.as_ref())
+                    .is_some_and(|composer| self.is_written(composer))
+                {
+                    self.notice = Some("Save or cancel the open comment first.".into());
+                    return ActionTask::none();
+                }
+                let Some(Cancelled { composer, basis }) = self.discussion.cancelled.take() else {
+                    return ActionTask::none();
+                };
+                if basis.is_some() {
+                    self.discussion.cache_version = basis;
+                }
+                let on_file = matches!(composer.destination, Destination::File(_));
+                self.discussion.composer = Some(composer);
+                let path = self
+                    .draft_path()
+                    .and_then(|path| RepoPath::parse(path).ok());
+                if let Some(path) = path.filter(|path| self.selected.as_ref() != Some(path)) {
+                    self.select_file(path);
+                }
+                if on_file {
+                    self.effects.push(Effect::RevealFileDiscussion);
+                }
+                return self.focus_composer();
+            }
+            Action::Forget => self.discussion.cancelled = None,
             Action::OpenLink(raw) => {
                 if let Ok(url) = Url::parse(&raw)
                     && matches!(url.scheme(), "https" | "http")
@@ -1053,15 +1183,7 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority,
-                    range: self.range.clone(),
-                    destination: Destination::Line(anchor),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Line(anchor), ""));
                 return self.focus_composer();
             }
             Action::BeginFile(path) => {
@@ -1076,15 +1198,7 @@ impl State {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
                 }
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::File(path),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::File(path), ""));
                 // File discussions sit above the first diff row.
                 self.effects.push(Effect::RevealFileDiscussion);
                 return self.focus_composer();
@@ -1095,15 +1209,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.discussion.expanded.insert(id.clone());
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Reply(id),
-                    content: text_editor::Content::new(),
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Reply(id), ""));
                 return self.focus_composer();
             }
             Action::Edit(id) => {
@@ -1118,17 +1224,7 @@ impl State {
                 }) else {
                     return ActionTask::none();
                 };
-                let mut content = text_editor::Content::with_text(&comment.body);
-                content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-                self.discussion.composer = Some(Composer {
-                    authority: self.authority().expect("loaded review authority"),
-                    range: self.range.clone(),
-                    destination: Destination::Edit(id),
-                    content,
-                    preview: false,
-                    markdown: Arc::default(),
-                    fences: crate::code_fence::Fences::default(),
-                });
+                self.discussion.composer = Some(self.compose(Destination::Edit(id), &comment.body));
                 return self.focus_composer();
             }
             Action::Composer(_)
@@ -1288,6 +1384,9 @@ impl State {
             }
             Action::Delete(comment) => {
                 if let Some(authority) = self.authority() {
+                    self.discussion.deleting = self
+                        .redraft(&comment)
+                        .map(|composer| (comment.clone(), composer));
                     return self.send_discussion(authority, Mutation::Delete { comment });
                 }
             }
@@ -1942,6 +2041,24 @@ impl State {
         .padding(Padding::from([space::XS, space::M]))
         .into();
         Some(element.map(|action| self.review_action(action)))
+    }
+
+    /// Offers the comment last cancelled or deleted back.
+    pub(super) fn cancelled_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
+        self.discussion.cancelled.as_ref()?;
+        let ready = |action| (!modal_open).then(|| self.review_action(action));
+        let ways_out: Element<'_, super::Action> = widget::row::with_children(vec![
+            crate::ui_controls::button::quiet("Undo")
+                .on_press_maybe(ready(Action::Undo))
+                .into(),
+            icon_button(Icon::Close, "Dismiss")
+                .on_press_maybe(ready(Action::Forget))
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into();
+        Some(Self::notice_row("Comment discarded".into(), ways_out))
     }
 }
 

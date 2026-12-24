@@ -3554,8 +3554,9 @@ impl State {
     /// beneath it are named, and a notice that appeared as a new child would
     /// shift them by an index under a click already in flight.
     pub fn notice(&self, modal_open: bool) -> Element<'_, Action> {
-        widget::column::with_capacity(3)
+        widget::column::with_capacity(4)
             .push_maybe(self.discussion_notice(modal_open))
+            .push_maybe(self.cancelled_notice(modal_open))
             .push_maybe(self.unsaved_draft_reason().map(|reason| {
                 // This row says what a refused press would, with the reason.
                 let held = if self.held_by_unsaved_draft() {

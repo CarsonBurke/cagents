@@ -1283,11 +1283,9 @@ fn submission_requires_the_open_draft_to_be_saved_or_cancelled() {
 /// A draft comment's Edit and Delete are icons in its card that say,
 /// while disabled, why: GitHub's own refusal, or the review write that
 /// has to finish first.
-#[test]
-fn a_draft_comments_disabled_actions_say_why() {
+/// One pending comment of the viewer's, "Rename this", on line 7 of `file.rs`.
+fn pending_comment() -> PullRequestConversation {
     use crate::github::{PullRequestComment, RemoteValue};
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let mut state = ready();
     let comment = PullRequestComment {
         id: Some("comment".into()),
         author: None,
@@ -1301,7 +1299,7 @@ fn a_draft_comments_disabled_actions_say_why() {
         viewer_can_delete: true,
         comment_state: Some(RemoteValue("PENDING".into())),
     };
-    let conversation = PullRequestConversation {
+    PullRequestConversation {
         threads: vec![PullRequestReviewThread {
             id: "thread".into(),
             path: "file.rs".into(),
@@ -1318,12 +1316,152 @@ fn a_draft_comments_disabled_actions_say_why() {
             truncated: false,
         }],
         ..Default::default()
-    };
+    }
+}
+
+fn read_discussion(state: &mut State, conversation: PullRequestConversation) {
     drop(state.update_discussion(Action::Loaded {
         generation: state.generation,
         load: state.load_generation,
         result: Ok(Arc::new(conversation)),
     }));
+}
+
+fn write_draft(state: &mut State, text: &str) {
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new(text.into())),
+        ))),
+    );
+}
+
+fn draft(state: &State) -> Option<(Destination, String)> {
+    (state.discussion.composer.as_ref())
+        .map(|composer| (composer.destination.clone(), composer.content.text()))
+}
+
+fn offers_undo(state: &State) -> bool {
+    crate::pull_request_review::tests::element_texts(state.notice(false))
+        .iter()
+        .any(|text| text == "Undo")
+}
+
+#[test]
+fn a_cancelled_comment_can_be_taken_up_again() {
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    drop(state.update_discussion(Action::Cancel));
+    assert!(!offers_undo(&state), "nothing was written");
+
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Why twice?");
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(draft(&state), None);
+    assert!(offers_undo(&state));
+
+    // What is being written isn't replaced, and an empty one loses nothing.
+    drop(state.update_discussion(Action::BeginFile("file.rs".into())));
+    write_draft(&mut state, "Another");
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state).unwrap().1, "Another");
+    drop(state.update_discussion(Action::Composer(text_editor::Action::SelectAll)));
+    drop(
+        state.update_discussion(Action::Composer(text_editor::Action::Edit(
+            text_editor::Edit::Delete,
+        ))),
+    );
+    drop(state.update_discussion(Action::Cancel));
+    state.discussion.drafts_saved = true;
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        draft(&state),
+        Some((Destination::Line(anchor()), "Why twice?".into()))
+    );
+    assert!(state.drafts_need_save());
+    assert!(!offers_undo(&state));
+
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Forget));
+    assert!(!offers_undo(&state));
+}
+
+#[test]
+fn a_cancelled_edit_is_kept_only_when_it_changed_something() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    drop(state.update_discussion(Action::Cancel));
+    assert!(!offers_undo(&state));
+    drop(state.update_discussion(Action::Edit("comment".into())));
+    write_draft(&mut state, " too");
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(
+        draft(&state),
+        Some((
+            Destination::Edit("comment".into()),
+            "Rename this too".into()
+        ))
+    );
+}
+
+#[test]
+fn a_deleted_comment_comes_back_as_a_new_draft() {
+    let mut on_file = pending_comment();
+    on_file.threads[0].line = None;
+    let mut replied = pending_comment();
+    let first = replied.threads[0].comments[0].clone();
+    replied.threads[0].comments.insert(
+        0,
+        crate::github::PullRequestComment {
+            id: Some("first".into()),
+            ..first
+        },
+    );
+    let line = Anchor {
+        start_line: 7,
+        ..anchor()
+    };
+    for (conversation, destination) in [
+        (pending_comment(), Destination::Line(line)),
+        (on_file, Destination::File("file.rs".into())),
+        (replied, Destination::Reply("thread".into())),
+    ] {
+        let delete = |state: &mut State, outcome| {
+            read_discussion(state, conversation.clone());
+            drop(state.update_discussion(Action::Delete("comment".into())));
+            drop(state.update_discussion(Action::Finished {
+                generation: state.generation,
+                outcome,
+            }));
+        };
+        let mut state = ready();
+        delete(&mut state, Outcome::Refused("No.".into()));
+        assert!(!offers_undo(&state), "it is still there");
+
+        let mut state = ready();
+        delete(
+            &mut state,
+            Outcome::Unknown("The connection was lost.".into()),
+        );
+        assert!(!offers_undo(&state), "nobody knows yet");
+        read_discussion(&mut state, PullRequestConversation::default());
+        assert!(offers_undo(&state), "GitHub no longer has it");
+
+        let mut state = ready();
+        delete(&mut state, Outcome::Applied);
+        assert_eq!(state.notice, None);
+        assert!(offers_undo(&state));
+        drop(state.update_discussion(Action::Undo));
+        assert_eq!(draft(&state), Some((destination, "Rename this".into())));
+    }
+}
+
+#[test]
+fn a_draft_comments_disabled_actions_say_why() {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
     let described = |state: &State, name: &str| {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut element = state.annotation_at("file.rs", None, Some(7), false, None);
