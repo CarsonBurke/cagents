@@ -3665,6 +3665,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
         Effect::PreviousChange,
         Effect::CloseFile,
         Effect::RevealFileDiscussion,
+        Effect::ReturnKeyboard(Some(widget::Id::unique())),
         Effect::OpenUrl(url.clone()),
         Effect::Checkout(checkout.clone()),
         Effect::OpenCheckout(dir.path().to_path_buf()),
@@ -3673,7 +3674,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
 
     let applied = state.apply_repository_effects(crate::model::CardId::new(), &mut runtime);
     assert!(state.take_effects().is_empty());
-    assert_eq!(applied.repository_tasks.len(), 4);
+    assert_eq!(applied.repository_tasks.len(), 5);
     assert_eq!(applied.open_urls, vec![url]);
     assert_eq!(applied.checkout, Some(checkout));
     assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));

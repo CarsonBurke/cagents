@@ -1340,6 +1340,43 @@ fn dismissing_the_review_returns_to_its_control() {
     assert!(!state.discussion.review_open);
 }
 
+/// Whatever closes what the person was writing in hands the keyboard back to
+/// the control that opened it, or to the diff for a comment on lines.
+#[test]
+fn a_comment_that_closes_returns_the_keyboard_to_what_opened_it() {
+    let mut state = ready();
+    let reply = Action::Reply("thread".into());
+    let on_file = Action::BeginFile("file.rs".into());
+    for (begin, opener) in [
+        (reply, Some(state.reply_id("thread"))),
+        (on_file, Some(state.question_ids.comment_on_file.clone())),
+        (Action::Begin(anchor()), None),
+    ] {
+        drop(state.update_discussion(begin.clone()));
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Cancel));
+        assert_eq!(
+            state.take_effects(),
+            [Effect::ReturnKeyboard(opener.clone())]
+        );
+
+        drop(state.update_discussion(begin));
+        state.discussion.busy = true;
+        state.discussion.sent = Some(cache::Sent::Composer);
+        drop(state.take_effects());
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Applied,
+        }));
+        assert!(state.discussion.composer.is_none());
+        assert!(
+            state
+                .take_effects()
+                .contains(&Effect::ReturnKeyboard(opener))
+        );
+    }
+}
+
 /// The popover opens with the keyboard in the review's summary, so Tab goes
 /// on to its choices and Submit rather than to the pane behind it.
 #[test]
@@ -2307,6 +2344,8 @@ fn a_submitted_review_closes_its_popover_and_resets_the_draft() {
         outcome: Outcome::Applied,
     }));
     assert!(!state.discussion.review_open);
+    let back = Effect::ReturnKeyboard(Some(state.question_ids.review.clone()));
+    assert!(state.take_effects().contains(&back));
     assert_eq!(state.discussion.event, ReviewEvent::Comment);
     assert!(state.discussion.summary.text().trim().is_empty());
     assert_eq!(state.notice.as_deref(), Some("Review submitted to GitHub."));
@@ -2334,6 +2373,13 @@ fn a_refused_submission_keeps_the_popover_and_its_draft() {
             outcome,
         }));
         assert!(state.discussion.review_open);
+        assert!(
+            !state
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReturnKeyboard(_))),
+            "the person is still in the popover"
+        );
         assert_eq!(state.discussion.summary.text().trim(), "Needs work");
         assert_eq!(state.discussion.submit_error.as_deref(), Some(said));
         assert!(
@@ -3129,4 +3175,58 @@ async fn a_comment_shown_in_two_windows_goes_out_once() {
     drop(first.update_discussion(posted));
     assert_eq!(first.discussion.comment.text(), "");
     assert_eq!(api.comments.lock().unwrap().len(), 3);
+}
+
+fn accessible_nodes(mut element: Element<'_, Action>) -> Vec<iced_accessibility::accesskit::Node> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node().clone())
+        .collect()
+}
+
+/// A review's verdict is one of three, and a screen reader hears which.
+#[test]
+fn a_verdict_says_whether_it_is_chosen() {
+    use iced_accessibility::accesskit::{Role, Toggled};
+    for (selected, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+        let nodes = accessible_nodes(event_choice(
+            ReviewEvent::Approve,
+            "Ready to merge",
+            selected,
+            true,
+        ));
+        let choice = nodes
+            .iter()
+            .find(|node| node.role() == Role::RadioButton)
+            .expect("a verdict is a radio button");
+        assert_eq!(choice.label(), Some(ReviewEvent::Approve.label()));
+        assert_eq!(choice.description(), Some("Ready to merge"));
+        assert_eq!(choice.toggled(), Some(toggled));
+    }
+}
+
+/// What became of a write is said aloud, wherever the keyboard is.
+#[test]
+fn what_a_write_came_to_is_announced() {
+    let mut state = ready();
+    state.notice = Some("Review submitted to GitHub.".into());
+    let notice = state.pane_notice(false);
+    let nodes = accessible_nodes(notice.map(|_| Action::Preview));
+    assert!(nodes.iter().any(|node| {
+        node.label() == Some("Review submitted to GitHub.") && node.live() == Some(Live::Polite)
+    }));
 }

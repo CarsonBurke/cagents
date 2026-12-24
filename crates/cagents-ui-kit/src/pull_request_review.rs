@@ -22,6 +22,7 @@ use cosmic::{
     iced::{self, Alignment, Length, Padding},
     widget::{self, button},
 };
+use iced_accessibility::accesskit::Live;
 use url::Url;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -62,6 +63,8 @@ struct QuestionIds {
     discard_in_composer: widget::Id,
     /// The comment being written beside the code.
     composer: widget::Id,
+    /// What begins a comment on the whole file.
+    comment_on_file: widget::Id,
     /// The review popover's summary, and what submits it.
     summary: widget::Id,
     submit: widget::Id,
@@ -87,6 +90,7 @@ impl Default for QuestionIds {
             discard_in_review: widget::Id::unique(),
             discard_in_composer: widget::Id::unique(),
             composer: widget::Id::unique(),
+            comment_on_file: widget::Id::unique(),
             summary: widget::Id::unique(),
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
@@ -490,6 +494,10 @@ pub enum Effect {
         side: crate::github::ReviewDiffSide,
         line: u32,
     },
+    /// What the person was writing in has closed. The keyboard goes to the
+    /// control that opened it, or to the diff while there is none, unless it
+    /// has gone somewhere else by then.
+    ReturnKeyboard(Option<widget::Id>),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -1669,7 +1677,8 @@ pub struct AppliedRepositoryEffects {
 impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
-    /// `RevealFileDiscussion`, `RevealLineDiscussion`) directly to `runtime`, and returns the
+    /// `RevealFileDiscussion`, `RevealLineDiscussion`, `ReturnKeyboard`) directly to
+    /// `runtime`, and returns the
     /// remaining shell-level actions (URLs, checkout, selection persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
@@ -1725,6 +1734,17 @@ impl State {
                 Effect::RevealLineDiscussion { side, line } => applied
                     .repository_tasks
                     .push(runtime.update(RepositoryAction::RevealDiffLine { card, side, line })),
+                // Someone at the pointer isn't on the keyboard.
+                Effect::ReturnKeyboard(_) if crate::interaction::pointer_pressed_last() => {}
+                Effect::ReturnKeyboard(opener) => {
+                    let diff = runtime.diff_focus_target(card);
+                    if let Some(fallback) = diff.or_else(|| opener.clone()) {
+                        let opener = opener.unwrap_or_else(|| fallback.clone());
+                        applied
+                            .repository_tasks
+                            .push(crate::ui_controls::keep_keyboard(opener, fallback));
+                    }
+                }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
@@ -3774,6 +3794,7 @@ impl State {
                     Cow::Owned(format!(
                         "Your review draft couldn't be saved{held}. {reason}"
                     )),
+                    Live::Polite,
                     crate::ui_controls::button::quiet("Retry saving draft")
                         .on_press_maybe((!modal_open).then(|| self.fenced(Action::RetryCacheSave))),
                 )
@@ -3864,15 +3885,22 @@ impl State {
             )),
             _ => None,
         };
+        // How long ago the last read was is reworded every minute.
+        let live = if matches!(self.load, LoadState::Failed(_)) {
+            Live::Polite
+        } else {
+            Live::Off
+        };
         let rows: Vec<Element<'_, Action>> = failure
             .map(|message| {
                 let caption = Cow::Owned(message);
                 // The reason says when a rate limit lifts.
                 if self.read_is_limited() {
-                    Self::notice_row(caption, widget::Space::new())
+                    Self::notice_row(caption, live, widget::Space::new())
                 } else {
                     Self::notice_row(
                         caption,
+                        live,
                         crate::ui_controls::button::quiet(retry.label())
                             .on_press_maybe(retry.action()),
                     )
@@ -3889,6 +3917,7 @@ impl State {
                     .map(|notice| {
                         Self::notice_row(
                             Cow::Borrowed(notice),
+                            Live::Polite,
                             icon_button(Icon::Close, "Dismiss")
                                 .on_press_maybe((!modal_open).then_some(Action::DismissNotice)),
                         )
@@ -3905,13 +3934,17 @@ impl State {
             .into()
     }
 
+    /// `live` says it aloud when it appears: it tells what became of something
+    /// sent from elsewhere.
     fn notice_row<'a>(
         message: Cow<'a, str>,
+        live: Live,
         action: impl Into<Element<'a, Action>>,
     ) -> Element<'a, Action> {
         widget::container(
             widget::row::with_children(vec![
                 design::caption(message)
+                    .live(live)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),
