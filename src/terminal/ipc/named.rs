@@ -1654,6 +1654,28 @@ impl Operation for WorktreeCreation {
     type Reply = String;
 }
 
+/// Hears of changes to files on the daemon's computer: a
+/// `crate::file_watch::Request` as JSON, answered by its `Reply` as JSON once
+/// something changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFiles(pub String);
+
+impl Operation for WatchFiles {
+    const CAPABILITY: Capability = Capability::WatchFiles;
+    type Reply = String;
+}
+
+/// Searches a folder on the daemon's computer: a
+/// `crate::file_search::Request` as JSON, answered by its `Reply` as JSON.
+/// Closing the connection ends the search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchFiles(pub String);
+
+impl Operation for SearchFiles {
+    const CAPABILITY: Capability = Capability::SearchFiles;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5454,11 +5476,11 @@ mod tests {
     }
 
     /// What a device window and the device's daemon say to each other about
-    /// worktrees.
+    /// worktrees and files.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn device_work_frames_match_the_recordings() {
-        use crate::worktree_creation;
+        use crate::{file_search, file_watch, worktree_creation};
 
         json_exchanges_match_their_recording(
             WorktreeCreation,
@@ -5480,6 +5502,28 @@ mod tests {
                 r#"{"Operations":[{"Finished":{"report":{"operation_id":"00000000-0000-0000-0000-000000000007","generation":1,"request":null,"state":"created","outcome":null,"detail":"created","created_at_unix_ms":5},"setup_waits":true}}]}"#,
             ],
             |text| worktree_creation::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            WatchFiles,
+            &[
+                r#"{"targets":[{"target":{"File":"/project/notes.md"},"seen":null},{"target":{"Folder":"/project"},"seen":{"At":"1"}},{"target":{"Checkout":"/project"},"seen":{"Unwatched":"too large"}}]}"#,
+            ],
+            |text| file_watch::Request::decode(text)?.encode(),
+            &[r#"{"observed":[{"At":"2"},"Waiting",{"Unwatched":"too large"}]}"#],
+            |text| file_watch::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            SearchFiles,
+            &[
+                r#"{"Names":{"root":"/project","query":"plan","limit":200}}"#,
+                r#"{"Contents":{"root":"/project","query":"TODO","options":{"find":{"case_sensitive":true,"regex":false,"whole_word":false},"include_ignored":false,"include_hidden":false}}}"#,
+            ],
+            |text| file_search::Request::decode(text)?.encode(),
+            &[
+                r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
+                r#"{"Contents":{"files":[{"path":"src/plan.rs","matches":[{"line":4,"range":{"start":3,"end":7},"snippet":"// TODO","snippet_start":0}]}],"summary":{"truncated":false,"skipped":1}}}"#,
+            ],
+            |text| file_search::Reply::decode(text)?.encode(),
         );
     }
 

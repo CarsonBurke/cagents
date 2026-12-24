@@ -552,7 +552,7 @@ impl RepositoryRuntime {
             return iced::Subscription::none();
         };
         #[derive(Clone)]
-        struct Source(CardId, DocumentWatch);
+        struct Source(CardId, FileWatch);
         impl std::hash::Hash for Source {
             fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
                 std::hash::Hash::hash(&self.0, hasher);
