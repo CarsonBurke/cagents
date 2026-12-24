@@ -30,9 +30,6 @@ pub(super) struct State {
     /// The comparison last opened from the source control panel with the
     /// keyboard; see [`Cagents::return_to_review_row`].
     pub(super) reviewed: Option<Reviewed>,
-    /// The pull request file last opened from its row with the keyboard; see
-    /// [`Cagents::return_to_file_row`].
-    pub(super) opened_file: Option<OpenedFile>,
     /// The agent panes last in front, the latest first: the status bar goes
     /// on naming the account of the last one while a file or a page is; see
     /// [`Cagents::note_agent_in_front`].
@@ -203,14 +200,6 @@ pub(super) struct Reviewed {
     pub(super) card: CardId,
     pub(super) path: RepoPath,
     pub(super) opener: CardId,
-}
-
-/// A file opened from its row in a pull request pane's file list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct OpenedFile {
-    pub(super) card: CardId,
-    /// Whether its diff takes the keyboard once it is drawn.
-    pub(super) owed: bool,
 }
 
 impl State {

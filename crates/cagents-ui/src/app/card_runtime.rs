@@ -407,6 +407,16 @@ pub(super) struct PullRequestPane {
     pub(super) from_candidates: Option<u64>,
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
+    /// The file last chosen was opened from its row with the keyboard; see
+    /// [`super::Cagents::return_to_file_row`].
+    pub(super) opened_file: Option<OpenedFile>,
+}
+
+/// A file opened from its row in a pull request pane's file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenedFile {
+    /// Whether its diff takes the keyboard once it is drawn.
+    pub(super) owed: bool,
 }
 
 impl PullRequestPane {

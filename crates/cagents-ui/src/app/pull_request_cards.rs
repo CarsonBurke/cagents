@@ -379,11 +379,15 @@ impl Cagents {
             // Opened again, it is seen again, and one the daemon couldn't
             // keep the last time is told once more.
             pane.read = None;
+            pane.opened_file = None;
         }
         let attends = attends(&action);
         // One opened with the pointer leaves the keyboard where it was.
-        let from_row = matches!(&action, pull_request_review::Action::SelectFile(_))
-            && !crate::interaction::pointer_pressed_last();
+        let selects = matches!(&action, pull_request_review::Action::SelectFile(_));
+        let from_row = selects && !crate::interaction::pointer_pressed_last();
+        if selects {
+            pane.opened_file = None;
+        }
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
@@ -510,34 +514,41 @@ impl Cagents {
             return Task::none();
         }
         let target = self.card_keyboard_focus(card);
-        self.input_focus.opened_file = Some(keyboard_focus::OpenedFile {
-            card,
-            owed: target == self.card_header_widget_id(card),
-        });
+        let owed = target == self.card_header_widget_id(card);
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.opened_file = Some(OpenedFile { owed });
+        }
         iced::widget::operation::focus(target).map(cosmic::Action::App)
     }
 
     /// Hands the keyboard to a diff that was still loading when its file was
     /// opened, unless the person chose another control since.
     pub(super) fn settle_opened_file(&mut self) -> Task<Message> {
-        let Some(opened) = self.input_focus.opened_file.filter(|opened| opened.owed) else {
+        let focused = self.workspace.focused();
+        let mut owing = None;
+        for (card, runtime) in &mut self.cards {
+            if let CardRuntime::PullRequests(pane) = runtime
+                && let Some(opened) = pane.opened_file.as_mut().filter(|opened| opened.owed)
+            {
+                if focused == Some(*card) {
+                    owing = focused;
+                } else {
+                    // The person left before it was drawn.
+                    opened.owed = false;
+                }
+            }
+        }
+        let Some(card) = owing else {
             return Task::none();
         };
-        let card = opened.card;
-        let settled = Some(keyboard_focus::OpenedFile {
-            owed: false,
-            ..opened
-        });
-        if self.workspace.focused() != Some(card) {
-            self.input_focus.opened_file = settled;
-            return Task::none();
-        }
         let title = self.card_header_widget_id(card);
         let target = self.card_keyboard_focus(card);
         if target == title || !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.input_focus.opened_file = settled;
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.opened_file = Some(OpenedFile { owed: false });
+        }
         workspace_widget::focus_after_loading(title, target).map(cosmic::Action::App)
     }
 
@@ -547,12 +558,10 @@ impl Cagents {
     /// list is hidden.
     pub(super) fn return_to_file_row(&mut self) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
-        self.input_focus
-            .opened_file
-            .filter(|opened| opened.card == card)?;
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
+        pane.opened_file?;
         if self.pane_content_inputs_blocked(card) || !self.pull_request_side_shown(card, pane) {
             return None;
         }
@@ -560,7 +569,7 @@ impl Cagents {
             return None;
         };
         let row = pane.review.focus_file_row()?;
-        self.input_focus.opened_file = None;
+        pane.opened_file = None;
         Some(row.map(cosmic::Action::App))
     }
 
@@ -1415,6 +1424,28 @@ mod tests {
             if shown(&app) != before {
                 read(&mut app);
             }
+        }
+    }
+
+    /// Each pane gives the keyboard back to its own list, whatever was opened
+    /// in another since.
+    #[test]
+    fn two_panes_each_return_to_their_own_file_row() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
+        let cards = [open_review(&mut app), open_review(&mut app)];
+        for card in cards {
+            app.workspace.focus(card).unwrap();
+            let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+            drop(app.update(Message::PullRequestReview { card, action }));
+        }
+        let owed =
+            |app: &Cagents| cards.map(|card| pane(app, card).opened_file.map(|opened| opened.owed));
+        assert_eq!(owed(&app), [Some(false), Some(true)]);
+        for card in cards {
+            app.workspace.focus(card).unwrap();
+            assert!(app.return_to_file_row().is_some());
+            assert!(app.return_to_file_row().is_none(), "it returns once");
         }
     }
 
