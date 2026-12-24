@@ -1476,6 +1476,11 @@ impl RepositoryRuntime {
         }
         self.retain_displayed_diff();
         let shown = Arc::clone(self.shared_diff_model()?);
+        // An empty file that was added or deleted has the same text, too.
+        let same = |sides: [bool; 2]| sides[0] == sides[1];
+        if shown.before == shown.after && same(shown.absent) && same(shown.executable) {
+            return None;
+        }
         let path = self.selected_path()?.to_path_buf();
         let pathspec = self.diff_pathspec()?;
         let identity = self.current_identity(card, path.clone());
