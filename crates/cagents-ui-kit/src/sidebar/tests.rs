@@ -6049,13 +6049,14 @@ fn worktree_pane_occupancy_is_keyed_by_project_and_worktree() {
 fn a_paneless_worktree_says_so_to_assistive_technology() {
     let row = worktree(1, "feature", false);
     assert!(
-        worktree_accessible_name(&row, &WorktreeRowState::default()).ends_with(", no open panes")
+        worktree_accessible_name(&row, false, &WorktreeRowState::default())
+            .ends_with(", no open panes")
     );
     let with_panes = WorktreeRowState {
         has_panes: true,
         ..WorktreeRowState::default()
     };
-    assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
+    assert!(!worktree_accessible_name(&row, false, &with_panes).contains("no open panes"));
 }
 
 /// A worktree row's name counts every agent in it by what it is doing, in
@@ -6075,7 +6076,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unfinished: None,
             background: None,
         };
-        let name = worktree_accessible_name(&row, &state).into_owned();
+        let name = worktree_accessible_name(&row, false, &state).into_owned();
         assert_eq!(
             name.strip_prefix(&*row.chrome.accessible_name),
             Some(format!(", {}", attention.description()).as_str()),
@@ -6380,9 +6381,10 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         ..WorktreeRowState::default()
     };
     assert!(
-        worktree_accessible_name(&row, &quiet).ends_with(&format!(", Scheduled: {scheduled}")),
+        worktree_accessible_name(&row, false, &quiet)
+            .ends_with(&format!(", Scheduled: {scheduled}")),
         "{}",
-        worktree_accessible_name(&row, &quiet)
+        worktree_accessible_name(&row, false, &quiet)
     );
     let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
@@ -8641,6 +8643,54 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
     assert_eq!(offered(2), [ProjectCommand::Delete], "others may be fine");
 }
 
+/// What the last read found of a checkout is not said as current once its
+/// project can't be read, on its row or for the rail's chip.
+#[test]
+fn an_unreadable_projects_checkout_states_no_old_changes_or_pull_request() {
+    let renderer = headless_renderer();
+    let mut entry = project();
+    let dirty = entry.worktrees[1].chrome.dirty_badge.clone();
+    let dirty = dirty.expect("the checkout had changes").into_string();
+    let chip = |entry: &SidebarProject| {
+        let nav = SidebarState::default().nav;
+        accessible_names(
+            &renderer,
+            compact_project_identity(entry, false, false, &nav, None, None),
+        )
+        .join("\n")
+    };
+    let row = &entry.worktrees[1];
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 1,
+            ..AttentionSummary::default()
+        },
+        ..WorktreeRowState::default()
+    };
+    let read = worktree_accessible_name(row, false, &state);
+    for old in [dirty.as_str(), "pull request #42"] {
+        assert!(read.contains(old), "{read}");
+        assert!(row.chrome.tooltip.contains(old), "{}", row.chrome.tooltip);
+    }
+    assert!(chip(&entry).contains(&dirty));
+
+    let news = state.attention.description();
+    assert_eq!(
+        worktree_accessible_name(row, true, &state),
+        format!("Open worktree fix-sidebar, fix-sidebar, unavailable, no open panes, {news}")
+    );
+    assert_eq!(
+        row.unavailable_tooltip(),
+        format!("fix-sidebar\nBranch: fix-sidebar\n{}", row.path.display())
+    );
+    entry.unreachable = Some("No folder found at /repo/cagents".into());
+    let chip = chip(&entry);
+    assert!(chip.contains("fix-sidebar"), "{chip}");
+    for old in [dirty.as_str(), "no changes"] {
+        assert!(!chip.contains(old), "{chip}");
+    }
+}
+
 /// Its row says it is unavailable and offers no deletion, but still opens the
 /// panes in it.
 #[test]
@@ -8675,7 +8725,7 @@ fn an_unreadable_projects_checkout_row_only_opens() {
     let says_so = |entry: &SidebarProject| {
         accessible_names(&renderer, row(entry, false))
             .iter()
-            .any(|name| name.ends_with(", unavailable"))
+            .any(|name| name.contains(", unavailable"))
     };
     assert!(frame_enter_presses(&renderer, row(&entry, false)).contains(&delete));
     assert!(!says_so(&entry));

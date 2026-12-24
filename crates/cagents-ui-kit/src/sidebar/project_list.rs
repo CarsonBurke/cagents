@@ -3197,6 +3197,8 @@ pub(super) fn compact_project_identity(
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
     let news = Unfinished::news(unfinished, nav.project_attention(project.id));
     let mut description = project.name.clone();
+    let failure = project.read_failure().map(unreadable_caption);
+    let unreadable = failure.is_some();
     for worktree in &project.worktrees {
         use std::fmt::Write as _;
         let selected = nav.selection
@@ -3206,18 +3208,25 @@ pub(super) fn compact_project_identity(
             });
         let _ = write!(
             description,
-            "\n{}{}: {}",
+            "\n{}{}",
             if selected { "Selected " } else { "" },
             worktree.label(),
-            status_summary(
-                worktree.detached,
-                worktree.locked,
-                worktree.dirty.as_ref(),
-                worktree.untracked_omitted,
-                worktree.ahead,
-                worktree.behind
-            )
         );
+        // What the last read found is out of date once a read fails.
+        if !unreadable {
+            let _ = write!(
+                description,
+                ": {}",
+                status_summary(
+                    worktree.detached,
+                    worktree.locked,
+                    worktree.dirty.as_ref(),
+                    worktree.untracked_omitted,
+                    worktree.ahead,
+                    worktree.behind
+                )
+            );
+        }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
@@ -3238,8 +3247,6 @@ pub(super) fn compact_project_identity(
         tip.push('\n');
         tip.push_str(&news);
     }
-    let failure = project.read_failure().map(unreadable_caption);
-    let unreadable = failure.is_some();
     for line in failure
         .into_iter()
         .chain(unfinished.map(|left| left.described.to_string()))
@@ -5050,6 +5057,7 @@ impl widget::menu::Action for ChannelContextCommand {
 
 pub(super) fn worktree_accessible_name(
     worktree: &SidebarWorktree,
+    unreadable: bool,
     WorktreeRowState {
         attention,
         has_panes,
@@ -5059,7 +5067,9 @@ pub(super) fn worktree_accessible_name(
         ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
-    let mut name = if *has_panes {
+    let mut name = if unreadable {
+        worktree.unavailable_name(*has_panes)
+    } else if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
@@ -5292,10 +5302,7 @@ pub(super) fn worktree_view(
     // A worktree on its way out is not somewhere to go: opening it would start
     // sessions in a directory Git is about to remove.
     let inert = modal_open || deleting;
-    let mut name = worktree_accessible_name(worktree, &row_state);
-    if unreadable {
-        name.to_mut().push_str(", unavailable");
-    }
+    let name = worktree_accessible_name(worktree, unreadable, &row_state);
     let action = grid
         .control(content, selected)
         .id(worktree_row_id("worktree.open", project_id, worktree.id))
@@ -5310,7 +5317,11 @@ pub(super) fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
+    let mut tooltip = if unreadable {
+        Cow::Owned(worktree.unavailable_tooltip())
+    } else {
+        Cow::Borrowed(chrome.tooltip.as_ref())
+    };
     if !deleting {
         for line in failure
             .map(unreadable_caption)

@@ -2333,6 +2333,28 @@ impl SidebarWorktree {
         }
     }
 
+    /// Its row's name while its project can't be read. The changes and pull
+    /// request it had then may be long out of date, so it states neither.
+    fn unavailable_name(&self, has_panes: bool) -> String {
+        let branch = self.branch.as_deref().unwrap_or("Detached HEAD");
+        let name = format!("Open worktree {}, {branch}, unavailable", self.chrome.label);
+        if has_panes {
+            name
+        } else {
+            paneless_name(&name).into_string()
+        }
+    }
+
+    /// Its row's tooltip meanwhile, as [`Self::unavailable_name`] is its name.
+    fn unavailable_tooltip(&self) -> String {
+        format!(
+            "{}\nBranch: {}\n{}",
+            self.chrome.label,
+            self.branch.as_deref().unwrap_or("Detached HEAD"),
+            self.path.display()
+        )
+    }
+
     fn refresh_status_chrome(&mut self) {
         let label = worktree_display_name(&self.path, self.branch.as_deref(), self.detached);
         if label != self.chrome.label.as_ref() {
