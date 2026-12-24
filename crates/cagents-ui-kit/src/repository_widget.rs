@@ -54,8 +54,8 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_row, diff_row_lines, local_file_error_detail, read_only_detail,
-    review_begin_anchor,
+    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
 mod live_tests;
@@ -90,14 +90,15 @@ use crate::{
     diff_view::{
         DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind, HunkRef,
         InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan, build_document_diff,
-        diff_added_source_lines, diff_fold_background, diff_gutter_text, styled_line_spans,
+        build_working_diff, diff_added_source_lines, diff_fold_background, diff_gutter_text,
+        styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
         SaveDurability, SaveOutcome,
         language::{self, DocumentLanguage},
     },
-    editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
+    editor_history::{Basis, EditBuffer, EditKind, History, Replay, TextChange},
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
@@ -1010,6 +1011,12 @@ pub enum RepositoryAction {
     ToggleDiffWrap {
         card: CardId,
     },
+    /// Hides changes in whitespace alone, or shows them. The embedding view
+    /// saves the choice and gives it to the other panes.
+    SetDiffIgnoreWhitespace {
+        card: CardId,
+        ignore: bool,
+    },
     /// The comparison is shown with `available` pixels for its code, which
     /// its lines aren't broken for yet.
     MeasureDiffWrap {
@@ -1288,6 +1295,7 @@ impl RepositoryAction {
             | Self::ApplyMarkdownMode { card, .. }
             | Self::ApplyDiffMode { card, .. }
             | Self::ToggleDiffWrap { card }
+            | Self::SetDiffIgnoreWhitespace { card, .. }
             | Self::MeasureDiffWrap { card, .. }
             | Self::DiffWrapMeasured { card, .. }
             | Self::SelectCommittedBasis { card, .. }
@@ -1505,14 +1513,10 @@ struct EditorDocument {
     disk_version: Option<DiskVersion>,
     /// Why the file can't be read, while the buffer keeps its text.
     disk_problem: Option<DiskProblem>,
-    /// The earlier version of the file recovered edits were made to, until
-    /// the reader has chosen between them and the file. It outlasts
-    /// `disk_version`, which follows the file as it changes, goes and returns.
-    superseded: Option<blake3::Hash>,
-    /// Where the history holds edits recovered over a newer file, and that
-    /// file's version. Undoing them settles the choice, and redoing them asks
-    /// for it again.
-    recovered_edits: Option<RecoveredEdits>,
+    /// The newest version of the file the buffer took, or the reader chose
+    /// their text over. Text made from an earlier one is older than the file
+    /// until the reader chooses it over this one.
+    file_basis: Arc<Basis>,
     /// The copy kept of the unsaved text, while no file is about to hold it.
     unsaved_copy: crate::editor::unsaved::UnsavedCopy,
     /// The reader saved this text to the file it came from although the link
@@ -1524,11 +1528,6 @@ struct EditorDocument {
     /// The bits of the file's mode that let it run, which it gets again when
     /// it is created again.
     executable: u32,
-    /// The history revision a reload from disk replaced, and the disk
-    /// version it took, while that is still the file's version. Undoing back
-    /// to it reverts a change made outside the editor, which autosave must
-    /// not write without the reader choosing to.
-    reload_undo: Option<(u64, blake3::Hash)>,
     error: Option<String>,
     error_from_document_watch: bool,
     /// Why the disk didn't confirm the last save, as it reported it; see
@@ -1694,15 +1693,27 @@ struct DiskVersion {
     origin: DiskVersionOrigin,
 }
 
-/// Edits of an earlier version of a file, put over a newer one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RecoveredEdits {
-    /// The history revision that holds them.
-    revision: u64,
-    /// The version they were made to.
+/// Unsaved text on its way from one opening of a file to another, as when the
+/// file is renamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsavedText {
+    pub text: String,
+    /// The version of the file the text was made from.
     base: blake3::Hash,
-    /// The version they were put over.
-    over: blake3::Hash,
+    /// Whether a window that is gone left it, and the reader has not chosen
+    /// it.
+    recovered: bool,
+}
+
+impl UnsavedText {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(text: &str) -> Self {
+        Self {
+            text: text.into(),
+            base: blake3::hash(b""),
+            recovered: false,
+        }
+    }
 }
 
 /// How the buffer and the file on disk came to differ, with the reader asked
@@ -1711,7 +1722,8 @@ struct RecoveredEdits {
 enum DiskVersionOrigin {
     /// The file changed under unsaved edits.
     Changed,
-    /// The reader undid a reload.
+    /// The reader came back to text from before the file changed, as by
+    /// undoing a reload.
     Undone,
     /// A window that ended before saving them left these edits.
     Recovered,
@@ -1741,6 +1753,8 @@ struct SaveTicket {
     identity: AsyncIdentity,
     revision: u64,
     history_revision: u64,
+    /// What the saved text was made from.
+    basis: Option<Arc<Basis>>,
     snapshot_source: text_editor::TextSnapshot,
     snapshot: String,
 }
@@ -2883,7 +2897,11 @@ fn same_diff_revision(
 ///
 /// Deleted lines are not in the buffer at all, so they have no source line to
 /// name: the comparison surface is where a reader sees them, with their text.
+/// The tint is the same whether or not the comparison ignores whitespace.
 fn added_source_lines(model: &DiffModel) -> Vec<usize> {
+    if let Some(ignored) = &model.ignored_whitespace {
+        return ignored.added.clone();
+    }
     let mut additions = Vec::new();
     for row in &model.inline_rows {
         if let Some(line) = row.new_line
@@ -3243,10 +3261,11 @@ pub struct RepositoryRuntime {
     /// The buffer compared with the newer file on disk, while the reader
     /// decides whether to keep their edits. Shown in the editor's place.
     disk_comparison: Option<DiskComparison>,
-    /// Advances whenever comparisons must be styled or measured again: a
-    /// syntax palette or editor font family change.
+    /// Advances whenever comparisons must be built again from the same texts:
+    /// a syntax palette, editor font family or whitespace choice change.
     diff_presentation: u64,
     diff_hide_unchanged: bool,
+    diff_ignore_whitespace: bool,
     files: FileListState,
     selected: Option<RepositoryFile>,
     document: DocumentState,
@@ -3369,6 +3388,9 @@ pub struct RepositoryRuntime {
     /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
     /// preserved across scroll resets so clamping always uses the real height.
     diff_viewport_height: Cell<f32>,
+    /// Whether a review's file was last drawn as a page saying that all its
+    /// changes are hidden, rather than as the lines its discussions are on.
+    diff_page_shown: Cell<bool>,
     /// The selection and caret in the comparison's text, which the text itself
     /// changes and draws without a message or a rebuilt view.
     diff_text: std::cell::RefCell<diff_selection::DiffTextState>,
@@ -3703,6 +3725,7 @@ fn diff_task(
     pathspec: PathBuf,
     syntax_theme: crate::settings::SyntaxTheme,
     font: Font,
+    ignore_whitespace: bool,
     plain_first: bool,
     cancellation: CancellationToken,
 ) -> Task<RepositoryAction> {
@@ -3723,7 +3746,13 @@ fn diff_task(
                     old_path.as_deref(),
                     &cancellation,
                 ) {
-                    Ok(content) => RenderedDiff::plain(content, syntax_theme, font, &cancellation),
+                    Ok(content) => RenderedDiff::plain(
+                        content,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    ),
                     Err(error) => RenderedDiff::Error(error),
                 }
             })

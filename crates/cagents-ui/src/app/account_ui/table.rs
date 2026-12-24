@@ -32,6 +32,16 @@ impl Sort {
     const LABELS: [&'static str; 3] = ["Most left first", "Soonest reset first", "By name"];
 }
 
+/// What is known of the saved chats of an account being removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::app) enum SavedChats {
+    #[default]
+    Counting,
+    Counted(usize),
+    /// They couldn't be read, so none can be offered for copying.
+    Unknown,
+}
+
 /// The pane's own interface state.
 #[derive(Debug, Default)]
 pub(in crate::app) struct Table {
@@ -44,6 +54,10 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_remove: Option<AccountId>,
     /// How many open cards run on the account being removed.
     pub(in crate::app) confirm_in_use: usize,
+    /// The saved chats of the managed account being removed.
+    pub(in crate::app) confirm_chats: SavedChats,
+    /// The account they are copied to first, rather than staying with it.
+    pub(in crate::app) confirm_copy_to: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -53,6 +67,8 @@ pub(in crate::app) struct Table {
     pub(in crate::app) linking: bool,
     /// The providers whose accounts are folded away under their heading.
     pub(in crate::app) collapsed: BTreeSet<Provider>,
+    /// Whether the archived accounts are shown under their heading.
+    pub(in crate::app) archived: bool,
     /// How far back and ahead the pooled charts reach.
     pub(in crate::app) range: forecast::ChartRange,
 }
@@ -505,6 +521,9 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some(unreported) = unreported_list(app, &unreported, &layout, project) {
         sections.push(unreported);
     }
+    if let Some(archived) = archived_section(state) {
+        sections.push(archived);
+    }
     if let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
@@ -602,6 +621,56 @@ fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element
     widget::column::with_children(header).into()
 }
 
+/// The accounts hidden from new work, folded away until asked for, each with
+/// the way to list it again.
+fn archived_section(state: &State) -> Option<Element<'_, Message>> {
+    let accounts: Vec<&AccountState> = state.archived().collect();
+    if accounts.is_empty() {
+        return None;
+    }
+    let shown = state.table.archived;
+    let heading = line(
+        crate::ui_controls::icon_button(
+            if shown {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            if shown {
+                "Hide archived accounts"
+            } else {
+                "Show archived accounts"
+            },
+        )
+        .compact()
+        .on_press(Message::AccountUi(Action::ShowArchived(!shown)))
+        .into(),
+        widget::row::with_children(vec![
+            design::heading("Archived").into(),
+            design::caption(accounts.len().to_string()).into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into(),
+        Vec::new(),
+        iced::widget::Space::new().into(),
+        ACTIONS_WIDTH,
+        design::ROW_HEIGHT,
+    );
+    if !shown {
+        return Some(heading);
+    }
+    let lines = accounts
+        .into_iter()
+        .map(|account| archived_row(state, account))
+        .collect();
+    Some(
+        widget::column::with_children(vec![heading, card(lines)])
+            .spacing(space::XS)
+            .into(),
+    )
+}
+
 /// The providers turned off in the settings, each with the way to turn it
 /// back on, so the reader who turned one off here can find it again.
 fn turned_off<'a>(state: &State) -> Option<Element<'a, Message>> {
@@ -649,11 +718,24 @@ fn use_provider(provider: Provider, used: bool) -> Message {
     }
 }
 
+/// Installs `provider`, or says that it is being installed and shows where.
+fn install_button<'a>(state: &State, provider: Provider) -> Element<'a, Message> {
+    let installing = state.installing(provider);
+    let button = crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
+        .instead("Installing…", installing)
+        .on_press(Message::AccountUi(Action::Install(provider)));
+    if installing {
+        crate::interaction::tooltip(button, "Show its tab")
+    } else {
+        button.into()
+    }
+}
+
 /// The ways to add an account, for each provider in use that accounts can
 /// be added to.
 fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
-    let missing = |provider| state.installed.get(&provider) == Some(&false);
+    let missing = |provider| state.cli_missing(provider);
     let device = crate::device::selected();
     let existing_home = |provider: Provider| -> Cow<'static, str> {
         match device {
@@ -709,7 +791,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
                 } else {
                     "ChatGPT (Codex)"
                 },
-                if device.is_some() && missing(Provider::Codex) {
+                if missing(Provider::Codex) {
                     state.provider_settings_status(Provider::Codex)
                 } else if device.is_some() {
                     "Sign in on another device with a one-time code".into()
@@ -723,7 +805,7 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
                     device: false,
                 }),
             )
-            .on_press_maybe((!browser_busy).then(|| {
+            .on_press_maybe((!browser_busy || missing(Provider::Codex)).then(|| {
                 action(if missing(Provider::Codex) {
                     Action::Install(Provider::Codex)
                 } else {
@@ -736,19 +818,15 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
         // A device always signs in with a code, which the item above does.
-        if device.is_none() {
+        if device.is_none() && !missing(Provider::Codex) {
             items.push(
                 crate::ui_controls::popover_item(
                     crate::ui_controls::provider_icon(Provider::Codex),
                     "ChatGPT (Codex) with a code",
                     "Sign in on another device with a one-time code",
-                    action(if missing(Provider::Codex) {
-                        Action::Install(Provider::Codex)
-                    } else {
-                        Action::Add {
-                            provider: Provider::Codex,
-                            device: true,
-                        }
+                    action(Action::Add {
+                        provider: Provider::Codex,
+                        device: true,
                     }),
                 )
                 .into(),
@@ -910,7 +988,7 @@ fn heading<'a>(
     let state = &app.account_ui;
     let action = |action| Message::AccountUi(action);
     let collapsed = state.table.collapsed.contains(&provider);
-    let missing = state.installed.get(&provider) == Some(&false);
+    let missing = state.cli_missing(provider);
     let leading: Element<'a, Message> = if notice.is_some() {
         iced::widget::Space::new().into()
     } else {
@@ -943,11 +1021,7 @@ fn heading<'a>(
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
         if missing {
-            name.push(
-                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
-                    .on_press(action(Action::Install(provider)))
-                    .into(),
-            );
+            name.push(install_button(state, provider));
         }
     }
     let name = widget::row::with_children(name)
@@ -1081,7 +1155,7 @@ fn group<'a>(
     let count = rows.len();
     // A provider that isn't installed here and has no accounts is a line,
     // not a card: what it lacks, and the way to get it, in its heading.
-    let missing = state.installed.get(&provider) == Some(&false);
+    let missing = state.cli_missing(provider);
     if missing
         && count == 0
         && logins.is_empty()
@@ -1152,11 +1226,11 @@ fn group<'a>(
             ),
             None if missing => match crate::device::selected() {
                 Some(device) => format!(
-                    "{}. Install it there; Accounts will pick it up automatically.",
+                    "{}. Install runs its maker's own command there.",
                     super::missing_device_cli(provider, &device.name)
                 ),
                 None => format!(
-                    "{} CLI not found on PATH. Install it; Accounts will pick it up automatically.",
+                    "{} isn't installed on this computer. Install runs its maker's own command in a terminal.",
                     probe::cli_name(provider)
                 ),
             },
@@ -1173,11 +1247,7 @@ fn group<'a>(
                 .into(),
         ];
         if missing {
-            notice.push(
-                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
-                    .on_press(Message::AccountUi(Action::Install(provider)))
-                    .into(),
-            );
+            notice.push(install_button(state, provider));
         }
         lines.push(
             widget::container(

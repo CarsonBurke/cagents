@@ -87,6 +87,9 @@ pub enum AccountCommand {
         /// Add each account's stable ID; --json always includes it.
         #[arg(long)]
         ids: bool,
+        /// List archived accounts too, each marked as archived.
+        #[arg(long)]
+        archived: bool,
     },
     /// Show locally observed sign-in changes and provider processes.
     #[command(

@@ -441,31 +441,34 @@ impl ProbeOwner {
             clear_login_terminal: self.watch_login(login_watch, now),
             ..Effects::default()
         };
-        if let Outcome::Answered {
-            identity,
-            snapshot,
-            catalog,
-        } = &mut reading.outcome
-        {
-            if self.profile_pending {
+        if self.profile_pending {
+            if let Outcome::Answered { snapshot, .. } = &mut reading.outcome {
                 remove_profile(snapshot);
-                if let Some(identity) = identity {
-                    identity.plan = None;
-                }
             }
-            // A provider can list models and read quota in separate RPCs.
-            // The catalog's own timestamp decides which login it describes.
-            effects.catalog = catalog.take().filter(|catalog| {
-                !self
-                    .usage
-                    .codex_login_changed_after(catalog.observed_at, now)
-                    && self
-                        .usage
-                        .reading
-                        .absent_since
-                        .is_none_or(|at| reading.started_at >= at)
-            });
+            if let Some(identity) = reading.outcome.identity_mut() {
+                identity.plan = None;
+            }
         }
+        let catalog = match &mut reading.outcome {
+            Outcome::Answered { catalog, .. } => catalog.take(),
+            Outcome::Failed(failure) => failure
+                .learned
+                .as_mut()
+                .and_then(|learned| learned.catalog.take()),
+            Outcome::Busy => None,
+        };
+        // A provider can list models and read quota in separate RPCs.
+        // The catalog's own timestamp decides which login it describes.
+        effects.catalog = catalog.filter(|catalog| {
+            !self
+                .usage
+                .codex_login_changed_after(catalog.observed_at, now)
+                && self
+                    .usage
+                    .reading
+                    .absent_since
+                    .is_none_or(|at| reading.started_at >= at)
+        });
         match self.apply_reading(reading, &mut effects, now) {
             Settlement::Observed(at) => {
                 effects.answered = true;
@@ -636,8 +639,17 @@ impl ProbeOwner {
                 self.apply_answer(identity, *snapshot, reading.started_at, effects, now);
                 Settlement::Observed(observed_at)
             }
-            Outcome::Failed(message) => {
-                self.usage.reading.failure = Some(message);
+            Outcome::Failed(failure) => {
+                self.usage.reading.failure = Some(failure.message);
+                // Figures on record keep the login they were read for.
+                if self.snapshot().is_none()
+                    && !self
+                        .usage
+                        .codex_login_changed_after(reading.started_at, now)
+                    && let Some(identity) = failure.learned.and_then(|learned| learned.identity)
+                {
+                    self.usage.reading.identity = Some(identity);
+                }
                 Settlement::Failed
             }
             Outcome::Busy => Settlement::Abandoned,

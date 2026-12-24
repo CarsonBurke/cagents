@@ -2579,7 +2579,7 @@ fn changes_section<'a>(
                 // as nothing left to do.
                 "No changes in the working tree."
             } else {
-                "Working tree clean."
+                "Nothing to commit."
             },
         ));
         // With nothing to commit the commit box is gone, but the last commit
@@ -4207,7 +4207,7 @@ fn changes_footer<'a>(
     };
     let kind = source.operation.as_ref().map(|operation| operation.kind);
     let commit_hint = if !has_subject && !continues_without_commit {
-        "Enter a commit summary"
+        "Enter a commit subject"
     } else if source.busy() {
         "Git operation in progress"
     } else if continuing && source.conflict_count() > 0 {
@@ -4316,7 +4316,10 @@ fn changes_footer<'a>(
         .push(commit);
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(amend);
+        buttons = buttons.push(crate::interaction::tooltip(
+            amend,
+            "Replace the last commit instead of adding one",
+        ));
     }
     column = column.push(buttons);
     column.into()

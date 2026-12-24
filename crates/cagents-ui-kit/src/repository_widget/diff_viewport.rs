@@ -47,6 +47,17 @@ impl RepositoryRuntime {
                         fraction,
                     });
                 }
+                if previous.ignored_whitespace.is_some() != model.ignored_whitespace.is_some() {
+                    if previous.is_empty()
+                        && (!self.reviews_pull_request() || self.diff_page_shown.get())
+                    {
+                        // No row was on screen to keep.
+                        anchor = DiffViewportAnchor::FIRST_CHANGE;
+                    } else {
+                        anchor.change =
+                            corresponding_change(previous, anchor.change, model, self.diff_mode);
+                    }
+                }
                 rebuilt = Some(anchor);
             }
         }
@@ -272,6 +283,7 @@ impl RepositoryRuntime {
             pathspec,
             self.syntax_theme,
             self.editor_font,
+            self.diff_ignore_whitespace,
             plain_first,
             cancellation,
         )
@@ -393,8 +405,7 @@ impl RepositoryRuntime {
             document.disk_revision(),
             FileHistory {
                 history: std::mem::take(&mut document.history),
-                reload_undo: document.reload_undo,
-                recovered_edits: document.recovered_edits,
+                file_basis: document.file_basis.clone(),
                 line_layout: document.history_line_layout(),
             },
         );

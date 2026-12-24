@@ -1343,6 +1343,15 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
     create_for_start_following(launch, true)
 }
 
+/// Prepares a Claude conversation for a helper that serves it. The adapter
+/// says how to start it and which conversation it is, and shows no history.
+pub fn create_unread_claude(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a
 /// mode the person chose for it after it started, over its launch's.
 fn create_for_start_following(

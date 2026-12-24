@@ -296,7 +296,6 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
     let origin = match &firing.trigger {
         // A group's state label already gives its time range.
         Trigger::Scheduled { .. } if firing.skipped_occurrences.is_some() => "Scheduled".to_owned(),
-        Trigger::Manual { .. } => format!("{} · Manual", ago(calendar, firing.created_ms)),
         // The run is known by the time it was due, which a late start would
         // otherwise shift.
         Trigger::Scheduled { occurrence } => {
@@ -329,7 +328,7 @@ pub(super) fn event_label(trigger: &crate::automations::Trigger) -> String {
     use crate::automations::Trigger;
     match trigger {
         Trigger::Scheduled { .. } => "Scheduled".into(),
-        Trigger::Manual { .. } => "Manual".into(),
+        Trigger::Manual { .. } => "Started by hand".into(),
         Trigger::PermissionPrompts { prompts, .. } => format!(
             "{prompts} permission prompt{}",
             if *prompts == 1 { "" } else { "s" }
@@ -355,11 +354,15 @@ fn run_outcome(firing: &Firing) -> Option<String> {
     {
         return Some(skip.why().into());
     }
-    // One that finished may still carry a note on how it started.
+    // One that finished may carry a note on how it started, which says nothing
+    // of what came of it. What was cut short as its chat closed does.
     let why = firing
         .diagnostic
         .as_deref()
-        .filter(|_| firing.state != FiringState::Succeeded)
+        .filter(|why| {
+            firing.state != FiringState::Succeeded
+                || why.starts_with(crate::automations::STOPPED_WITH_IT)
+        })
         .map(|why| crate::notifications::presentation::line(why, 240))
         .filter(|why| !why.is_empty());
     why.or_else(|| firing.said.clone())

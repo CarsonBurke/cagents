@@ -416,6 +416,10 @@ const fn default_chat_enter_sends() -> bool {
     true
 }
 
+const fn default_usage_history_days() -> u32 {
+    3
+}
+
 const fn default_show_status_bar() -> bool {
     true
 }
@@ -1171,6 +1175,10 @@ pub struct AppSettings {
     pub editor_wrap_prose: bool,
     #[serde(default = "default_diff_hide_unchanged")]
     pub diff_hide_unchanged: bool,
+    /// Whether diffs leave out changes in whitespace alone. A diff's own
+    /// button sets it for every open one.
+    #[serde(default)]
+    pub diff_ignore_whitespace: bool,
     /// Whether the sections of a pull request's description start open. Off,
     /// so a long description is read by its headings; the page's own control
     /// opens or folds them all and leaves that choice here.
@@ -1219,6 +1227,11 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// How many days back and ahead the Accounts pane's usage charts reach,
+    /// as last picked there. One this build doesn't offer reads as its own
+    /// default.
+    #[serde(default = "default_usage_history_days")]
+    pub usage_history_days: u32,
     /// What a conversation's context figure and gauge show: the context
     /// used, or the room left before auto-compaction (or a full window).
     #[serde(default = "default_context_usage_display")]
@@ -1614,6 +1627,7 @@ impl Default for AppSettings {
             editor_wrap_lines: false,
             editor_wrap_prose: default_editor_wrap_prose(),
             diff_hide_unchanged: default_diff_hide_unchanged(),
+            diff_ignore_whitespace: false,
             expand_description_sections: false,
             editor_syntax_theme: EditorSyntaxTheme::default(),
             confirm_terminal_close: default_confirm_terminal_close(),
@@ -1625,6 +1639,7 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
