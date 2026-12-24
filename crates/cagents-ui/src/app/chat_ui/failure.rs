@@ -2248,7 +2248,7 @@ impl Runtime {
         }
         if incident.kind == Some(FailureKind::NoAllowance) && blocked_start.is_none() {
             controls.push(
-                crate::ui_controls::button::secondary("Open accounts")
+                crate::ui_controls::button::secondary("Open Accounts")
                     .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                     .into(),
             );

@@ -1649,10 +1649,10 @@ pub fn settings_update(
         },
         SettingsField::DefaultWorktreePane => settings::DefaultPane::from_key(value)
             .map(|pane| next.default_worktree_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
+            .ok_or_else(|| "Choose Chat or Terminal.".to_owned()),
         SettingsField::DefaultChannelPane => settings::DefaultPane::from_key(value)
             .map(|pane| next.default_channel_pane = pane)
-            .ok_or_else(|| "Choose Native chat or Terminal.".to_owned()),
+            .ok_or_else(|| "Choose Chat or Terminal.".to_owned()),
         SettingsField::EditorAutoSave => value
             .parse::<bool>()
             .map(|enabled| next.editor_auto_save = enabled)
