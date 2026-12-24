@@ -1437,16 +1437,39 @@ fn a_look_outlives_answers_that_miss_it_but_not_a_refusal() {
     let [Effect::List(ticket, _), ..] = effects[..] else {
         panic!("{effects:?}");
     };
-    let listed = Listed::new(Vec::new(), Vec::new(), None);
+    let revision = crate::candidates::Revision {
+        epoch: uuid::Uuid::from_u128(1),
+        sequence: 1,
+    };
+    let listed = Listed::new(Vec::new(), Vec::new(), Some(revision));
     state.update(Action::Listed(ticket, Ok(Some(listed))));
     assert!(unread(&state).is_empty());
 
     let effects = state.update(Action::MarkedRead(Err("gone".into())));
-    let [Effect::List(ticket, _), ..] = effects[..] else {
+    // The refused look moved no revision, so the read may not name one.
+    let [Effect::List(ticket, None), ..] = effects[..] else {
         panic!("{effects:?}");
     };
     let listed = Listed::new(Vec::new(), Vec::new(), None).with_looks(Some(never()));
     state.update(Action::Listed(ticket, Ok(Some(listed))));
+    assert_eq!(unread(&state), ["First"]);
+}
+
+#[test]
+fn a_branch_with_nothing_to_open_stays_unread() {
+    let mut left = branch("atlas", "a", "First", 1);
+    left.worktree = None;
+    let items = vec![left];
+    let mut state = viewing(board(&["atlas"], items.clone()), Vec::new());
+    let never = items.iter().map(|item| (ItemRef::of(item), None)).collect();
+    read_looks(&mut state, Vec::new(), never);
+    let effects = state.update(Action::Click(CardRef::of(&items[0])));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Opened(_))),
+        "{effects:?}"
+    );
     assert_eq!(unread(&state), ["First"]);
 }
 

@@ -476,15 +476,16 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        let Some((pull_request, commit)) = pane.review.shown_commit() else {
+        let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
             return Task::none();
         };
         let now = (pull_request.url.to_string(), commit.to_owned());
         if pane.read.as_ref() == Some(&now) {
             return Task::none();
         }
+        // What was pushed since GitHub answered isn't on show.
         let look = Look {
-            at_unix_ms: crate::live_read::now_ms(),
+            at_unix_ms: read_at,
             head: Some(now.1.clone()),
         };
         let item = ItemRef::of_pull_request(now.0.clone(), &pull_request.head_ref_name);

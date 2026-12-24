@@ -1123,9 +1123,11 @@ impl State {
     /// A read of what was filed, unless one is in flight.
     fn read(&mut self) -> Option<Effect> {
         let ticket = self.list.start()?;
-        // New work on the board moves no revision of what was filed.
+        // New work on the board moves no revision of what was filed, nor does
+        // a look the daemon refused.
         let known = self.list.revision(Instant::now()).copied();
-        Some(Effect::List(ticket, known.filter(|_| !self.unasked)))
+        let known = known.filter(|_| !self.unasked && !self.look_refused);
+        Some(Effect::List(ticket, known))
     }
 
     /// A read of what was filed, when none is in flight and one is due: its
@@ -1925,7 +1927,8 @@ impl State {
     }
 
     /// Opens a row's work, leaving the keyboard on the row. A pull request's
-    /// page says itself what it showed, once it has.
+    /// page says itself what it showed, once it has, and a branch without a
+    /// checkout or anything filed has nothing to show.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
@@ -1935,6 +1938,7 @@ impl State {
             .iter()
             .find(|row| row.card == card && !row.pull_request)
             .and_then(|row| Some((row, self.item(row)?)))
+            .filter(|(row, item)| item.worktree.is_some() || self.filed_page(row).is_some())
             .map(|(row, item)| {
                 let (name, mut look) = self.as_listed(row, item);
                 // It opens as it is now, not as it was listed.
