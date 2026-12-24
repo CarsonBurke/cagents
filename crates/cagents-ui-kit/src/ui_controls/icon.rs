@@ -170,6 +170,7 @@ icons! {
     Warning => "warning",
     Worktree => "worktree",
     WorktreeAdd => "worktree-add",
+    Wrap => "wrap",
     ZoomFit => "zoom-fit",
     ZoomIn => "zoom-in",
     ZoomOut => "zoom-out",

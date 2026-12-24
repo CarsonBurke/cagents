@@ -134,25 +134,24 @@ impl RepositoryRuntime {
         });
         cosmic::task::future(async move {
             let work = key.clone();
-            let rows = tokio::task::spawn_blocking(move || {
-                crate::diff_view::wrapped_rows(
-                    &work.model,
-                    work.mode,
-                    work.font,
-                    work.size,
-                    work.width,
-                    work.dark,
-                    &cancellation,
-                )
+            let rows = tokio::task::spawn_blocking(move || measure(&work, &cancellation))
+                .await
                 .ok()
-            })
-            .await
-            .ok()
-            .flatten();
+                .flatten();
             RepositoryAction::DiffWrapMeasured {
                 card,
                 measured: Box::new(DiffWrapMeasured { key, rows }),
             }
+        })
+    }
+
+    /// What the measurement on its way will find.
+    #[cfg(test)]
+    pub(super) fn measured_diff_wrap(&self) -> Option<DiffWrapMeasured> {
+        let measuring = self.measuring_wrap.as_ref()?;
+        Some(DiffWrapMeasured {
+            key: measuring.key.clone(),
+            rows: measure(&measuring.key, &measuring.cancellation),
         })
     }
 
@@ -202,6 +201,19 @@ impl RepositoryRuntime {
         self.capture_diff_viewport();
         self.restore_visible_scroll()
     }
+}
+
+fn measure(key: &WrapKey, cancellation: &CancellationToken) -> Option<Vec<(usize, u16)>> {
+    crate::diff_view::wrapped_rows(
+        &key.model,
+        key.mode,
+        key.font,
+        key.size,
+        key.width,
+        key.dark,
+        cancellation,
+    )
+    .ok()
 }
 
 /// Where a comparison's lines break, measured for what `key` says.

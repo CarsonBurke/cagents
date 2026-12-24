@@ -4723,13 +4723,12 @@ fn annotation_measurement_uses_natural_layout_and_preserves_child_interaction() 
         mode: DiffMode::Inline,
         layout_revision: 4,
         review_revision: (2, 3),
-        row_height: DIFF_ROW_HEIGHT,
         expected_leading: 0.0,
         expected: BTreeMap::from([(8, 99.0), (20, 80.0)]),
         // Row 8's removed discussion is deliberately absent. An offscreen
         // discussion retains its last measured height until it mounts.
         retained: BTreeMap::from([(20, 80.0)]),
-        slots: vec![(0, None), (1, Some(2))],
+        slots: vec![(0, None), (1, Some((2, DIFF_ROW_HEIGHT)))],
         pending_anchor: false,
     });
     let mut tree = Tree::new(element.as_widget());
@@ -6817,8 +6816,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 None,
                 &palette,
                 44.0,
-                code_width,
-                0.0,
+                DrawnCode::one_line(code_width, 0.0),
                 None,
                 typography,
             ),
@@ -6828,8 +6826,7 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 None,
                 &palette,
                 44.0,
-                code_width,
-                0.0,
+                DrawnCode::one_line(code_width, 0.0),
                 None,
                 typography,
             ),
@@ -15309,11 +15306,138 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
             "Unstaged changes",
             "Last commit changes",
             "Side-by-side diff",
+            "Wrap long lines",
             "Next change",
         ] {
             assert!(names.iter().any(|name| name == expected), "{names:?}");
         }
     }
+}
+
+/// Runs a measurement as the pane does, without a runtime to run its task.
+fn wrap_diff_at(runtime: &mut RepositoryRuntime, card: CardId, available: f32) {
+    assert!(runtime.needs_diff_wrap(available));
+    drop(runtime.update(RepositoryAction::MeasureDiffWrap { card, available }));
+    let measured = runtime.measured_diff_wrap().expect("a measurement");
+    drop(runtime.update(RepositoryAction::DiffWrapMeasured {
+        card,
+        measured: Box::new(measured),
+    }));
+    assert!(!runtime.needs_diff_wrap(available));
+}
+
+#[test]
+fn a_wrapped_comparison_draws_every_line_in_the_height_it_was_given() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{layout, widget::Tree};
+    let card = CardId::new();
+    let long = "let answer = compute(first_argument, second_argument, third_argument); ".repeat(4);
+    let unbroken = "x".repeat(300);
+    let old = format!("short\n{long}\nkept\n");
+    let new = format!("short\n{long}changed\n{unbroken}\n\u{6f22}\u{5b57}{long}\nkept\n");
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&old, &new).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        }),
+    );
+    let renderer = headless_renderer();
+    let typography = runtime.diff_typography();
+    let palette = DiffPalette::new(&cosmic::theme::active());
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    for mode in [DiffMode::Inline, DiffMode::Split] {
+        drop(runtime.update(RepositoryAction::ApplyDiffMode {
+            card,
+            split: mode == DiffMode::Split,
+        }));
+        wrap_diff_at(&mut runtime, card, 300.4);
+        let layout = runtime.diff_layout().unwrap();
+        let rows = layout.rows(mode);
+        let model = runtime.diff_model().unwrap();
+        let mut wrapped = 0;
+        for row in 0..model.row_count(mode) {
+            let mut lines = 1;
+            for text in model.row_texts(mode, row).into_iter().flatten() {
+                // The very text a row draws, free to take the height it needs.
+                let mut code: Element<'_, RepositoryAction> =
+                    crate::text_selection::rich(styled_line_spans::<()>(
+                        text,
+                        &[],
+                        &[],
+                        DiffRowKind::Context,
+                        &palette,
+                        Some(typography.font.family),
+                    ))
+                    .size(typography.size)
+                    .font(typography.font)
+                    .line_height(typography.line_box())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into();
+                let mut tree = Tree::new(code.as_widget());
+                let node = code.as_widget_mut().layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
+                );
+                lines = lines.max((node.bounds().height / typography.line_height).round() as u16);
+            }
+            assert_eq!(
+                rows.lines(layout.folded(mode).display(row)),
+                lines,
+                "{mode:?} row {row}"
+            );
+            wrapped += usize::from(lines > 1);
+        }
+        assert!(wrapped >= 3, "{mode:?} wrapped {wrapped}");
+    }
+}
+
+#[test]
+fn wrapping_keeps_the_line_the_reader_is_on() {
+    let card = CardId::new();
+    let long = "word ".repeat(60);
+    let old = "kept\n".repeat(3);
+    let new: String = (0..60).map(|line| format!("{line} {long}\n")).collect();
+    let state = |new: &str| {
+        DiffState::ready(RenderedDiff::Text {
+            model: crate::diff_view::build_diff(&old, new).into(),
+            old_label: "Index".into(),
+            new_label: "Working tree".into(),
+        })
+    };
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.set_diff_state(DiffBasis::IndexToWorktree, state(&new));
+    runtime.pending_diff_anchor = None;
+    runtime.diff_scroll_seen.set(None);
+    let line_height = runtime.diff_typography().line_height;
+    runtime.diff_viewport = ListViewport {
+        offset: 30.0 * line_height,
+        height: 200.0,
+        ..runtime.diff_viewport
+    };
+    assert!(!runtime.needs_diff_wrap(300.0), "code is left unwrapped");
+
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    wrap_diff_at(&mut runtime, card, 300.0);
+    let rows = |runtime: &RepositoryRuntime| {
+        let rows = runtime.diff_rows().unwrap();
+        (rows.offset(30), rows.total_height())
+    };
+    let (offset, wrapped) = rows(&runtime);
+    assert!(offset > 60.0 * line_height, "the rows above it wrapped");
+    assert_eq!(runtime.live_diff_viewport().offset, offset);
+
+    // An edit elsewhere keeps the rows as tall until they are measured again.
+    runtime.set_diff_state(DiffBasis::IndexToWorktree, state(&format!("{new}more\n")));
+    assert_eq!(rows(&runtime), (offset, wrapped + line_height));
+    assert!(runtime.needs_diff_wrap(300.0));
+
+    drop(runtime.update(RepositoryAction::ToggleDiffWrap { card }));
+    assert_eq!(runtime.live_diff_viewport().offset, 30.0 * line_height);
+    assert!(!runtime.needs_diff_wrap(300.0));
 }
 
 /// #7795: a folder or scratch note without Git has no comparison to open
@@ -15660,7 +15784,14 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         let ink = |action: Option<RepositoryAction>| {
             ink_rows(
                 inline_diff_row_with_review(
-                    &model, row, None, &palette, gutter, 200.0, 0.0, action, typography,
+                    &model,
+                    row,
+                    None,
+                    &palette,
+                    gutter,
+                    DrawnCode::one_line(200.0, 0.0),
+                    action,
+                    typography,
                 ),
                 (2 * gutter as u32 + 260, height),
                 // The new side's number: a context row takes comments there.
