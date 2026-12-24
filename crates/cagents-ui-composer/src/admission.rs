@@ -131,6 +131,8 @@ pub struct Cleanup {
 
 pub enum Mutation<'a> {
     Text(&'a TextChange),
+    /// A message that waited came back to the draft, which stays around it.
+    Returned(&'a TextChange),
     Attachments,
     /// Replace the whole editor, including entering or leaving recall and
     /// adopting a peer draft. A still-open chooser in this pane stays open.
@@ -539,7 +541,7 @@ impl<Lease> Admission<Lease> {
     ) -> Cleanup {
         let target = self.revision.draft.target;
         let (cancelled, reason) = match mutation {
-            Mutation::Text(change) => {
+            Mutation::Text(change) | Mutation::Returned(change) => {
                 self.advance_revision();
                 let cancelled = self.remap_inputs(change, None, remap);
                 let reason = if cancelled.is_empty() {

@@ -104,6 +104,30 @@ pub fn mapped(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
     })
 }
 
+/// [`mapped`] for a message returned to the draft. One put at its start goes
+/// ahead of all of it, so a pending insertion there stays with the draft
+/// rather than end up before the message.
+pub fn mapped_past_returned(cursor: Cursor, change: &TextChange) -> Option<Cursor> {
+    if key(change.start) != (0, 0) {
+        return mapped(cursor, change);
+    }
+    let end = change.removed_end();
+    let point = |p: Position| {
+        if key(p) <= key(end) {
+            Some(change.inserted_end())
+        } else {
+            mapped_point(p, change)
+        }
+    };
+    Some(Cursor {
+        position: point(cursor.position)?,
+        selection: match cursor.selection {
+            Some(p) => Some(point(p)?),
+            None => None,
+        },
+    })
+}
+
 /// Callbacks keep draft admission until their buffer is covered by a blocking
 /// worker's permit. The lease itself keeps admission while the draft waits.
 #[derive(Clone, Debug)]
@@ -255,6 +279,29 @@ mod tests {
         let change = edit(&mut content, Edit::Insert('x')).unwrap();
         bookmark.changed(&change);
         assert_eq!(bookmark.cursor.position, point(2, 3));
+    }
+    #[test]
+    fn a_pending_insertion_stays_with_the_draft_a_message_returns_ahead_of() {
+        use crate::chat_ui::quotes::Composer;
+        let composer = |text: &str| Composer::from(Content::<cosmic::Renderer>::with_text(text));
+        let at = |cursor: Position, before: &str, after: &str, offset: usize| {
+            let change = composer(before)
+                .returned_change(&composer(after), offset)
+                .unwrap();
+            let cursor = Cursor {
+                position: cursor,
+                selection: None,
+            };
+            mapped_past_returned(cursor, &change).unwrap().position
+        };
+        // The same words twice do not make the draft's look like the message's.
+        assert_eq!(at(point(0, 5), "hello", "hello\nhello", 0), point(1, 5));
+        assert_eq!(at(point(0, 0), "mine", "back\nmine", 0), point(1, 0));
+        assert_eq!(at(point(0, 0), "", "back", 0), point(0, 4));
+        // Blank space alone gives way to the message.
+        assert_eq!(at(point(0, 1), "  ", "back", 0), point(0, 4));
+        // One that lands after the draft leaves what came before it alone.
+        assert_eq!(at(point(0, 4), "mine", "mine\nback", 4), point(0, 4));
     }
     #[test]
     fn overlapping_edit_cancels_pending_selection_instead_of_erasing_new_text() {

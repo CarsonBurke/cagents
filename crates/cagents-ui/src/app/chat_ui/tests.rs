@@ -3696,6 +3696,61 @@ fn messages_taken_back_together_survive_edits_while_others_are_on_their_way() {
     );
 }
 
+/// A picture still loading into the draft keeps its place there when a
+/// waiting message comes back to the composer, whichever way it comes.
+#[test]
+fn a_picture_still_loading_stays_in_the_draft_a_message_returns_to() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for way in ["take back", "take back all", "recovered queue"] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let (card, target, handle) =
+                provider_queue(&mut app, vec![provider_message("a", "alpha")]);
+            write(&mut app, card, "look at");
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            match way {
+                "take back" => {
+                    app.chat_runtime_mut(target).unwrap().take_back(
+                        "alpha",
+                        Vec::new(),
+                        PromptMode::Queue,
+                    );
+                }
+                "take back all" => {
+                    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+                    settle(&mut app, card, Ok(()));
+                    provider_drops(&mut app, target, &handle, "a", Some(true));
+                }
+                _ => app
+                    .chat_runtime_mut(target)
+                    .unwrap()
+                    .insert_recovered_queue("alpha", Vec::new()),
+            }
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(runtime.composer.text().starts_with("alpha\n"), "{way}");
+            assert!(ticket.active(), "{way}: the picture goes on loading");
+            assert!(
+                runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]),
+                "{way}"
+            );
+            assert!(
+                runtime
+                    .composer
+                    .text()
+                    .trim_end()
+                    .ends_with(&format!("look at {token}")),
+                "{way}: {:?}",
+                runtime.composer.text()
+            );
+            assert_eq!(runtime.attachments.len(), 1, "{way}");
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.

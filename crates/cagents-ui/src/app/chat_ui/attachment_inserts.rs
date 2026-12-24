@@ -250,11 +250,12 @@ impl Runtime {
     }
 
     pub(super) fn mutate_attachment_draft(&mut self, mutation: Mutation<'_>) {
-        let measured_edit = matches!(&mutation, Mutation::Text(_));
-        let cleanup = self
-            .attachment_inserts
-            .admission
-            .mutate(mutation, attachment_draft::mapped);
+        let measured_edit = matches!(&mutation, Mutation::Text(_) | Mutation::Returned(_));
+        let remap = match &mutation {
+            Mutation::Returned(_) => attachment_draft::mapped_past_returned,
+            _ => attachment_draft::mapped,
+        };
+        let cleanup = self.attachment_inserts.admission.mutate(mutation, remap);
         if measured_edit && !cleanup.cancelled.is_empty() && cleanup.retry.is_none() {
             self.note_attempt(
                 "The image insertion point changed while loading. Attach the image again at the new caret.",

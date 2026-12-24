@@ -855,7 +855,7 @@ impl Runtime {
         }
         let mut composer = quotes::Composer::from(composer);
         composer.gather();
-        self.replace_draft(composer);
+        self.return_to_draft(composer, 0);
         // The draft a walk through sent messages set aside is in `combined`,
         // and its attachments rather than the recalled message's follow it.
         let shown = self.replace_attachments(attachments);
@@ -1055,7 +1055,8 @@ impl Runtime {
                 // What comes next goes after all of it.
                 end = composer.text().len();
             }
-            self.replace_edited_draft(composer);
+            self.return_to_draft(composer, offset);
+            self.end_history_walk();
             let previous_count = existing.len();
             self.replace_attachments(existing);
             self.merge_attachments(attachments);
@@ -1583,7 +1584,8 @@ impl Runtime {
             },
             selection: None,
         });
-        self.replace_edited_draft(composer);
+        self.return_to_draft(composer, bytes);
+        self.end_history_walk();
         self.replace_attachments(files);
         // The text and images both changed: what `[Image N]` names is read
         // again from both, so deleting one's reference lets the image go.
@@ -1916,9 +1918,29 @@ impl Runtime {
     /// Puts a whole new draft in the composer. Whatever the completion list
     /// was doing belonged to the old one.
     pub(in crate::app) fn replace_draft(&mut self, composer: impl Into<quotes::Composer>) {
-        self.opening_attachment = None;
         self.mutate_attachment_draft(draft_input::Mutation::Replace(self.target.into()));
-        self.composer = composer.into();
+        self.set_draft(composer.into());
+    }
+
+    /// Puts `composer` in place: the unsent draft with a message returned to
+    /// it at byte `at` of its text. What is still loading into the draft
+    /// keeps its place there.
+    fn return_to_draft(&mut self, composer: impl Into<quotes::Composer>, at: usize) {
+        let composer = composer.into();
+        if self.history.is_browsing() {
+            // The composer shows a sent prompt, not the draft.
+            self.replace_draft(composer);
+            return;
+        }
+        if let Some(change) = self.composer.returned_change(&composer, at) {
+            self.mutate_attachment_draft(draft_input::Mutation::Returned(&change));
+        }
+        self.set_draft(composer);
+    }
+
+    fn set_draft(&mut self, composer: quotes::Composer) {
+        self.opening_attachment = None;
+        self.composer = composer;
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
@@ -2472,7 +2494,7 @@ impl Runtime {
         };
         let mut composer = quotes::Composer::from(text_editor::Content::with_text(&text));
         composer.gather();
-        self.replace_draft(composer);
+        self.return_to_draft(composer, 0);
         let written = self.replace_attachments(std::mem::take(&mut queued.prompt.attachments));
         self.merge_attachments(written);
         if let Some(recipe) = queued.device_draft_recipe.take() {
