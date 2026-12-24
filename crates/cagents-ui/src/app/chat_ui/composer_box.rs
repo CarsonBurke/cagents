@@ -149,11 +149,9 @@ impl iced::clipboard::mime::AllowedMimeTypes for Picture {
     }
 }
 
-impl TryFrom<(Vec<u8>, String)> for Picture {
-    type Error = std::convert::Infallible;
-
-    fn try_from((bytes, mime): (Vec<u8>, String)) -> Result<Self, Self::Error> {
-        Ok(Self { bytes, mime })
+impl From<(Vec<u8>, String)> for Picture {
+    fn from((bytes, mime): (Vec<u8>, String)) -> Self {
+        Self { bytes, mime }
     }
 }
 
