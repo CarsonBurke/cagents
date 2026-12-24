@@ -160,8 +160,10 @@ wrap_v8_handler! {
                         token
                     });
                     let name = if kind == "paste" { PASTE_MESSAGE } else { READ_MESSAGE };
+                    let primary = argument(1).as_deref() == Some("primary");
                     send(&frame, name, |list| {
                         list.set_int(0, token);
+                        list.set_bool(1, primary.into());
                     });
                     if let Some(retval) = retval {
                         *retval = v8_value_create_int(token);

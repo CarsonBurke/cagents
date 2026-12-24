@@ -112,9 +112,13 @@ struct Pane {
     /// When each paste key not yet followed by a paste was pressed. A
     /// renderer pastes only after one.
     paste_keys: VecDeque<Instant>,
+    /// When the person's middle click ended, until a paste follows.
+    middle_click: Option<Instant>,
     /// When the person last pressed a button or key in the pane. A click
     /// reaches the page before the UI says the pane has focus.
     last_press: Option<Instant>,
+    /// When the person last let go of the left button in the pane.
+    last_release: Option<Instant>,
     /// When the person last pressed a button, or a key other than a
     /// modifier or clipboard key, which may have moved the page's focus.
     last_focus_input: Option<Instant>,
@@ -174,6 +178,8 @@ struct Pane {
     /// The text selected where it has focus, as Chromium reports it: for
     /// Chromium's PDF viewer, whose selection no frame's script can read.
     selection: Option<String>,
+    /// That selection isn't the desktop's primary selection yet.
+    selection_new: bool,
     /// A drag was let go of by Escape while the button that began it is
     /// still down: until that button is released,
     /// the page hears no more of the pointer than it would at a drag's end.
@@ -233,7 +239,9 @@ impl Pane {
             read: None,
             held: None,
             paste_keys: VecDeque::new(),
+            middle_click: None,
             last_press: None,
+            last_release: None,
             last_focus_input: None,
             last_download: None,
             download_asked: None,
@@ -256,6 +264,7 @@ impl Pane {
             workers: None,
             drag: None,
             selection: None,
+            selection_new: false,
             let_go: false,
             menu: None,
             opening: None,
@@ -1690,7 +1699,14 @@ fn unguarded_clipboard(pane: PaneId, frame: &Frame, key: ClipboardKey) {
             });
             if let Some(id) = id {
                 hold(pane, PASTE_FINISH_WAIT_MS, false);
-                send(Event::ClipboardRead { pane, id }, Vec::new());
+                send(
+                    Event::ClipboardRead {
+                        pane,
+                        id,
+                        primary: false,
+                    },
+                    Vec::new(),
+                );
             }
         }
     }
@@ -1708,13 +1724,43 @@ fn in_pdf_viewer(frame: &Frame) -> bool {
     false
 }
 
-/// What Chromium says is selected where `pane` has focus.
+/// What Chromium says is selected where `pane` has focus. It gives no text
+/// for a password field.
 pub fn selection_changed(pane: PaneId, text: Option<String>) {
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
+    let selecting = with_host(|host| {
+        host.panes.get_mut(&pane).is_none_or(|state| {
+            state.selection_new = text.is_some();
             state.selection = text;
-        }
+            state.input.buttons.contains(&MouseButton::Left)
+        })
     });
+    // A drag still grows it.
+    if !selecting {
+        selected(pane);
+    }
+}
+
+/// Makes what the person has just selected in `pane` the desktop's primary
+/// selection, which a middle click pastes. What a page selects by itself, or
+/// an agent does, is not theirs.
+fn selected(pane: PaneId) {
+    if driven(pane) {
+        return;
+    }
+    let text = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let recent = state
+            .last_press
+            .max(state.last_release)
+            .is_some_and(|input| input.elapsed() < PRESS_FOCUSES);
+        if !recent || !std::mem::take(&mut state.selection_new) {
+            return None;
+        }
+        state.selection.clone()
+    });
+    if let Some(text) = text {
+        write_clipboard(pane, text, true);
+    }
 }
 
 /// Whether a frame of `pane` runs the clipboard script, as its renderer
@@ -1937,6 +1983,11 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
             }
             Pointer::Release { button } => {
                 input.buttons.retain(|held| *held != button);
+                match button {
+                    MouseButton::Left => state.last_release = Some(Instant::now()),
+                    MouseButton::Middle => state.middle_click = Some(Instant::now()),
+                    _ => {}
+                }
                 let count = input
                     .click
                     .filter(|last| last.button == button)
@@ -1965,6 +2016,14 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     };
     if let Some(browser) = browser_host(pane) {
         browser.send_mouse_event(Some(&event));
+    }
+    if matches!(
+        action,
+        Pointer::Release {
+            button: MouseButton::Left
+        }
+    ) {
+        selected(pane);
     }
 }
 
@@ -3034,14 +3093,6 @@ pub fn frame_detached(pane: PaneId, frame: &Frame) {
 /// writes: a page can't bypass its own script's checks to write from the
 /// background.
 pub fn copied(pane: PaneId, frame: &Frame, text: String) {
-    if text.len() > wire::MAX_CLIPBOARD_TEXT {
-        eprintln!(
-            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
-            text.len(),
-            wire::MAX_CLIPBOARD_TEXT / (1024 * 1024)
-        );
-        return;
-    }
     let focused = with_host(|host| {
         host.panes.get(&pane).is_some_and(|state| {
             state.focused
@@ -3060,8 +3111,28 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
         eprintln!("cagents-browser: ignored a copy in a pane an agent drives");
         return;
     }
+    write_clipboard(pane, text, false);
+}
+
+/// Puts `text` on the system clipboard, or makes it the primary selection.
+fn write_clipboard(pane: PaneId, text: String, primary: bool) {
+    if text.len() > wire::MAX_CLIPBOARD_TEXT {
+        eprintln!(
+            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
+            text.len(),
+            wire::MAX_CLIPBOARD_TEXT / (1024 * 1024)
+        );
+        return;
+    }
     if text.len() <= wire::MAX_INLINE_TEXT {
-        send(Event::ClipboardWrite { pane, text }, Vec::new());
+        send(
+            Event::ClipboardWrite {
+                pane,
+                text,
+                primary,
+            },
+            Vec::new(),
+        );
         return;
     }
     match transport::sealed_text(&text) {
@@ -3069,6 +3140,7 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
             Event::ClipboardWrite {
                 pane,
                 text: String::new(),
+                primary,
             },
             vec![fd],
         ),
@@ -3076,16 +3148,25 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
     }
 }
 
-/// A frame is pasting: the UI is asked for the system clipboard's text,
-/// which goes back to the frame's renderer as `token`.
-pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
+/// A frame is pasting: the UI is asked for the system clipboard's text, or
+/// with `primary` the primary selection's, which goes back to the frame's
+/// renderer as `token`.
+pub fn paste_requested(pane: PaneId, frame: String, token: i32, primary: bool) {
     let id = with_host(|host| {
         let id = next_request(host);
         let state = host.panes.get_mut(&pane)?;
         // Only a paste the person asked for reads the clipboard.
-        forget_old_paste_keys(&mut state.paste_keys);
-        if state.paste_keys.pop_front().is_none() {
-            eprintln!("cagents-browser: ignored a paste without a paste key");
+        let asked = if primary {
+            state
+                .middle_click
+                .take()
+                .is_some_and(|clicked| clicked.elapsed() <= PASTE_KEY_VALID)
+        } else {
+            forget_old_paste_keys(&mut state.paste_keys);
+            state.paste_keys.pop_front().is_some()
+        };
+        if !asked {
+            eprintln!("cagents-browser: ignored a paste the person didn't ask for");
             return None;
         }
         state.pastes.insert(
@@ -3099,7 +3180,7 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
     });
     if let Some(id) = id {
         hold(pane, PASTE_FINISH_WAIT_MS, true);
-        send(Event::ClipboardRead { pane, id }, Vec::new());
+        send(Event::ClipboardRead { pane, id, primary }, Vec::new());
     }
 }
 

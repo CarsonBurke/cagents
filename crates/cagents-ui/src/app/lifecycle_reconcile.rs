@@ -1200,20 +1200,27 @@ impl Cagents {
                 }
             }
             BrowserEvent::Delegate(delegate) => match delegate {
-                DelegateRequest::ClipboardRead { id: request } => {
+                DelegateRequest::ClipboardRead {
+                    id: request,
+                    primary,
+                } => {
                     let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) else {
                         return Task::none();
                     };
                     let source = browser.handle.event_source_id();
-                    tasks.push(
+                    let read = if primary {
+                        iced::runtime::clipboard::read_primary().map(Ok)
+                    } else {
                         iced::runtime::clipboard::read_result()
-                            .map(move |value| Message::ClipboardRead {
-                                card: id,
-                                source,
-                                request,
-                                value,
-                            })
-                            .map(cosmic::Action::App),
+                    };
+                    tasks.push(
+                        read.map(move |value| Message::ClipboardRead {
+                            card: id,
+                            source,
+                            request,
+                            value,
+                        })
+                        .map(cosmic::Action::App),
                     );
                 }
                 DelegateRequest::ClipboardPermission {
@@ -1223,7 +1230,18 @@ impl Cagents {
                 } => {
                     tasks.push(self.ask_browser_clipboard_read(id, request, origin, embedder));
                 }
-                DelegateRequest::ClipboardWrite { text } => {
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: true,
+                } => {
+                    tasks.push(
+                        iced::runtime::clipboard::write_primary(text).map(cosmic::Action::App),
+                    );
+                }
+                DelegateRequest::ClipboardWrite {
+                    text,
+                    primary: false,
+                } => {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(text).map(cosmic::Action::App));
                 }
