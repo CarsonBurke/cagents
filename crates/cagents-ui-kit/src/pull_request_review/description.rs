@@ -17,6 +17,8 @@ pub(super) enum Landing {
 pub(super) struct Description {
     article: Article,
     scroll: widget::Id,
+    /// The box beneath it, where the pull request is answered.
+    answer: widget::Id,
 }
 
 impl Description {
@@ -39,6 +41,7 @@ impl State {
         self.description = Some(Description {
             article: Article::new(self.syntax_theme, open),
             scroll: widget::Id::unique(),
+            answer: widget::Id::unique(),
         });
         self
     }
@@ -65,6 +68,17 @@ impl State {
     /// pull request may still be being looked up.
     pub fn shows_description(&self) -> bool {
         self.description.is_some() && self.is_open() && self.selected.is_none()
+    }
+
+    /// The comment box, while it is on the page, takes text and has nothing
+    /// open over it.
+    pub fn answer_id(&self) -> Option<&widget::Id> {
+        let description = self.description.as_ref()?;
+        let covered = self.is_submitting_review()
+            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
+            || self.existing_checkout_question().is_some();
+        (self.shows_description() && self.can_write_comment() && !covered)
+            .then_some(&description.answer)
     }
 
     /// Reads the open pull request's description, unless it already has.
@@ -113,7 +127,7 @@ impl State {
 
     /// Whether what follows an open is about the pull request that opened,
     /// rather than one which a write under way kept open instead.
-    fn is_on(&self, number: u64) -> bool {
+    pub fn is_on(&self, number: u64) -> bool {
         self.subject().is_some_and(|(_, open)| open == number)
     }
 
@@ -205,7 +219,7 @@ impl State {
         if description.article.leaves_out() {
             text = text.push(self.left_out());
         }
-        let answer = self.comment_box().map(|answer| {
+        let answer = self.comment_box(description.answer.clone()).map(|answer| {
             widget::container(answer)
                 .width(Length::Fill)
                 .max_width(design::READABLE_MEASURE + 2.0 * space::S)
@@ -314,7 +328,8 @@ mod tests {
         github::PullRequestFilePage, repository::ChangeKind, shortcut_hints::EditorChords,
     };
 
-    const LONG: &str = "Reads it once.\n\n## Testing\n\nRan it. Twice.";
+    const LONG: &str =
+        "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```";
 
     /// A pane that shows descriptions, folded.
     fn pane() -> State {
