@@ -15846,7 +15846,7 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
     assert_eq!(shown(ending.page().unwrap()), shown(whole.page().unwrap()));
     assert_eq!(shown(ending.page().unwrap()), shown(whole.page().unwrap()));
     // The page with the beginning of what was indexed isn't whole.
-    assert_eq!(ending.page().unwrap_err(), BEFORE_ENDING);
+    assert_eq!(ending.page().unwrap_err(), super::history::BEFORE_ENDING);
     assert!(whole.page().is_ok());
 
     // Neither is one with the result of an earlier call.
@@ -15859,7 +15859,7 @@ fn the_end_of_a_transcript_never_reads_differently_from_the_whole() {
     .unwrap();
     let end = file.stream_position().unwrap();
     let mut ending = open(&file, end - after_early);
-    assert_eq!(ending.page().unwrap_err(), BEFORE_ENDING);
+    assert_eq!(ending.page().unwrap_err(), super::history::BEFORE_ENDING);
     assert!(open(&file, u64::MAX).page().is_ok());
 }
 

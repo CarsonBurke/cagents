@@ -8,7 +8,8 @@ const OPENING_BYTES: u64 = 16 * 1024 * 1024;
 /// How much of the tool calls' and results' IDs an index holds.
 const TOOL_REF_BYTES: usize = 32 * 1024 * 1024;
 const TOOL_REFS: usize = 200_000;
-pub(super) const BEFORE_ENDING: &str = "This needs more of the Claude transcript than its indexed end";
+pub(super) const BEFORE_ENDING: &str =
+    "This needs more of the Claude transcript than its indexed end";
 
 /// Why a transcript could not be indexed from where the read began.
 enum Unindexed {
