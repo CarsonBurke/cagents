@@ -1671,7 +1671,10 @@ finish. With no window open, cagents reads pull requests less often, so a run
 may start up to about ten minutes after the merge. When it stops by itself, for
 example because its account was removed or a run was cut off, it catches up once
 you enable it again: with the merges since then, and with the one it stopped at
-if nothing had been sent for it. Pause it yourself and it doesn't. Like one that
+if nothing had been sent for it, unless its first command was cut off, since
+what that did is unknown. Pause it yourself, or move it to another project, and
+it listens from when you next enable it. A merge whose run couldn't start and
+didn't stop the automation isn't tried again; its history says why. Like one that
 answers prompts, it can't be run by hand, and only you can set one up. One that
 covers every project runs in an open project and reaches other projects'
 worktrees by their paths.

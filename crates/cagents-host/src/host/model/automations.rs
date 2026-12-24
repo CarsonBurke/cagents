@@ -2204,7 +2204,16 @@ impl Registry {
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
-        let another_trigger = automation.definition.when != definition.when;
+        // One started by its own project's merges never listened to those of
+        // the project it moves to.
+        let another_trigger = automation.definition.when != definition.when
+            || matches!(
+                definition.when,
+                When::PullRequestMerged {
+                    scope: PromptScope::Project
+                }
+            ) && automation.definition.agent.target.repository
+                != definition.agent.target.repository;
         automation.definition = definition;
         automation.updated_ms = now_ms;
         if material {
