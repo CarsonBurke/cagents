@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 pub mod background;
 pub mod claude;
 pub mod coauthor;
+pub mod standing;
 // The window reads a conversation's opening to name its channel; the daemon
 // reads whole transcripts to resume and observe them.
 #[cfg(any(feature = "ui", feature = "host"))]

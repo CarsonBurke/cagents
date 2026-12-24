@@ -73,6 +73,7 @@ impl RepositoryRuntime {
             disk_comparison: None,
             diff_presentation: 0,
             diff_hide_unchanged: true,
+            diff_ignore_whitespace: false,
             files: FileListState::Loading,
             selected: None,
             search_mode: false,
@@ -146,6 +147,7 @@ impl RepositoryRuntime {
             diff_horizontal: 0.0,
             diff_scroll_seen: Cell::new(None),
             diff_viewport_height: Cell::new(0.0),
+            diff_page_shown: Cell::new(false),
             diff_text: Default::default(),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
@@ -392,6 +394,35 @@ impl RepositoryRuntime {
         self.apply_diff_viewport(anchor);
         self.capture_diff_viewport();
         self.restore_visible_scroll()
+    }
+
+    pub fn diff_ignore_whitespace(&self) -> bool {
+        self.diff_ignore_whitespace
+    }
+
+    /// Sets the choice without asking for the comparisons it drops, which a
+    /// pane that is still opening does itself.
+    pub fn set_diff_ignore_whitespace(&mut self, ignore: bool) {
+        if self.diff_ignore_whitespace == ignore {
+            return;
+        }
+        self.diff_ignore_whitespace = ignore;
+        // The other layout's place names a row that is about to be another.
+        let other = 1 - self.diff_mode_index();
+        self.viewports.diff[other] = None;
+        self.discard_rendered_diffs();
+    }
+
+    pub fn update_diff_ignore_whitespace(
+        &mut self,
+        card: CardId,
+        ignore: bool,
+    ) -> Task<RepositoryAction> {
+        if self.diff_ignore_whitespace == ignore {
+            return Task::none();
+        }
+        self.set_diff_ignore_whitespace(ignore);
+        self.refresh_diff_presentation(card)
     }
 
     /// Re-renders the open document page for `theme`.
@@ -3733,12 +3764,26 @@ impl RepositoryRuntime {
             && (!self.editable_working_diff() || self.working_model_current())
     }
 
+    /// Why no single change can be taken from the comparison on screen: it
+    /// ignores whitespace, and an exact one has other hunks.
+    pub(super) fn hunks_withheld(&self) -> Option<&'static str> {
+        self.diff_model()
+            .is_some_and(|model| !model.has_exact_hunks())
+            .then_some("Show whitespace to stage, revert or copy one change")
+    }
+
     pub(super) fn can_revert_hunks(&self) -> bool {
-        self.hunk_offers().revert && self.hunks_current() && !self.is_saving()
+        self.hunk_offers().revert
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.is_saving()
     }
 
     pub(super) fn can_stage_hunks(&self) -> bool {
-        self.hunk_offers().stage.is_some() && self.hunks_current() && !self.blocks_navigation()
+        self.hunk_offers().stage.is_some()
+            && self.hunks_current()
+            && self.hunks_withheld().is_none()
+            && !self.blocks_navigation()
     }
 
     /// What staging (`stage`) or unstaging `hunk` of the comparison on
@@ -4380,6 +4425,7 @@ impl RepositoryRuntime {
         let cancellation = CancellationToken::new();
         let syntax_theme = self.syntax_theme;
         let font = self.editor_font;
+        let ignore_whitespace = self.diff_ignore_whitespace;
         let mode = self.wanted_working_diff_mode();
         self.working_diff.active = Some(WorkingDiffJob {
             identity: identity.clone(),
@@ -4401,8 +4447,16 @@ impl RepositoryRuntime {
                 }
                 WorkingDiffMode::Full => {
                     let after = snapshot.without_cached_text().text();
-                    build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
-                        .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                    build_working_diff(
+                        baseline,
+                        after,
+                        &source,
+                        syntax_theme,
+                        font,
+                        ignore_whitespace,
+                        &cancellation,
+                    )
+                    .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
                 }
             })
             .await

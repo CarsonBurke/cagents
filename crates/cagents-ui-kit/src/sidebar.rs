@@ -45,8 +45,9 @@ use row_interaction::{RowInteraction, RowKeys};
 mod attention;
 mod digest;
 mod long_titles;
+pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
-    Concern as UpdateConcern, Failure, State as AttentionState, Summary as AttentionSummary,
+    Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
@@ -57,8 +58,8 @@ mod attention_inputs;
 
 mod members;
 pub use members::{
-    Ground as MembersGround, Member as ChannelMember, MemberState as ChannelMemberState,
-    Members as ChannelMembers, view as members_mark,
+    Ground as MembersGround, Member as ChannelMember, Members as ChannelMembers,
+    view as members_mark,
 };
 
 pub mod navigation;
@@ -95,11 +96,11 @@ pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
     WorkspaceMark, WorktreeIndicators, attention_filter_focus_id, attention_indicator,
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
-    device_menu_commands, effective_width, files_block_id, files_block_id_for,
-    files_filter_focus_id, files_filter_focus_id_for, files_scroll_id, files_scroll_id_for,
-    focused_row, in_progress_focus_id, in_progress_holds_focus, is_primary_worktree,
-    opaque_row_fill, publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id,
-    pull_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
+    files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
+    in_progress_focus_id, in_progress_holds_focus, is_primary_worktree, opaque_row_fill,
+    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
+    resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
@@ -954,17 +955,15 @@ pub enum StandIn<'a> {
 /// itself or waits for the person, so there is nothing to mark as done.
 pub const OUT_OF_USAGE: &str = "out_of_usage";
 
-/// The kind of a [`Fact`](crate::chat::unfinished::Fact) a window tells its
-/// rows of a chat that could not start, whose message is still to be sent.
-pub const START_REFUSED: &str = "start_refused";
-
 /// Whether the person can say that `fact` left nothing to do. One without
 /// usage goes on, and so does one that only lost its console; one that never
 /// started has its message left.
 pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
     !matches!(
         fact.kind.as_str(),
-        OUT_OF_USAGE | START_REFUSED | crate::chat::unfinished::CONSOLE_DISCONNECTED
+        OUT_OF_USAGE
+            | crate::chat::unfinished::START_REFUSED
+            | crate::chat::unfinished::CONSOLE_DISCONNECTED
     )
 }
 
@@ -1250,29 +1249,15 @@ impl SidebarChannel {
         if !self.has_panes {
             name.push_str(", no open panes");
         }
-        // The members already say who is working, waiting or stopped by a
-        // usage limit, so the attention line adds only what they don't:
-        // unread news, a failure, or an agent the members leave out.
-        let described = AttentionSummary {
-            working: self.members.agents_in(ChannelMemberState::Working),
-            waiting: [
-                ChannelMemberState::Approval,
-                ChannelMemberState::Plan,
-                ChannelMemberState::Question,
-                ChannelMemberState::Waiting,
-            ]
-            .map(|state| self.members.agents_in(state))
-            .iter()
-            .sum(),
-            approval: self.members.agents_in(ChannelMemberState::Approval),
-            plan: self.members.agents_in(ChannelMemberState::Plan),
-            question: self.members.agents_in(ChannelMemberState::Question),
-            limited: self.members.agents_in(ChannelMemberState::Limited),
-            background: self.members.agents_in(ChannelMemberState::Background),
-            ..AttentionSummary::default()
-        };
-        let attention =
-            Unfinished::news(self.unfinished.as_ref(), self.attention.without(described));
+        // The members already say who is working, waiting, failed or out of
+        // usage, so the attention line adds only what they don't: unread
+        // news, or an agent the members leave out.
+        // The line on what stopped them says some of the same again.
+        let mut described = self.members.summary();
+        if let Some(left) = &self.unfinished {
+            described.union(left.counted);
+        }
+        let attention = self.attention.without(described).description();
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
         let branch = self
             .branch
@@ -4854,7 +4839,74 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
+/// Focuses and reveals the row `next` as the rows of the channels `leaving`
+/// go, while one of them has the keyboard or nothing does any more. A control
+/// elsewhere that has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_channels<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = ChannelId>,
+    next: SelectionRow,
+) -> cosmic::iced::Task<T> {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    struct Holder {
+        leaving: Vec<Id>,
+        next: Id,
+        on_a_row: bool,
+        elsewhere: bool,
+    }
+    impl<T: Send + 'static> Operation<T> for Holder {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _bounds: cosmic::iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                if id.is_some_and(|id| self.leaving.contains(id)) {
+                    self.on_a_row = true;
+                } else {
+                    self.elsewhere = true;
+                }
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            // A dialog that asked first may still be up with the keyboard,
+            // over the row that keeps it beneath.
+            if self.on_a_row || !self.elsewhere {
+                operation::Outcome::Chain(navigation_row(self.next.clone(), true))
+            } else {
+                operation::Outcome::None
+            }
+        }
+    }
+    cosmic::iced::advanced::widget::operate(Holder {
+        // A row's own Delete button stays up, disabled, while its sessions
+        // close.
+        leaving: leaving
+            .into_iter()
+            .flat_map(|id| {
+                [
+                    selection_row_focus_id(SelectionRow::Channel(id)),
+                    entity_id("channel.delete", id),
+                ]
+            })
+            .collect(),
+        next: selection_row_focus_id(next),
+        on_a_row: false,
+        elsewhere: false,
+    })
+}
+
 fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced::Task<T> {
+    cosmic::iced::advanced::widget::operate(navigation_row(id, focus))
+}
+
+fn navigation_row<T: Send + 'static>(
+    id: Id,
+    focus: bool,
+) -> Box<dyn cosmic::iced::advanced::widget::Operation<T>> {
     use cosmic::iced::advanced::widget::{Operation, operation};
     struct FocusRow {
         id: Id,
@@ -4943,7 +4995,7 @@ fn reveal_navigation_row<T: Send + 'static>(id: Id, focus: bool) -> cosmic::iced
             }
         }
     }
-    cosmic::iced::advanced::widget::operate(FocusRow {
+    Box::new(FocusRow {
         id,
         bounds: None,
         focus,

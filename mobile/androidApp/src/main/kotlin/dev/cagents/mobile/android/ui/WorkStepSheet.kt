@@ -111,7 +111,7 @@ internal enum class MergeButton { None, Offered, Next }
  * it is what comes next. Each opens a sheet that shows it first.
  */
 @Composable
-internal fun StepBar(next: WorkNext?, merge: MergeButton, enabled: Boolean, onMerge: () -> Unit, onOpen: (WorkStep) -> Unit) {
+internal fun StepBar(next: WorkNext?, merge: MergeButton, mergeUnderWay: Boolean, enabled: Boolean, onMerge: () -> Unit, onOpen: (WorkStep) -> Unit) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Row(
             Modifier
@@ -125,7 +125,7 @@ internal fun StepBar(next: WorkNext?, merge: MergeButton, enabled: Boolean, onMe
             if (merge != MergeButton.None) {
                 val alone = steps.isEmpty()
                 val size = (if (alone) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
-                val label = @Composable { Text("Merge…", maxLines = 1) }
+                val label = @Composable { Text(if (mergeUnderWay) "Merging…" else "Merge…", maxLines = 1) }
                 when {
                     !alone -> TextButton(onMerge, size, enabled) { label() }
                     merge == MergeButton.Next -> Button(onMerge, size, enabled) { label() }

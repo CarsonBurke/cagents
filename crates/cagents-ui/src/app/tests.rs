@@ -3676,7 +3676,7 @@ fn resetting_unchanged_notification_preferences_sends_nothing() {
     assert_eq!(app.settings, AppSettings::default());
 }
 
-/// A palette or font family change drops comparisons styled the old
+/// A palette, font family or whitespace change drops comparisons built the old
 /// way; whichever settings path makes it must request them again, or
 /// the diff on screen reads "Nothing to compare".
 #[test]
@@ -3684,6 +3684,7 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
     let fields = [
         (SettingsField::EditorSyntaxTheme, "mocha"),
         (SettingsField::EditorFontFamily, "DejaVu Serif"),
+        (SettingsField::DiffIgnoreWhitespace, "true"),
     ];
     for (field, value) in fields {
         let mut app = context_inspector_test_app(false);
@@ -3700,6 +3701,37 @@ fn presentation_settings_request_the_comparison_on_screen_again() {
         drop(app.apply_setting_input(field, value.into()));
         let runtime = repository_runtime(&app, card);
         assert!(runtime.requests_shown_diff(), "{field:?}");
+    }
+}
+
+/// A diff's own button is the setting: it is kept, and every open diff
+/// follows it.
+#[test]
+fn ignoring_whitespace_in_one_diff_is_remembered_for_them_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    let cards = [CardId::new(), CardId::new()];
+    for card in cards {
+        app.cards.insert(
+            card,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::shown_diff_fixture(card))),
+        );
+    }
+    let saves = app.settings_persistence.save_generation;
+    drop(app.update(Message::Repository(
+        RepositoryAction::SetDiffIgnoreWhitespace {
+            card: cards[0],
+            ignore: true,
+        },
+    )));
+    assert!(app.settings.diff_ignore_whitespace);
+    assert!(app.settings_persistence.save_generation > saves);
+    for card in cards {
+        let runtime = repository_runtime(&app, card);
+        assert!(runtime.diff_ignore_whitespace());
+        assert!(runtime.requests_shown_diff());
     }
 }
 
@@ -6518,6 +6550,43 @@ impl AppFrames {
         });
         self.settle(app, task);
     }
+}
+
+/// The palette, a rename and a dialog each open over a control outside the
+/// panes and give the keyboard back to it, not to the pane in front.
+#[test]
+fn what_opened_over_a_control_gives_the_keyboard_back_to_it() {
+    use keyboard::key::Named;
+
+    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+    let focus = |id: &widget::Id| -> Task<Message> {
+        iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+    };
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, focus(&toolbar));
+    assert_eq!(frames.focused, Some(toolbar.clone()));
+
+    let open = app.update(Message::Palette(palette_ui::Action::Open));
+    frames.settle(&mut app, open);
+    assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.palette.is_open());
+    assert_eq!(frames.focused, Some(toolbar.clone()), "the palette");
+
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+    frames.settle(&mut app, open);
+    assert_ne!(frames.focused, Some(toolbar.clone()));
+    frames.press(&mut app, Named::Escape);
+    assert_eq!(frames.focused, Some(toolbar.clone()), "a rename");
+
+    app.resume_ui.open = true;
+    frames.settle(&mut app, focus(&resume_ui::focus_id()));
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.resume_ui.open);
+    assert_eq!(frames.focused, Some(toolbar), "a dialog");
 }
 
 #[test]
@@ -15692,6 +15761,70 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
                 .chain(navigation);
             assert_eq!(focused(&app, task), Some(target.clone()));
             assert_eq!(app.workspace.focused(), Some(pane));
+        }
+    }
+}
+
+/// Closing a pane hands the keyboard to the next one, or to the toolbar while
+/// that one is out of view. A field chosen before the close has landed keeps
+/// what is typed into it; going to a pane afterwards still moves the keyboard.
+#[test]
+fn a_close_leaves_the_keyboard_where_it_was_put_meanwhile() {
+    use crate::workspace::FocusTarget;
+    for (width, in_view) in [(320.0, true), (1920.0, false)] {
+        for (search, navigate) in [(false, false), (true, false), (true, true)] {
+            let mut app = context_inspector_test_app(false);
+            app.sidebar_model.projects.push(restored_sidebar_project(
+                ProjectId::new(),
+                "Fixture",
+                Path::new("/fixture"),
+            ));
+            let mut settings = terminal_card_state();
+            settings.kind = CardKind::Settings;
+            let (closing, next) = (settings.id, terminal_card_state());
+            let survivor = next.id;
+            install_workspace(&mut app, [settings, next], Some(closing));
+            app.cards.insert(closing, CardRuntime::Settings);
+            app.cards.insert(survivor, CardRuntime::Loading);
+            for card in [closing, survivor] {
+                let _ = app
+                    .workspace
+                    .set_card_width(card, crate::workspace::CardWidth::Fixed(width));
+            }
+            let update = app.workspace.resize_viewport(640.0);
+            drop(app.apply_viewport(update, false, DurableChange::None));
+
+            let request = app.request_card_removal(closing);
+            assert_eq!(
+                app.workspace.pending_close().unwrap().target,
+                if in_view {
+                    FocusTarget::Card(survivor)
+                } else {
+                    FocusTarget::WorkspaceToolbar
+                }
+            );
+            let choice = if search {
+                app.update(Message::FocusProjectSearch)
+            } else {
+                Task::none()
+            };
+            let commit = app.update(Message::CommitClose(closing));
+            assert_eq!(app.workspace.focused(), Some(survivor));
+            let navigation = if navigate {
+                app.focus_workspace_card(survivor)
+            } else {
+                Task::none()
+            };
+            let expected = if search && !navigate {
+                sidebar::search_focus_id()
+            } else {
+                app.card_keyboard_focus(survivor)
+            };
+            assert_eq!(
+                focused(&app, request.chain(choice).chain(commit).chain(navigation)),
+                Some(expected),
+                "in view: {in_view}, search: {search}, navigate: {navigate}"
+            );
         }
     }
 }

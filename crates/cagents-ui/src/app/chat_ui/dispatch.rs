@@ -1527,7 +1527,7 @@ impl Cagents {
                     .is_some_and(|blocked| blocked.source == source)
                     && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
                 {
-                    let text = runtime.unsent_text();
+                    let text = runtime.unsent_drafts_text();
                     if !text.trim().is_empty() {
                         text_copy::invalidate();
                         self.status =
@@ -1578,7 +1578,7 @@ impl Cagents {
                 if !action.is_edit()
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer.perform(action);
+                    runtime.composer_action(action);
                 }
             }
             Action::Composer(target, action) => {
@@ -1658,7 +1658,8 @@ impl Cagents {
                         text.push('\n');
                     }
                     text.push_str(provided);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&text));
+                    runtime.replace_draft(text_editor::Content::with_text(&text));
+                    runtime.adopt_recalled_prompt();
                 }
             }
             Action::SubmitControl(target, mode) => {
@@ -2045,7 +2046,8 @@ impl Cagents {
                         draft.push_str("\n\n");
                     }
                     draft.push_str(&retry);
-                    runtime.replace_edited_draft(text_editor::Content::with_text(&draft));
+                    runtime.replace_draft(text_editor::Content::with_text(&draft));
+                    runtime.adopt_recalled_prompt();
                     runtime.permission_picker = false;
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
@@ -4610,6 +4612,11 @@ impl Cagents {
                 }
             }
             Action::RevealRequestAnswer(target) => return self.reveal_request_answer(target),
+            Action::LinkCardClosed(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.rest_all_keys();
+                }
+            }
             Action::RequestKeyIgnored => {}
             Action::PromptAnswering(target, enabled) => {
                 let Some(runtime) = self.chat_runtime(target) else {

@@ -1175,6 +1175,10 @@ pub struct AppSettings {
     pub editor_wrap_prose: bool,
     #[serde(default = "default_diff_hide_unchanged")]
     pub diff_hide_unchanged: bool,
+    /// Whether diffs leave out changes in whitespace alone. A diff's own
+    /// button sets it for every open one.
+    #[serde(default)]
+    pub diff_ignore_whitespace: bool,
     /// Whether the sections of a pull request's description start open. Off,
     /// so a long description is read by its headings; the page's own control
     /// opens or folds them all and leaves that choice here.
@@ -1623,6 +1627,7 @@ impl Default for AppSettings {
             editor_wrap_lines: false,
             editor_wrap_prose: default_editor_wrap_prose(),
             diff_hide_unchanged: default_diff_hide_unchanged(),
+            diff_ignore_whitespace: false,
             expand_description_sections: false,
             editor_syntax_theme: EditorSyntaxTheme::default(),
             confirm_terminal_close: default_confirm_terminal_close(),

@@ -1339,32 +1339,63 @@ fn copy_and_cut_chords_note_what_the_composer_copies() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let target = draft_with_images(&mut app, "Here ", &[image]);
+        let editable = draft_with_images(&mut app, "Here ", &[image]);
+        let card = live_chat(&mut app, Some("read-only-copy"));
+        write(&mut app, card, "Look ");
+        let read_only = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(read_only).unwrap().start_blocked =
+            Some(blocked_recovery::Reopen::UpdateStopped);
         let renderer = crate::app::tests::headless_renderer();
-        for (character, code) in [("c", Code::KeyC), ("x", Code::KeyX)] {
-            let messages = composer_key_messages(
-                &app,
-                target.card,
-                720.0,
-                keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character(character.into()),
-                    modified_key: keyboard::Key::Character(character.into()),
-                    physical_key: Physical::Code(code),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::COMMAND,
-                    text: None,
-                    repeat: false,
-                },
-                &renderer,
-            );
-            assert!(
-                matches!(
-                    messages.first(),
-                    Some(Message::ChatUi(Action::ComposerCopied(found))) if *found == target
-                ),
-                "Ctrl+{character}"
-            );
+        for target in [editable, read_only] {
+            for (character, code) in [("c", Code::KeyC), ("x", Code::KeyX)] {
+                let messages = composer_key_messages(
+                    &app,
+                    target.card,
+                    720.0,
+                    keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Character(character.into()),
+                        modified_key: keyboard::Key::Character(character.into()),
+                        physical_key: Physical::Code(code),
+                        location: keyboard::Location::Standard,
+                        modifiers: keyboard::Modifiers::COMMAND,
+                        text: None,
+                        repeat: false,
+                    },
+                    &renderer,
+                );
+                assert!(
+                    matches!(
+                        messages.first(),
+                        Some(Message::ChatUi(Action::ComposerCopied(found))) if *found == target
+                    ),
+                    "Ctrl+{character}, read-only: {}",
+                    target == read_only
+                );
+            }
         }
+    });
+}
+
+/// A draft that can be read but not changed, as while its chat moves, still
+/// gives up a reference whole and with its image (#3692).
+#[test]
+fn a_read_only_composer_copies_a_reference_whole_with_its_image() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Here ", &[image.clone()]);
+        place(&mut app, target, "Here ".len(), None);
+        drop(app.handle_chat_ui(Action::ReadComposer(
+            target,
+            text_editor::Action::Select(text_editor::Motion::Right),
+        )));
+        assert_eq!(
+            chat_runtime(&app, target.card).composer.selection(),
+            Some(token(&image))
+        );
+        drop(app.handle_chat_ui(Action::ComposerCopied(target)));
+        let copied = app.chat_ui.copied_images.as_ref().unwrap();
+        assert_eq!(copied.carried(&token(&image)), [image]);
     });
 }
 

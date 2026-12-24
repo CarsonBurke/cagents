@@ -118,6 +118,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplyMarkdownMode { .. }
                 | RepositoryAction::ApplyDiffMode { .. }
                 | RepositoryAction::ToggleDiffWrap { .. }
+                | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
@@ -2028,6 +2029,9 @@ impl RepositoryRuntime {
                 self.restore_visible_scroll()
             }
             RepositoryAction::ToggleDiffWrap { .. } => self.toggle_diff_wrap(),
+            RepositoryAction::SetDiffIgnoreWhitespace { card, ignore } => {
+                self.update_diff_ignore_whitespace(card, ignore)
+            }
             RepositoryAction::MeasureDiffWrap { card, available } => {
                 self.measure_diff_wrap(card, available)
             }
