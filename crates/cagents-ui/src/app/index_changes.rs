@@ -115,7 +115,35 @@ impl IndexQueue {
     }
 }
 
+/// What a stage refused for conflict markers in `paths` says where it can't
+/// ask whether to mark them resolved.
+pub(super) fn markers_remain(paths: &[RepoPath]) -> String {
+    match paths {
+        [path] => format!(
+            "{} still has conflict markers. Stage it again to mark it resolved.",
+            path.display()
+        ),
+        paths => format!(
+            "{} still have conflict markers. Stage them again to mark them resolved.",
+            paths
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 impl Cagents {
+    /// Whether the index changes running in `key` were held back by a command
+    /// that waits on a remote, which can take minutes.
+    pub(super) fn waited_on_remote(&self, key: &ActiveWorktreeKey) -> bool {
+        self.source_control_mutations
+            .get(&key.canonical_path)
+            .and_then(|mutation| mutation.queue.behind)
+            .is_some_and(MutationKind::runs_long)
+    }
+
     /// Stages or unstages `selection`, now or behind the mutation that is
     /// running.
     pub(super) fn change_index(

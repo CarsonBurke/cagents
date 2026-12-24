@@ -148,7 +148,9 @@ pub(super) fn put_away(
 /// Drops the console of the agent that ran in `source`, whose provider ended:
 /// by itself, or killed with its daemon, or with an earlier boot. Returns the
 /// conversation, which reopens without it, or `None` where there is none to
-/// drop or its provider may still run: its helper then has the console.
+/// drop or its provider may still run: its helper then has the console. A
+/// start that failed after an earlier drop leaves a conversation that still
+/// names the console its agent no longer has, and is given it without again.
 pub(super) fn drop_ended(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -168,7 +170,11 @@ pub(super) fn drop_ended(
     let Some(agent) = read(source.id)?.filter(|agent| !agent.closed) else {
         return Ok(None);
     };
-    let (Some(console), Some(HostedSession::Chat(bound))) = (&agent.console, &agent.session) else {
+    let Some(HostedSession::Chat(bound)) = &agent.session else {
+        return Ok(None);
+    };
+    let recorded = agent.console.as_ref();
+    let Some(console) = recorded.or(source.terminal.as_deref()) else {
         return Ok(None);
     };
     // Codex's own terminal shares its server and reopens with it.
@@ -207,7 +213,9 @@ pub(super) fn drop_ended(
             ..named.clone()
         }
     });
-    unbind(host, registry, &agent, &session, console)?;
+    if recorded.is_some() {
+        unbind(host, registry, &agent, &session, console)?;
+    }
     Ok(Some(session))
 }
 

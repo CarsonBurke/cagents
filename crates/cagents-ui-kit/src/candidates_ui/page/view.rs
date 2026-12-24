@@ -35,6 +35,7 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(in crate::candidates_ui) struct Context<'a> {
     pub facts: &'a Facts,
+    pub unusable: &'a [Provider],
     pub modal_open: bool,
     pub now_ms: u64,
     /// Whether the candidate's repository is on this computer.
@@ -694,7 +695,7 @@ impl Page {
                 ];
                 if let Some(session) = session {
                     parts.push(link(
-                        "Open",
+                        "Open chat",
                         self.gated(context, Action::OpenSession(*session)),
                     ));
                 }
@@ -838,9 +839,22 @@ impl Page {
                 _ => status,
             },
         )];
+        // The answer to feedback is in the chat it went to.
+        let to_author = matches!(
+            delivery,
+            FeedbackDelivery::Sent { .. } | FeedbackDelivery::AuthorMailbox { state: Some(_), .. }
+        ) && matches!(destination, FeedbackDestination::Author);
+        let session = session.or_else(|| {
+            let filed_by = candidate.author.as_ref().filter(|_| to_author)?;
+            // An author started again since goes on in another session.
+            Some(
+                super::super::author(candidate, &self.sessions)
+                    .map_or(filed_by.session, |author| author.id),
+            )
+        });
         if let Some(session) = session {
             actions.push(link(
-                "Open",
+                "Open chat",
                 self.gated(context, Action::OpenSession(session)),
             ));
         }
@@ -1039,6 +1053,11 @@ impl Page {
     ) -> (Element<'a, Action>, Option<Element<'a, Action>>) {
         let open = self.menu == Some(DESTINATION_CONTROL_ID);
         let destination = self.destination();
+        let mut label = self.destination_label(candidate, destination);
+        if matches!(destination, Destination::New(Some(provider)) if context.unusable.contains(&provider))
+        {
+            label.push_str(" · not ready to use");
+        }
         let anchor = widget::button::custom(
             widget::row::with_children(vec![
                 widget::icon(
@@ -1050,7 +1069,7 @@ impl Page {
                 )
                 .size(design::COMPACT_ICON_SIZE)
                 .into(),
-                design::body(self.destination_label(candidate, destination))
+                design::body(label)
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
                 widget::icon(Icon::ChevronDown.handle())
@@ -1096,13 +1115,22 @@ impl Page {
                 .into(),
             );
             for provider in Provider::ALL {
+                let chosen = destination == Destination::New(Some(provider));
+                let unusable = context.unusable.contains(&provider);
+                if unusable && !chosen {
+                    continue;
+                }
                 items.push(owned(
                     provider as u8 as u64,
                     popover_choice(
                         crate::ui_controls::provider_icon(provider),
                         format!("A new {} session", provider.label()),
-                        "In its worktree and channel",
-                        destination == Destination::New(Some(provider)),
+                        if unusable {
+                            "Not ready to use; set it up in Settings"
+                        } else {
+                            "In its worktree and channel"
+                        },
+                        chosen,
                         Action::Destination(Destination::New(Some(provider))),
                     ),
                 ));

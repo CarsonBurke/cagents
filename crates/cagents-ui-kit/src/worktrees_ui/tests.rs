@@ -199,7 +199,8 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
 
 /// #5703: a Git project's key is its common Git directory. Its heading
 /// names the folder a person opened, and a bare repository, which has no
-/// checkout, keeps its own path. The project menu's Copy path item names
+/// checkout, keeps its own path. Either is said once: not in the heading
+/// while the folder has a row of its own. The project menu's Copy path item names
 /// the same [`SidebarProject::folder`]; this renders only the heading.
 #[test]
 fn a_project_is_shown_by_its_folder_not_its_git_directory() {
@@ -207,21 +208,48 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
 
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     // Git lists a bare repository itself as its first worktree.
-    for (key, first, folder) in [
-        ("/src/acme-api/.git", "/src/acme-api", "/src/acme-api"),
-        ("/src/mirror.git", "/src/mirror.git", "/src/mirror.git"),
+    // A search for the other worktree leaves the folder's row out.
+    let fix = || worktree("/src/acme-api-fix", "fix", 0);
+    let main = |folder| worktree(folder, "main", 0);
+    for (key, folder, worktrees, query, listed) in [
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![fix()],
+            "",
+            false,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "",
+            true,
+        ),
+        (
+            "/src/acme-api/.git",
+            "/src/acme-api",
+            vec![main("/src/acme-api"), fix()],
+            "api-fix",
+            false,
+        ),
+        ("/src/mirror.git", "/src/mirror.git", vec![], "", false),
+        (
+            "/src/mirror.git",
+            "/src/mirror.git",
+            vec![main("/src/mirror.git"), fix()],
+            "",
+            true,
+        ),
     ] {
-        let mut entity = project(
-            "acme-api",
-            vec![
-                worktree(first, "main", 0),
-                worktree("/src/acme-api-fix", "fix", 0),
-            ],
-        );
+        let mut entity = project("acme-api", worktrees);
         entity.repository = key.into();
         assert_eq!(entity.folder(), std::path::Path::new(folder));
         let projects = [entity];
-        let state = State::default();
+        let state = State {
+            entries: list(&projects, query, PullRequestFilter::Any),
+            ..State::default()
+        };
         let view = View {
             state: &state,
             projects: &projects,
@@ -256,8 +284,9 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             .flatten()
             .map(str::to_owned)
             .collect();
-        assert!(
+        assert_eq!(
             text.iter().any(|text| text.contains(folder)),
+            !listed,
             "{key}: {text:?}"
         );
         if key.ends_with("/.git") {

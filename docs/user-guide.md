@@ -90,8 +90,8 @@ are listed there too, if there are any.
   Channels have their own sidebar rows and panes. A channel holds the chats
   opened while it was selected, and its row shows how many when there is more
   than one.
-- A new chat names its **project** and **device** above the message, and either
-  can change until the first message is sent. Choosing a project moves the chat
+- A new chat names its **project** above the message, and its **device** once
+  there is more than one. Either can change until the first message is sent. Choosing a project moves the chat
   to a channel there with its message, model and permissions; **Open
   folder…** adds a project and moves the chat to it. Choosing a device opens the
   chat in [that device's window](devices.md#starting-a-chat-on-another-device).
@@ -1684,8 +1684,9 @@ project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs you:
 because its run asks something, or was cut off and may have left work half done.
 A run that waits for your answer keeps its place, so with one **At once** the
-next item waits too. While an item waits you can move it or take it off the queue; while an agent works on
-it, stop its run first. The queue is kept when cagents restarts, and no item is
+next item waits too. Answer it in its chat, or with `cagents agent requests` and
+`cagents agent answer`. While an item waits you can move it or take it off the
+queue; while an agent works on it, stop its run first. The queue is kept when cagents restarts, and no item is
 given to two runs. An item whose pull request merged or closed before its turn is
 marked finished without a run. Finished items stay listed for 30 days.
 

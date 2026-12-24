@@ -1149,14 +1149,14 @@ impl Pane {
                 }),
             );
         }
+        let mut moved = Vec::new();
         if !events.is_empty() {
-            let mut ignored = Vec::new();
             ui.update(
                 &events,
                 mouse::Cursor::Available(point),
                 &mut self.renderer,
                 &mut cosmic::iced::advanced::clipboard::Null,
-                press_messages.unwrap_or(&mut ignored),
+                press_messages.unwrap_or(&mut moved),
             );
         }
         let pointer = clock.elapsed();
@@ -1173,6 +1173,12 @@ impl Pane {
         let event_phases = [pointer, painted, disposal_clock.elapsed()];
         // The rebuilt view and retired payload owners are part of the event.
         let drawn = clock.elapsed();
+        if moved
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::ReadingMoved(_))))
+        {
+            self.runtime.hold_results_in_view();
+        }
         ([refreshed, viewed, laid_out, drawn], event_phases)
     }
 

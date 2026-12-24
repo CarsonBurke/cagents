@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     chat::running_commands::will_stop,
-    control::{ControlClient, Refusal, RequestError, StopReport, shutdown_outcome_summary},
+    control::{
+        ControlClient, Refusal, RequestError, StopReport, chats_and_terminals,
+        shutdown_outcome_summary,
+    },
     terminal::ipc::{ShutdownCapability, ShutdownOutcome},
 };
 use std::io::Write;
@@ -21,7 +24,7 @@ pub enum StopMessage {
 
 /// What a stop confirmation does, which the dialog keeps saying whenever
 /// Confirm is offered.
-const CONSEQUENCE: &str = "Confirming stops these hosted terminal/chat sessions and all their background subagents and commands. Background work will not resume automatically. Cancel makes no shutdown request.";
+const CONSEQUENCE: &str = "Open chats and terminals close, and what their agents are doing stops, with any subagents and commands. None of it resumes on its own.";
 
 /// What the dialog says when the daemon refused to count again; the earlier
 /// result and its Refresh stay as they were.
@@ -59,6 +62,16 @@ pub struct DaemonStop {
 }
 
 impl DaemonStop {
+    /// What a stop closes, by the count that was confirmed.
+    fn counted(&self) -> String {
+        let open = chats_and_terminals(self.capability.live_terminals);
+        match self.capability.background_subagents {
+            0 => open,
+            1 => format!("{open}, and 1 background subagent"),
+            subagents => format!("{open}, and {subagents} background subagents"),
+        }
+    }
+
     /// The commands a stop ends, named while it can still be cancelled.
     fn commands_lost(&self) -> Option<String> {
         will_stop(&self.commands)
@@ -69,15 +82,15 @@ impl DaemonStop {
 
 impl Application for DaemonStop {
     type Executor = cosmic::executor::Default;
-    type Flags = (ShutdownCapability, Arc<AtomicBool>);
+    type Flags = (ShutdownCapability, Vec<String>, Arc<AtomicBool>);
     type Message = StopMessage;
     const APP_ID: &'static str = "dev.cagents.Cagents.StopConfirmation";
-    fn init(core: Core, (capability, failed): Self::Flags) -> (Self, Task<StopMessage>) {
+    fn init(core: Core, (capability, commands, failed): Self::Flags) -> (Self, Task<StopMessage>) {
         (
             Self {
                 core,
                 capability,
-                commands: Vec::new(),
+                commands,
                 pending: false,
                 settled: false,
                 detail: CONSEQUENCE.into(),
@@ -110,7 +123,7 @@ impl Application for DaemonStop {
             }
             StopMessage::Confirm if !self.pending && !self.settled => {
                 self.pending = true;
-                self.detail = "Pending: validating the exact background service incarnation, inventory and expiring capability…".into();
+                self.detail = "Stopping the background service…".into();
                 let capability = self.capability.clone();
                 cosmic::task::future(async move {
                     StopMessage::Finished(
@@ -127,8 +140,7 @@ impl Application for DaemonStop {
                 self.pending = true;
                 self.before_refresh = Some(std::mem::replace(
                     &mut self.detail,
-                    "Refreshing background service inventory; no shutdown is being requested."
-                        .into(),
+                    "Counting again…".into(),
                 ));
                 cosmic::task::future(async {
                     StopMessage::Refreshed(
@@ -169,7 +181,9 @@ impl Application for DaemonStop {
                     }
                     Err(RequestError::Failed(error)) => {
                         self.failed.store(true, Ordering::Release);
-                        self.detail = format!("Could not stop the background service: {error}");
+                        self.detail = format!(
+                            "Couldn't stop the background service. Refresh the count to try again.\n\n{error}"
+                        );
                         StopReport::Failed { error }
                     }
                 };
@@ -187,7 +201,7 @@ impl Application for DaemonStop {
                         self.commands = commands;
                         self.settled = false;
                         self.report = None;
-                        self.detail = "Fresh inventory loaded. Confirm the count below; no shutdown has been requested by this refresh.".into();
+                        self.detail = CONSEQUENCE.into();
                     }
                     // The refresh issued nothing, so the dialog stays as it
                     // was, Refresh and the earlier result's text included;
@@ -200,7 +214,9 @@ impl Application for DaemonStop {
                     Err(RequestError::Failed(error)) => {
                         self.settled = true;
                         self.failed.store(true, Ordering::Release);
-                        self.detail = format!("Could not refresh the background service: {error}");
+                        self.detail = format!(
+                            "Couldn't count what is still open. Nothing was stopped by this. Refresh the count to try again.\n\n{error}"
+                        );
                         self.report = Some(StopReport::Failed { error });
                     }
                 }
@@ -227,11 +243,7 @@ impl Application for DaemonStop {
         widget::container(super::dialog_ui::scrolling_with_actions(
             widget::column::with_children(vec![
                 crate::design::display("Stop background service?").into(),
-                crate::design::title(format!(
-                    "Stop {} hosted terminal/chat sessions and {} background subagents",
-                    self.capability.live_terminals, self.capability.background_subagents
-                ))
-                .into(),
+                crate::design::title(self.counted()).into(),
             ])
             .push_maybe(self.commands_lost().map(crate::design::body))
             .push(crate::design::body(&self.detail))
@@ -267,6 +279,21 @@ impl Application for DaemonStop {
     }
 }
 
+/// How long the dialog waits to open for the commands it names, so that they
+/// don't push its text down a moment later. A daemon that takes longer has
+/// them named once it answers.
+const COMMANDS_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The commands to open the dialog with, or `None` if the daemon hasn't said
+/// in time.
+fn commands_at_opening() -> Option<Vec<String>> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(client().map_or_else(|_| Vec::new(), |mut c| running_commands(&mut c)));
+    });
+    receive.recv_timeout(COMMANDS_WAIT).ok()
+}
+
 fn client() -> Result<ControlClient, RequestError> {
     let socket = crate::terminal::ipc::daemon_socket_path()
         .map_err(|error| RequestError::Failed(error.to_string()))?;
@@ -292,6 +319,7 @@ pub fn run_daemon_stop_confirmation(
     type Shell = Cosmic<DaemonStop>;
     let failed = Arc::new(AtomicBool::new(false));
     let initial = capability;
+    let opening = commands_at_opening();
     let result_flag = failed.clone();
     iced::daemon(
         move || {
@@ -302,7 +330,17 @@ pub fn run_daemon_stop_confirmation(
             });
             let mut core = Core::default();
             core.set_main_window_id(Some(window));
-            let (shell, task) = Shell::init((core, (initial.clone(), failed.clone())));
+            let (shell, task) = Shell::init((
+                core,
+                (
+                    initial.clone(),
+                    opening.clone().unwrap_or_default(),
+                    failed.clone(),
+                ),
+            ));
+            if opening.is_some() {
+                return (shell, iced::Task::batch([open.discard(), task]));
+            }
             let commands = cosmic::task::future(async {
                 StopMessage::Commands(
                     tokio::task::spawn_blocking(|| {
@@ -354,7 +392,7 @@ mod tests {
         };
         DaemonStop::init(
             Core::default(),
-            (capability, Arc::new(AtomicBool::new(false))),
+            (capability, Vec::new(), Arc::new(AtomicBool::new(false))),
         )
         .0
     }
@@ -364,7 +402,11 @@ mod tests {
         let mut app = confirmation(2);
         let (_app, initial) = DaemonStop::init(
             Core::default(),
-            (app.capability.clone(), Arc::new(AtomicBool::new(false))),
+            (
+                app.capability.clone(),
+                Vec::new(),
+                Arc::new(AtomicBool::new(false)),
+            ),
         );
         // Map only the UI message type to reuse the real focus-operation tree
         // reader; no shutdown or refresh task is polled by this test.
@@ -441,6 +483,18 @@ mod tests {
     }
 
     #[test]
+    fn the_count_says_chats_and_terminals_and_leaves_out_no_subagents() {
+        let mut app = confirmation(1);
+        assert_eq!(app.counted(), "1 chat or terminal");
+        app.capability.live_terminals = 3;
+        app.capability.background_subagents = 2;
+        assert_eq!(
+            app.counted(),
+            "3 chats and terminals, and 2 background subagents"
+        );
+    }
+
+    #[test]
     fn expiry_restart_and_async_failure_are_visible_and_cancel_is_nonmutating() {
         for outcome in [
             Ok(ShutdownOutcome::Expired),
@@ -498,7 +552,7 @@ mod tests {
             assert!(!app.pending && app.settled);
             assert_eq!(app.report, report);
             assert_eq!(app.capability, capability);
-            // Why Stop daemon is unavailable stays said, and repeated
+            // Why the stop is unavailable stays said, and repeated
             // refusals do not stack.
             assert_eq!(app.detail, refused);
         }

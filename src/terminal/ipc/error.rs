@@ -5,6 +5,7 @@
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ProtocolError {
     pub code: ProtocolErrorCode,
+    #[serde(deserialize_with = "failure::message_for_a_person")]
     pub message: String,
     pub retryable: bool,
 }

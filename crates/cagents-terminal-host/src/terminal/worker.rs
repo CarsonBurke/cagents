@@ -1442,7 +1442,7 @@ impl PublishedState {
 }
 
 struct HandleInner {
-    commands: Sender<Command>,
+    commands: CommandSender,
     events: Receiver<TerminalEvent>,
     published: Arc<PublishedState>,
     worker: Arc<joins::JoinOwner>,
@@ -1753,8 +1753,29 @@ fn is_cancelable_input_before(command: &Command, boundary: u64) -> bool {
     }
 }
 
-fn command_channel(capacity: usize) -> (Sender<Command>, Receiver<Command>) {
-    crossbeam_channel::bounded(capacity.max(1))
+/// The handles' end of a worker's command queue. The worker's end drops every
+/// command still queued as it goes, with the reply its caller waits on. A
+/// bounded crossbeam channel would keep them for as long as a handle lives, and
+/// a caller waiting on one would never return. So the queue has no bound of its
+/// own: [`TerminalHandle::command_budget`] admits `capacity` commands.
+struct CommandSender {
+    queue: Sender<Command>,
+    capacity: usize,
+}
+
+impl CommandSender {
+    /// Queues an admitted command, unless the worker is gone.
+    fn send(&self, command: Command) -> Result<(), TerminalSendError> {
+        self.queue
+            .send(command)
+            .map_err(|_| TerminalSendError::Closed)
+    }
+}
+
+fn command_channel(capacity: usize) -> (CommandSender, Receiver<Command>) {
+    let (queue, commands) = crossbeam_channel::unbounded();
+    let capacity = capacity.max(1);
+    (CommandSender { queue, capacity }, commands)
 }
 
 struct WorkerCompletion {

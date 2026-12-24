@@ -91,6 +91,7 @@ pub(super) fn terminal_save_notice_view(
     card: CardId,
     props: &TerminalSaveNoticeProps,
     popup_title: Option<&str>,
+    open: Option<NoticeAction>,
 ) -> Element<'static, Message> {
     let terminal = props.terminal;
     let suffix = if popup_title.is_some() {
@@ -110,19 +111,14 @@ pub(super) fn terminal_save_notice_view(
             Message::TerminalSave(Action::Retry(card, terminal)),
         )
     });
-    let copy = crate::interaction::tooltip(
-        widget::button::icon(Icon::Copy)
-            .id(card_control_id(
-                card,
-                &format!("terminal-save.copy.{suffix}"),
-            ))
-            .name("Copy terminal save details")
-            .width(ICON_CONTROL_SIZE)
-            .height(ICON_CONTROL_SIZE)
-            .class(notice_surface_button())
-            .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
-        "Copy details",
-    );
+    let copy: Element<'_, Message> = crate::ui_controls::icon_button(Icon::Copy, "Copy details")
+        .id(card_control_id(
+            card,
+            &format!("terminal-save.copy.{suffix}"),
+        ))
+        .name("Copy terminal save details")
+        .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal)))
+        .into();
     let mut details = vec![
         notice_body(match popup_title {
             Some(title) => format!("{title}: {TITLE}"),
@@ -133,6 +129,7 @@ pub(super) fn terminal_save_notice_view(
     if let Some(reason) = props.wait_reason {
         details.push(notice_surface_details(reason.to_owned()));
     }
+    details.extend(actions_view(open.into_iter().collect()));
     notice_surface(
         severity,
         widget::column::with_children(details)
@@ -456,7 +453,18 @@ impl Cagents {
             card,
             &props,
             popup_title.as_deref(),
+            popup
+                .then(|| self.open_unsaved_terminal(card, props.terminal))
+                .flatten(),
         ))
+    }
+
+    /// The way to the pane whose terminal isn't saved, from Notices.
+    fn open_unsaved_terminal(&self, card: CardId, terminal: TerminalId) -> Option<NoticeAction> {
+        self.open_pane_action(
+            &NoticeKey::TerminalSave(card, terminal),
+            format!("card.{card}.terminal-save.open.popup"),
+        )
     }
 
     pub(super) fn terminal_save_notice_views(&self) -> Vec<Element<'_, Message>> {
@@ -479,6 +487,10 @@ impl Cagents {
                     .then(|| control("retry"))
                     .into_iter()
                     .chain([control("copy")])
+                    .chain(
+                        self.open_unsaved_terminal(*card, props.terminal)
+                            .map(|action| action.id),
+                    )
             })
             .collect()
     }

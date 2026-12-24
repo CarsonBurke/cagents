@@ -177,6 +177,29 @@ pub(super) enum NoticeKey {
     PaneMoved,
 }
 
+impl NoticeKey {
+    /// The pane this reports on, open or not.
+    pub(super) fn pane(&self) -> Option<CardId> {
+        match self {
+            Self::ChatAttach(card)
+            | Self::ChatReturn(card)
+            | Self::ChatClose(card)
+            | Self::CloseKept(card)
+            | Self::Terminal(card, _)
+            | Self::PaneFailure(card)
+            | Self::PaneUnload(card)
+            | Self::TerminalSave(card, _)
+            | Self::TerminalStart(card)
+            | Self::CardRestore(card)
+            | Self::SharedEditorChange(card)
+            | Self::SharedWorktreeClose(card)
+            | Self::CloseWaiting(card)
+            | Self::PrCheckout(card) => Some(*card),
+            _ => None,
+        }
+    }
+}
+
 /// What a pane's terminal notice is about. Each holds its own report, so an
 /// answer to the reader's typing can't replace, or expire in place of, the
 /// report that the program ended or the terminal failed.
@@ -586,6 +609,12 @@ impl SaveHealthState {
         }
     }
 
+    /// Whether this window has nothing to read its saved state from, nor to
+    /// write it to.
+    pub(super) fn writer_is_unavailable(&self) -> bool {
+        self.health == SessionSaveHealth::WriterUnavailable
+    }
+
     pub(super) fn apply(&mut self, event: SessionSaveHealthEvent) -> bool {
         if event.revision <= self.revision {
             return false;
@@ -898,6 +927,9 @@ pub(super) fn last_success_label(value: Option<i64>) -> String {
     value.map_or_else(|| "none in this run".to_owned(), unix_time_label)
 }
 
+/// The mark a notice in place leads with.
+pub(super) const NOTICE_ICON_SIZE: u16 = 16;
+
 /// A notice in place: its mark, its words and its controls on a raised
 /// surface. The severity's colour is the mark's alone, so that a notice reads
 /// as text to be read and not as an alarm, and its controls look as they do
@@ -920,8 +952,7 @@ pub(super) fn notice_surface_with_footer<'a>(
     footer: Option<Element<'a, Message>>,
     compact: bool,
 ) -> Element<'a, Message> {
-    const ICON_SIZE: u16 = 16;
-    let mut children = vec![severity.mark(ICON_SIZE), body];
+    let mut children = vec![severity.mark(NOTICE_ICON_SIZE), body];
     if let Some(action) = action {
         children.push(action);
     }
@@ -935,7 +966,7 @@ pub(super) fn notice_surface_with_footer<'a>(
             row,
             widget::row::with_children(vec![
                 iced::widget::Space::new()
-                    .width(f32::from(ICON_SIZE) + space::S)
+                    .width(f32::from(NOTICE_ICON_SIZE) + space::S)
                     .into(),
                 footer,
             ])
@@ -1003,18 +1034,13 @@ pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<
 pub(super) fn notice_command<'a>(command: &'a str, copy_id: widget::Id) -> Element<'a, Message> {
     command_text::command_row(
         command,
-        crate::interaction::tooltip(
-            widget::button::icon(Icon::Copy)
-                .id(copy_id)
-                .name(format!("Copy the command {command}"))
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button())
-                .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
-                    command.to_owned(),
-                ))),
-            "Copy command",
-        ),
+        crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+            .id(copy_id)
+            .name(format!("Copy the command {command}"))
+            .on_press(Message::ChromeUi(chrome_ui::Action::CopyCommand(
+                command.to_owned(),
+            )))
+            .into(),
         design::raised,
     )
 }
@@ -1027,25 +1053,27 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_CAPTION)
+        // Named, so that measuring it shapes the same glyphs.
+        .font(cosmic::font::default())
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .class(cosmic::theme::Text::Custom(design::muted_text))
 }
 
 /// A notice's underlying reason, kept to a few lines so one long error chain
-/// cannot crowd the rest of the notices out of the popup. The whole of it is
-/// in the log, which records every warning and error with its details.
+/// cannot crowd the rest of the notices out of the popup. Notices offers the
+/// rest of it: see [`notice_details`](super::notice_details).
 pub(super) fn notice_surface_details<'a>(
     text: impl Into<Cow<'a, str>> + 'a,
 ) -> Element<'a, Message> {
-    notice_detail_text(text)
-        .ellipsize(cosmic::iced::widget::text::Ellipsize::End(
-            EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES),
-        ))
-        .into()
+    notice_detail_text(text).ellipsize(NOTICE_DETAIL_CUT).into()
 }
 
 pub(super) const NOTICE_DETAIL_LINES: usize = 4;
+
+/// How [`notice_surface_details`] cuts them.
+pub(super) const NOTICE_DETAIL_CUT: cosmic::iced::widget::text::Ellipsize =
+    cosmic::iced::widget::text::Ellipsize::End(EllipsizeHeightLimit::Lines(NOTICE_DETAIL_LINES));
 
 /// Button styling for a control inside a `notice_surface`.
 pub(super) fn notice_surface_button() -> cosmic::theme::Button {
@@ -1331,16 +1359,13 @@ pub(super) fn save_lane_view(
                 unix_time_label(*recovered_at_unix_ms),
             ),
             "Changes are being saved again.",
-            Some(crate::interaction::tooltip(
-                widget::button::icon(Icon::Close)
+            Some(
+                crate::ui_controls::icon_button(Icon::Close, "Dismiss")
                     .id(widget::Id::new("session-save.acknowledge-recovery"))
-                    .name("Acknowledge session save recovery")
-                    .width(ICON_CONTROL_SIZE)
-                    .height(ICON_CONTROL_SIZE)
-                    .class(notice_surface_button())
-                    .on_press(Message::AcknowledgeSessionRecovery),
-                "Acknowledge recovery",
-            )),
+                    .name("Dismiss session saving recovered")
+                    .on_press(Message::AcknowledgeSessionRecovery)
+                    .into(),
+            ),
         ),
         SessionSaveHealth::WriterUnavailable => (
             NoticeSeverity::Error,

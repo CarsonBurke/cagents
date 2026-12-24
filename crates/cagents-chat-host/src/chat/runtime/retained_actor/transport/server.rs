@@ -490,7 +490,10 @@ impl Server {
             close,
             attention_turn: journal.attention_turn(),
             installed: self.installed,
-            owns_work: owns_work || failure.is_some(),
+            // `failure` also names what ended the last turn, such as a usage
+            // limit, which leaves nothing to own. The actor counts the
+            // failures that do.
+            owns_work: owns_work || continuity_loss.is_some(),
             completed,
             provider_parked: self.actor.0.provider_parked.load(Ordering::Acquire),
             idle,

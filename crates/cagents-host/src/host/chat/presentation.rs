@@ -857,6 +857,17 @@ impl SharedChatPresentation {
             .collect()
     }
 
+    /// The chats whose helper process died while this daemon kept running.
+    pub(in crate::host) fn lost_helpers(&self) -> Vec<TerminalId> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock();
+                (guard.handle.lost_helper() && !guard.handle.is_close_only()).then_some(id)
+            })
+            .collect()
+    }
+
     pub(in crate::host) fn handle(&self, id: TerminalId) -> Option<Handle> {
         let stream = self.stream(id)?;
         let guard = stream.lock();

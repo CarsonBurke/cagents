@@ -941,15 +941,11 @@ fn dismiss<'a>(
     name: &'static str,
     action: Option<Action>,
 ) -> Element<'a, Message> {
-    crate::interaction::tooltip(
-        widget::button::icon(Icon::Close)
-            .id(widget::Id::new(id))
-            .name(name)
-            .width(ICON_CONTROL_SIZE)
-            .height(ICON_CONTROL_SIZE)
-            .on_press_maybe(action.map(Message::UpdateResume)),
-        "Dismiss",
-    )
+    crate::ui_controls::icon_button(Icon::Close, "Dismiss")
+        .id(widget::Id::new(id))
+        .name(name)
+        .on_press_maybe(action.map(Message::UpdateResume))
+        .into()
 }
 
 /// A conversation by its title, which shows it, with `detail` and `button`.

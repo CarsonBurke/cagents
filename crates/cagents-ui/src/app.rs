@@ -96,6 +96,7 @@ mod lifecycle_reconcile;
 mod live_panes;
 mod lsp_ui;
 mod message;
+mod notice_details;
 mod notice_row;
 mod notices;
 mod projection_state;
@@ -377,7 +378,6 @@ const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
-const ICON_CONTROL_SIZE: f32 = design::PRIMARY_CONTROL_SIZE;
 const DIALOG_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 /// How long an exit waits once its window is gone: a frame, which lets winit
 /// finish its pass and flush the window's destruction before iced tears down.
@@ -1111,7 +1111,7 @@ impl Cagents {
         )
         .unwrap_or_else(|_| WorkspaceCard {
             id: card.id,
-            accessible_name: "Workspace card".into(),
+            accessible_name: "Pane".into(),
             width: CardWidth::Fraction(0.5),
         })
     }
@@ -2284,11 +2284,7 @@ impl Application for Cagents {
             .unwrap_or_else(|| iced::widget::Space::new().height(Length::Shrink).into());
         let surface: Element<'_, Message> = widget::column::with_children(vec![
             surface,
-            self.operation_recovery
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .view()
-                .map(Message::OperationRecovery),
+            self.operation_recovery_banner(),
             self.daemon_health_banner(),
             self.device_switch_banner(),
             self.update_resume_banner(),

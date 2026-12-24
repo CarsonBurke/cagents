@@ -2664,6 +2664,13 @@ impl Drop for WorkingDiffJob {
 
 #[derive(Default)]
 struct WorkingDiffRefresh {
+    /// What a file Git has no changes for held when its first unsaved edit
+    /// was made, which is what the index holds of it. Edit marks the typed
+    /// lines from this until Git's own comparison arrives.
+    clean_baseline: Option<(PathBuf, Arc<str>)>,
+    /// The document and file list generations under which the open buffer was
+    /// found to have no such baseline, as an ignored file has none.
+    without_clean_baseline: Option<(u64, u64)>,
     timer: Option<u64>,
     next_ticket: u64,
     desired: Option<(u64, u64, Arc<str>)>,

@@ -420,10 +420,18 @@ impl Adapter for Omp {
                     if self.unresolved_legacy_slash.as_deref() == Some(id) {
                         if frame["success"] == false {
                             self.unresolved_legacy_slash = None;
+                            let reason = prompt_failure_reason(frame["error"].as_str(), None);
                             self.detached_failures
                                 .retain(|failure| failure.request != id);
-                            let reason = prompt_failure_reason(frame["error"].as_str(), None);
-                            publish_detached_failure(id, reason, &mut step);
+                            if self.previous_session_request(id) {
+                                publish_detached_failure(
+                                    id,
+                                    &earlier_chat_failure(reason),
+                                    &mut step,
+                                );
+                            } else {
+                                publish_detached_failure(id, reason, &mut step);
+                            }
                             return Ok(step);
                         }
                         if frame["success"] == true && frame["data"]["agentInvoked"] == false {
