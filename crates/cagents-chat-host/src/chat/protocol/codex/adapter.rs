@@ -109,6 +109,7 @@ impl Adapter for Codex {
         } else {
             return Err(inactive.into());
         }
+        self.stopped_queue = StoppedQueue::Held;
         self.stop_with_goal(Ok(step), "automatic")
     }
 
@@ -383,11 +384,14 @@ impl Adapter for Codex {
             Command::Prompt { text, attachments, mode } => self.send_prompt(text, attachments, mode, &mut step)?,
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
-            Command::Interrupt => match self.turn().map(str::to_owned) {
-                Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
-                None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
-                None => return Err("There is no known active Codex turn to interrupt".into()),
-            },
+            Command::Interrupt => {
+                match self.turn().map(str::to_owned) {
+                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
+                    None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                    None => return Err("There is no known active Codex turn to interrupt".into()),
+                }
+                self.stopped_queue = StoppedQueue::Held;
+            }
             // The client's form of the model's own `interrupt_agent`: a child
             // is a thread of its own, so interrupting its turn reaches neither
             // the parent nor its siblings. Unlike input, this is not refused
@@ -606,6 +610,9 @@ impl Codex {
                 }
                 PromptMode::Queue
             }
+            // With nothing to wait for, it starts the turn itself. Codex would
+            // leave it in the queue after a stop.
+            PromptMode::Queue if self.nothing_ahead() => PromptMode::Send,
             mode => mode,
         };
         for attachment in &attachments {
@@ -669,6 +676,9 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                if self.stopped_queue == StoppedQueue::Held {
+                    self.stopped_queue = StoppedQueue::Goes;
+                }
             }
         }
         Ok(())

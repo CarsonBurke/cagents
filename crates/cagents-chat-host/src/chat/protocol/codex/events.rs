@@ -1825,6 +1825,7 @@ impl Codex {
                     if current {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.turn_boundary.retire();
+                        self.queue_after_turn(turn["status"] == "interrupted", &mut step);
                     }
                     if current
                         && prediction_turn

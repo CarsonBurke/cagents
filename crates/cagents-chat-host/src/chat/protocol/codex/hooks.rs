@@ -163,6 +163,11 @@ impl Submissions {
         }
     }
 
+    /// The message at the head of Codex's queue, as last listed.
+    pub(super) fn next_queued(&self) -> Option<&str> {
+        self.queued.first().map(|queued| queued.id.as_str())
+    }
+
     /// Codex's whole queue, as it stands now.
     pub(super) fn listed(&mut self, listing: Vec<Queued>) {
         let mut gone = std::mem::replace(&mut self.queued, listing)

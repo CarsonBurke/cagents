@@ -2649,6 +2649,7 @@ fn align_resume_identity_rewrites_resume_thread() {
 #[test]
 fn native_queue_is_confirmed_paginated_and_refreshed_after_consumption() {
     let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
     let prompt = adapter
         .command(Command::Prompt {
             text: "next".into(),
@@ -2775,6 +2776,7 @@ fn native_queue_describes_image_only_messages_without_a_filename() {
 #[test]
 fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
     let mut adapter = adapter();
+    adapter.observe_scalar_busy(true);
     let prompt = adapter
         .command(Command::Prompt {
             text: "rejected".into(),
@@ -2814,6 +2816,92 @@ fn native_queue_rejection_and_stale_pages_never_publish_false_previews() {
             .any(|event| matches!(event, Event::QueueChanged(_)))
     );
     assert_eq!(stale.writes[0]["method"], "thread/queue/list");
+}
+
+/// Codex runs nothing it queued after a stop unless asked, so a message with
+/// nothing to wait for starts its own turn.
+#[test]
+fn a_message_queued_while_codex_is_idle_starts_a_turn_unless_others_wait() {
+    let mut adapter = adapter();
+    let queue = || Command::Prompt {
+        text: "next".into(),
+        attachments: Vec::new(),
+        mode: PromptMode::Queue,
+    };
+    let changed = adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    adapter
+        .receive(json!({"id":changed.writes[0]["id"],"result":{"data":[
+            {"id":"older","clientUserMessageId":"older","input":[{"type":"text","text":"older"}]}
+        ],"nextCursor":null}}))
+        .unwrap();
+    let behind = adapter.command(queue()).unwrap();
+    assert_eq!(behind.writes[0]["method"], "thread/queue/add");
+    assert!(!adapter.activity.is_busy());
+
+    let mut adapter = super::tests::adapter();
+    let alone = adapter.command(queue()).unwrap();
+    assert_eq!(alone.writes[0]["method"], "turn/start");
+    assert!(alone.prompt_acknowledgement.is_none());
+    assert!(adapter.activity.is_busy());
+}
+
+/// As with the other agents, a stop leaves the queue for the reader, and a
+/// message written since makes it go once the turn has stopped.
+#[test]
+fn a_message_queued_after_a_stop_starts_the_queue_once_codex_has_stopped() {
+    for (stopped_again, status, starts) in [
+        (false, "interrupted", true),
+        (true, "interrupted", false),
+        // Codex goes on to its queue itself.
+        (false, "completed", false),
+    ] {
+        let mut adapter = adapter();
+        adapter
+            .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"active","items":[],"status":"inProgress"}}}))
+            .unwrap();
+        let stop = adapter.command(Command::Interrupt).unwrap();
+        assert_eq!(stop.writes[0]["method"], "turn/interrupt");
+        let queued = adapter
+            .command(Command::Prompt {
+                text: "instead".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Queue,
+            })
+            .unwrap();
+        let listing = json!({"data":[
+            {"id":"q1","clientUserMessageId":"q1","input":[{"type":"text","text":"instead"}]}
+        ],"nextCursor":null});
+        let added = adapter
+            .receive(json!({"id":queued.writes[0]["id"],"result":{}}))
+            .unwrap();
+        let listed = adapter
+            .receive(json!({"id":added.writes[0]["id"],"result":listing}))
+            .unwrap();
+        assert!(listed.writes.is_empty(), "the turn has yet to stop");
+        if stopped_again {
+            adapter.command(Command::Interrupt).unwrap();
+        }
+        let ended = adapter
+            .receive(json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":{"id":"active","items":[],"status":status}}}))
+            .unwrap();
+        let list = ended
+            .writes
+            .iter()
+            .find(|write| write["method"] == "thread/queue/list");
+        assert_eq!(list.is_some(), starts, "{status}");
+        if let Some(list) = list {
+            let started = adapter
+                .receive(json!({"id":list["id"],"result":listing}))
+                .unwrap();
+            assert_eq!(started.writes[0]["method"], "thread/queue/start");
+            assert_eq!(
+                started.writes[0]["params"],
+                json!({"threadId":"thread-exact","queuedSubmissionId":"q1"})
+            );
+        }
+    }
 }
 
 #[test]
@@ -3139,6 +3227,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        stopped_queue: StoppedQueue::Runs,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
         activity: ParentActivity::default(),

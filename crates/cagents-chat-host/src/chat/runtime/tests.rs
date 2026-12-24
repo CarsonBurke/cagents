@@ -12012,6 +12012,83 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
 }
 
+/// A message the provider only takes into its queue may run now, later or
+/// not until asked, so the chat waits for the provider to say that it works.
+#[test]
+fn a_message_an_idle_provider_queues_does_not_make_the_chat_look_at_work() {
+    struct Queues(crossbeam_channel::Sender<()>);
+    impl Adapter for Queues {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            Ok(match command {
+                Command::Compact => Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                },
+                Command::Prompt { text, .. } => {
+                    self.0.send(()).unwrap();
+                    Step {
+                        prompt_acknowledgement: Some(PromptAcknowledgement::Pending(text)),
+                        ..Step::default()
+                    }
+                }
+                // The provider's answer to the message.
+                _ => Step {
+                    prompt_acknowledgement: Some(PromptAcknowledgement::Settled {
+                        request: "message".into(),
+                        result: Ok(()),
+                    }),
+                    ..Step::default()
+                },
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Step::default();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (taken, submitted) = crossbeam_channel::unbounded();
+    let handle =
+        LocalHandle::start(spec, Box::new(Queues(taken)), initial, store, None, |_| {}).unwrap();
+    handle.command(Command::Compact).unwrap();
+    for (mode, busy) in [
+        (super::super::PromptMode::Queue, false),
+        // One that starts the turn is at work before the provider says so.
+        (super::super::PromptMode::Send, true),
+    ] {
+        let sender = thread::spawn({
+            let handle = handle.clone();
+            move || {
+                handle.try_command(Command::Prompt {
+                    text: "message".into(),
+                    attachments: Vec::new(),
+                    mode,
+                })
+            }
+        });
+        submitted.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.command(Command::Refresh).unwrap();
+        assert_eq!(sender.join().unwrap(), Ok(()));
+        assert_eq!(handle.snapshot(None).unwrap().busy, busy);
+    }
+    handle.close().unwrap();
+}
+
 #[test]
 fn idle_close_expired_request_leaves_the_actor_available() {
     let (handle, release) = pause_idle_stdio_actor();

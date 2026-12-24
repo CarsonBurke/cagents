@@ -1181,6 +1181,55 @@ impl Codex {
         )
     }
 
+    /// Whether a message has nothing to wait for: no work, and no queue that
+    /// it would go ahead of.
+    pub(super) fn nothing_ahead(&self) -> bool {
+        !self.activity.is_busy()
+            && !self.compaction_pending()
+            && self.submissions.next_queued().is_none()
+            && !self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                )
+            })
+    }
+
+    pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        if !interrupted {
+            self.stopped_queue = StoppedQueue::Runs;
+        } else if self.stopped_queue != StoppedQueue::Goes {
+            self.stopped_queue = StoppedQueue::Held;
+        } else if let Err(error) = self.read_queue(step) {
+            tracing::debug!(%error, "Could not read the queue to start after a stop");
+        }
+    }
+
+    /// Starts the queue a message has joined since the stop, now that all of
+    /// it is listed. Codex goes on to the rest once that turn completes.
+    fn start_stopped_queue(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.stopped_queue != StoppedQueue::Goes
+            || self.activity.is_busy()
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::QueueAdd | Pending::QueueStart))
+        {
+            return Ok(());
+        }
+        let Some(id) = self.submissions.next_queued().map(str::to_owned) else {
+            return Ok(());
+        };
+        // Until the turn completes. Refused, the queue is as the stop left it.
+        self.stopped_queue = StoppedQueue::Held;
+        self.call(
+            step,
+            "thread/queue/start",
+            json!({"threadId":self.thread,"queuedSubmissionId":id}),
+            Pending::QueueStart,
+        )
+    }
+
     pub(super) fn queue_page(&mut self, result: &Value, step: &mut Step) -> Result<(), String> {
         for entry in array(result, "data")? {
             if self.queue_listing.len() >= chat::QueuedMessage::LIMIT {
@@ -1320,6 +1369,7 @@ impl Codex {
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
             self.tell_blocked_messages(step)?;
+            self.start_stopped_queue(step)?;
         }
         Ok(())
     }
