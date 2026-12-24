@@ -1887,6 +1887,11 @@ impl Cagents {
         } else if let Some(delivery) = delivery {
             runtime.await_draft_echo(DraftEcho::Repeat(delivery));
         }
+        if let Some(note) = self.chat_ui.move_notes.get(&card)
+            && note.is_recent()
+        {
+            runtime.note_attempt(note.text.clone());
+        }
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
