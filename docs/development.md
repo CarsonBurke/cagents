@@ -1234,7 +1234,11 @@ something else, such as a full disk or a step that ran out of time before any
 test had failed, is named only in what the run said. It holds no landing unless
 its code had failed before: a lane that failed holds them until it passes. Where
 the run the issue names hasn't judged a lane, the list has the commit the lane
-failed at, and a fix that landed after that commit counts.
+failed at, and a fix that landed after that commit counts. A lane whose tests
+did not compile says so. One that failed only for warnings is listed as
+`warnings only` and holds no landing, though the issue stays open until it
+passes; warnings in the code as it ships do hold them, as `Rust compile` can't
+tell those from an error without a file.
 
 When GitHub has said nothing for four hours, the sentinel opens **Main GitHub
 sentinel: no word on main**: either its runs could not be read, or no Rust run
@@ -3418,18 +3422,22 @@ directories, which is `build/`; the script's tests check both against every
 `include!`, every `CARGO_MANIFEST_DIR` path with literal parts and the scripts
 build scripts run. A PR that touches no lane reads nothing.
 
-Otherwise `scripts/gh-test-sentinel` reads both issues through the same shared
+Otherwise `scripts/gh-test-sentinel` reads those issues through the same shared
 cache and REST cooldown as `scripts/gh-pr-status`. Every local caller shares
 one read of each per two minutes, after a search that finds its number
 once. If a touched lane is failing, the landing is refused (exit 5), naming the
-lanes, the failing commit and the issue. The lanes, not the issue's state,
+lanes, the failing commit and the issue, for every issue that holds it. The lanes, not the issue's state,
 decide, and the sentinel clears the list when every lane passes. Until
 that retest, a lane counts as fixed when a commit on `main` after the failing
-one, and in the PR's merge base, says it repairs the issue and
-touches that lane; the landing goes ahead with a note.
+one says it repairs the issue and touches that lane, whether or not the PR's
+branch has it; the landing goes ahead with a note. So does one that says `This
+reverts commit SHA` of a commit since the last that passed, up to the failing
+one. A fix that was itself reverted since doesn't count. Where a lane of `Rust failed`
+only did not compile, what repairs `Rust compile failed` counts too: that run
+ends sooner, and the fix may land before the other issue opens.
 
 The landing also goes ahead when the PR description or one of its commits says,
-outside code, that it repairs the issue (`Repairs #3839`); a line
+outside code, that it repairs the issue (`Repairs #3839`) or reverts such a commit; a line
 only in the description is added to the squash message, so later landings see
 the fix. `--allow-red-main` lands a change that cannot make those failures
 worse. A sentinel that cannot be read, a report last read more than a day ago,

@@ -36,6 +36,15 @@ def links_fix(text, repository, issue):
     return any(match["issue"] for match in link(f"{CLOSES}|{REPAIRS}", repository, issue).finditer(text))
 
 
+# As `git revert` writes it.
+REVERTS = re.compile(r"^\W*This reverts commit ([0-9a-f]{7,64})\b", re.IGNORECASE | re.MULTILINE)
+
+
+def reverted(text):
+    """The commits, perhaps abbreviated, that TEXT says it reverts."""
+    return tuple(commit.lower() for commit in REVERTS.findall(prose(text)))
+
+
 ITEM = re.compile(r"^(?P<indent> {0,3})(?:[-*+]|\d+[.)])\s+(?P<text>\S.*)")
 HEADING = re.compile(r"^ {0,3}(?P<level>#{1,6})\s+\S")
 # How each line of an account ends: "Stop X: done, tests/x.py", "Y: not done, #12".

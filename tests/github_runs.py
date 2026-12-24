@@ -186,12 +186,42 @@ class Reading(GitHub):
         entry = self.read()[0][RUST]
         self.assertEqual(entry["detail"].splitlines()[-2:],
                          ["Rust host: failed only for warnings; its tests passed", "  a.rs:1: warning: said"])
-        self.assertEqual(entry["lanes"], ["host"])
+        # It holds nobody's landing, but has not passed.
+        self.assertEqual((entry["lanes"], entry["warned"], entry["lane_passed"]), ([], ["host"], {"Another": self.commits[1]}))
         # A test that skipped its purpose fails the run too.
         verdict["skipped_tests"] = [{"test": "a::keyring", "says": "skipped: no keyring"}]
         self.run_at(2, "failure")
         self.job(2, name="Rust host", log=stamped(json.dumps(verdict)))
-        self.assertIn("\nRust host: failed in Test\n", self.read()[0][RUST]["detail"])
+        entry = self.read()[0][RUST]
+        self.assertIn("\nRust host: failed in Test\n", entry["detail"])
+        self.assertEqual((entry["lanes"], entry["warned"]), (["host"], []))
+
+    def test_a_lane_that_only_warns_now_is_red_no_more_and_stays_listed_until_it_passes(self):
+        def verdict(result="failed", step=None, lane="host"):
+            return stamped(json.dumps({"sha": "a", "lane": lane, "result": result, "step": step, "failed_tests": [], "failed_targets": [],
+                                       "skipped_tests": [], "diagnostics": []}))
+
+        def lanes():
+            entry = self.read()[0][RUST]
+            return {name: entry[name] for name in ("lanes", "unbuilt", "warned")}
+
+        self.run_at(1, "failure")
+        self.job(1, name="Rust host", log=verdict(step="build"))
+        self.assertEqual(lanes(), {"lanes": ["host"], "unbuilt": ["host"], "warned": []})
+        # A run that has not judged the lane changes nothing of it.
+        self.run_at(2, "failure")
+        self.job(2, name="Rust ui", log=verdict(step="tests", lane="ui"))
+        self.assertEqual(lanes(), {"lanes": ["host", "ui"], "unbuilt": ["host"], "warned": []})
+        self.run_at(3, "failure")
+        self.job(3, name="Rust host", log=verdict(step="lint"))
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": [], "warned": ["host"]})
+        self.run_at(4, "failure")
+        self.job(4, name="Rust ui", log=verdict(step="build", lane="ui"))
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": ["ui"], "warned": ["host"]})
+        [jobs] = [answer for answer in self.answers if "runs/104/jobs" in answer[0]]
+        jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Rust host"')
+        self.run_at(4, "failure", attempt=2)
+        self.assertEqual(lanes(), {"lanes": ["ui"], "unbuilt": ["ui"], "warned": []})
 
     def test_main_that_does_not_compile_says_so_before_its_tests_end(self):
         verdict = {"sha": "a", "lane": "host", "result": "failed", "step": "check", "failed_tests": [], "failed_targets": [], "skipped_tests": [],
@@ -212,11 +242,12 @@ class Reading(GitHub):
         jobs[3] = jobs[3].replace('"name": "Another"', '"name": "Compile host"')
         entry = self.read()[0][COMPILES]
         self.assertEqual(entry["detail"].splitlines()[-2:], ["Compile ui: failed only for warnings", "  a.rs:1: warning: said"])
-        self.assertEqual(entry["lanes"], ["ui"])
+        self.assertEqual((entry["lanes"], entry["warned"]), ([], ["ui"]))
         # Without its log, the step says that it was the code.
         self.run_at(4, "failure", path=COMPILES)
         self.job(4, name="Compile cli", step="Check the executable as it ships", status=410, log="")
-        self.assertEqual(self.read()[0][COMPILES]["lanes"], ["ui", "cli"])
+        entry = self.read()[0][COMPILES]
+        self.assertEqual((entry["lanes"], entry["warned"]), (["cli"], ["ui"]))
 
     def test_a_pass_between_two_failures_clears_the_lanes(self):
         self.run_at(1, "failure")
@@ -709,6 +740,11 @@ class UnderWay(GitHub):
         self.assertIn("test a::one", entry["detail"])
         self.assertEqual(list(entry["found"]), ["test a::one", "test b::two"])
         self.assertLess(entry["detail"].index("test b::two"), entry["detail"].index("test a::one"))
+        # Before the run ends, a lane that only warns there is as red as it was.
+        self.lanes(1, cli=self.failed("cli", "a::one").replace('"tests"', '"lint"'), host=self.failed("host", "b::two"))
+        entry = self.read()[0][RUST]
+        self.assertEqual((entry["lanes"], entry["warned"]), (["cli", "host"], []))
+        self.lanes(1, cli="success", host=self.failed("host", "b::two"))
         self.run_at(1, "failure")
         self.assertEqual(self.read()[0][RUST]["failed_at"], {"host": self.commits[1]})
 
@@ -774,7 +810,7 @@ class UnderWay(GitHub):
         self.read()
         path = self.state / "github-runs.json"
         state = json.loads(path.read_text())
-        for name in ("failed_at", "sha", "found"):
+        for name in ("failed_at", "sha", "found", "unbuilt", "warned"):
             del state["workflows"][RUST][name]
         del state["under_way"]
         path.write_text(json.dumps(state))

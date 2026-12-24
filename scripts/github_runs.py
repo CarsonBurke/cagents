@@ -11,6 +11,8 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
   failed_at        the commit each of those lanes last failed at
+  unbuilt          those whose tests did not compile there
+  warned           the lanes that failed only for warnings and have not passed since
   found            each thing that failed, by what makes it the same in another
                    run, with what `remark` says of it
   recovery         what to say of the run that passed
@@ -319,18 +321,19 @@ def jobs_of(repository, run):
 
 def failed_jobs(repository, run, every):
     """What failed among EVERY job of RUN: each job, the step it failed in, and what
-    that said; the Rust lanes whose code failed, not those stopped by something else;
-    and each finding, after the lane its job is for."""
+    that said; how each Rust lane whose code failed did, as "failed", "unbuilt" or
+    "warned", without those stopped by something else; and each finding, after the lane its job is for."""
     jobs = [job for job in every if job["conclusion"] in FAILED]
     prefix = LANE_JOBS.get(run["path"], "Rust ")
     if not jobs:
-        return ["No job failed: GitHub could not start the run."], [], []
-    said_of, lanes, found = [], [], []
+        return ["No job failed: GitHub could not start the run."], {}, []
+    said_of, lanes, found = [], {}, []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
                        + (f" in {', '.join(steps)}" if steps else ""))
         status = verdict = lane = None
+        how = "failed"
         try:
             status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
             if status != 200 and run["status"] != "completed":
@@ -341,6 +344,7 @@ def failed_jobs(repository, run, every):
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
                     and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
+                how = "warned"
                 said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
         except Refused as error:
             if error.retry_at or run["status"] != "completed":
@@ -349,12 +353,14 @@ def failed_jobs(repository, run, every):
         # Passed, where a test skipped what it is for or changed the source.
         if verdict and verdict.get("result") in ("failed", "passed"):
             lane = verdict.get("lane")
+            if verdict.get("step") == "build":
+                how = "unbuilt"
         elif status != 200 and run["path"] in LANE_JOBS and CODE_STEPS & set(steps):
             lane = job["name"].removeprefix(prefix)
         said_of += [f"  {line}" for line in lines]
         found += [(job["name"].removeprefix(prefix), finding) for finding in findings(verdict, lines)]
-        if lane and lane not in lanes:
-            lanes.append(lane)
+        if lane:
+            lanes.setdefault(lane, how)
     if len(jobs) > JOBS_SHOWN:
         said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
     return said_of, lanes, found
@@ -429,7 +435,9 @@ def failure(checkout, repository, run, jobs, before):
     said_of, lanes, found = failed_jobs(repository, run, jobs)
     prefix = LANE_JOBS.get(run["path"])
     green = {job["name"].removeprefix(prefix) for job in jobs if prefix and job["conclusion"] == "success"}
-    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in green} | dict.fromkeys(lanes, sha)
+    failed = [lane for lane, how in lanes.items() if how != "warned"]
+    now = {"lanes": failed, "failed_at": dict.fromkeys(failed, sha),
+           **{name: [lane for lane, how in lanes.items() if how == name] for name in ("unbuilt", "warned")}}
     lane_passed = before.get("lane_passed") or {}
     bring(checkout, sha)
     named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
@@ -438,7 +446,7 @@ def failure(checkout, repository, run, jobs, before):
     # What failed can be long, and an issue keeps only the start.
     detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
               *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
-    return {"sha": sha, "detail": "\n".join(detail), "lanes": list(failed_at), "failed_at": failed_at,
+    return {"sha": sha, "detail": "\n".join(detail), **lanes_after(before, now, green.union(now["warned"])),
             "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
             "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
                        f"{compare} This closes once a later run passes."}
@@ -524,6 +532,15 @@ def last_failures(said):
     return {lane: said.get("failed_at", {}).get(lane) for lane in said.get("lanes", [])}
 
 
+def lanes_after(before, now, cleared=()):
+    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since."""
+    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in cleared} | last_failures(now)
+    warned = [lane for lane in before.get("warned", []) if lane not in cleared] + now.get("warned", [])
+    return {"lanes": list(failed_at), "failed_at": failed_at,
+            "unbuilt": [lane for lane in failed_at if lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
+            "warned": [lane for lane in dict.fromkeys(warned) if lane not in failed_at]}
+
+
 def update(checkout, repository, runs, known, keep):
     """Brings KNOWN up to date with RUNS, calling KEEP after each change. A
     workflow GitHub does not answer for leaves the others their turn."""
@@ -600,10 +617,9 @@ def standing(known, noted):
             continue
         before, said = stands.get(path, {}), entry["said"]
         fails = bool(before.get("detail"))
-        failed_at = (last_failures(before) if fails else {}) | last_failures(said)
         # Not known of what an earlier sentinel wrote.
         parts = [before.get("found") if fails else {}, said.get("found")]
-        stands[path] = before | said | {"lanes": list(failed_at), "failed_at": failed_at,
+        stands[path] = before | said | {**lanes_after(before if fails else {}, said),
                                         "found": None if None in parts else parts[0] | parts[1],
                                         "detail": said["detail"] + (f"\n\n{before['detail']}" if fails else "")}
     return stands

@@ -1764,12 +1764,16 @@ def report_prebuild(repository, directory, github_repository):
 
 def failing_lanes(said):
     """The lanes failing by what is SAID of a workflow, as scripts/gh-test-sentinel reads
-    them: where the run it names has yet to judge one, with the commit it failed at."""
+    them: where the run it names has yet to judge one, with the commit it failed at.
+    One that only warns is listed so that it holds no landing."""
     lines = []
     for lane, at in github_runs.last_failures(said).items():
         lines.append(f"\n- {lane}: failed")
         if at and at != said.get("sha"):
             lines.append(f"\n  at `{at}`; no finished run has judged it since")
+        if lane in said.get("unbuilt", []):
+            lines.append("\n  its tests did not compile")
+    lines += [f"\n- {lane}: warnings only" for lane in said.get("warned", [])]
     return "".join(lines)
 
 

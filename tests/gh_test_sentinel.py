@@ -19,7 +19,7 @@ def script(name, file):
 
 reader = script("gh_test_sentinel", "gh-test-sentinel")
 sentinel = script("main_build_sentinel", "main-build-sentinel")
-SHA = "c" * 40
+SHA, PASSED = "c" * 40, "b" * 40
 
 
 class ParseTests(unittest.TestCase):
@@ -30,13 +30,13 @@ class ParseTests(unittest.TestCase):
             verdict = {"sha": SHA, "passed": False, "lanes": {
                 "cli": {"status": 0, "seconds": 3}, "host": {"status": 101, "seconds": 679},
                 "ui": {"status": 101, "seconds": 12}, "browser": {"status": 0, "seconds": 4}}}
-            sentinel.report_tests(state, {"test_issue": 3839}, verdict)
+            sentinel.report_tests(state, {"test_issue": 3839, "tests_last_good": PASSED}, verdict)
             body = (state / "test-issue.md").read_text()
         snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "open",
                                        "body": body})
         self.assertEqual(snapshot, {"state": "open", "sha": SHA,
                                     "lanes": {"cli": 0, "host": 101, "ui": 101, "browser": 0},
-                                    "red_lanes": ["host", "ui"], "failed_at": {}})
+                                    "red_lanes": ["host", "ui"], "failed_at": {}, "unbuilt": [], "passed": PASSED})
 
     def test_a_recovered_issue_lists_no_red_lanes(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value=""):
@@ -46,7 +46,8 @@ class ParseTests(unittest.TestCase):
             body = (state / "test-issue.md").read_text()
         snapshot = reader.issue(3839)({"number": 3839, "title": sentinel.TEST_TITLE, "state": "closed",
                                        "body": body})
-        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": [], "failed_at": {}})
+        self.assertEqual(snapshot, {"state": "closed", "sha": SHA, "lanes": {}, "red_lanes": [], "failed_at": {},
+                                    "unbuilt": [], "passed": None})
 
     def test_refuses_an_issue_that_is_not_the_sentinels(self):
         parse = reader.issue(3839)
@@ -66,24 +67,32 @@ class ParseTests(unittest.TestCase):
     def test_reads_the_lanes_of_githubs_failed_run(self):
         # The contract again, with what report_github_runs writes. The commit
         # subjects in its code block can read like a lane.
-        run = {"opening": f"GitHub's [Rust run 9](https://github.example/9) of main failed at `{SHA}`.",
+        run = {"opening": f"GitHub's [Rust run 9](https://github.example/9) of main failed at `{SHA}`."
+                          f" [Changes since it last passed](https://github.com/o/r/compare/{PASSED}...{SHA}).",
                "detail": "Run 9\n\nRust host: failed in Test\n\nCommits:\n- cli: failed\n- ui: exit 1 in 3 s",
                "sha": SHA, "lanes": ["host"], "failed_at": {"host": SHA}, "recovery": f"GitHub's Rust run 10 passed at `{SHA}`."}
         # A lane this run has yet to judge comes with the commit it failed at, where that is known.
         earlier = run | {"lanes": ["cli", "host", "ui"], "failed_at": {"cli": "d" * 40, "host": SHA, "ui": None}}
-        for said, red, failed_at in ((run, {"host": 1}, {}), (run | {"detail": None}, {}, {}),
-                                     (earlier, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40})):
-            with self.subTest(red=red), tempfile.TemporaryDirectory() as directory:
+        # One that only warns is listed and not red, alone or beside another; one whose tests did not compile says so.
+        warned = run | {"lanes": [], "failed_at": {}, "warned": ["host"]}
+        unbuilt = earlier | {"unbuilt": ["cli", "host"], "warned": ["editor"]}
+        for said, red, failed_at in ((run, {"host": 1}, {}), (run | {"detail": None}, {}, {}), (warned, {}, {}),
+                                     (earlier, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40}),
+                                     (unbuilt, {"cli": 1, "host": 1, "ui": 1}, {"cli": "d" * 40})):
+            with self.subTest(said=said), tempfile.TemporaryDirectory() as directory:
                 (Path(directory) / f"github-run-{Path(sentinel.github_runs.RUST).stem}.json").write_text(
                     json.dumps({"error": "Run 8", "reported": False, "github_repository": "o/r", "issue": 9098}
-                               if red else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
+                               if said["detail"] else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
                 with patch.object(sentinel.github_runs, "read", return_value={sentinel.github_runs.RUST: said}), \
                         patch.object(sentinel, "github", return_value="") as sent:
                     sentinel.report_github_runs(Path(directory), Path(directory), "o/r")
                 [body] = [call.args[-1] for call in sent.call_args_list if call.args[2:4] == ("issue", "edit")]
                 snapshot = reader.issue(9098, reader.GITHUB_TITLE)(
                     {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
-                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red), "failed_at": failed_at})
+                self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red), "failed_at": failed_at,
+                                            "unbuilt": said.get("unbuilt", []), "passed": PASSED})
+                for lane in said.get("warned", []):
+                    self.assertIn(f"\n- {lane}: warnings only\n", body)
 
 
 class ReadTests(unittest.TestCase):

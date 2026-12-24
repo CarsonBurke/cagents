@@ -8,13 +8,15 @@ lists each lane's exit status at the last commit tested while a lane fails,
 and no lanes once every lane passes again. This prints what it says as JSON:
 
   {"issue": 3839, "snapshot": {"state": "open", "sha": "...", "lanes": {"host": 101, ...},
-   "red_lanes": ["host"], "failed_at": {}}, "fetched_at": ..., "error": null, "retry_at": ...,
+   "red_lanes": ["host"], "failed_at": {}, "unbuilt": [], "passed": "..."}, "fetched_at": ..., "error": null, "retry_at": ...,
    "github": {"issue": 9098, "snapshot": {...}, ...}}
 
 `github` says the same of the issue the sentinel keeps on GitHub's own Rust run
 of main, whose lanes fw16 doesn't test again. `red_lanes` comes from the body, whatever the issue's state, which anyone can
-change. `failed_at` has the commit of each one that failed before `sha`, where no
-finished run has judged it since. `issue` is null when the repository has no sentinel issue. Like
+change. A lane that only warns is not among them. `failed_at` has the commit of
+each one that failed before `sha`, where no finished run has judged it since.
+`unbuilt` has those of GitHub's whose tests did not compile, and `passed` the last
+commit that passed, or null. `issue` is null when the repository has no sentinel issue. Like
 scripts/gh-pr-status, every local caller shares the issue's one GitHub read per
 two minutes and honors the host's REST cooldown; a failed read keeps the
 previous snapshot and names the error. The issue's number is found once by a
@@ -47,6 +49,9 @@ COMPILE_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.COMPILES]
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 LANE = re.compile(r"^- ([\w-]+): (?:exit (\d+) in |failed$)", re.MULTILINE)
 EARLIER = re.compile(r"^- ([\w-]+): failed\n  at `([0-9a-f]{7,64})`", re.MULTILINE)
+UNBUILT = re.compile(r"^- ([\w-]+): failed\n(?:  at .*\n)?  its tests did not compile$", re.MULTILINE)
+# In the link to what changed since, or as fw16 names it.
+PASSED = re.compile(r"(?:/compare/|Last passing commit: `)([0-9a-f]{7,64})\b")
 TESTED_AT = re.compile(r"(?:Main's tests (?:fail|pass)|of main failed) at `([0-9a-f]{7,64})`")
 
 
@@ -68,9 +73,10 @@ def issue(number, title=TITLE):
         text = (body.get("body") or "").partition("\n```")[0]
         # A lane of GitHub's is listed only when it failed, without a status.
         lanes = {lane: int(code or 1) for lane, code in LANE.findall(text)}
-        sha = TESTED_AT.search(text)
+        sha, passed = TESTED_AT.search(text), PASSED.search(text)
         return {"state": body.get("state"), "sha": sha and sha[1], "lanes": lanes,
-                "red_lanes": sorted(lane for lane, code in lanes.items() if code), "failed_at": dict(EARLIER.findall(text))}
+                "red_lanes": sorted(lane for lane, code in lanes.items() if code), "failed_at": dict(EARLIER.findall(text)),
+                "unbuilt": UNBUILT.findall(text), "passed": passed and passed[1]}
     return parse
 
 
