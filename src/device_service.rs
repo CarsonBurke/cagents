@@ -2230,6 +2230,17 @@ pub fn request_worktree_deletion(
         })
 }
 
+/// Makes a removed worktree of the computer this window shows again. `None`
+/// from a daemon that can't.
+#[cfg(feature = "ui")]
+pub fn request_worktree_restore(
+    request: crate::work::Restore,
+) -> Result<Option<crate::work::Restored>, String> {
+    editor_client()?
+        .restore_worktree(request)
+        .map_err(reader_message)
+}
+
 /// Asks the selected device whether its worktree `name` under `root` can be
 /// removed without changing anything. Daemons that support bound confirmation
 /// return the inspected checkout and Git registration identity; older daemons

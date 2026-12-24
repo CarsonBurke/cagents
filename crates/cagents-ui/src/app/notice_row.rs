@@ -517,6 +517,10 @@ impl Cagents {
                 })
                 .collect(),
             Some(NoticeKey::PaneMoved) => self.moved_pane_action().into_iter().collect(),
+            Some(NoticeKey::WorktreeRestore(offer)) => self
+                .worktree_restore_action(*offer, chrome_ui::notice_restore_id(entry.id))
+                .into_iter()
+                .collect(),
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }
