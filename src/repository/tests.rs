@@ -4744,7 +4744,6 @@ fn reads_carry_the_conservative_settings_and_changes_keep_their_own() {
 #[test]
 fn a_hook_finds_a_tool_only_the_shells_path_names() {
     use super::test_fixture::git::git;
-    use std::os::unix::fs::PermissionsExt;
     static TOOLS: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
     let directory = crate::test_fixture::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -4771,8 +4770,7 @@ fn a_hook_finds_a_tool_only_the_shells_path_names() {
             "#!/bin/sh\nexec cagents-fixture-linter\n",
         ),
     ] {
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_fixture::write_script(&program, script).unwrap();
     }
     let own = std::env::var_os("PATH").unwrap();
     let path = std::env::join_paths(std::env::split_paths(&own).chain([tools])).unwrap();

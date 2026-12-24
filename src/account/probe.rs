@@ -905,8 +905,8 @@ pub fn shell_tool_path() -> Option<OsString> {
 }
 
 /// Reads the shell's `PATH` unless it has been, for [`shell_tool_path`].
-/// Waits seconds for a shell that hangs, so never call it on a thread that
-/// draws or runs futures.
+/// Waits seconds for a shell that hangs, and panics when called from async
+/// code, so call it only on a thread of its own or in `spawn_blocking`.
 pub fn ask_shell() {
     // What a test's Git runs is found on the `PATH` the test was given.
     if shell_asked() || crate::test_binary::is_test_binary() {
