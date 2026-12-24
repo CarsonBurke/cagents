@@ -47,6 +47,7 @@ impl Device {
         let mut files = self.files();
         files.requests.push(request.clone());
         files.holding += 1;
+        let until = Instant::now() + request.hold();
         self.1.notify_all();
         let answer = loop {
             if files.outdated {
@@ -71,6 +72,7 @@ impl Device {
                 .iter()
                 .zip(&observed)
                 .any(|(watched, observed)| watched.seen.as_ref() != Some(observed))
+                || Instant::now() >= until
             {
                 break Ok(Reply { observed });
             }
@@ -226,14 +228,46 @@ fn a_checkout_that_is_not_watched_yet_holds_no_file_up() {
     assert_eq!(changes.error(), None);
 }
 
+/// A file too large for its link loses the device again and again. The
+/// others are followed meanwhile, and it is read again after a while.
+#[test]
+fn a_read_that_lost_the_device_holds_no_other_file_up() {
+    let device = Arc::new(Device::default());
+    let watches = device.watches();
+    let (film, film_changed) = watch(&watches);
+    let (notes, notes_changed) = watch(&watches);
+    film.arm(vec![file("film.mp4")]);
+    notes.arm(vec![file("notes.md")]);
+    let lost = Instant::now();
+    film.missed();
+    assert!(!film.live() && notes.live());
+    device.until(|files| {
+        files.holding == 1
+            && files.requests.last().is_some_and(|request| {
+                request.targets.len() == 1
+                    && request.hold() <= RETRY_MISSED + Duration::from_secs(1)
+            })
+    });
+    device.edit(&file("notes.md"));
+    notes_changed.recv_timeout(SOON).unwrap();
+    assert!(lost.elapsed() < RETRY_MISSED);
+    assert!(film_changed.try_recv().is_err());
+
+    film_changed.recv_timeout(SOON).unwrap();
+    assert!(lost.elapsed() >= RETRY_MISSED);
+    assert!(film.live());
+    assert_eq!((film.revision(), notes.revision()), (1, 1));
+}
+
 #[test]
 fn a_read_that_keeps_losing_the_device_is_tried_less_and_less_often() {
     let now = Instant::now();
     let mut entry = Entry {
         watch: Weak::new(),
         targets: BTreeSet::new(),
-        read_unarmed: false,
+        owed: false,
         missed: None,
+        resumes: None,
     };
     let waits: Vec<_> = (0..8).map(|_| entry.miss(now).as_secs()).collect();
     assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);

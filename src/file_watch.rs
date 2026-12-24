@@ -66,10 +66,13 @@ pub struct Watched {
     pub seen: Option<Observed>,
 }
 
-/// Answered once any target is other than its `seen`, or after [`HOLD`].
+/// Answered once any target is other than its `seen`, or after
+/// [`hold`](Self::hold).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub targets: Vec<Watched>,
+    /// When the window has something else to ask, at most [`HOLD`].
+    pub hold_seconds: u64,
 }
 
 /// What the watching computer knows of each target, in the order asked.
@@ -79,6 +82,10 @@ pub struct Reply {
 }
 
 impl Request {
+    pub fn hold(&self) -> Duration {
+        Duration::from_secs(self.hold_seconds).min(HOLD)
+    }
+
     pub fn encode(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|error| error.to_string())
     }
@@ -173,7 +180,14 @@ mod tests {
 
     #[test]
     fn a_request_names_absolute_paths_and_a_bounded_number_of_them() {
-        let request = |targets| Request { targets }.encode().unwrap();
+        let request = |targets| {
+            Request {
+                targets,
+                hold_seconds: 120,
+            }
+            .encode()
+            .unwrap()
+        };
         let watched = |path: &str| Watched {
             target: Target::File(path.into()),
             seen: None,

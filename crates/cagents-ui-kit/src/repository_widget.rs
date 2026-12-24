@@ -3277,6 +3277,13 @@ pub struct RepositoryRuntime {
     document: DocumentState,
     document_watch: Option<FileWatch>,
     document_reading: bool,
+    /// When the read under way began to ask its device.
+    document_read_began: Option<Instant>,
+    /// A save landed since then, so what the read brings may be older than
+    /// what the pane shows.
+    document_read_outrun: bool,
+    /// The device's link is left to others until then.
+    document_rests_until: Option<Instant>,
     document_reload_pending: bool,
     search_mode: bool,
     /// Accepted caret/selection intent, independent of text version and response epoch.
@@ -3632,10 +3639,14 @@ fn file_task(
     retained_source: Option<PathBuf>,
     watch: Option<FileWatch>,
     background: bool,
+    rest: Duration,
 ) -> Task<RepositoryAction> {
     let worktree = identity.worktree.clone();
     let path = identity.path.clone();
     cosmic::task::future(async move {
+        if !rest.is_zero() {
+            tokio::time::sleep(rest).await;
+        }
         let result = tokio::task::spawn_blocking(move || {
             let mut targets = vec![WatchTarget::File(worktree.join(&path))];
             // A dangling link read names the refused link, so it cannot

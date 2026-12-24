@@ -965,3 +965,62 @@ async fn an_open_device_file_follows_changes_on_the_device() {
     assert_eq!(text(&runtime), "!third\n");
     assert!(runtime.save_error().is_some());
 }
+
+/// Runs `task`, and answers what its read of the file brought rather than
+/// give it to the pane.
+async fn read_brought(
+    runtime: &mut RepositoryRuntime,
+    task: Task<RepositoryAction>,
+) -> RepositoryAction {
+    use iced::futures::StreamExt as _;
+    let mut stream = iced::runtime::task::into_stream(task).expect("a read began");
+    while let Some(action) = stream.next().await {
+        if let iced::runtime::Action::Output(action) = action
+            && runtime.accepts_document_read(&action)
+        {
+            return action;
+        }
+    }
+    panic!("the read brought nothing");
+}
+
+/// A log on a slow link has moved on by the time each read of it arrives:
+/// what arrived is shown, and what came since is read next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_file_that_changes_during_its_read_is_shown() {
+    let device = FixtureDevice::with(&[("log.txt", "one\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    let opening = runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "log.txt".into(),
+    });
+    let read = read_brought(&mut runtime, opening).await;
+    device.put("log.txt", "one\ntwo\n");
+    let watch = runtime.document_watch.as_ref().unwrap().clone();
+    watch.receiver().recv().await.unwrap();
+
+    let next = runtime.update(read);
+    assert_eq!(text(&runtime), "one\n");
+    settle(&mut runtime, next).await;
+    assert_eq!(text(&runtime), "one\ntwo\n");
+    assert!(!runtime.is_dirty());
+}
+
+/// A read that began before a save brings text from before it, which must
+/// not take the place of what was saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_a_save_overtook_is_not_shown() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]).watching();
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+    let again = runtime.update(RepositoryAction::ReadAgain { card });
+    let read = read_brought(&mut runtime, again).await;
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    let next = runtime.update(read);
+    assert_eq!(text(&runtime), "!first\n");
+    settle(&mut runtime, next).await;
+    assert_eq!(text(&runtime), "!first\n");
+    assert_eq!(runtime.save_error(), None);
+}

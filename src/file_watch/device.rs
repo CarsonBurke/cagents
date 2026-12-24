@@ -52,10 +52,14 @@ struct State {
 struct Entry {
     watch: Weak<Watch>,
     targets: BTreeSet<Target>,
-    /// Its pane read before the device said what a target was.
-    read_unarmed: bool,
+    /// It is told of a change with the next answer, whatever that says: its
+    /// pane read before the device said what a target was, or lost the device.
+    owed: bool,
     /// Reads in a row that lost the device, and the last one.
     missed: Option<(u32, Instant)>,
+    /// Until then the device isn't asked on its behalf: reading would only
+    /// lose it again.
+    resumes: Option<Instant>,
 }
 
 impl Entry {
@@ -167,6 +171,18 @@ impl DeviceWatch {
             .is_some_and(|watches| watches.live(&self.0))
     }
 
+    /// The files were read, so the next read that loses the device is the
+    /// first again.
+    pub fn arrived(&self) {
+        let Some(watches) = self.0.watches.upgrade() else {
+            return;
+        };
+        let mut state = watches.state();
+        if let Some(entry) = state.watches.get_mut(&self.0.id) {
+            entry.missed = None;
+        }
+    }
+
     /// Reports a change once the device answers again.
     pub fn missed(&self) {
         if let Some(watches) = self.0.watches.upgrade() {
@@ -187,10 +203,11 @@ impl DeviceWatches {
         static WATCHES: OnceLock<Arc<DeviceWatches>> = OnceLock::new();
         WATCHES.get_or_init(|| {
             Self::asking(|request, cancel| {
+                let held = request.hold();
                 let request = request.encode().map_err(Unanswered::Refused)?;
                 let reply = crate::device_service::request_named(
                     named::WatchFiles(request),
-                    HOLD + Duration::from_secs(30),
+                    held + Duration::from_secs(30),
                     cancel,
                     CANNOT_WATCH,
                 )?;
@@ -228,40 +245,25 @@ impl DeviceWatches {
         let state = self.state();
         state.failure.is_none()
             && state.watches.get(&watch.id).is_some_and(|entry| {
-                entry
-                    .targets
-                    .iter()
-                    .all(|target| matches!(state.known.get(target), Some(Observed::At(_))))
+                !entry.owed
+                    && entry
+                        .targets
+                        .iter()
+                        .all(|target| matches!(state.known.get(target), Some(Observed::At(_))))
             })
     }
 
     fn missed(&self, watch: &Watch) {
         let mut state = self.state();
-        let State {
-            watches,
-            known,
-            failure,
-            held,
-            ..
-        } = &mut *state;
         let now = Instant::now();
-        let Some((targets, wait)) = watches
-            .get_mut(&watch.id)
-            .map(|entry| (entry.targets.clone(), entry.miss(now)))
-        else {
+        let Some(entry) = state.watches.get_mut(&watch.id) else {
             return;
         };
-        // What the device says of them next is news to whoever shows them.
-        for entry in watches.values_mut() {
-            entry.read_unarmed |= !entry.targets.is_disjoint(&targets);
-        }
-        known.retain(|target, _| !targets.contains(target));
-        // The read found out before the request that is held.
-        failure.get_or_insert(Failure {
-            attempts: 1,
-            retry_at: now + wait,
-        });
-        if let Some(held) = held.take() {
+        entry.resumes = Some(now + entry.miss(now));
+        entry.owed = true;
+        // Asked again for the others at once, which also finds out whether
+        // the link is gone.
+        if let Some(held) = state.held.take() {
             held.cancel();
         }
         self.changed.notify_all();
@@ -278,8 +280,9 @@ impl DeviceWatches {
             Entry {
                 watch: Arc::downgrade(watch),
                 targets: targets.clone(),
-                read_unarmed: false,
+                owed: false,
                 missed,
+                resumes: None,
             },
         );
         // What couldn't be watched is tried again when someone reads it.
@@ -338,30 +341,45 @@ impl DeviceWatches {
         if !known(&state)
             && let Some(entry) = state.watches.get_mut(&watch.id)
         {
-            entry.read_unarmed = true;
+            entry.owed = true;
         }
     }
 
     /// One request and what came of it. False once nothing is watched.
     fn step(&self) -> bool {
         let mut state = self.state();
-        let wanted = loop {
-            let wanted: BTreeSet<Target> = state
-                .watches
-                .values()
-                .flat_map(|entry| entry.targets.iter().cloned())
-                .collect();
-            if wanted.is_empty() {
+        let (wanted, owed, hold) = loop {
+            if state.watches.values().all(|entry| entry.targets.is_empty()) {
                 state.running = false;
                 state.known.clear();
                 state.failure = None;
                 return false;
             }
-            let left = state.failure.as_ref().map_or(Duration::ZERO, |failure| {
-                failure.retry_at.saturating_duration_since(Instant::now())
-            });
+            let now = Instant::now();
+            let mut wanted = BTreeSet::new();
+            let mut owed = BTreeSet::new();
+            let mut resumes = None;
+            for entry in state.watches.values_mut() {
+                entry.resumes = entry.resumes.filter(|at| *at > now);
+                if let Some(at) = entry.resumes {
+                    resumes = Some(resumes.map_or(at, |first: Instant| first.min(at)));
+                    continue;
+                }
+                wanted.extend(entry.targets.iter().cloned());
+                if entry.owed {
+                    owed.extend(entry.targets.iter().cloned());
+                }
+            }
+            let resumes = resumes.map(|at| at.saturating_duration_since(now));
+            let left = if wanted.is_empty() {
+                resumes.unwrap_or_default()
+            } else {
+                state.failure.as_ref().map_or(Duration::ZERO, |failure| {
+                    failure.retry_at.saturating_duration_since(now)
+                })
+            };
             if left.is_zero() {
-                break wanted;
+                break (wanted, owed, resumes.map_or(HOLD, |left| left.min(HOLD)));
             }
             state = self
                 .changed
@@ -376,9 +394,15 @@ impl DeviceWatches {
                 .take(MAX_TARGETS)
                 .map(|target| Watched {
                     target: target.clone(),
-                    seen: state.known.get(target).cloned(),
+                    // Answered at once for whoever is owed an answer.
+                    seen: state
+                        .known
+                        .get(target)
+                        .filter(|_| !owed.contains(target))
+                        .cloned(),
                 })
                 .collect(),
+            hold_seconds: hold.as_secs() + 1,
         };
         let cancel = CancellationToken::new();
         if request.targets.iter().all(|watched| watched.seen.is_some()) {
@@ -430,35 +454,29 @@ impl DeviceWatches {
 impl State {
     fn answered(&mut self, answered: Vec<(Target, Observed)>) -> Vec<Report> {
         self.failure = None;
-        let mut first = BTreeSet::new();
         let mut moved = BTreeSet::new();
         for (target, observed) in answered {
-            match self.known.insert(target.clone(), observed.clone()) {
-                None => {
-                    first.insert(target);
-                }
-                // Told once it is watched again, whatever happened meanwhile.
-                Some(before) if before != observed && matches!(observed, Observed::At(_)) => {
-                    moved.insert(target);
-                }
-                Some(_) => {}
+            let before = self.known.insert(target.clone(), observed.clone());
+            // Told once it is watched again, whatever happened meanwhile.
+            if matches!(observed, Observed::At(_)) && before.is_some_and(|it| it != observed) {
+                moved.insert(target);
             }
         }
         let mut reports = Vec::new();
         for entry in self.watches.values_mut() {
+            // Told once the device is asked on its behalf again.
+            if entry.resumes.is_some() {
+                continue;
+            }
             let Some(watch) = entry.watch.upgrade() else {
                 continue;
             };
-            let changed = entry.targets.iter().any(|target| {
-                moved.contains(target) || (entry.read_unarmed && first.contains(target))
-            });
-            if entry
+            let answered = entry
                 .targets
                 .iter()
-                .all(|target| self.known.contains_key(target))
-            {
-                entry.read_unarmed = false;
-            }
+                .all(|target| self.known.contains_key(target));
+            let changed =
+                !entry.targets.is_disjoint(&moved) || (answered && std::mem::take(&mut entry.owed));
             let unwatched = entry
                 .targets
                 .iter()

@@ -92,6 +92,14 @@ impl FileWatch {
         self.receiver.clone()
     }
 
+    /// The files were read.
+    pub fn arrived(&self) {
+        match &self.place {
+            Place::Here(_) => {}
+            Place::Device(watch) => watch.arrived(),
+        }
+    }
+
     /// Counts as a change once the device answers again: a read that this led
     /// to found the link down.
     pub fn missed(&self) {

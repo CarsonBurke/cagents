@@ -49,6 +49,8 @@ struct Checkout {
     /// count says nothing about this one's.
     epoch: uuid::Uuid,
     changes: u64,
+    /// Changes to files alone that Git doesn't track.
+    untracked: u64,
     /// `None` until its folders are watched, also again after a loss.
     watched: Option<Result<(), String>>,
     /// When to find its folders and tell the monitor.
@@ -65,6 +67,7 @@ impl Checkout {
             plan: None,
             epoch: uuid::Uuid::new_v4(),
             changes: 0,
+            untracked: 0,
             watched: None,
             due: Some(now),
             losses: 0,
@@ -77,7 +80,10 @@ impl Checkout {
     fn observed(&self) -> Observed {
         match &self.watched {
             None => Observed::Waiting,
-            Some(Ok(())) => Observed::At(format!("{}:{}", self.epoch, self.changes)),
+            Some(Ok(())) => Observed::At(format!(
+                "{}:{}:{}",
+                self.epoch, self.changes, self.untracked
+            )),
             Some(Err(reason)) => Observed::Unwatched(reason.clone()),
         }
     }
@@ -112,6 +118,18 @@ impl Checkout {
             // A full channel already holds a wake.
             let _ = waiting.try_send(());
         }
+    }
+}
+
+/// Whether nothing but files Git doesn't track changed in a checkout between
+/// two answers of [`Checkout::observed`].
+pub(in crate::host) fn only_untracked_moved(before: &Observed, after: &Observed) -> bool {
+    let (Observed::At(before), Observed::At(after)) = (before, after) else {
+        return false;
+    };
+    match (before.rsplit_once(':'), after.rsplit_once(':')) {
+        (Some((before, then)), Some((after, now))) => before == after && then != now,
+        _ => false,
     }
 }
 
@@ -354,13 +372,10 @@ impl State {
 impl Checkout {
     fn saw(&mut self, change: git_watch::Change, now: Instant) {
         let moved = change.topology || change.membership || change.rescan;
-        if moved
-            || change.references
-            || change.configuration
-            || !change.worktrees.is_empty()
-            || !change.untracked.is_empty()
-        {
+        if moved || change.references || change.configuration || !change.worktrees.is_empty() {
             self.changes += 1;
+        } else if !change.untracked.is_empty() {
+            self.untracked += 1;
         }
         // The one checkout of its plan is all that can be left out.
         let files_unwatched = change

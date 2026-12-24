@@ -22,13 +22,27 @@ struct State {
 #[derive(Debug, Default)]
 struct Status {
     revision: u64,
-    error: Option<String>,
+    unwatched: Unwatched,
+}
+/// Whose changes go unnoticed, and why.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Unwatched {
+    every: Option<String>,
+    some: BTreeMap<Target, String>,
+}
+impl Unwatched {
+    fn every(reason: String) -> Self {
+        Self {
+            every: Some(reason),
+            some: BTreeMap::new(),
+        }
+    }
 }
 impl State {
-    fn signal(&self, error: Option<String>) {
+    fn signal(&self, unwatched: Unwatched) {
         let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
         status.revision = status.revision.wrapping_add(1);
-        status.error = error;
+        status.unwatched = unwatched;
         drop(status);
         (self.wake)();
     }
@@ -67,13 +81,26 @@ impl PathWatch {
             .unwrap_or_else(|p| p.into_inner())
             .revision
     }
+    fn unwatched(&self) -> Unwatched {
+        let status = self.0.status.lock().unwrap_or_else(|p| p.into_inner());
+        status.unwatched.clone()
+    }
+    /// Why changes to some of its targets go unnoticed, if they do.
     pub fn error(&self) -> Option<String> {
-        self.0
-            .status
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .error
-            .clone()
+        let Unwatched { every, some } = self.unwatched();
+        every.or_else(|| some.into_values().next())
+    }
+    /// Why changes to `target` go unnoticed, if they do.
+    pub fn error_of(&self, target: &Target) -> Option<String> {
+        let Unwatched { every, mut some } = self.unwatched();
+        every.or_else(|| some.remove(target))
+    }
+    /// None of its targets is watched.
+    fn failed(&self, reason: String) {
+        let unwatched = Unwatched::every(reason);
+        if self.unwatched() != unwatched {
+            self.0.signal(unwatched);
+        }
     }
     /// Watches `targets` in place of those before, and returns once it does:
     /// a read that follows sees every change that isn't reported. Only files
@@ -85,9 +112,7 @@ impl PathWatch {
                 match start() {
                     Ok(service) => *slot = Some(service),
                     Err(error) => {
-                        if self.error().as_ref() != Some(&error) {
-                            self.0.signal(Some(error));
-                        }
+                        self.failed(error);
                         return;
                     }
                 }
@@ -102,9 +127,7 @@ impl PathWatch {
         if let Err(error) = result {
             // A terminated coordinator must be restartable on explicit retry.
             *SERVICE.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            if self.error().as_ref() != Some(&error) {
-                self.0.signal(Some(error));
-            }
+            self.failed(error);
         }
     }
 }
@@ -200,7 +223,8 @@ fn directory_key(path: &Path) -> Option<DirectoryKey> {
 }
 struct Directory {
     path: PathBuf,
-    owners: BTreeSet<uuid::Uuid>,
+    /// Each watch that needs it, and which of its targets does.
+    owners: BTreeSet<(uuid::Uuid, usize)>,
 }
 fn plan(
     entries: &mut BTreeMap<uuid::Uuid, Entry>,
@@ -209,7 +233,7 @@ fn plan(
     let mut desired: BTreeMap<DirectoryKey, Directory> = BTreeMap::new();
     for (&id, entry) in entries {
         entry.matched.clear();
-        for target in &entry.targets {
+        for (index, target) in entry.targets.iter().enumerate() {
             let (target, folder) = match target {
                 Target::File(path) => (path, false),
                 Target::Folder(path) => (path, true),
@@ -236,7 +260,7 @@ fn plan(
                     path: representative,
                     owners: BTreeSet::new(),
                 });
-                directory.owners.insert(id);
+                directory.owners.insert((id, index));
                 if let Ok(suffix) = target.strip_prefix(ancestor) {
                     entry.matched.push(Matched {
                         path: directory.path.join(suffix),
@@ -396,7 +420,7 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
             registered.clear();
         }
         let desired = plan(&mut entries, &registered);
-        let mut failures: BTreeMap<uuid::Uuid, String> = BTreeMap::new();
+        let mut failures: BTreeMap<uuid::Uuid, Unwatched> = BTreeMap::new();
         match &mut watcher {
             Ok(watcher) => {
                 let removed: Vec<_> = registered
@@ -431,8 +455,12 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
                             registered.insert(key.clone(), directory.path.clone());
                         }
                         Err(error) => {
-                            for &id in &directory.owners {
-                                failures.insert(id, error.to_string());
+                            for (id, index) in &directory.owners {
+                                failures
+                                    .entry(*id)
+                                    .or_default()
+                                    .some
+                                    .insert(entries[id].targets[*index].clone(), error.to_string());
                             }
                         }
                     }
@@ -440,12 +468,13 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
             }
             Err(error) => {
                 for &id in entries.keys() {
-                    failures.insert(id, error.to_string());
+                    failures.insert(id, Unwatched::every(error.to_string()));
                 }
             }
         }
         for (&id, entry) in &entries {
-            let error = failures.get(&id).cloned().or_else(|| fault.clone());
+            let mut unwatched = failures.remove(&id).unwrap_or_default();
+            unwatched.every = unwatched.every.or_else(|| fault.clone());
             if let Some(state) = entry.state.upgrade() {
                 let relevant_now = changes.as_ref().is_some_and(|pending| {
                     pending
@@ -453,10 +482,14 @@ fn run(commands: mpsc::Receiver<Command>, wake: mpsc::Sender<Command>) {
                         .iter()
                         .any(|event| relevant(event, &entry.matched))
                 });
-                let status_changed =
-                    state.status.lock().unwrap_or_else(|p| p.into_inner()).error != error;
+                let status_changed = state
+                    .status
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unwatched
+                    != unwatched;
                 if changed.contains(&id) || relevant_now || status_changed {
-                    state.signal(error);
+                    state.signal(unwatched);
                 }
             }
         }

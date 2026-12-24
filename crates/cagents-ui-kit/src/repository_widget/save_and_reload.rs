@@ -758,6 +758,30 @@ impl RepositoryRuntime {
         })
     }
 
+    /// Begins a read of the open file, which waits out what is answered: a
+    /// large file that keeps changing leaves its device's link to others for
+    /// twice as long as it last took.
+    pub(super) fn document_read_starts(&mut self) -> Duration {
+        let now = Instant::now();
+        let rest = self
+            .document_rests_until
+            .take()
+            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+        self.document_reading = true;
+        self.document_read_outrun = false;
+        self.document_read_began = (!self.host.is_local()).then_some(now + rest);
+        rest
+    }
+
+    pub(super) fn document_read_ends(&mut self) {
+        self.document_reading = false;
+        let now = Instant::now();
+        self.document_rests_until = self
+            .document_read_began
+            .take()
+            .map(|began| now + now.saturating_duration_since(began) * 2);
+    }
+
     pub(super) fn reload_changed_document(&mut self, card: CardId) -> Task<RepositoryAction> {
         if !self.document_reload_pending
             || self.document_reading
@@ -774,7 +798,7 @@ impl RepositoryRuntime {
             return Task::none();
         }
         self.document_reload_pending = false;
-        self.document_reading = true;
+        let rest = self.document_read_starts();
         let identity = self.current_identity(card, selected.path.clone());
         let retained_source = match &self.document {
             DocumentState::Editable(document)
@@ -791,6 +815,7 @@ impl RepositoryRuntime {
             retained_source,
             watch,
             true,
+            rest,
         )
     }
 }

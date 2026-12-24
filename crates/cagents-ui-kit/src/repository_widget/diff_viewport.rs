@@ -543,7 +543,8 @@ impl RepositoryRuntime {
         let identity = self.next_identity(card, path);
         let watch = self.host.watch();
         self.document_watch = watch.clone();
-        self.document_reading = true;
+        self.document_rests_until = None;
+        let rest = self.document_read_starts();
         self.document_reload_pending = false;
         let reading_due = if kept {
             let identity = identity.clone();
@@ -562,6 +563,7 @@ impl RepositoryRuntime {
             retained_source,
             watch,
             false,
+            rest,
         );
         Task::batch([read, reading_due])
     }

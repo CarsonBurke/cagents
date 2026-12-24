@@ -16,7 +16,10 @@ const SOON: Duration = Duration::from_secs(60);
 /// Asks what is known of `targets` until each is watched or can't be, as a
 /// window does: a checkout's folders take a moment to find.
 fn watch(client: &mut ControlClient, targets: Vec<Watched>) -> Vec<Observed> {
-    let mut asked = file_watch::Request { targets };
+    let mut asked = file_watch::Request {
+        targets,
+        hold_seconds: file_watch::HOLD.as_secs(),
+    };
     loop {
         let reply = client
             .watch_files(asked.encode().unwrap(), SOON)
@@ -125,6 +128,7 @@ fn a_window_that_leaves_ends_the_request_it_held() {
         let seen = Some(watch(&mut client, vec![unseen(target.clone())]).remove(0));
         let request = file_watch::Request {
             targets: vec![Watched { target, seen }],
+            hold_seconds: file_watch::HOLD.as_secs(),
         };
         // Gives up on its own, as a window does that no longer shows it.
         let given_up = client.watch_files(request.encode().unwrap(), Duration::from_millis(200));

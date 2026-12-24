@@ -303,6 +303,7 @@ impl RepositoryRuntime {
                 self.update_inner(RepositoryAction::FileLoadedAt { identity, result })
             }
             RepositoryAction::RetryDocumentWatch { .. } => {
+                self.document_rests_until = None;
                 self.document_reload_pending = self.document_watch.is_some();
                 Task::none()
             }
@@ -324,13 +325,21 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
-                self.document_reading = false;
+                self.document_read_ends();
+                if self.document_read_outrun {
+                    self.document_reload_pending = true;
+                    return Task::none();
+                }
                 let watched = result.as_ref().ok().and_then(|read| read.watch_revision);
                 if let (Some(revision), Some(watch)) = (watched, &self.document_watch)
                     && revision != watch.revision()
                 {
                     self.document_reload_pending = true;
-                    return Task::none();
+                    // A device answers with one version of the file, and one
+                    // that keeps being written may have moved on every time.
+                    if self.host.is_local() {
+                        return Task::none();
+                    }
                 }
                 // A device that can't be watched is still read in the
                 // background, to learn what a conflicting save found.
@@ -338,12 +347,17 @@ impl RepositoryRuntime {
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
-                if background
-                    && let Some(watch) = &self.document_watch
-                    && matches!(&result, Err(FileIoError::DeviceLost(_)))
-                {
-                    watch.missed();
-                    return Task::none();
+                if let Some(watch) = &self.document_watch {
+                    match &result {
+                        Ok(_) => watch.arrived(),
+                        Err(FileIoError::DeviceLost(_))
+                            if background && watch.error().is_none() =>
+                        {
+                            watch.missed();
+                            return Task::none();
+                        }
+                        Err(_) => {}
+                    }
                 }
                 // A save's events are reconciled against its final disk hash.
                 if background && (self.is_saving() || self.has_editor_recovery()) {
@@ -1465,6 +1479,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let mut saved = false;
+                self.document_read_outrun = self.document_reading && !self.host.is_local();
                 if let DocumentState::Editable(document) = &mut self.document {
                     let ticket = document.active_save.take().expect("matched save ticket");
                     document.error_from_document_watch = false;
@@ -1518,6 +1533,7 @@ impl RepositoryRuntime {
                             );
                             // Read the newer file, so the reader can compare
                             // it or keep their edits over it.
+                            self.document_rests_until = None;
                             self.document_reload_pending =
                                 self.document_watch.is_some() || !self.host.is_local();
                         }
@@ -1738,6 +1754,7 @@ impl RepositoryRuntime {
                 }
                 // In the background, so that failing again takes nothing
                 // from the buffer: not its keyboard, nor its right to save.
+                self.document_rests_until = None;
                 self.document_reload_pending = true;
                 Task::none()
             }

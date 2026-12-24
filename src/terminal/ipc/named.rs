@@ -5779,7 +5779,7 @@ mod tests {
         json_exchanges_match_their_recording(
             WatchFiles,
             &[
-                r#"{"targets":[{"target":{"File":"/project/notes.md"},"seen":null},{"target":{"Folder":"/project"},"seen":{"At":"1"}},{"target":{"Checkout":"/project"},"seen":{"Unwatched":"too large"}}]}"#,
+                r#"{"targets":[{"target":{"File":"/project/notes.md"},"seen":null},{"target":{"Folder":"/project"},"seen":{"At":"1"}},{"target":{"Checkout":"/project"},"seen":{"Unwatched":"too large"}}],"hold_seconds":120}"#,
             ],
             |text| file_watch::Request::decode(text)?.encode(),
             &[r#"{"observed":[{"At":"2"},"Waiting",{"Unwatched":"too large"}]}"#],

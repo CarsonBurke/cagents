@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     device_service, file_search,
-    file_watch::{self, HOLD, Observed, Target, Watched, paths::PathWatch},
+    file_watch::{self, Observed, Target, Watched, paths::PathWatch},
     process::CancellationToken,
 };
 use std::{
@@ -22,6 +22,11 @@ const TOGETHER: Duration = Duration::from_millis(60);
 /// How often something that keeps changing, such as a log or a checkout an
 /// agent works in, is told of. Each telling has the window read it again.
 const PACE: Duration = Duration::from_secs(1);
+
+/// How often a checkout is told of while only files Git doesn't track change,
+/// such as an ignored log beside tracked ones. Reading a checkout again takes
+/// Git a while and mostly finds nothing new then.
+const UNTRACKED_PACE: Duration = Duration::from_secs(5);
 
 /// Searches under way at once. Each walks a folder, and a window that types
 /// on ends the one before.
@@ -96,7 +101,12 @@ pub(super) fn watch(
         admit(host, client_id, target.path())?;
     }
     let observed = abandonment::while_connected(stream, |cancel| {
-        wait(host, &request.targets, cancel, Instant::now() + HOLD)
+        wait(
+            host,
+            &request.targets,
+            cancel,
+            Instant::now() + request.hold(),
+        )
     });
     file_watch::Reply { observed }.encode().map_err(refused)
 }
@@ -137,14 +147,16 @@ fn wait(
         })
         .collect();
     loop {
-        let unwatched = paths.error();
         let observed: Vec<_> = targets
             .iter()
             .zip(&checkouts)
-            .map(|(watched, checkout)| match (checkout, &unwatched) {
-                (Some(Ok(checkout)), _) => checkout.observed(),
-                (Some(Err(error)), _) | (None, Some(error)) => Observed::Unwatched(error.clone()),
-                (None, None) => file_watch::stamp(watched.target.path()),
+            .map(|(watched, checkout)| match checkout {
+                Some(Ok(checkout)) => checkout.observed(),
+                Some(Err(error)) => Observed::Unwatched(error.clone()),
+                None => paths.error_of(&watched.target).map_or_else(
+                    || file_watch::stamp(watched.target.path()),
+                    Observed::Unwatched,
+                ),
             })
             .collect();
         let now = Instant::now();
@@ -164,7 +176,8 @@ fn wait(
 
 /// When to answer a request made at `asked` with `observed`, unless more
 /// happens. At once for a target the window knows nothing of, no more often
-/// than every [`PACE`] for one that changed, and `until` for no news.
+/// than every [`PACE`] or [`UNTRACKED_PACE`] for one that changed, and
+/// `until` for no news.
 fn answer_at(
     targets: &[Watched],
     observed: &[Observed],
@@ -175,8 +188,14 @@ fn answer_at(
         .iter()
         .zip(observed)
         .filter(|(watched, observed)| watched.seen.as_ref() != Some(observed))
-        .map(|(watched, _)| match watched.seen {
+        .map(|(watched, observed)| match &watched.seen {
             None => asked,
+            Some(seen)
+                if matches!(watched.target, Target::Checkout(_))
+                    && crate::host::checkout_watch::only_untracked_moved(seen, observed) =>
+            {
+                until.min(asked + UNTRACKED_PACE)
+            }
             Some(_) => until.min(asked + PACE),
         })
         .min()
@@ -186,6 +205,25 @@ fn answer_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_watch::HOLD;
+
+    /// A log Git ignores has a window read its checkout seldom, and an edit
+    /// that comes with it isn't held up by that.
+    #[test]
+    fn a_checkout_is_told_of_seldom_while_only_untracked_files_change() {
+        let asked = Instant::now();
+        let answered = |seen: &str, observed: &str| {
+            let targets = [Watched {
+                target: Target::Checkout("/project".into()),
+                seen: Some(Observed::At(seen.into())),
+            }];
+            let observed = [Observed::At(observed.into())];
+            answer_at(&targets, &observed, asked, asked + HOLD) - asked
+        };
+        assert_eq!(answered("a:1:1", "a:1:9"), UNTRACKED_PACE);
+        assert_eq!(answered("a:1:1", "a:2:9"), PACE);
+        assert_eq!(answered("a:1:1", "b:1:1"), PACE);
+    }
 
     #[test]
     fn news_is_told_at_once_the_first_time_and_then_at_a_pace() {
