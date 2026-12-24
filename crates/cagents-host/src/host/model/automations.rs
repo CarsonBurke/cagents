@@ -3474,7 +3474,7 @@ impl Registry {
     /// Asks again for what a waiting firing was refused: an agent slot, or an
     /// account that can take its work, which `route` says. The firing starts
     /// if it can have both and keeps waiting otherwise. One whose
-    /// automation was paused or resumed, or whose project was closed, while
+    /// automation was changed or paused, or whose project was closed, while
     /// it waited is skipped instead, as one still in its precheck is.
     pub(crate) fn retry_automation_start(
         &mut self,
