@@ -212,7 +212,7 @@ fn agent_owned_conversation() -> String {
 }
 
 fn captured_chat_changed() -> String {
-    "The hosted chat does not match the exact saved chat".into()
+    "The running chat isn't the one saved in this pane".into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

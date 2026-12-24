@@ -1224,7 +1224,10 @@ before the prompt, as with `evidence env touch
 With `home/.codex/fixture-elicitation.json` present, each prompt to the
 `tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
 server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
-stays working until the form is answered, then says what came back.
+stays working until the form is answered, then says what came back. To ask
+whether an MCP tool may run, as Codex does, give an empty object schema, a
+`"serverName"`, and `"_meta"` such as
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`

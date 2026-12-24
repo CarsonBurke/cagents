@@ -65,6 +65,17 @@ pub fn isolated_test_inner(name: &str, ignored: bool) -> bool {
     true
 }
 
+/// Answers the comparison `runtime` is waiting on with one of two texts, as
+/// its worker would.
+pub fn finish_comparison(runtime: &mut RepositoryRuntime, before: &str, after: &str) {
+    let comparison = RenderedDiff::Text {
+        model: Arc::new(crate::diff_view::build_diff(before, after)),
+        old_label: "Base".into(),
+        new_label: "Head".into(),
+    };
+    runtime.set_diff_state(runtime.diff_basis.clone(), DiffState::ready(comparison));
+}
+
 #[derive(Debug)]
 pub struct LoadCompletion {
     pub action: &'static str,

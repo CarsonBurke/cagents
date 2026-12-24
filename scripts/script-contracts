@@ -123,7 +123,7 @@ REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/
                      "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer",
-                         "unfinished")))
+                         "unfinished", "automations")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
     "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))

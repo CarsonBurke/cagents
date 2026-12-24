@@ -157,6 +157,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
         db: super::schema::open_readonly(path)?,
         path: path.to_owned(),
         reserved_terminal_ids: Default::default(),
+        stopping: false,
         provisional_channels: Default::default(),
         concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
             Default::default(),
@@ -476,6 +477,7 @@ mod tests {
                 db,
                 path: PathBuf::new(),
                 reserved_terminal_ids: Default::default(),
+                stopping: false,
                 provisional_channels: Default::default(),
                 concurrency: std::sync::Arc::new(
                     crate::agent_execution::concurrency::Setting::fixed(Default::default()),

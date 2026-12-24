@@ -826,6 +826,7 @@ pub(super) fn start_publishing(
             ));
         }
         let mut replacing = None;
+        state.settle_returning_chats();
         let recovering = if let Some(record) = state.chats.get(&session.id) {
             if record.returning_terminal() {
                 if record.session().launch.provider != session.launch.provider

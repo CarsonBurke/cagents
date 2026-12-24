@@ -3459,7 +3459,7 @@ impl Cagents {
             Ok(Some(_)) => {
                 return self.fail_reopening(
                     card,
-                    "The service did not prepare this exact saved chat. Its original identity was retained.",
+                    "cagents couldn't get this saved chat ready to resume. It's still in Resume chat.",
                 );
             }
             Ok(None) => {

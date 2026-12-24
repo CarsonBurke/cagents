@@ -923,7 +923,7 @@ fn a_refused_card_is_named_with_its_remedy() {
     let pane = write(WriteSubject::Pane { card });
     let line = quarantined_write_line(&pane, &titled);
     assert!(
-        line.starts_with("Latest changes to pane “build” (storage keeps its last saved state) —"),
+        line.starts_with("Latest changes to pane “build” (its last saved state is kept) —"),
         "{line}"
     );
     assert!(
