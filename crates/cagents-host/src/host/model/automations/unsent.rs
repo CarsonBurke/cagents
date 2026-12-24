@@ -4,7 +4,10 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{Registry, decode, encode, read_automation, read_firing, still_current, write_firing};
+use super::{
+    Registry, decode, encode, keep_channel, open_launch, read_automation, read_definition,
+    read_firing, still_current, write_automation, write_firing,
+};
 use crate::{
     agent_execution::{Accepted, Agent, Origin, Run, State},
     automations::{AWAITING_RETRY, Firing, RunAccount},
@@ -103,6 +106,44 @@ impl Registry {
         }
         say(&tx, &mut firing, why)?;
         tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Moves the agent of the unsent run of `firing` to a new channel where the
+    /// one it was accepted in is gone, as accepting a run now would.
+    pub(crate) fn rehome_unsent_run(
+        &mut self,
+        firing: uuid::Uuid,
+        accepted: Accepted,
+    ) -> Result<Accepted, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let firing = read_firing(&tx, firing)?;
+        if firing.run != Some(accepted.run.id) {
+            return Ok(accepted);
+        }
+        let mut automation = read_automation(&tx, firing.automation)?;
+        let definition = read_definition(&tx, automation.id, firing.revision)?;
+        let launch = open_launch(&tx, &mut automation, &definition)?;
+        let id = accepted.agent.id;
+        if !super::super::execution::rehome_automation_agent(
+            &tx,
+            id,
+            automation.channel,
+            &launch,
+            &definition.prompt,
+        )? {
+            return Ok(accepted);
+        }
+        let agent =
+            super::super::execution::read_agent(&tx, id).map_err(|error| error.to_string())?;
+        keep_channel(&tx, &mut automation, &agent)?;
+        write_automation(&tx, &automation)?;
+        tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Accepted { agent, ..accepted })
     }
 
     /// Has the unsent run of `firing` start `on` another account than its

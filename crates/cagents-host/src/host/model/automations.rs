@@ -3283,16 +3283,7 @@ fn accept_firing(
     {
         automation.reuse_agent = None;
     }
-    if let Some(channel) = automation.channel
-        && !channel_in_project(tx, channel, &definition.agent.target.repository)?
-    {
-        automation.channel = None;
-    }
-    // A channel it already keeps takes the place of the approved one.
-    let launch = match automation.channel {
-        Some(_) => definition.agent.clone(),
-        None => launch_spec(tx, definition)?,
-    };
+    let launch = open_launch(tx, automation, definition)?;
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent
     {
@@ -3387,24 +3378,8 @@ fn accept_firing(
     })();
     match accepted {
         Ok((accepted, rehomed)) => {
-            if (creates_agent || rehomed)
-                && automation.channel.is_none()
-                && let Some(channel) = accepted.agent.channel()
-            {
-                // Naming is a user choice, independent of the execution prompt.
-                // Only initialize the owned channel: subsequent firings and
-                // automation renames preserve any separately chosen title. A
-                // worktree's channel is shared and keeps its branch's name.
-                tx.execute(
-                    "UPDATE channels SET title = ?2, title_source = ?3
-                     WHERE id = ?1 AND checkout IS NULL",
-                    params![
-                        channel.to_string(),
-                        workspace_title(&automation.definition.name),
-                        crate::model::ChannelTitleSource::Manual as i64,
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
+            if creates_agent || rehomed {
+                keep_channel(tx, automation, &accepted.agent)?;
             }
             let auto_open =
                 automation.definition.visibility.unwrap_or_default() == Visibility::Headfull;
@@ -3432,9 +3407,6 @@ fn accept_firing(
             };
             firing.state = FiringState::Accepted;
             firing.diagnostic = waited.then(|| SLOT_WAITED.into());
-            if creates_agent || rehomed {
-                automation.channel = accepted.agent.channel();
-            }
             if definition.session_mode == SessionMode::Reuse {
                 automation.reuse_agent = Some(accepted.agent.id);
             }
@@ -3467,6 +3439,54 @@ fn accept_firing(
             Ok(None)
         }
     }
+}
+
+/// How `automation` starts an agent as `definition` has it now, once it has
+/// let go of a channel that is gone. A channel it still keeps takes the place
+/// of the approved one.
+fn open_launch(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    definition: &Definition,
+) -> Result<crate::agent_execution::Spec, String> {
+    if let Some(channel) = automation.channel
+        && !channel_in_project(tx, channel, &definition.agent.target.repository)?
+    {
+        automation.channel = None;
+    }
+    match automation.channel {
+        Some(_) => Ok(definition.agent.clone()),
+        None => launch_spec(tx, definition),
+    }
+}
+
+/// Has the later runs of `automation` stay in the channel `agent` was just
+/// placed in.
+fn keep_channel(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    agent: &crate::agent_execution::Agent,
+) -> Result<(), String> {
+    if automation.channel.is_none()
+        && let Some(channel) = agent.channel()
+    {
+        // Naming is a user choice, independent of the execution prompt.
+        // Only initialize the owned channel: subsequent firings and
+        // automation renames preserve any separately chosen title. A
+        // worktree's channel is shared and keeps its branch's name.
+        tx.execute(
+            "UPDATE channels SET title = ?2, title_source = ?3
+             WHERE id = ?1 AND checkout IS NULL",
+            params![
+                channel.to_string(),
+                workspace_title(&automation.definition.name),
+                crate::model::ChannelTitleSource::Manual as i64,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    automation.channel = agent.channel();
+    Ok(())
 }
 
 /// Fails a firing before anything is created for it and, with `pause`, pauses

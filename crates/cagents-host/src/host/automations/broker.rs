@@ -1296,7 +1296,13 @@ impl Handle {
                 .fail_automation_start(firing.id, error, now, true)?;
             return Ok(None);
         }
-        let accepted = self.on_account_with_room(host, firing, unsent.accepted)?;
+        let placed = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .rehome_unsent_run(firing.id, unsent.accepted)?;
+        let accepted = self.on_account_with_room(host, firing, placed)?;
         Ok(Some(match agent_execution::start(host, &accepted) {
             Ok(crate::agent_execution::Start::Queued { .. }) => {
                 self.0

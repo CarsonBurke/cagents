@@ -939,6 +939,54 @@ fn a_run_that_could_not_start_is_tried_again() {
     assert_eq!(fixture.prompts().len(), 1);
 }
 
+/// The channel a run was accepted in may be deleted before the run starts. It
+/// is shown in a new one, which the automation keeps.
+#[test]
+fn a_run_whose_channel_was_deleted_before_it_started_goes_on_in_a_new_one() {
+    if isolated("host::automations::broker::account_tests::a_run_whose_channel_was_deleted_before_it_started_goes_on_in_a_new_one").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let when = fixture.automation.definition.when.clone();
+    let automation = fixture.that_cannot_start(when);
+    let firing = fixture.fire_of(&automation);
+    fixture.waits(&firing, AWAITING_RETRY);
+    let before = fixture.saved(&firing);
+    let channel = || {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        let agent = registry.agent(before.agent.unwrap()).unwrap();
+        let kept = registry.automation(automation.id).unwrap().channel;
+        assert_eq!(agent.channel(), kept);
+        kept.unwrap()
+    };
+    let deleted = channel();
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: deleted })
+        .unwrap();
+
+    fixture.starts_again();
+    fixture.try_again(&firing);
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let after = fixture.saved(&firing);
+    assert_eq!((after.run, after.agent), (before.run, before.agent));
+    let replacement = channel();
+    assert_ne!(replacement, deleted);
+    let registry = fixture.handle.0.registry.lock().unwrap();
+    let model = registry.model().unwrap();
+    assert_eq!(
+        model.channel(replacement).unwrap().title,
+        automation.definition.name
+    );
+    drop(registry);
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
 /// Nothing was sent under the account it couldn't start on, so the same run
 /// starts under another.
 #[test]
