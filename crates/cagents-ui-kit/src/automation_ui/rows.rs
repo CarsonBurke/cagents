@@ -123,7 +123,8 @@ pub(super) struct AutomationRow {
     unseen_pause: bool,
     status: &'static str,
     scope: String,
-    next: String,
+    /// When it runs next, or what starts it; none while it is paused.
+    next: Option<String>,
     last: String,
     blocked: Option<String>,
 }
@@ -207,15 +208,13 @@ impl State {
             // automation was started by hand since, and goes on.
             next: match row.event.as_ref().and_then(When::event_summary) {
                 _ if !row.enabled && row.waiting.is_some() => {
-                    "Next: its waiting run, started by hand".to_owned()
+                    Some("Next: its waiting run, started by hand".to_owned())
                 }
-                Some(event) => event.to_owned(),
-                None => format!(
-                    "Next: {}",
-                    row.next
-                        .as_ref()
-                        .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms))
-                ),
+                Some(event) => Some(event.to_owned()),
+                None => row
+                    .next
+                    .as_ref()
+                    .map(|next| format!("Next: {}", moment(calendar, next.due_ms))),
             },
             last: format!("Last: {}", last_label(row)),
             blocked: row.blocked.clone(),
@@ -374,9 +373,9 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
                 crate::design::heading(row.name.clone()).into(),
                 status,
                 crate::design::caption(row.scope.clone()).into(),
-                crate::design::caption(row.next.clone()).into(),
-                crate::design::caption(row.last.clone()).into(),
             ])
+            .push_maybe(row.next.clone().map(crate::design::caption))
+            .push(crate::design::caption(row.last.clone()))
             .spacing(space::XS),
         )
         .name(if row.unseen_pause {

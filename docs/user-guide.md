@@ -1489,13 +1489,13 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Lifecycle** in the native automation details (**Show lifecycle receipts**,
+**Changes** in the native automation details (**Show changes**,
 which stay current while shown), or `automation audit`, lists committed
 management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
 not a person's identity. Run outcomes remain in **Run history**. Audit reads do
-not launch providers or change a schedule. The last 256 lifecycle receipts per
+not launch providers or change a schedule. The last 256 receipts per
 automation are retained, including after removal; pages contain at most 100.
 Use the audit page's `next` value as `--before SEQUENCE` for an older page.
 Earlier unrecorded or expired events remain explicitly unavailable: their actor
