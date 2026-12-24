@@ -1666,8 +1666,17 @@ impl Cagents {
 
     /// [`Self::browse_device_folder`], with the keyboard on file `name` in it.
     pub(super) fn browse_device_file(&mut self, folder: PathBuf, name: String) -> Task<Message> {
-        self.device_ui.shown_file = Some((folder.clone(), name));
-        self.browse_device_folder(folder)
+        let task = self.browse_device_folder(folder.clone());
+        // Files stays as it is while it holds unsaved edits or is busy.
+        let pending = matches!(&self.device_ui.pending,
+            Some(Operation::List { path }) if *path == folder);
+        let queued = self
+            .device_ui
+            .directory_read
+            .as_ref()
+            .is_some_and(|read| read.queued_browse.as_ref() == Some(&folder));
+        self.device_ui.shown_file = (pending || queued).then_some((folder, name));
+        task
     }
 
     /// Carries out a device window's [`SidebarRoute`] for a sidebar action.
@@ -2755,6 +2764,9 @@ impl Cagents {
                 if !matches!(result, Ok(Reply::Project { .. }))
                     && let Some(path) = queued_browse
                 {
+                    self.device_ui
+                        .shown_file
+                        .take_if(|(folder, _)| *folder != path);
                     // A file link belongs to the directory read this browse supersedes.
                     self.device_ui.linked_file = None;
                     self.device_ui.linked_fragment = None;
@@ -2791,6 +2803,7 @@ impl Cagents {
                 }
                 match result {
                     Err(error) => {
+                        self.device_ui.shown_file = None;
                         self.device_ui.linked_file = None;
                         self.device_ui.linked_fragment = None;
                         let creating = matches!(
@@ -2824,6 +2837,8 @@ impl Cagents {
                                 matches!(&pending, Some(Operation::List { path: asked })
                                     if asked == folder)
                             })
+                            // Someone typing another folder keeps the keyboard.
+                            .filter(|_| !read.path_edited)
                             .map(|(_, name)| name);
                         if !read.path_edited {
                             self.device_ui.path = path.display().to_string();

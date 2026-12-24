@@ -854,9 +854,15 @@ fn device_transcript_folder(
     // The bridge that never starts the device's daemon, as for every check.
     let socket = match saved_socket {
         Some(socket) => socket.to_path_buf(),
-        None => endpoint
-            .existing_socket_path()
-            .map_err(|_| Unavailable::DeviceUnreachable)?,
+        None => endpoint.existing_socket_path().map_err(|error| {
+            // A device that answers with another version, or whose
+            // background service is stopped, isn't away.
+            if crate::device::incompatible(&error).is_some() || endpoint.existing_daemon_missing() {
+                Unavailable::MetadataMissing
+            } else {
+                Unavailable::DeviceUnreachable
+            }
+        })?,
     };
     let listed = ControlClient::connect(&socket).and_then(|mut client| {
         client.device_operation(crate::device_service::Operation::List {
@@ -864,7 +870,13 @@ fn device_transcript_folder(
         })
     });
     match &listed {
-        Ok(_) | Err(ControlError::Remote { .. } | ControlError::ConnectionRejected { .. }) => {}
+        Ok(_)
+        | Err(
+            ControlError::Remote { .. }
+            | ControlError::ConnectionRejected { .. }
+            | ControlError::UnsupportedVersion { .. },
+        ) => {}
+        Err(_) if endpoint.existing_daemon_missing() => {}
         Err(_) => return Err(Unavailable::DeviceUnreachable),
     }
     if lists_transcript(listed, &name) {
@@ -1127,6 +1139,14 @@ impl Cagents {
                     ..
                 }))
             )
+    }
+
+    /// Looks again at once for the transcripts a device was too far away to
+    /// say anything about, now that it answers.
+    pub(super) fn device_transcripts_returned(&mut self) {
+        self.terminal_failure
+            .probes
+            .retain(|_, probe| !probe.unreachable);
     }
 
     pub(super) fn terminal_transcript_probes(&mut self) -> Task<Message> {
