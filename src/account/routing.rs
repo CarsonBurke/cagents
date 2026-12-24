@@ -735,11 +735,11 @@ fn command_basis(
 /// The models or surface `window` is limited to, where it is.
 fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     match provider {
-        Provider::Claude => claude::window_scope(window).or_else(|| {
-            claude::stable_window_key(&window.key)
-                .split_once(':')
-                .map(|(_, scope)| scope)
-        }),
+        // Fable's allowance spans its versions, also where its name lags
+        // behind the one in use.
+        Provider::Claude => claude::stable_window_key(&window.key)
+            .split_once(':')
+            .map(|(_, scope)| scope),
         Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
         Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
         _ => None,
