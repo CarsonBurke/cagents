@@ -7642,6 +7642,7 @@ fn a_comparisons_row_takes_the_keyboard_back_in_view() {
         key: main_key(),
         scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     let kind = |path: &str| back(&state, &panel, &unstaged, path).map(|row| row.mark.kind);
     assert_eq!(kind(&names[30]), Some(crate::interaction::RowKind::Folder));
@@ -16815,23 +16816,43 @@ fn branch_only_changes_keep_historical_paths_and_accent() {
 fn a_folded_folder_stays_folded_as_its_neighbours_leave_and_return() {
     let rows =
         |paths: &[&str]| change_rows(&paths.iter().map(|path| repo_path(path)).collect::<Vec<_>>());
-    let folded = BTreeSet::from([repo_path("crates")]);
-    let shown = |rows: &[FileRow]| {
-        visible_change_rows(rows, Some(&folded), false)
+    let shown = |rows: &[FileRow], folded: &BTreeSet<RepoPath>| {
+        visible_change_rows(rows, Some(folded), false)
             .0
             .iter()
-            .map(|row| folder_row_location(&row.path, &row.chrome.label))
+            .map(|row| row.innermost.display().into_owned())
             .collect::<Vec<_>>()
     };
-    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs", "top.rs"]);
-    assert_eq!(shown(&both), ["crates", "top.rs"]);
-    let one = rows(&["crates/a/src/lib.rs", "top.rs"]);
-    assert_eq!(shown(&one), ["crates/a/src", "top.rs"]);
-    // Within another folder, the row still names all of its path.
-    assert_eq!(
-        folder_row_location(&both[1].path, &both[1].chrome.label),
-        "crates/a/src"
-    );
+    let toggle = |row: &FileRow, folded: &mut BTreeSet<RepoPath>| {
+        toggle_folded(folded, &row.path, &row.innermost);
+    };
+    let both = rows(&["crates/a/src/lib.rs", "crates/b/x.rs"]);
+    let one = rows(&["crates/a/src/lib.rs"]);
+
+    // The folder above both.
+    let mut folded = BTreeSet::new();
+    toggle(&both[0], &mut folded);
+    assert_eq!(shown(&both, &folded), ["crates"]);
+    assert_eq!(shown(&one, &folded), ["crates/a/src"]);
+
+    // One of the two, which then shares the row above it, and the other way
+    // around: what comes back beside it shows.
+    let mut within = BTreeSet::new();
+    toggle(&both[1], &mut within);
+    let mut joined = BTreeSet::new();
+    toggle(&one[0], &mut joined);
+    for folded in [&within, &joined] {
+        assert_eq!(shown(&one, folded), ["crates/a/src"]);
+        assert_eq!(
+            shown(&both, folded),
+            ["crates", "crates/a/src", "crates/b", "crates/b/x.rs"]
+        );
+    }
+
+    // Unfolding the shared row leaves none of its folders folded.
+    folded.append(&mut within);
+    toggle(&one[0], &mut folded);
+    assert!(folded.is_empty(), "{folded:?}");
 }
 
 #[test]
@@ -16858,6 +16879,7 @@ fn change_folders_fold_independently_and_survive_view_restore() {
         key: main_key(),
         scope,
         path: repo_path("src"),
+        innermost: repo_path("src"),
     });
     assert_eq!(paths(&state, scope, false), ["src", "README.md"]);
     assert_eq!(

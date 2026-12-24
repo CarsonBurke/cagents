@@ -974,9 +974,11 @@ impl StatusSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTreeEntry {
     /// For a run of folders that [`build_change_tree`] put on one row, the
-    /// outermost: it is there however far the run reaches as changes come and
-    /// go, so what is folded or has the keyboard stays so.
+    /// outermost: it has a row however far the run reaches as changes come and
+    /// go.
     pub path: RepoPath,
+    /// The innermost folder of that run, or `path` again.
+    pub innermost: RepoPath,
     /// What the row says: its own name, or the run of folders it stands for.
     pub label: String,
     /// Number of ancestors, for indentation in a flat virtualized list.
@@ -1136,9 +1138,10 @@ fn emit_file_tree(
                     child = only;
                 }
             }
-            if let Ok(path) = path {
+            if let (Ok(path), Ok(innermost)) = (path, RepoPath::from_bytes(prefix)) {
                 rows.push(FileTreeEntry {
                     path,
+                    innermost,
                     label: String::from_utf8_lossy(&prefix[start..]).into_owned(),
                     depth,
                     directory,

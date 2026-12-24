@@ -146,6 +146,9 @@ impl TreeGitStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
     pub path: RepoPath,
+    /// The last of the folders that share the row; see
+    /// [`crate::repository::FileTreeEntry`].
+    pub innermost: RepoPath,
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
@@ -849,6 +852,7 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
             };
             FileRow {
                 path: entry.path,
+                innermost: entry.innermost,
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
