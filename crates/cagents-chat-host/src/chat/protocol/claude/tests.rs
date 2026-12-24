@@ -13699,10 +13699,11 @@ fn a_conversation_launched_on_an_alias_shows_that_alias_and_its_context() {
     .unwrap();
     // As an agent spawned with `--model opus` launches, and as its
     // recovery relaunches it: `opus` and `default` both run Opus 5.5.
-    for arguments in [
-        vec!["--model".to_owned(), "opus".to_owned()],
-        vec!["--model=opus".to_owned()],
+    for (arguments, effort) in [
+        (vec!["--model", "opus", "--effort", "high"], Some("high")),
+        (vec!["--model=opus"], None),
     ] {
+        let arguments = arguments.into_iter().map(str::to_owned).collect();
         let launch = Launch {
             provider: Provider::Claude,
             session_id: None,
@@ -13736,6 +13737,14 @@ fn a_conversation_launched_on_an_alias_shows_that_alias_and_its_context() {
             .receive(json!({"type":"system","subtype":"init","session_id":session,"model":"claude-opus-5-5"}))
             .unwrap();
         assert_eq!(selected(&turn), Some(Some("opus".into())));
+        // An effort the launch chose shows before anyone changes it.
+        for step in [&listed, &turn] {
+            let shown = step.events.iter().find_map(|event| match event {
+                Event::Models { reasoning, .. } => Some(reasoning.as_deref()),
+                _ => None,
+            });
+            assert_eq!(shown, Some(effort));
+        }
         // The result's per-model usage is keyed by full ID; a Haiku
         // helper call beside the turn does not stand for its context.
         let result = adapter

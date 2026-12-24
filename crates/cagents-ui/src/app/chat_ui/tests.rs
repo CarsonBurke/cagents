@@ -27325,6 +27325,11 @@ fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
         ))));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.chosen_model().id, None, "{configured}");
+        assert_eq!(
+            runtime.model_preference(),
+            Some((listed.to_owned(), Some("high".to_owned()))),
+            "what Make default keeps"
+        );
         assert_eq!(runtime.chosen_model().reasoning, Some("high"));
         assert_eq!(
             app.settings
@@ -27345,6 +27350,58 @@ fn an_effort_alone_leaves_a_drafts_model_to_claudes_settings() {
             "{arguments:?}"
         );
         assert!(!arguments.iter().any(|argument| argument == "--model"));
+    }
+}
+
+/// An effort chosen before the settings were read leaves the model to them,
+/// and Make default keeps the model they name.
+#[test]
+fn an_effort_chosen_while_claudes_settings_are_read_chooses_no_model() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.observe_listed_models(
+        Provider::Claude,
+        vec![
+            fixture_model("default", &["low", "high"]),
+            fixture_model("haiku", &["low", "high"]),
+            fixture_model("opus", &["low", "high"]),
+        ],
+        None,
+    ));
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let target = chat_runtime(&app, card).target;
+    let launch = chat_runtime(&app, card).session.launch.clone();
+    let configured = &mut chat_runtime_mut(&mut app, card).configured_model;
+    *configured = Default::default();
+    configured.ask(&launch);
+    drop(app.update(Message::ChatUi(Action::Reasoning(
+        target,
+        "default".into(),
+        Some("high".into()),
+    ))));
+    assert_eq!(chat_runtime(&app, card).chosen_model().id, None);
+    drop(app.update(Message::ChatUi(Action::DraftModelConfigured(
+        target,
+        launch.clone(),
+        Some("haiku".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.shown_model().id, Some("haiku"));
+    assert_eq!(runtime.shown_model().reasoning, Some("high"));
+    let kept = Some(("haiku".to_owned(), Some("high".to_owned())));
+    assert_eq!(runtime.model_preference(), kept);
+
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).reasoning = None;
+    for (configured, kept) in [("haiku", Some("haiku")), ("opus[1m]", None)] {
+        runtime.configured_model = Default::default();
+        runtime.configured_model.ask(&launch);
+        runtime
+            .configured_model
+            .answer(&launch, Some(configured.into()));
+        assert_eq!(
+            runtime.model_preference(),
+            kept.map(|model| (model.to_owned(), None))
+        );
     }
 }
 

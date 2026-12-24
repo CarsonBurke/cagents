@@ -53,6 +53,15 @@ impl ConfiguredModel {
         }
     }
 
+    /// Whether what `provider`'s settings name was asked and isn't known yet.
+    pub(super) fn awaited(&self, provider: Provider) -> bool {
+        !self.answered
+            && self
+                .asked
+                .as_ref()
+                .is_some_and(|asked| asked.provider == provider)
+    }
+
     pub(super) fn of(&self, provider: Provider) -> Option<&str> {
         self.model
             .as_ref()

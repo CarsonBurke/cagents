@@ -803,6 +803,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_card_runtime_mut(target) {
                     runtime.configured_model.answer(&launch, model);
                 }
+                // What stands in for a model that isn't listed may be this.
+                self.note_draft_stand_ins(Some(target.card));
             }
             Action::RefreshDraftPermissions => return self.refresh_draft_permissions(),
             Action::DraftSkills(target, launch, skills) => {

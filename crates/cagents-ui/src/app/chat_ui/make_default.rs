@@ -67,11 +67,20 @@ pub(super) fn default_model_name(
 
 impl Runtime {
     /// The model and effort this chat runs with, as the settings keep them.
-    fn model_preference(&self) -> ModelPreference {
+    pub(super) fn model_preference(&self) -> ModelPreference {
         let chosen = self.chosen_model();
-        preference(
+        let configured = self.configured_model.of(self.session.launch.provider);
+        // No listed model stands for one with a context size, such as
+        // `opus[1m]`. With nothing kept, the settings go on naming it.
+        let shown = if chosen.reasoning.is_none() && configured.is_some_and(|id| id.contains('[')) {
             chosen
+        } else {
+            self.shown_model()
+        };
+        preference(
+            shown
                 .model(&self.snapshot)
+                .or_else(|| chosen.model(&self.snapshot))
                 .map(|model| model.id.as_str())
                 .or(chosen.id),
             chosen.reasoning,

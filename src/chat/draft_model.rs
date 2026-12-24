@@ -15,8 +15,8 @@ use crate::model::LaunchRecipe;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The model `provider`'s settings on this machine start `recipe` on, as they
-/// spell it; `None` where they leave it to the provider's default.
+/// The model `recipe` itself or `provider`'s settings on this machine start it
+/// on, as they spell it; `None` where they leave it to the provider's default.
 pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     (provider == Provider::Claude)
         .then(|| claude_configured(recipe, claude_managed_directory()))
@@ -28,6 +28,11 @@ pub fn configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
 /// one reads `model` from its settings. The strongest file wins each time.
 fn claude_configured(recipe: &LaunchRecipe, managed: &Path) -> Option<String> {
     const VARIABLE: &str = "ANTHROPIC_MODEL";
+    // A conversation started again from an agent's keeps the model that one
+    // was launched with, which outranks every setting.
+    if let Some(model) = super::fresh::claude_option(&recipe.arguments, "--model") {
+        return Some(model.to_owned()).filter(|model| model != "default");
+    }
     let layers = claude_layers(recipe, managed);
     let named = |value: &Value| value.as_str().map(|value| value.trim().to_owned());
     layers
@@ -191,6 +196,17 @@ mod tests {
             r#"{"model":"haiku","env":{"ANTHROPIC_MODEL":"sonnet"}}"#,
         );
         assert_eq!(fixture.configured().as_deref(), Some("sonnet"));
+        // What the launch itself asks for outranks them all.
+        for (arguments, model) in [
+            (vec!["--model", "opus", "--effort", "high"], Some("opus")),
+            (vec!["--model=opus", "--model", "haiku"], Some("haiku")),
+            (vec!["--model", "default"], None),
+            (vec!["--append-system-prompt", "--model"], Some("sonnet")),
+            (vec!["--", "--model", "opus"], Some("sonnet")),
+        ] {
+            fixture.recipe.arguments = arguments.iter().map(ToString::to_string).collect();
+            assert_eq!(fixture.configured().as_deref(), model, "{arguments:?}");
+        }
     }
 
     #[test]
