@@ -32,12 +32,13 @@ const PAGE: &str = "<title>page</title><style>* { margin: 0 }\
     addEventListener('beforeunload', (event) => event.preventDefault());\
     </script>";
 
-/// Shows where it takes files only while some are over it.
+/// Shows where it takes files only while some are over it, a frame after it
+/// hears of them, and takes text files only.
 const HIDDEN_AREA: &str = "<title>page</title><style>* { margin: 0 }\
     div { height: 150px; background: silver }</style><div hidden></div><script>\
     const zone = document.querySelector('div');\
     document.addEventListener('dragenter', (event) => {\
-      zone.hidden = false;\
+      requestAnimationFrame(() => { zone.hidden = false; });\
       document.title = `over ${event.dataTransfer.types} ${event.dataTransfer.files.length}`;\
     });\
     document.addEventListener('dragleave', (event) => {\
@@ -45,7 +46,9 @@ const HIDDEN_AREA: &str = "<title>page</title><style>* { margin: 0 }\
       zone.hidden = true;\
       document.title = 'left';\
     });\
-    zone.addEventListener('dragover', (event) => event.preventDefault());\
+    zone.addEventListener('dragover', (event) => {\
+      if (event.dataTransfer.items[0].type === 'text/plain') event.preventDefault();\
+    });\
     zone.addEventListener('drop', (event) => {\
       event.preventDefault();\
       document.title = `dropped ${event.dataTransfer.files[0].name}`;\

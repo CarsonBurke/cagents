@@ -121,6 +121,8 @@ struct HostTask {
     check: bool,
     /// Retries opening a fresh Vulkan blitter after `VK_ERROR_DEVICE_LOST`.
     reopen_blitter: bool,
+    /// Goes on with a pane's drop of files: see [`host::go_on_dropping`].
+    dropping: Option<PaneId>,
     /// Closes a browser from the loop rather than within its own callbacks.
     close: Option<Browser>,
 }
@@ -144,6 +146,8 @@ wrap_task! {
                 host::check_overdue();
             } else if self.task.reopen_blitter {
                 host::try_reopen_blitter();
+            } else if let Some(pane) = self.task.dropping {
+                host::go_on_dropping(pane);
             } else if let Some(browser) = &self.task.close {
                 if let Some(browser) = browser.host() {
                     browser.close_browser(1);
@@ -165,6 +169,7 @@ pub fn task(request: Option<Request>) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -179,6 +184,7 @@ pub fn close_task(browser: Browser) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: Some(browser),
     })
 }
@@ -193,6 +199,22 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
+        close: None,
+    })
+}
+
+/// Goes on with pane `pane`'s drop of files: see [`host::go_on_dropping`].
+pub fn drop_task(pane: PaneId) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: false,
+        reopen_blitter: false,
+        dropping: Some(pane),
         close: None,
     })
 }
@@ -208,6 +230,7 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -222,6 +245,7 @@ pub fn frames_task(pane: PaneId, check: u64) -> Task {
         frames: Some((pane, check)),
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -237,6 +261,7 @@ pub fn check_task() -> Task {
         frames: None,
         check: true,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }
@@ -252,6 +277,7 @@ pub fn reopen_blitter_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: true,
+        dropping: None,
         close: None,
     })
 }
@@ -266,6 +292,7 @@ pub fn quit_task() -> Task {
         frames: None,
         check: false,
         reopen_blitter: false,
+        dropping: None,
         close: None,
     })
 }

@@ -135,6 +135,9 @@ struct Pane {
     asked_address: Option<String>,
     /// Files from outside the pane are being dragged over the page.
     files_over: bool,
+    /// Files let go of over the page, which it is hearing of first: where,
+    /// and how many more moves it hears there.
+    dropping: Option<(MouseEvent, u8)>,
     /// The person dropped files on the page and hasn't pressed anything since.
     files_dropped: bool,
     /// Download retries requested before CEF created `browser`, drained in
@@ -287,6 +290,7 @@ impl Pane {
             download_asked: None,
             asked_address: None,
             files_over: false,
+            dropping: None,
             files_dropped: false,
             pending_asked_downloads: VecDeque::new(),
             pending_downloads: Vec::new(),
@@ -5234,7 +5238,12 @@ fn play_drag(pane: PaneId, steps: &[drag::Step]) {
 /// `None` if its page gets none: an agent's page doesn't, even one the person
 /// took over, as the agent goes on reading it.
 fn files_at(state: &mut Pane, x: f32, y: f32) -> Option<MouseEvent> {
-    if state.profile.is_some() || state.hidden || state.closing || state.drag.is_some() {
+    if state.profile.is_some()
+        || state.hidden
+        || state.closing
+        || state.drag.is_some()
+        || state.dropping.is_some()
+    {
         return None;
     }
     let (x, y) = view_point(state, x, y);
@@ -5251,9 +5260,8 @@ fn copies() -> DragOperationsMask {
 }
 
 /// Shows the page that files are dragged over it, so that it can show where it
-/// takes them. A page learns no more than that before the drop, in any
-/// browser, so what it hears of here is a file that stands for them: the
-/// window reads which they are once they are dropped.
+/// takes them. The window reads which they are once they are dropped, so the
+/// page hears of a file that stands for them until then.
 fn drag_files(pane: PaneId, at: Option<(f32, f32)>) {
     let Some((event, entered)) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
@@ -5277,15 +5285,19 @@ fn drag_files(pane: PaneId, at: Option<(f32, f32)>) {
     browser.drag_target_drag_over(Some(&event), copies());
 }
 
+/// How long the page has between the moves it hears of before a drop: a few
+/// frames, for a page that draws where it takes files once it hears of them.
+const DROP_MOVE_MS: i64 = 40;
+
 /// Drops files of the person's on their page at `x`, `y` physical pixels,
 /// which gets them as from any drag: with their contents, once it takes the
-/// drop.
+/// drop. The drag enters anew with the files, whose kinds the page can now
+/// tell, and stays a moment as a hand would.
 fn drop_files(pane: PaneId, x: f32, y: f32, paths: &str) {
     let Some(event) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let event = files_at(state, x, y)?;
         state.files_over = false;
-        state.files_dropped = true;
         Some(event)
     }) else {
         return;
@@ -5303,12 +5315,42 @@ fn drop_files(pane: PaneId, x: f32, y: f32, paths: &str) {
     let Some(browser) = browser_host(pane) else {
         return;
     };
-    // The renderer hears these in order, and drops nothing where the page
-    // said that it takes nothing. Entering again swaps the files in for the
-    // one that stood for them; the page, already entered, hears no leave.
     browser.drag_target_drag_enter(Some(&mut data), Some(&event), copies());
-    browser.drag_target_drag_over(Some(&event), copies());
-    browser.drag_target_drop(Some(&event));
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.dropping = Some((event, 3));
+        }
+    });
+    go_on_dropping(pane);
+}
+
+/// Moves the files being dropped on the page once more, or drops them. A page
+/// shown where it takes files only by a move hears the next one there; the
+/// renderer drops nothing where the page said to the last that it takes none.
+pub fn go_on_dropping(pane: PaneId) {
+    let Some((event, last)) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let (event, moves) = state.dropping.take()?;
+        let last = moves == 0;
+        if last {
+            state.files_dropped = true;
+        } else {
+            state.dropping = Some((event.clone(), moves - 1));
+        }
+        Some((event, last))
+    }) else {
+        return;
+    };
+    let Some(browser) = browser_host(pane) else {
+        return;
+    };
+    if last {
+        browser.drag_target_drop(Some(&event));
+    } else {
+        browser.drag_target_drag_over(Some(&event), copies());
+        let mut task = client::drop_task(pane);
+        post_delayed_task(ThreadId::UI, Some(&mut task), DROP_MOVE_MS);
+    }
 }
 
 /// Whether `pane`, showing `page`, would open `url` because a file was dropped

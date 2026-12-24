@@ -510,7 +510,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 state.cursor_inside = false;
                 self.send(BrowserInput::MouseLeave, shell);
             }
-            if state.file_drag.take().is_some_and(|drag| !drag.dropped) {
+            if state.file_drag.take().is_some() {
                 self.send(BrowserInput::DragFiles { at: None }, shell);
             }
             return;
