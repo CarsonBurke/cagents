@@ -26,22 +26,99 @@ pub fn tempdir() -> io::Result<tempfile::TempDir> {
 
 /// The directory of a test that runs its body in a child process. A failed
 /// test keeps it, as it holds the child's output; a passed one removes it.
+/// Each parent directory holds only the newest `KEPT_FAILURES` of them.
 pub struct KeptOnFailure(Option<tempfile::TempDir>);
+
+/// How many failed tests' directories stay in one parent directory.
+const KEPT_FAILURES: usize = 8;
+
+/// Marks a directory as a failed test's, so that later failures may remove it.
+/// A directory in use never has it.
+const KEPT_MARKER: &str = ".cagents-kept-failure";
 
 impl KeptOnFailure {
     pub fn new(directory: tempfile::TempDir) -> Self {
         Self(Some(directory))
     }
+
+    pub fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("only closing or dropping takes the directory")
+            .path()
+    }
+
+    /// Removes a passing test's directory, reporting what dropping it could
+    /// only print.
+    pub fn close(mut self) -> io::Result<()> {
+        self.0
+            .take()
+            .expect("only closing or dropping takes the directory")
+            .close()
+    }
 }
 
 impl Drop for KeptOnFailure {
     fn drop(&mut self) {
-        if std::thread::panicking()
-            && let Some(directory) = self.0.take()
-        {
-            eprintln!("kept the failed test's {}", directory.keep().display());
+        let Some(directory) = self.0.take() else {
+            return;
+        };
+        // A second panic here would abort the whole test process.
+        if std::thread::panicking() {
+            let kept = directory.keep();
+            eprintln!("kept the failed test's {}", kept.display());
+            if let Err(error) = retire_older_failures(&kept) {
+                eprintln!("could not retire older failed tests' directories: {error}");
+            }
+        } else {
+            let path = directory.path().to_owned();
+            if let Err(error) = directory.close() {
+                eprintln!("could not remove the test's {}: {error}", path.display());
+            }
         }
     }
+}
+
+/// Marks `kept` as a failed test's directory, then removes the oldest marked
+/// ones beside it until `KEPT_FAILURES` remain, `kept` among them.
+fn retire_older_failures(kept: &Path) -> io::Result<()> {
+    fs::write(kept.join(KEPT_MARKER), "")?;
+    let parent = kept
+        .parent()
+        .ok_or_else(|| io::Error::other("the kept directory has no parent"))?;
+    // SAFETY: geteuid has no pointer arguments or preconditions.
+    let owner = unsafe { libc::geteuid() };
+    let mut older = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let path = entry?.path();
+        if path == kept {
+            continue;
+        }
+        // Neither query follows a link, and a parallel failure may be
+        // removing the same directory.
+        let Ok(directory) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !directory.is_dir() || directory.uid() != owner {
+            continue;
+        }
+        let Ok(marker) = fs::symlink_metadata(path.join(KEPT_MARKER)) else {
+            continue;
+        };
+        if marker.is_file() && marker.uid() == owner {
+            older.push(((marker.mtime(), marker.mtime_nsec()), path));
+        }
+    }
+    older.sort_unstable();
+    let excess = (older.len() + 1).saturating_sub(KEPT_FAILURES);
+    for (_, path) in older.into_iter().take(excess) {
+        if let Err(error) = fs::remove_dir_all(&path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("could not remove {}: {error}", path.display());
+        }
+    }
+    Ok(())
 }
 
 /// Writes a script that a test executes, readable and executable by its owner,
@@ -293,6 +370,40 @@ mod tests {
     // select a safe TMPDIR before startup, just as the migrated fixtures do.
     fn fixture() -> tempfile::TempDir {
         tempdir_with_prefix("cagents-fixture-policy-").unwrap()
+    }
+
+    #[test]
+    fn keeps_only_the_newest_failures_and_nothing_that_passed() {
+        let fixture = fixture();
+        let unrelated = fixture.path().join("unrelated");
+        fs::create_dir(&unrelated).unwrap();
+        let running = KeptOnFailure::new(try_tempdir_in(fixture.path(), "running-").unwrap());
+        let fail = || {
+            let directory = KeptOnFailure::new(try_tempdir_in(fixture.path(), "case-").unwrap());
+            let path = directory.path().to_owned();
+            let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _directory = directory;
+                // Unwinds as a failed assertion does, without its report.
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            assert!(failure.is_err());
+            path
+        };
+        let failed: Vec<_> = (0..KEPT_FAILURES + 3).map(|_| fail()).collect();
+        assert!(failed.last().unwrap().is_dir());
+        let kept = failed.iter().filter(|path| path.exists()).count();
+        assert_eq!(kept, KEPT_FAILURES);
+        assert!(unrelated.is_dir());
+        assert!(running.path().is_dir());
+
+        let passed = running.path().to_owned();
+        drop(running);
+        assert!(!passed.exists());
+        let closed = KeptOnFailure::new(try_tempdir_in(fixture.path(), "closed-").unwrap());
+        let passed = closed.path().to_owned();
+        closed.close().unwrap();
+        assert!(!passed.exists());
+        assert!(failed.last().unwrap().is_dir());
     }
 
     #[test]

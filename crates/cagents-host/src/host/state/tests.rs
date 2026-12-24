@@ -2178,9 +2178,7 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                     let _ = self.0.wait();
                 }
             }
-            let mut output = tempfile::tempdir().unwrap();
-            output.disable_cleanup(true);
-            eprintln!("Upgrade fixture output: {}", output.path().display());
+            let output = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
             let runtime = output.path().canonicalize().unwrap().join("run");
             crate::secure_file::prepare_private_directory(&runtime).unwrap();
             let stdout_path = output.path().join("stdout");
@@ -2213,10 +2211,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
                 if Instant::now() >= deadline {
                     let _ = child.0.kill();
                     let _ = child.0.wait();
-                    let retained = output.keep();
                     panic!(
                         "upgrade fixture timed out; retained at {}; stdout: {}; stderr: {}",
-                        retained.display(),
+                        output.path().display(),
                         fs::read_to_string(&stdout_path).unwrap_or_default(),
                         fs::read_to_string(&stderr_path).unwrap_or_default()
                     );
@@ -2237,10 +2234,9 @@ pub(in crate::host) fn upgrade_fixture_in_fresh_process() -> bool {
             let qualified = summaries.len() == 1
                 && summaries[0].starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;");
             if !status.success() || !named || !qualified {
-                let retained = output.keep();
                 panic!(
                     "upgrade fixture child failed: {status}; retained at {}; stdout: {stdout}; stderr: {stderr}",
-                    retained.display()
+                    output.path().display()
                 );
             }
             output.close().unwrap();
@@ -2531,14 +2527,9 @@ pub(super) fn a_carried_terminal_survives_a_failed_recovery_after_adoption() {
 fn carried_terminal_across_upgrade(invalid_successor: bool) {
     use crate::upgrade::handoff::{Phase, Store};
     use std::os::fd::AsRawFd;
-    let mut directory = tempfile::tempdir().unwrap();
-    // Preserve the exact detached socket/checkpoint namespace on success
-    // and panic until the outer original-family guardian has settled it.
-    directory.disable_cleanup(true);
-    eprintln!(
-        "Retained terminal carry fixture: {}",
-        directory.path().display()
-    );
+    // Every case ends by closing the detached terminal, so a pass leaves
+    // nothing that uses its sockets and checkpoint.
+    let directory = crate::test_fixture::KeptOnFailure::new(tempfile::tempdir().unwrap());
     let holders = directory.path().join("holders");
     let empty_proc = directory.path().join("proc");
     fs::create_dir(&empty_proc).unwrap();

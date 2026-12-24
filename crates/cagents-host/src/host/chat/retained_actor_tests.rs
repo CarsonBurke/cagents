@@ -61,7 +61,7 @@ pub(super) fn retained_helper_executable() -> std::path::PathBuf {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment() {
-    if crate::retained_fixture::run_isolated() {
+    if retained_upgrade_isolated() {
         return;
     }
     retained_upgrade_tail(false);
@@ -73,10 +73,22 @@ fn committed_upgrade_tail_preserves_exact_claude_actor_and_successor_attachment(
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn failed_final_upgrade_save_preserves_exact_claude_actor_and_successor_attachment() {
-    if crate::retained_fixture::run_isolated() {
+    if retained_upgrade_isolated() {
         return;
     }
     retained_upgrade_tail(true);
+}
+
+const RETAINED_UPGRADE_SCRATCH: &str = "CAGENTS_RETAINED_UPGRADE_SCRATCH";
+
+/// The supervisor owns the fixture's directory: it outlives every process the
+/// worker started, including its detached holder.
+fn retained_upgrade_isolated() -> bool {
+    crate::retained_fixture::run_isolated_with_scratch(
+        &std::env::temp_dir(),
+        RETAINED_UPGRADE_SCRATCH,
+        "ru-",
+    )
 }
 
 fn retained_upgrade_tail(fail_final_save: bool) {
@@ -92,8 +104,11 @@ fn retained_upgrade_tail(fail_final_save: bool) {
     };
     let _helper = retained_helper_executable();
     if std::env::var(CHILD).as_deref() != Ok(name) {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
+        let root = std::path::PathBuf::from(
+            std::env::var_os(RETAINED_UPGRADE_SCRATCH)
+                .expect("the retained upgrade fixture needs its supervisor's scratch directory"),
+        );
+        let root = root.as_path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         for path in [
             "home/.claude",
@@ -157,19 +172,15 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         };
         fs::write(root.join("child-stdout"), stdout).unwrap();
         fs::write(root.join("child-stderr"), stderr).unwrap();
-        // Retain original evidence until the external command guardian has
-        // settled every admitted owner, including after a failed child.
-        let retained = directory.keep();
         let output = result.expect("bounded retained-upgrade child must settle");
         assert!(
             output.success,
             "retained upgrade child failed (evidence {}):\n{}\n{}",
-            retained.display(),
+            root.display(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
-        println!("retained upgrade fixture evidence: {}", retained.display());
         return;
     }
     let expected_scope = match std::env::var(SCOPE).unwrap().as_str() {

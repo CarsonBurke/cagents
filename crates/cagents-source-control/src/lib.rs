@@ -15,7 +15,7 @@ mod stash;
 pub mod upstream;
 
 #[cfg(all(test, target_os = "linux"))]
-use cagents::process;
+use cagents::{process, test_fixture};
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/support/isolated_git.rs"]
 mod isolated_git;
