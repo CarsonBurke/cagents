@@ -605,10 +605,20 @@ private fun EndedRow(row: TimelineRow.Ended) {
     val (icon, tint, label) = when (row.outcome) {
         TurnOutcome.Finished -> Triple(Icons.Outlined.Check, LocalStatusColors.current.success, "Finished $`when`")
         TurnOutcome.FinishedWithError -> Triple(Icons.Outlined.ErrorOutline, colors.error, "Finished with error $`when`")
-        TurnOutcome.Stopped -> Triple(Icons.Outlined.StopCircle, timelineInk(), "Stopped $`when`")
+        TurnOutcome.Stopped -> Triple(Icons.Outlined.StopCircle, timelineInk(), "${row.stop ?: "Stopped"} $`when`")
         TurnOutcome.Failed -> Triple(Icons.Outlined.ErrorOutline, colors.error, "Failed $`when`")
         TurnOutcome.Unknown -> Triple(Icons.AutoMirrored.Outlined.HelpOutline, timelineInk(), "Ended $`when` · outcome unknown")
     }
+    EndLine(icon, tint, label)
+}
+
+/** Where a turn before the last one was stopped. */
+@Composable
+internal fun StopRow(words: String) = EndLine(Icons.Outlined.StopCircle, timelineInk(), words)
+
+/** One quiet line about how a turn ended. */
+@Composable
+private fun EndLine(icon: ImageVector, tint: Color, label: String) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = TIMELINE_EDGE, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,

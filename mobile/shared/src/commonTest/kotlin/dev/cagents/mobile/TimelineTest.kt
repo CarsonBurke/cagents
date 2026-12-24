@@ -12,6 +12,7 @@ import dev.cagents.mobile.client.timeline
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.CommandAction
 import dev.cagents.mobile.protocol.ConversationState
+import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
@@ -223,6 +224,24 @@ class TimelineTest {
         assertTrue(file.discarded)
         assertEquals(ChangeKind.Deleted, file.change.change)
         assertEquals(added.id, file.item)
+    }
+
+    @Test
+    fun aStoppedTurnSaysSoOnce() {
+        fun notice(summary: String) = Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = summary))
+        val stopped = notice("You stopped this turn")
+        val state = ConversationState(finished = TurnEnd(TurnOutcome.Stopped, 1))
+        assertEquals(
+            listOf(TimelineRow.Ended(TurnOutcome.Stopped, 1, "You stopped this turn")),
+            conversationTimeline(rows(user("Go"), stopped), state).drop(1),
+        )
+        // It stays where it happened once the chat goes on, and other notices always stay.
+        assertEquals(TimelineRow.Prose(stopped), conversationTimeline(rows(user("Go"), stopped, user("Again")), state.copy(busy = true))[1])
+        val other = notice("Agent \"Review\" finished")
+        assertEquals(
+            listOf(TimelineRow.Prose(other), TimelineRow.Ended(TurnOutcome.Stopped, 1)),
+            conversationTimeline(rows(user("Go"), other), state).drop(1),
+        )
     }
 
     @Test

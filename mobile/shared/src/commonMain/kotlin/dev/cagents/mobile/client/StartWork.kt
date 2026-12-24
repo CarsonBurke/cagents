@@ -1,6 +1,7 @@
 package dev.cagents.mobile.client
 
 import dev.cagents.mobile.protocol.Call
+import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.ModelChoice
@@ -839,7 +840,7 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
 // ---------------------------------------------------------------------------
 
 /** What a provider's default is called while it hasn't said which model that is. */
-private const val UNNAMED_DEFAULT = "Default model"
+const val UNNAMED_DEFAULT = "Default model"
 
 /** Claude lists its default as a model of its own, under this ID. */
 private const val DEFAULT_ALIAS = "default"
@@ -894,13 +895,19 @@ fun StartOffer.modelRow(id: String?): ModelRow = modelRows(id).let { rows -> row
 /** Whether [this] is a default its provider hasn't named, which says nothing without the provider beside it. */
 val ModelRow.unnamed: Boolean get() = isDefault && label == UNNAMED_DEFAULT
 
-/** What starts, as the button that changes it says: the model, or the agent on a default it doesn't name, and the effort where that isn't the model's own. */
+/** What starts, as the button that changes it says: the model, and the effort where that isn't the model's own. */
 val ResolvedStart.modelLabel: String
-    get() = modelLabel(if (modelRow.unnamed) provider?.label.orEmpty() else modelRow.label, reasoning, modelRow.defaultReasoning)
+    get() = modelLabel(modelRow.label, reasoning, modelRow.defaultReasoning)
 
-/** A model's button: its [name], and [effort] unless that is its [usual] one. */
+/** The one of these a chat on [model] runs on: the provider's default where it names none. */
+fun Catalog.current(model: String?): ModelChoice? = models.firstOrNull { it.id == (model ?: DEFAULT_ALIAS) }
+
+/** What a list calls "Default (Opus 5.6)", by the model it stands for. */
+private val DEFAULT_OF = Regex("""Default \((.+)\)""", RegexOption.IGNORE_CASE)
+
+/** A model's button: its [name], a default's being the model it stands for, and [effort] unless that is its [usual] one. */
 fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
-    listOfNotNull(name, effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
+    listOfNotNull(DEFAULT_OF.matchEntire(name)?.groupValues?.get(1) ?: name, effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String

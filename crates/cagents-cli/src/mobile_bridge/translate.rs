@@ -258,7 +258,11 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
         read_only: snapshot.read_only_reason.clone(),
         has_earlier: snapshot.has_earlier,
         loading_earlier: snapshot.history_loading,
-        model: snapshot.selected_model.clone(),
+        // What runs, where nothing was chosen: some providers say it.
+        model: snapshot.selected_model.clone().or_else(|| {
+            let active = snapshot.active_model.as_ref()?;
+            Some(active.id.clone())
+        }),
         requests: snapshot.requests.iter().map(request).collect(),
         queued: snapshot
             .queued_messages
