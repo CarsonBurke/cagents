@@ -232,7 +232,7 @@ fn the_keys_read_a_wrapped_row_line_by_line() {
     assert!(lines > 25, "{lines}");
     page.wrapped = vec![1, lines + 1, 1];
     let page = Rc::new(page);
-    let rows = widget::Column::with_children(texts.iter().enumerate().map(|(row, text)| {
+    let rows = widget::Column::with_children(texts.into_iter().enumerate().map(|(row, text)| {
         let shared: Rc<dyn Document> = page.clone();
         let ending = if row == 1 { ending } else { "" };
         code(text, ending).row(shared, 0, row).into()
