@@ -1172,8 +1172,7 @@ impl Registrations {
         // budget is spent. Route the bounded desired paths through their root
         // ancestors, without scanning every project's entire census or every
         // unrelated worktree for each watch. Paths sort after the roots that
-        // hold them and beside each other, so one walk over both finds them:
-        // looking up every ancestor of every watch took most of a pass.
+        // hold them and beside each other, so one walk over both finds them.
         let mut roots = roots.into_iter().peekable();
         let mut holding: Vec<(&Path, Vec<(ProjectId, &Worktree)>)> = Vec::new();
         for (path, owners) in &mut registrations.owners {

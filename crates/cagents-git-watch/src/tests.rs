@@ -1809,29 +1809,50 @@ fn every_owner_and_outermost_recursive_root_is_found_among_nested_checkouts() {
         "src/app/view.rs",
         ".worktrees/topic-0/src/x.rs",
     ];
-    let nested = Arc::new(nested_checkouts(directory.path(), 2, &files));
-    // Another project may list one of the same checkouts.
-    let other = Arc::new(Project {
-        id: ProjectId::new(),
-        worktrees: vec![nested.worktrees[3].clone()],
-        ..(*nested).clone()
-    });
-    let projects = BTreeMap::from([(nested.id, nested.clone()), (other.id, other.clone())]);
-    let mut registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
-    for (path, owners) in &registrations.owners {
-        for project in projects.values() {
-            if project
-                .worktrees
-                .iter()
-                .any(|worktree| worktree.tracks(path) == Some(Tracked::Directory))
-            {
-                assert!(owners.contains(&project.id), "{path:?}");
+    let checkouts = nested_checkouts(directory.path(), 2, &files);
+    let only = |index: usize, interest| {
+        Arc::new(Project {
+            id: ProjectId::new(),
+            worktrees: vec![Worktree {
+                interest,
+                ..checkouts.worktrees[index].clone()
+            }],
+            ..checkouts.clone()
+        })
+    };
+    // The outer checkout tracks files where the inner one is. The inner one
+    // is watched first, so with little budget the outer one never claims the
+    // directories they share, and must still be told of changes there.
+    let outer = only(0, Interest::Shown);
+    let inner = only(3, Interest::Active);
+    let beside = only(1, Interest::Shown);
+    let shared = inner.worktrees[0].root.join("src");
+    let projects =
+        BTreeMap::from([&outer, &inner, &beside].map(|project| (project.id, project.clone())));
+    let mut claimed_by_inner_alone = false;
+    for limit in 0..64 {
+        let registrations = Registrations::within(&projects, limit);
+        for path in registrations.desired.keys() {
+            for project in projects.values() {
+                if project.worktrees[0].tracks(path) == Some(Tracked::Directory) {
+                    assert!(
+                        registrations.owners[path].contains(&project.id),
+                        "{path:?} with {limit}"
+                    );
+                }
             }
         }
+        claimed_by_inner_alone |= registrations.desired.contains_key(&shared)
+            && registrations
+                .unwatched
+                .get(&outer.id)
+                .is_some_and(|unwatched| unwatched.contains(&outer.worktrees[0].id));
     }
+    assert!(claimed_by_inner_alone);
 
+    let mut registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
     // `src-2` sorts after everything beneath `src`, and isn't beneath it.
-    let first = &nested.worktrees[0].root;
+    let first = &outer.worktrees[0].root;
     for path in ["src", "src/app"] {
         registrations
             .desired
@@ -1861,7 +1882,8 @@ fn every_owner_and_outermost_recursive_root_is_found_among_nested_checkouts() {
 #[test]
 #[ignore = "a measurement"]
 fn measure_registration_with_hundreds_of_checkouts() {
-    let directory = tempfile::tempdir().unwrap();
+    // Tens of thousands of directories don't belong in a RAM-backed `/tmp`.
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
     let files = (0..100)
         .map(|index| format!("crates/part-{}/src/area/module-{index}/mod.rs", index % 10))
         .collect::<Vec<_>>();
