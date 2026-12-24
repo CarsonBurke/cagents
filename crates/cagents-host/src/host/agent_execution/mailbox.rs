@@ -2035,10 +2035,7 @@ impl Handle {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .report(*provider, &account, &limit.summary, at, resets_at, || {
-                            handle
-                                .local_model_settings()
-                                .map(|(model, _)| model)
-                                .unwrap_or_else(|| handle.snapshot(None)?.selected_model)
+                            directory::running_model(handle)
                         });
                 }
                 Some((*id, limit))

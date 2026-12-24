@@ -274,7 +274,7 @@ impl Report {
             // Each pool of models has allowances of its own.
             let Some(group) = model
                 .and_then(AntigravityPool::for_model)
-                .and_then(|pool| pool.group(snapshot))
+                .and_then(|pool| pool.group(&snapshot.windows))
                 .map(str::to_owned)
             else {
                 return false;
