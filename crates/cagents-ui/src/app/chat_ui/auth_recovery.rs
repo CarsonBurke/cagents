@@ -437,9 +437,9 @@ pub(super) fn view(
             controls.push(open_accounts());
         }
         captions.extend(verification.map(|detail| format!("{}.", detail.trim_end_matches('.'))));
-        // Claude's own detail says what to do next.
+        // What a check found says what to do next.
         // A chat on its way to another account needs no sign-in now.
-        if !going && (claude.is_none() || verification.is_none()) {
+        if !going && verification.is_none() {
             let caption = if unread {
                 if draft {
                     "The account couldn't be checked. Send your message to try it."
