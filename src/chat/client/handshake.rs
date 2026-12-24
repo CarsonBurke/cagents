@@ -787,6 +787,15 @@ pub(super) fn restore(
             {
                 return Err("The hosted chat does not match the exact saved conversation".into());
             }
+            // Another window can have opened a finished run's transcript since
+            // this one was refused it.
+            if retry_explicit_start
+                && hosted.is_saved_claude_history()
+                && hosted != session
+                && hosted.is_saved_history_projection_of(&session)
+            {
+                return Ok(ClientRequest::ChatAttach { session: hosted });
+            }
             if retry_explicit_start && session.launch.provider == crate::agent::Provider::Claude {
                 // A lost successful reply attaches the existing owner. A
                 // genuinely failed named initialization may instead retain an

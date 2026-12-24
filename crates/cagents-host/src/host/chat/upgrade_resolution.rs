@@ -203,6 +203,7 @@ const FINISHED_RUN_WAIT: Duration = Duration::from_secs(2);
 /// stopped, and only the person starts it again.
 fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
     let deadline = Instant::now() + FINISHED_RUN_WAIT;
+    let mut again = true;
     loop {
         let failure = match super::capacity::restore_automation_history(host, 0, source) {
             Ok(opened) => return Ok(opened.is_some()),
@@ -224,7 +225,12 @@ fn open_finished_run(host: &SharedHost, source: &Session) -> Result<bool, Protoc
         if !finished {
             return Ok(false);
         }
-        let passes = opening || super::super::account_lifecycle::ensure_idle(host).is_err();
+        // What refused it may have passed since, so any failure that can pass
+        // gets one more try.
+        let passes = failure.retryable
+            && (std::mem::take(&mut again)
+                || opening
+                || super::super::account_lifecycle::ensure_idle(host).is_err());
         if !passes || Instant::now() >= deadline {
             tracing::warn!(chat = %source.id, code = ?failure.code, error = %failure.message, "a finished run did not open from its transcript");
             return Err(ProtocolError::new(

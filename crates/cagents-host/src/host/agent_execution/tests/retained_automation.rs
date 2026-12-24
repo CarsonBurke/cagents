@@ -765,6 +765,15 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
     let projects = path.parent().unwrap().join("home/.claude/projects");
     let aside = projects.with_extension("aside");
 
+    let starts = || {
+        std::fs::read_to_string(path.parent().unwrap().join("spawns"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let ran = starts();
+    assert!(ran > 0);
+
     // Again after a second restart, from the reader the first one opened.
     let mut shown = source.clone();
     for name in ["restarted", "restarted-again"] {
@@ -797,14 +806,7 @@ fn a_finished_run_stays_finished_when_a_window_opens_after_a_restart() {
         drop(host);
         drop(lease);
     }
-    assert_eq!(
-        std::fs::read_to_string(path.parent().unwrap().join("prompts"))
-            .unwrap()
-            .lines()
-            .count(),
-        1,
-        "nothing ran the finished run's conversation again"
-    );
+    assert_eq!(starts(), ran, "nothing started the finished run's provider");
 }
 
 /// #4327, end to end: a retained Claude conversation whose provider stopped
