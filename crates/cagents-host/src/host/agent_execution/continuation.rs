@@ -1393,7 +1393,7 @@ impl<'a> Attempt<'a> {
             }
             go => go,
         };
-        if let Some(outcome) = self.waits_for_slot() {
+        if let Some(outcome) = self.waits_for_slot().or_else(|| self.lacks_channel()) {
             return outcome;
         }
         if !self.begin.original {

@@ -192,7 +192,7 @@ impl Fixture {
     /// The account the reader is still to be told to sign in to.
     fn untold(&self) -> Option<Untold> {
         let registry = self.handle.0.registry.lock().unwrap();
-        registry.untold_sign_in().unwrap()
+        registry.untold_wait(service::now().unwrap()).unwrap()
     }
 
     /// Whether the notice `told` asked for has nothing left to ask for.
@@ -722,7 +722,7 @@ fn a_signed_out_account_makes_one_notice() {
         .registry
         .lock()
         .unwrap()
-        .told_of_sign_in(&told)
+        .told_of_wait(&told)
         .unwrap();
     assert_eq!(fixture.untold(), None);
     assert!(!fixture.is_over(&told));
@@ -738,7 +738,13 @@ fn a_signed_out_account_makes_one_notice() {
     assert_eq!(fixture.ended(&first).state, State::Succeeded);
     assert_eq!(fixture.ended(&second).state, State::Succeeded);
     assert!(fixture.is_over(&told));
-    fixture.handle.tick(&fixture.host).unwrap();
+    // Its last run lets go of it once its agent is known to have stopped.
+    eventually("the automation being free for another run", || {
+        fixture.handle.tick(&fixture.host).unwrap();
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        let automation = registry.automation(fixture.automation.id).unwrap();
+        automation.active_firing.is_none()
+    });
     fixture.accounts.reported(
         default,
         UsageStatus::NeedsLogin,
@@ -937,6 +943,164 @@ fn a_run_that_could_not_start_is_tried_again() {
     let after = fixture.saved(&firing);
     assert_eq!((after.run, after.agent), (before.run, before.agent));
     assert_eq!(fixture.prompts().len(), 1);
+}
+
+/// The channel a run was accepted in may be deleted before the run starts. It
+/// is shown in a new one, which the automation keeps.
+#[test]
+fn a_run_whose_channel_was_deleted_before_it_started_goes_on_in_a_new_one() {
+    if isolated("host::automations::broker::account_tests::a_run_whose_channel_was_deleted_before_it_started_goes_on_in_a_new_one").is_some() {
+        return;
+    }
+    let fixture = Fixture::new("Read the owned fixture");
+    let when = fixture.automation.definition.when.clone();
+    let automation = fixture.that_cannot_start(when);
+    let firing = fixture.fire_of(&automation);
+    fixture.waits(&firing, AWAITING_RETRY);
+    let before = fixture.saved(&firing);
+    let channel = || {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        let agent = registry.agent(before.agent.unwrap()).unwrap();
+        let kept = registry.automation(automation.id).unwrap().channel;
+        assert_eq!(agent.channel(), kept);
+        kept.unwrap()
+    };
+    let deleted = channel();
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: deleted })
+        .unwrap();
+
+    fixture.starts_again();
+    fixture.try_again(&firing);
+    let run = fixture.ended(&firing);
+    assert_eq!(run.state, State::Succeeded, "{run:?}");
+    let after = fixture.saved(&firing);
+    assert_eq!((after.run, after.agent), (before.run, before.agent));
+    let replacement = channel();
+    assert_ne!(replacement, deleted);
+    let registry = fixture.handle.0.registry.lock().unwrap();
+    let model = registry.model().unwrap();
+    assert_eq!(
+        model.channel(replacement).unwrap().title,
+        automation.definition.name
+    );
+    drop(registry);
+    assert_eq!(fixture.prompts().len(), 1);
+}
+
+/// The channel may be deleted while a stopped run waits as well.
+#[test]
+fn a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one() {
+    if isolated("host::automations::broker::account_tests::a_stopped_run_whose_channel_was_deleted_goes_on_in_a_new_one").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("NO_CAPACITY");
+    let firing = fixture.fire();
+    fixture.waits(&firing, AWAITING_CAPACITY);
+    let agent = fixture.saved(&firing).agent.unwrap();
+    let channel = || {
+        let registry = fixture.handle.0.registry.lock().unwrap();
+        registry.agent(agent).unwrap().channel().unwrap()
+    };
+    let deleted = channel();
+    fixture
+        .handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: deleted })
+        .unwrap();
+
+    fixture.due();
+    fixture.assert_went_on(&firing);
+    let replacement = channel();
+    assert_ne!(replacement, deleted);
+    let registry = fixture.handle.0.registry.lock().unwrap();
+    assert_eq!(
+        registry.automation(fixture.automation.id).unwrap().channel,
+        Some(replacement)
+    );
+    assert!(registry.model().unwrap().channel(replacement).is_some());
+}
+
+/// Runs don't advance an automation's lifecycle, so two notices in a row are
+/// about the same point in it. The second is shown all the same.
+#[test]
+fn a_second_cause_is_notified_after_the_first_has_passed() {
+    if isolated("host::automations::broker::account_tests::a_second_cause_is_notified_after_the_first_has_passed").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    let registry = fixture.handle.0.registry.clone();
+    let (notifications, mut journal) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("notices.sqlite3"))
+            .unwrap();
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let firing = fixture.fire();
+    fixture.handle.tick(&fixture.host).unwrap();
+    let signed_out = journal
+        .commit_next_automation(&registry)
+        .unwrap()
+        .expect("the reader is told to sign in");
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert_eq!(fixture.untold(), None);
+    journal.reconcile_automations(&registry).unwrap();
+    assert!(!journal.list().unwrap()[0].acknowledged);
+
+    // It is signed in again, and then something else stops the run.
+    registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_run BEFORE INSERT ON main.agent_runs
+             BEGIN SELECT RAISE(ABORT, 'another cause'); END;",
+        )
+        .unwrap();
+    fixture.has_room(default);
+    let handle = by_hand(&fixture.host, &fixture.root);
+    handle.tick(&fixture.host).unwrap();
+    assert_eq!(fixture.saved(&firing).retry_cause(), Some("another cause"));
+    registry
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute("UPDATE automation_sign_in_waits SET since_ms = 1", [])
+        .unwrap();
+    handle.tick(&fixture.host).unwrap();
+    assert!(
+        journal.pending_events().is_empty(),
+        "the first is withdrawn before the next is sent"
+    );
+    journal.reconcile_automations(&registry).unwrap();
+    assert!(journal.list().unwrap()[0].acknowledged);
+
+    handle.tick(&fixture.host).unwrap();
+    let refused = journal
+        .commit_next_automation(&registry)
+        .unwrap()
+        .expect("the reader is told of the second cause");
+    assert_eq!(refused.event.target, signed_out.event.target);
+    assert_ne!(refused.event.evidence, signed_out.event.evidence);
+    handle.tick(&fixture.host).unwrap();
+    assert_eq!(fixture.untold(), None);
+    journal.reconcile_automations(&registry).unwrap();
+    let notices = journal.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].event, refused.event);
+    assert!(!notices[0].acknowledged);
 }
 
 /// Nothing was sent under the account it couldn't start on, so the same run

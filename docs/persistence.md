@@ -704,13 +704,21 @@ stores, so an old copy can never feed a later upgrade or seed.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for
   an account to be signed in, and `automation_sign_in_notices`, the notice sent
   for each such account, so that many runs waiting for one account make one
-  notice, also over a restart. The 70 → 69 step drops both tables. The runs
+  notice, also over a restart. Both also keep the runs refused before they had
+  an agent, by automation and reason in place of the account. The 70 → 69 step
+  drops both tables, and any pending notice of a chat that couldn't be closed,
+  which an older daemon refuses to read. The runs
   stay, and an older daemon starts those yet to start as if they had waited for
   an agent slot.
 - An added field needs no step: a reader skips it. An automation's
   `account_chosen`, whether someone chose the account it names, is absent from
   definitions saved before it was kept, and an older daemon drops it from those
-  it saves. Without it, runs hold to that account as they did before. Protocol
+  it saves. It saves an automation each time it starts a run, so after going
+  back a release, one run is enough to lose the choice. Without it, an
+  automation that names the default account counts as saved before: once
+  updated again, its runs may move to another account while that one can't take
+  them, until someone chooses the account again. On any other account, runs
+  hold to it as they did before. Protocol
   326's
   `chat::Request::subject` is stored only in JSON (settled permission prompts,
   final chat snapshots), and its `Command::RevisePlan` is never stored, so 325

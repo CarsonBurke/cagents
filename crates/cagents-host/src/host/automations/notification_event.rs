@@ -32,6 +32,7 @@ fn event(
                 | LifecycleCause::ProjectUnavailable
                 | LifecycleCause::PrecheckInterrupted
                 | LifecycleCause::PrecheckPaused
+                | LifecycleCause::ReleaseBlocked
         )
         || evidence_key
             != format!(
@@ -48,7 +49,7 @@ fn event(
             conversation,
             // This is a fixed cause, never the precheck's raw diagnostic,
             // command, prompt, account, or execution directory.
-            preview: presentation::plain_preview(lifecycle.cause.label()),
+            preview: presentation::plain_preview(preview(lifecycle.cause)),
             request: None,
         });
     let event = Event {
@@ -72,6 +73,17 @@ fn event(
     };
     event.validate()?;
     Ok(event)
+}
+
+/// What the notice says: the cause, and what to do where the cause alone
+/// doesn't tell.
+fn preview(cause: LifecycleCause) -> &'static str {
+    match cause {
+        LifecycleCause::ReleaseBlocked => {
+            "Its last run is over, but the chat is still open. End that chat, then enable the automation again."
+        }
+        cause => cause.label(),
+    }
 }
 
 #[cfg(test)]
@@ -108,6 +120,7 @@ mod tests {
             (LifecycleCause::ProjectUnavailable, false),
             (LifecycleCause::PrecheckInterrupted, true),
             (LifecycleCause::PrecheckPaused, false),
+            (LifecycleCause::ReleaseBlocked, true),
         ] {
             let lifecycle = receipt(cause, blocked);
             let name = format!("Private fixture\u{1b}\n{}", "長".repeat(300));
@@ -137,7 +150,7 @@ mod tests {
             let content = built.content.as_ref().unwrap();
             assert!(content.conversation.chars().count() <= presentation::TITLE_LIMIT);
             assert!(!content.conversation.chars().any(char::is_control));
-            assert_eq!(content.preview, cause.label());
+            assert_eq!(content.preview, preview(cause));
             assert!(content.request.is_none());
             // Mirror the existing journal preview opt-out boundary. This is a
             // payload privacy oracle, not a desktop-delivery assertion.
@@ -162,7 +175,7 @@ mod tests {
             LifecycleCause::Enabled,
             LifecycleCause::Removed,
             LifecycleCause::RunInterrupted,
-            LifecycleCause::ReleaseBlocked,
+            LifecycleCause::ReleaseRecovered,
             LifecycleCause::PrecheckRecovered,
         ] {
             let lifecycle = LifecycleEvent {

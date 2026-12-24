@@ -1304,7 +1304,9 @@ themselves when one of them was chosen or still has to be.
 
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
-of usage or signed out, and an account set for the project is always used.
+of usage or signed out. If an account is set for the project, every new chat
+uses that one. With **Continue in the same chat**, the chat that is already
+there keeps the account it is on.
 Choose an account to keep every run on it. An automation saved before Auto was
 offered works as it did: on your default account, a run may move to another
 while that one can't take it, and on any other account it waits. A line under
@@ -1388,7 +1390,11 @@ wherever it was stopped, and says what for:
 A run that could not start at all, with nothing sent to its agent, reads
 **Trying again** with the reason. It is tried again after 15 seconds, then after
 1, 5 and 15 minutes, and fails if none of those works. A run whose chat is
-busy with other work asks once a minute until it is free.
+busy with other work asks once a minute until it is free. So does a run refused
+before it was given an agent: it starts by itself once it can, or ends when you
+cancel it. If the same reason holds for a minute, you get one notification. A
+run that never could start, such as one whose instructions are too long, fails
+and pauses the automation, also with a notification.
 
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new

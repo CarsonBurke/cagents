@@ -854,18 +854,18 @@ impl Registry {
             return Err("The run changed before cancellation; inspect its current state".into());
         }
         if firing.awaits_start() {
+            // What it waited for is only told while it waits.
+            let cancelled = match firing.waits_for() {
+                Some(crate::automations::AWAITING_USAGE) => "Cancelled while waiting for usage",
+                Some(crate::automations::AWAITING_SIGN_IN) => {
+                    "Cancelled while waiting for a sign-in"
+                }
+                Some(crate::automations::AWAITING_RETRY) => "Cancelled before it could start",
+                _ => "Cancelled while waiting for an agent slot",
+            };
             firing.state = FiringState::Cancelled;
             firing.finished_ms = Some(now_ms);
-            firing.diagnostic = Some(
-                match firing.waits_for() {
-                    Some(crate::automations::AWAITING_USAGE) => "Cancelled while waiting for usage",
-                    Some(crate::automations::AWAITING_SIGN_IN) => {
-                        "Cancelled while waiting for a sign-in"
-                    }
-                    _ => "Cancelled while waiting for an agent slot",
-                }
-                .into(),
-            );
+            firing.diagnostic = Some(cancelled.into());
             automation.active_firing = None;
             automation.updated_ms = now_ms;
             write_firing(&tx, &firing)?;
@@ -1421,7 +1421,9 @@ impl Registry {
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled {
             return Ok(());
         }
-        automation.blocked = Some(diagnostic);
+        // One blocked already, by a run nobody knows the outcome of or by this
+        // in other words, has told the reader.
+        let told = automation.blocked.replace(diagnostic).is_some();
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1432,6 +1434,14 @@ impl Registry {
             LifecycleCause::ReleaseBlocked,
             Some(firing.id),
         )?;
+        if !told {
+            automation_notifications::queue(
+                &tx,
+                &automation,
+                LifecycleCause::ReleaseBlocked,
+                Some(firing.id),
+            )?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -3082,8 +3092,8 @@ impl Registry {
     /// Whether asking again for a waiting firing's agent slot would change
     /// it: a slot is free for its automation, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
-    /// scheduler can ask on every wake. It neither notices what would fail
-    /// the firing outright, such as a reused agent left with an interrupted
+    /// scheduler can ask on every wake. It neither notices what else would
+    /// refuse the firing, such as a reused agent left with an interrupted
     /// run, nor refreshes the counts in the firing's details; asking again
     /// on the scheduler's timer does both.
     pub(crate) fn automation_slot_retry_due(
@@ -3100,9 +3110,10 @@ impl Registry {
             return Ok(true);
         }
         let origin = crate::agent_execution::Origin::Automation { id: automation.id };
-        // Only the scheduler's timer asks whether an account is usable again.
+        // Only the scheduler's timer asks whether an account is usable again,
+        // or whether what refused the run has passed.
         Ok(check_capacity
-            && firing.waits_for_account().is_none()
+            && firing.waits_for() == Some(crate::automations::AWAITING_AGENT_SLOT)
             && !super::execution::limit_reached(&self.db, &origin, self.concurrency())?)
     }
 
@@ -3283,16 +3294,7 @@ fn accept_firing(
     {
         automation.reuse_agent = None;
     }
-    if let Some(channel) = automation.channel
-        && !channel_in_project(tx, channel, &definition.agent.target.repository)?
-    {
-        automation.channel = None;
-    }
-    // A channel it already keeps takes the place of the approved one.
-    let launch = match automation.channel {
-        Some(_) => definition.agent.clone(),
-        None => launch_spec(tx, definition)?,
-    };
+    let launch = open_launch(tx, automation, definition)?;
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent
     {
@@ -3360,6 +3362,13 @@ fn accept_firing(
         prompt,
         idempotency_key: key.to_owned(),
     };
+    // One that no later try could change, a prompt too long with what its
+    // event said for one, isn't tried again.
+    if let Err(why) = request.validate() {
+        let pause = !definition.when.answers_prompts();
+        refuse_start(tx, automation, firing, why, pause, now_ms)?;
+        return Ok(None);
+    }
     // Failure must leave a useful firing record without leaving a half-created
     // agent/channel. Acceptance's normal caller rolls back its whole tx; here
     // a savepoint keeps that same guarantee inside the firing transaction.
@@ -3387,24 +3396,8 @@ fn accept_firing(
     })();
     match accepted {
         Ok((accepted, rehomed)) => {
-            if (creates_agent || rehomed)
-                && automation.channel.is_none()
-                && let Some(channel) = accepted.agent.channel()
-            {
-                // Naming is a user choice, independent of the execution prompt.
-                // Only initialize the owned channel: subsequent firings and
-                // automation renames preserve any separately chosen title. A
-                // worktree's channel is shared and keeps its branch's name.
-                tx.execute(
-                    "UPDATE channels SET title = ?2, title_source = ?3
-                     WHERE id = ?1 AND checkout IS NULL",
-                    params![
-                        channel.to_string(),
-                        workspace_title(&automation.definition.name),
-                        crate::model::ChannelTitleSource::Manual as i64,
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
+            if creates_agent || rehomed {
+                keep_channel(tx, automation, &accepted.agent)?;
             }
             let auto_open =
                 automation.definition.visibility.unwrap_or_default() == Visibility::Headfull;
@@ -3432,9 +3425,6 @@ fn accept_firing(
             };
             firing.state = FiringState::Accepted;
             firing.diagnostic = waited.then(|| SLOT_WAITED.into());
-            if creates_agent || rehomed {
-                automation.channel = accepted.agent.channel();
-            }
             if definition.session_mode == SessionMode::Reuse {
                 automation.reuse_agent = Some(accepted.agent.id);
             }
@@ -3456,6 +3446,15 @@ fn accept_firing(
                 }
                 error => error.to_string(),
             };
+            // The savepoint took back all there was, so nothing was sent and
+            // the same firing is tried again, for a merge its only one. A
+            // person may answer a prompt instead of waiting for its run.
+            if !definition.when.answers_prompts() {
+                super::automation_sign_ins::start_refused(tx, firing, &diagnostic, now_ms)?;
+                firing.state = FiringState::Accepted;
+                firing.diagnostic = Some(unsent::tried_again(&diagnostic));
+                return Ok(None);
+            }
             firing.state = FiringState::Failed;
             firing.finished_ms = Some(now_ms);
             crate::agent_execution::truncate(
@@ -3467,6 +3466,54 @@ fn accept_firing(
             Ok(None)
         }
     }
+}
+
+/// How `automation` starts an agent as `definition` has it now, once it has
+/// let go of a channel that is gone. A channel it still keeps takes the place
+/// of the approved one.
+fn open_launch(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    definition: &Definition,
+) -> Result<crate::agent_execution::Spec, String> {
+    if let Some(channel) = automation.channel
+        && !channel_in_project(tx, channel, &definition.agent.target.repository)?
+    {
+        automation.channel = None;
+    }
+    match automation.channel {
+        Some(_) => Ok(definition.agent.clone()),
+        None => launch_spec(tx, definition),
+    }
+}
+
+/// Has the later runs of `automation` stay in the channel `agent` was just
+/// placed in.
+fn keep_channel(
+    tx: &Transaction<'_>,
+    automation: &mut Automation,
+    agent: &crate::agent_execution::Agent,
+) -> Result<(), String> {
+    if automation.channel.is_none()
+        && let Some(channel) = agent.channel()
+    {
+        // Naming is a user choice, independent of the execution prompt.
+        // Only initialize the owned channel: subsequent firings and
+        // automation renames preserve any separately chosen title. A
+        // worktree's channel is shared and keeps its branch's name.
+        tx.execute(
+            "UPDATE channels SET title = ?2, title_source = ?3
+             WHERE id = ?1 AND checkout IS NULL",
+            params![
+                channel.to_string(),
+                workspace_title(&automation.definition.name),
+                crate::model::ChannelTitleSource::Manual as i64,
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    automation.channel = agent.channel();
+    Ok(())
 }
 
 /// Fails a firing before anything is created for it and, with `pause`, pauses

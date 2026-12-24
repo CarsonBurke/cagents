@@ -756,7 +756,7 @@ mod tests {
         };
         assert_eq!(
             detail_human(&succeeded, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tSucceeded\nAll checks passed"
+            "00000000-0000-0000-0000-000000000001\tFinished\nAll checks passed"
         );
         let routed = Firing {
             account: Some(cagents::automations::RunAccount {
@@ -768,7 +768,7 @@ mod tests {
         };
         assert_eq!(
             detail_human(&routed, Some(&result), 120_000),
-            "00000000-0000-0000-0000-000000000001\tSucceeded\nRan on claude/system, the default account for its project.\nAll checks passed"
+            "00000000-0000-0000-0000-000000000001\tFinished\nRan on claude/system, the default account for its project.\nAll checks passed"
         );
     }
 
