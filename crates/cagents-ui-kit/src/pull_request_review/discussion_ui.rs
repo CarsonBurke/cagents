@@ -1811,9 +1811,14 @@ impl State {
         )
     }
 
-    /// Moves the keyboard to the comment being written beside the code.
-    fn focus_composer(&self) -> ActionTask {
+    /// Moves the keyboard to the comment being written beside the code, which
+    /// goes back from its preview to be written, and scrolls to it.
+    fn focus_composer(&mut self) -> ActionTask {
+        if let Some(composer) = &mut self.discussion.composer {
+            composer.preview = false;
+        }
         iced::widget::operation::focus(self.question_ids.composer.clone())
+            .chain(crate::interaction::reveal_focused())
     }
 
     /// Moves the keyboard to where `question` opens.
@@ -2519,7 +2524,16 @@ impl State {
             rows.push(
                 widget::row::with_children(vec![
                     if enabled {
-                        crate::interaction::tooltip(commit, SEND_KEYS)
+                        let posts = !editing && !has_pending_review;
+                        let what = if posts {
+                            "Posts to GitHub now"
+                        } else {
+                            "Saves it in your pending review"
+                        };
+                        crate::interaction::tooltip(
+                            commit,
+                            crate::interaction::RichTip::new(what).shortcut(SEND_KEYS),
+                        )
                     } else {
                         self.read_only_reason(commit)
                     },
