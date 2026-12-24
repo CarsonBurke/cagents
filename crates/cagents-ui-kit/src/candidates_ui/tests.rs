@@ -1601,8 +1601,11 @@ fn a_look_that_was_not_kept_leaves_the_work_unread() {
     assert!(unread(&state).is_empty(), "the later look stands");
 
     let effects = state.update(Action::LookKept(Err("gone".into())));
-    assert!(matches!(effects[..], [Effect::List(..)]), "{effects:?}");
-    read_looks(&mut state, Vec::new(), unopened());
+    let [Effect::List(ticket, _)] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let listed = Listed::new(Vec::new(), Vec::new(), None).with_looks(Some(unopened()));
+    state.update(Action::Listed(ticket, Ok(Some(listed))));
     assert_eq!(unread(&state), ["First"]);
 }
 
