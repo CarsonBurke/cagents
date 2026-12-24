@@ -1757,7 +1757,7 @@ impl Codex {
                 // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
-                    self.outage_turn_ended(turn_id, &turn["status"], &mut step);
+                    self.outage_unanswered(Some(turn_id), &mut step);
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -1825,7 +1825,7 @@ impl Codex {
                 let done = method == "item/completed";
                 if params["item"]["type"] == "userMessage" {
                     self.submissions.recorded(&params["item"]);
-                } else if !done {
+                } else if !done && outage::from_model(&params["item"]) {
                     self.model_answered(params, &mut step);
                 }
                 if thread.is_some()

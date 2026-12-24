@@ -85,15 +85,36 @@ impl Codex {
         }
     }
 
-    /// `turn` ended with `status`, so nothing in it is reconnecting any more.
-    pub(super) fn outage_turn_ended(&mut self, turn: &str, status: &Value, step: &mut Step) {
-        if let Some(mut outage) = self.outage.take_if(|outage| outage.turn == turn) {
-            step.events.extend(outage.ended(if status == "completed" {
-                "Reconnected"
-            } else {
-                "Lost the connection"
-            }));
+    /// `turn` ended, or with none the whole thread did, so nothing in it is
+    /// reconnecting any more, and the model didn't answer.
+    pub(super) fn outage_unanswered(&mut self, turn: Option<&str>, step: &mut Step) {
+        if let Some(mut outage) = self
+            .outage
+            .take_if(|outage| turn.is_none_or(|turn| outage.turn == turn))
+        {
+            step.events.extend(outage.ended("Lost the connection"));
         }
+    }
+}
+
+/// Whether the model's stream starts `item`. Codex starts others by itself
+/// while the connection is down, such as a subagent's news in its parent's
+/// turn, and a command the person ran.
+pub(super) fn from_model(item: &Value) -> bool {
+    match item["type"].as_str() {
+        Some("commandExecution") => item["source"] != "userShell",
+        Some(
+            "agentMessage"
+            | "reasoning"
+            | "plan"
+            | "fileChange"
+            | "mcpToolCall"
+            | "dynamicToolCall"
+            | "collabAgentToolCall"
+            | "webSearch"
+            | "imageGeneration",
+        ) => true,
+        _ => false,
     }
 }
 

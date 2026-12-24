@@ -2071,6 +2071,7 @@ impl Codex {
         }
         self.submissions = Default::default();
         self.stop_active_items(step);
+        self.outage_unanswered(None, step);
         self.compaction_starting = false;
         if scoped
             && self

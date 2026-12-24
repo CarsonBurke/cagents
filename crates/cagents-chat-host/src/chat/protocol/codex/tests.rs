@@ -3153,11 +3153,32 @@ fn the_attempts_of_one_outage_share_a_row_that_says_what_went_wrong() {
     assert!(ended(&adapter.receive(delta.clone()).unwrap()).is_empty());
     assert_eq!(row(&mut adapter, "turn", "4/5"), first);
 
+    // What Codex starts by itself is no answer.
+    for item in [
+        json!({"type":"subAgentActivity","id":"subagent-completed-1","kind":"completed","agentThreadId":"child","agentPath":"/root/review"}),
+        json!({"type":"commandExecution","id":"typed","command":"ls","cwd":"/work","source":"userShell","status":"inProgress","commandActions":[]}),
+    ] {
+        let started = adapter
+            .receive(json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn","startedAtMs":1,"item":item}}))
+            .unwrap();
+        assert!(ended(&started).is_empty());
+    }
+
     // A later request has a count of its own.
     adapter.receive(delta).unwrap();
     let second = row(&mut adapter, "turn", "1/5");
     assert_ne!(second, first);
     assert_ne!(row(&mut adapter, "next-turn", "2/5"), second);
+
+    // The thread goes away before the model answers.
+    let closed = adapter
+        .receive(json!({"method":"thread/closed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(closed.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { content: ItemContent::Delivery { summary, .. }, .. })
+            if summary == "Lost the connection"
+    )));
 }
 
 #[test]
@@ -3222,14 +3243,9 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
 #[test]
 fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
     let retry = "Reconnecting... 1/2";
-    for (outcome, status, detail, ended) in [
-        ("completed", ToolStatus::Succeeded, "", "Reconnected"),
-        (
-            "failed",
-            ToolStatus::Failed,
-            "Turn failed",
-            "Lost the connection",
-        ),
+    for (outcome, status, detail) in [
+        ("completed", ToolStatus::Succeeded, ""),
+        ("failed", ToolStatus::Failed, "Turn failed"),
     ] {
         let (parent, mut frames) = child_error_runtime_fixture();
         frames.push(json!({"method":"error","params":{"threadId":"child-thread","turnId":"child-turn","willRetry":true,"error":{"message":retry}}}));
@@ -3251,7 +3267,7 @@ fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
         assert_eq!(child.status, status);
         assert_eq!(child.detail, detail);
         assert_eq!(child.items.len(), 2);
-        assert_retry_notice(&child.items[1], ended, "");
+        assert_retry_notice(&child.items[1], "Lost the connection", "");
     }
 }
 
