@@ -8,7 +8,7 @@ mod support;
 
 use std::time::Duration;
 
-use cagents_browser::protocol::{Event, MouseButton, Pointer, Request};
+use cagents_browser::protocol::{Event, Modifiers, MouseButton, Pointer, Request};
 use support::{Host, PANE};
 
 /// A word to select over a field that says what it holds, emptied by a click.
@@ -19,6 +19,16 @@ const FIELD: &str = "<title>field</title><style>* { margin: 0; font-size: 40px }
     field.addEventListener('mousedown', () => { field.value = ''; });\
     field.addEventListener('input',\
       () => { document.title = `holds ${field.value}`; });\
+    </script>";
+
+/// A field that says when it has focus, and what a paste into it brought.
+const PASTED: &str = "<title>field</title><style>* { margin: 0; font-size: 40px }\
+    textarea { width: 390px; height: 150px }</style><textarea></textarea><script>\
+    const field = document.querySelector('textarea');\
+    field.addEventListener('focus', () => { document.title = 'focused'; });\
+    field.addEventListener('paste', (event) => {\
+      document.title = `heard ${event.clipboardData.getData('text/plain')}`;\
+    });\
     </script>";
 
 /// A link, and how long after a middle click on it the next press came.
@@ -124,6 +134,59 @@ fn selected_text_is_the_primary_selection_and_a_middle_click_pastes_it() {
         held.push(text);
     }
     panic!("the key never landed after the pasted text: {held:?}");
+}
+
+/// A paste key is a paste the page hears of, with the system's text, also once
+/// a click has moved the focus: an editor formats or refuses it there.
+#[test]
+fn a_paste_key_after_a_click_is_a_paste_the_page_hears() {
+    let base = support::serve(|_| PASTED.into());
+    let host = Host::start("paste-key");
+    host.open(base, None);
+    host.send(Request::SetFocus {
+        pane: PANE,
+        focused: true,
+    });
+    until_heard(
+        &host,
+        || click(&host, 100.0, 50.0, MouseButton::Left),
+        |event| match event {
+            Event::Title {
+                title: Some(title), ..
+            } if title == "focused" => Some(()),
+            _ => None,
+        },
+    );
+    for pressed in [true, false] {
+        host.send(Request::Key {
+            pane: PANE,
+            pressed,
+            key: "v".into(),
+            code: "KeyV".into(),
+            location: Default::default(),
+            modifiers: Modifiers {
+                control: pressed,
+                ..Default::default()
+            },
+            repeat: false,
+        });
+    }
+    let heard = host.within(Duration::from_secs(5), |event| match event {
+        Event::ClipboardRead { id, primary, .. } => {
+            assert!(!primary, "it asked for the primary selection");
+            host.send(Request::Paste {
+                pane: PANE,
+                id: *id,
+                text: Some("from elsewhere".into()),
+            });
+            None
+        }
+        Event::Title {
+            title: Some(title), ..
+        } if title.starts_with("heard") => Some(title.clone()),
+        _ => None,
+    });
+    assert_eq!(heard.as_deref(), Some("heard from elsewhere"));
 }
 
 /// Input after a middle click waits for its paste, but not where there is
