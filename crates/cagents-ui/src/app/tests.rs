@@ -7514,6 +7514,58 @@ fn a_terminal_whose_connection_ended_raises_no_visibility_notice() {
     );
 }
 
+/// Hiding the panes for another strip hides every terminal still shown,
+/// whether or not the strip counts it as on screen, as the switcher's preview
+/// isn't, and leaves one already hidden as it was. Showing the strip
+/// again shows only its own pane.
+#[test]
+fn hiding_for_another_strip_hides_every_terminal_still_shown() {
+    use crate::terminal_ipc::TerminalVisibility;
+
+    let (mut app, on_screen, directory) = live_agent_app("sh");
+    let mut others = Vec::new();
+    for _ in 0..2 {
+        let state = terminal_card_state();
+        let card = state.id;
+        let CardKind::Terminal(session) = &state.kind else {
+            unreachable!();
+        };
+        app.cards.insert(
+            card,
+            CardRuntime::Terminal(unconnected_surface(directory.path(), session.id)),
+        );
+        Arc::make_mut(&mut app.durable).cards.push(state);
+        others.push(card);
+    }
+    app.index_cards();
+    app.register_presence(on_screen, Exposure::Visible, Residency::Hot);
+    let [previewed, hidden] = others[..] else {
+        unreachable!();
+    };
+    let Some(CardRuntime::Terminal(surface)) = app.cards.get(&hidden) else {
+        unreachable!();
+    };
+    surface.hide().unwrap();
+    for card in [on_screen, previewed] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Visible);
+    }
+
+    app.apply_workspace_surface_visibility(false);
+    for card in [on_screen, previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+    assert!(app.status.is_none());
+
+    app.apply_workspace_surface_visibility(true);
+    assert_eq!(
+        surface_visibility(&app, on_screen),
+        TerminalVisibility::Visible
+    );
+    for card in [previewed, hidden] {
+        assert_eq!(surface_visibility(&app, card), TerminalVisibility::Hidden);
+    }
+}
+
 /// A visibility failure names the same pane however the runtimes happen
 /// to be stored, says how many others failed with it, and reports the
 /// panes left showing stale content ahead of those left updating.

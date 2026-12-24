@@ -1556,7 +1556,15 @@ impl HostedTerminalHandle {
         self.try_command(ClientCommand::CopySelection { request, selection })
     }
 
+    /// Tells the daemon this view is out of sight. A view already hidden says
+    /// nothing: the daemon was told, or is when the connection next attaches.
+    /// One whose hide was refused is still visible here, so it is tried again.
     pub fn hide(&self) -> Result<(), TerminalSendError> {
+        if self.inner.published.desired_visibility() == TerminalVisibility::Hidden
+            && !self.inner.stop.is_requested()
+        {
+            return Ok(());
+        }
         self.try_command(ClientCommand::Visibility(TerminalVisibility::Hidden))?;
         self.inner.published.set_visible(false);
         Ok(())
