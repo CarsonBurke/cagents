@@ -69,10 +69,16 @@ pub(super) fn launch_description<'a>(
         });
     }
     lines.extend([
-        if definition.when.stewards() {
-            format!("Runs in: Each item's worktree, or {place}")
-        } else {
-            format!("Runs in: {place}")
+        match &definition.when {
+            // As the automation's page says it.
+            When::StewardQueue { scope, .. } => format!(
+                "Runs in: Each item's worktree. One without a worktree runs in {place}{}",
+                match scope {
+                    PromptScope::Everywhere => ", or in its own project's folder",
+                    PromptScope::Project => "",
+                }
+            ),
+            _ => format!("Runs in: {place}"),
         },
         format!(
             "Agent: {}{} · Account: {account}",

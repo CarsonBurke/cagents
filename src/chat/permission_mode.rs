@@ -72,6 +72,10 @@ pub fn unattended_modes(provider: Provider) -> Vec<String> {
                 .iter()
                 .map(|mode| (*mode).to_owned()),
         ),
+        // It goes on without what its settings don't allow.
+        Provider::Muse if !modes.iter().any(|mode| mode == "dontAsk") => {
+            modes.push("dontAsk".into());
+        }
         _ => {}
     }
     modes.retain(|mode| provider.check_permission_mode(mode).is_ok());
