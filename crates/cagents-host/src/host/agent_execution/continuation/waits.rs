@@ -1054,23 +1054,19 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     })?;
     left.insert(on.clone());
     left.extend(barred.iter().map(Account::id));
-    let Ok(selected) = accounts.decide(&account_selection::Work::GoOn {
-        provider,
-        left: &left,
-        model,
-        reasoning_effort: effort,
-    }) else {
-        return Ok(false);
-    };
     // Close to the reset, an agent isn't moved by an old reading alone.
     let near = waits
         .until_ms
         .is_some_and(|until| until <= after(accounts.now(), NEAR_RESET));
-    let old = || {
-        let key = selected.account.cache_key();
-        key.is_some_and(|key| !accounts.freshly_read(&key))
-    };
-    Ok(wait.run.is_none() || !near || !old())
+    let accounts = accounts.unattended(wait.run.is_some() && !near);
+    Ok(accounts
+        .decide(&account_selection::Work::GoOn {
+            provider,
+            left: &left,
+            model,
+            reasoning_effort: effort,
+        })
+        .is_ok())
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old

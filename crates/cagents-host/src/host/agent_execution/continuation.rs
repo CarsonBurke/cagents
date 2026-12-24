@@ -1478,47 +1478,48 @@ impl<'a> Attempt<'a> {
             })?;
             left.extend(current.as_ref().map(Account::id));
             left.extend(barred.iter().map(Account::id));
-            let mut unread = None;
-            if let Some(current) = current.as_ref().filter(|_| !own) {
+            // The account to go on under, and whether only an old reading says
+            // it has room, which counts for work that runs `unattended`.
+            let pick = |unattended| {
+                let current = current.as_ref().filter(|_| !own)?;
                 let work = account_selection::Work::GoOn {
                     provider,
                     left: &left,
                     model,
                     reasoning_effort: effort,
                 };
-                if let Ok(account_selection::Taken {
+                let account_selection::Taken {
                     account,
                     score,
                     accounts,
                     reservation,
-                }) = account_selection::take(self.host, &work, unattended)
-                {
-                    let notice = notice(
-                        accounts.label(&account),
-                        accounts.label(current),
-                        automation.map_or(Cause::Usage, |automation| automation.cause),
-                        own_back.and_then(|at| i64::try_from(at / 1000).ok()),
-                        &Calendar::now(),
-                    );
-                    let old = account
-                        .cache_key()
-                        .is_some_and(|key| !accounts.freshly_read(&key));
-                    let choice = Choice {
-                        account,
-                        left: current.id(),
-                        back: own_back,
-                        notice,
-                        score,
-                        reservation,
-                    };
-                    // One chosen by an old reading is read again first.
-                    if unattended && old {
-                        unread = Some(choice);
-                    } else {
-                        return Ok(Go::Elsewhere(choice));
-                    }
-                }
-            }
+                } = account_selection::take(self.host, &work, unattended).ok()?;
+                let notice = notice(
+                    accounts.label(&account),
+                    accounts.label(current),
+                    automation.map_or(Cause::Usage, |automation| automation.cause),
+                    own_back.and_then(|at| i64::try_from(at / 1000).ok()),
+                    &Calendar::now(),
+                );
+                let old = account
+                    .cache_key()
+                    .is_some_and(|key| !accounts.freshly_read(&key));
+                let choice = Choice {
+                    account,
+                    left: current.id(),
+                    back: own_back,
+                    notice,
+                    score,
+                    reservation,
+                };
+                Some((choice, old))
+            };
+            let unread = match pick(unattended) {
+                // One chosen by an old reading is read again first.
+                Some((choice, true)) if unattended => Some(choice),
+                Some((choice, _)) => return Ok(Go::Elsewhere(choice)),
+                None => None,
+            };
             if refreshed.is_none() {
                 let since = since.filter(|_| unread.is_none());
                 let elsewhere = (!own)
@@ -1561,8 +1562,16 @@ impl<'a> Attempt<'a> {
             let near = first
                 .as_ref()
                 .is_some_and(|(at, _)| *at <= after(accounts.now(), NEAR_RESET));
-            if let Some(choice) = unread.filter(|_| self.begin.pressed || !near) {
-                return Ok(Go::Elsewhere(choice));
+            if let Some(choice) = unread {
+                if self.begin.pressed || !near {
+                    return Ok(Go::Elsewhere(choice));
+                }
+                // This close to the reset, only an account whose reading is
+                // current is worth the move.
+                drop(choice);
+                if let Some((choice, _)) = pick(false) {
+                    return Ok(Go::Elsewhere(choice));
+                }
             }
             let (until_ms, account) = first.map_or_else(
                 || (None, current.as_ref().filter(|_| own).map(Account::id)),

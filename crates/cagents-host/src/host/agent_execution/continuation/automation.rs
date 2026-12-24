@@ -290,7 +290,12 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
         ),
     };
     let mut why = stop.waiting(Run::New);
-    let room_elsewhere = !barred.is_empty() && elsewhere(&BTreeSet::from([account.id()])).is_some();
+    // An old reading may place a run, but doesn't tell the person of room now.
+    let room_elsewhere = !barred.is_empty()
+        && elsewhere(&BTreeSet::from([account.id()])).is_some_and(|selected| {
+            let key = selected.account.cache_key();
+            key.is_some_and(|key| accounts.freshly_read(&key))
+        });
     if room_elsewhere && accounts.may_route(Some(&spec.target.repository), spec.provider) {
         why.push_str(
             " To use an account with room now, press Cancel run, choose Auto as the automation's account, then press Run now.",

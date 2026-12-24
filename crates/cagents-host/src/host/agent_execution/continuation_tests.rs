@@ -3303,6 +3303,28 @@ fn an_agents_run_waits_for_a_near_reset_before_an_account_read_long_ago() {
     assert_eq!(waits_for.account, Some(agent.chat.accounts.default.id()));
 }
 
+/// The account read long ago would come first, but isn't worth the move this
+/// close to the reset. The nearly spent one is, since it was read just now.
+#[test]
+fn an_agents_run_near_a_reset_goes_on_under_an_account_read_just_now() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_run_near_a_reset_goes_on_under_an_account_read_just_now").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent.chat.read_long_ago(now() / 1_000 * 1_000 + 600_000);
+    let read_now = agent.chat.accounts.another();
+    agent.chat.accounts.keep(&read_now, UsageStatus::Ok, 0.98);
+    let run = agent.submit("USAGE_LIMIT");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let home = read_now.resolved_home().unwrap();
+    let running = agent.chat.running();
+    let [(_, at)] = running.as_slice() else {
+        panic!("one process runs the conversation: {running:?}");
+    };
+    assert_eq!(at, home.to_str().unwrap());
+}
+
 /// Nothing holds the decision back here, so it may be made before the run's
 /// end is recorded.
 #[test]

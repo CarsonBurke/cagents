@@ -1633,39 +1633,44 @@ pub(in crate::host) mod tests {
 
         pub(in crate::host) fn of(provider: Provider) -> Self {
             let now = super::super::now();
-            let homes = Homes::installation().unwrap();
-            let register = || {
-                let key = uuid::Uuid::new_v4();
-                let path = homes.path(provider, key);
-                std::fs::create_dir_all(&path).unwrap();
-                Store::installation()
-                    .unwrap()
-                    .update(|registry| {
-                        registry
-                            .register(
-                                Registered {
-                                    key,
-                                    provider,
-                                    linked_home: None,
-                                    label: None,
-                                    email: Some(format!("{key}@example.invalid")),
-                                    organization: None,
-                                    added_at: now,
-                                },
-                                &[],
-                            )
-                            .unwrap();
-                    })
-                    .unwrap();
-                Account::managed(provider, key, path)
-            };
             let accounts = Self {
                 now,
-                default: register(),
-                other: register(),
+                default: Self::register(provider, now),
+                other: Self::register(provider, now),
             };
             accounts.edit(|registry| registry.set_default(&accounts.default));
             accounts
+        }
+
+        /// One more account of the same provider.
+        pub(in crate::host) fn another(&self) -> Account {
+            Self::register(self.default.provider, self.now)
+        }
+
+        fn register(provider: Provider, now: u64) -> Account {
+            let key = uuid::Uuid::new_v4();
+            let path = Homes::installation().unwrap().path(provider, key);
+            std::fs::create_dir_all(&path).unwrap();
+            Store::installation()
+                .unwrap()
+                .update(|registry| {
+                    registry
+                        .register(
+                            Registered {
+                                key,
+                                provider,
+                                linked_home: None,
+                                label: None,
+                                email: Some(format!("{key}@example.invalid")),
+                                organization: None,
+                                added_at: now,
+                            },
+                            &[],
+                        )
+                        .unwrap();
+                })
+                .unwrap();
+            Account::managed(provider, key, path)
         }
 
         pub(in crate::host) fn edit(&self, change: impl FnOnce(&mut Registry)) {

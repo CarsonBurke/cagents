@@ -1903,6 +1903,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     };
+    // Before anything that starts work: it goes by what these say.
+    agent_execution::account_selection::recall_reported_limits(&host);
     let mut automation_broker = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -1948,7 +1950,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .inspect_err(|error| tracing::warn!(%error, "merged worktree alerts are unavailable"))
             .ok()
     };
-    agent_execution::account_selection::recall_reported_limits(&host);
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
