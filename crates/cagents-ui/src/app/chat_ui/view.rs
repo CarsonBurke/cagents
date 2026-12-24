@@ -1488,14 +1488,24 @@ fn composer_trailing(
         .collect()
 }
 
+/// What sending in [`PromptMode::Queue`] is called: the message goes once the
+/// turn is done, or, where that is what the turn is doing, has stopped.
+fn queue_verb(stopping: bool) -> &'static str {
+    if stopping {
+        "Send once it has stopped"
+    } else {
+        "Send when it's done"
+    }
+}
+
 /// What an empty composer says it is for, when Enter would send in `mode`
-/// and the conversation is `busy` or not.
-fn composer_placeholder(mode: Option<PromptMode>, busy: bool) -> &'static str {
+/// and the conversation is `busy` or not, or `stopping`.
+fn composer_placeholder(mode: Option<PromptMode>, busy: bool, stopping: bool) -> &'static str {
     match mode {
         // Until the turn a message just sent starts shows, there is no turn
         // in view to steer: what is written next joins it.
         Some(PromptMode::Steer) if busy => "Send while it works",
-        Some(PromptMode::Queue) => "Send when it's done",
+        Some(PromptMode::Queue) => queue_verb(stopping),
         Some(PromptMode::Send | PromptMode::Steer) | None => "Message",
     }
 }
@@ -1511,6 +1521,7 @@ fn composer_hint(
     main_agent: bool,
     mode: Option<PromptMode>,
     busy: bool,
+    stopping: bool,
 ) -> &'static str {
     if transitioning {
         ""
@@ -1519,7 +1530,7 @@ fn composer_hint(
     } else if main_agent {
         "Message main agent"
     } else {
-        composer_placeholder(mode, busy)
+        composer_placeholder(mode, busy, stopping)
     }
 }
 
@@ -1527,12 +1538,14 @@ fn composer_hint(
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
 /// and the Shift chord for `alternate`, the other way to send that has no
-/// button of its own. Where pressing it would send nothing, it says why
+/// button of its own. A turn that is `stopping` changes what queueing is
+/// called; see [`queue_verb`]. Where pressing it would send nothing, it says why
 /// instead (`refusal`), as pressing it does at the composer.
 fn submit_control(
     mode: PromptMode,
     alternate: Option<PromptMode>,
     enter_sends: bool,
+    stopping: bool,
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
@@ -1545,14 +1558,14 @@ fn submit_control(
     let verb = match mode {
         PromptMode::Send => "Send message",
         PromptMode::Steer => "Send while it works",
-        PromptMode::Queue => "Send when it's done",
+        PromptMode::Queue => queue_verb(stopping),
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match refusal {
         Some(refusal) => tip.note(refusal),
         None => {
             let instead = match alternate {
-                Some(PromptMode::Queue) => Some("Send when it's done"),
+                Some(PromptMode::Queue) => Some(queue_verb(stopping)),
                 Some(PromptMode::Steer) => Some("Send while it works"),
                 Some(PromptMode::Send) | None => None,
             };
@@ -1641,6 +1654,10 @@ enum QueueTiming {
     WithUsage,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
+    /// Goes by itself once the turn being stopped has.
+    AfterStop,
+    /// Held for the reader once the turn being stopped has.
+    HeldByStop,
     /// On its way to the agent.
     Leaving,
     /// On its way back to the composer.
@@ -1655,25 +1672,28 @@ impl QueueTiming {
     /// says otherwise. That one says it as the queue's heading does: the
     /// message goes at the turn's next step, or is on its way while the
     /// provider has yet to answer or cut the turn short for it. A confirmed
-    /// compaction explains why it is still waiting.
+    /// compaction explains why it is still waiting. A stop under way comes
+    /// before all of that: `after_stop` says what it leaves the message to.
     fn of_provider_message(
         delivery: chat::QueueDelivery,
         recalling: bool,
         held: bool,
         send_now: Option<chat::SendNow>,
         compacting: bool,
+        after_stop: Option<Self>,
     ) -> Self {
-        match (delivery, send_now) {
+        match (delivery, send_now, after_stop) {
             // Already sent, it goes nowhere else, whatever else is asked.
-            (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
+            (chat::QueueDelivery::WithAgent, _, _) => Self::WithAgent,
             _ if recalling => Self::Returning,
-            (_, Some(send_now)) if send_now.in_flight() && compacting => Self::AfterCompaction,
-            (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
-            (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
+            (_, _, Some(after_stop)) => after_stop,
+            (_, Some(send_now), _) if send_now.in_flight() && compacting => Self::AfterCompaction,
+            (_, Some(chat::SendNow::Delivering), _) => Self::NextStep,
+            (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped), _) => Self::Leaving,
             _ if held => Self::Held,
-            (chat::QueueDelivery::NextStep, _) if compacting => Self::AfterCompaction,
-            (chat::QueueDelivery::NextStep, _) => Self::NextStep,
-            (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
+            (chat::QueueDelivery::NextStep, ..) if compacting => Self::AfterCompaction,
+            (chat::QueueDelivery::NextStep, ..) => Self::NextStep,
+            (chat::QueueDelivery::NextTurn, ..) => Self::NextTurn,
         }
     }
 
@@ -1705,6 +1725,12 @@ impl QueueTiming {
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
             ),
+            Self::AfterStop => (Some(Icon::Pending), "Sent once this turn has stopped"),
+            Self::HeldByStop => (
+                Some(Icon::AgentWaiting),
+                "Goes with your next message, even one you write now, or with Send now once \
+                 this turn has stopped",
+            ),
             Self::Leaving => (None, "On its way to the agent"),
             Self::Returning => (None, "On its way back to the composer"),
             Self::Unconfirmed(standing) => (
@@ -1724,6 +1750,8 @@ impl QueueTiming {
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
             Self::Held => "Waiting for you",
+            Self::AfterStop => "Goes after the stop",
+            Self::HeldByStop => "Waits for you after the stop",
             Self::Leaving => "Sending…",
             Self::Returning => "Taking back…",
             Self::Unconfirmed(standing) => unconfirmed_words(standing),
@@ -1741,7 +1769,12 @@ impl QueueTiming {
     fn turn(self) -> Option<u8> {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
-            Self::NextTurn | Self::AfterUpdate | Self::WithUsage | Self::Held => Some(1),
+            Self::NextTurn
+            | Self::AfterUpdate
+            | Self::WithUsage
+            | Self::Held
+            | Self::AfterStop
+            | Self::HeldByStop => Some(1),
             Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }

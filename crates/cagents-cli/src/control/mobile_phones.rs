@@ -57,9 +57,17 @@ fn words(allowed: Option<&Allowed>) -> String {
     } else {
         "follows and answers agents".to_owned()
     };
-    if allowed.allows(Ability::Publish) {
-        words.push_str(", and commits, pushes and opens pull requests");
-    }
+    words.push_str(
+        match (
+            allowed.allows(Ability::Publish),
+            allowed.allows(Ability::Merge),
+        ) {
+            (true, true) => ", and commits, pushes, opens pull requests and merges them",
+            (true, false) => ", and commits, pushes and opens pull requests",
+            (false, true) => ", and merges pull requests",
+            (false, false) => "",
+        },
+    );
     let unknown: Vec<_> = allowed
         .names()
         .filter(|name| !Ability::ALL.iter().any(|known| known.name() == *name))
@@ -242,7 +250,7 @@ mod tests {
             list(&paired, &recorded).data,
             json!({ "phones": [
                 { "name": "Pixel 9", "phone": mine.fingerprint(), "allowed": null },
-                { "name": null, "phone": stray.fingerprint(), "allowed": ["publish", "start_work"] },
+                { "name": null, "phone": stray.fingerprint(), "allowed": ["merge", "publish", "start_work"] },
             ]})
         );
         assert_eq!(list(&[], &[]).data, json!({ "phones": [] }));

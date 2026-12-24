@@ -1446,7 +1446,7 @@ fn unsaved_or_saving_editors_block_silent_channel_deletion() {
         assert_eq!(dialog.consent.conversations, 0);
         assert_eq!(dialog.consent.unsaved, vec![(editor, "notes.txt".into())]);
         assert_eq!(
-            unsaved_editors_notice(&dialog.consent.unsaved).as_deref(),
+            unsaved_editors_notice(&dialog.consent.unsaved, 1).as_deref(),
             Some(
                 "\"notes.txt\" has unsaved changes. You can save or discard them before the channel is deleted."
             )
@@ -1915,7 +1915,7 @@ fn a_timed_out_channel_survives_reconciliation_during_project_removal() {
     drop(app.poll_channel_deletion(doomed, deadline, deadline));
     drop(app.reconcile_workspace_model());
     assert!(channel_exists(&app, doomed));
-    drop(app.retire_registry_removed_channel(doomed));
+    drop(app.retire_registry_removed_channel(doomed, Removal::Elsewhere));
     assert!(channel_exists(&app, doomed));
     let deletion = app.sidebar_model.projects[0]
         .channels
@@ -2181,7 +2181,7 @@ fn peer_project_close_resumes_after_channel_editor_is_clean() {
     assert!(app.editor_holds_unsaved_work(editor));
 
     drop(app.close_shared_project(&repository, &[registered]));
-    drop(app.retire_registry_removed_channel(registered));
+    drop(app.retire_registry_removed_channel(registered, Removal::Elsewhere));
     assert!(app.channel_ui.was_deleted(registered));
     assert!(app.editor_holds_unsaved_work(editor));
     assert!(!app.channel_ui.is_deleting(registered));
@@ -2419,7 +2419,7 @@ fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
     let doomed = channels[0];
     drop(app.close_shared_project(Path::new("/repo"), &[]));
     let operation = app.channel_ui.close_operation(doomed);
-    drop(app.retire_peer_channel(doomed));
+    drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
     app.status = None;
     drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
     assert!(app.status.is_none(), "{:?}", app.status);
@@ -2430,7 +2430,7 @@ fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
     let doomed = channels[0];
     drop(app.close_shared_project(Path::new("/repo"), &[]));
     let operation = app.channel_ui.close_operation(doomed);
-    drop(app.retire_peer_channel(doomed));
+    drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
     drop(app.handle_channel_ui(Action::SessionsClosed(
         doomed,
         operation,
@@ -2795,7 +2795,7 @@ fn channel_close_transport_failure_keeps_the_local_request_visible() {
             drop(app.delete_project_channels(vec![doomed]));
         }
         if already_removed {
-            drop(app.retire_peer_channel(doomed));
+            drop(app.retire_peer_channel(doomed, Vec::new(), Removal::Elsewhere));
         }
         drop(app.handle_channel_ui(Action::SessionsClosed(
             doomed,

@@ -32511,6 +32511,7 @@ fn outline(items: &[markdown::Item]) -> String {
                 title,
                 title_text,
                 alt,
+                place: _,
             } => format!(
                 "Image({url:?}, {title:?}, {:?}, {:?})",
                 title_text.semantic_spans(),

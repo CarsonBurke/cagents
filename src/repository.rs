@@ -1599,6 +1599,9 @@ pub enum DiffSide {
     Text {
         text: String,
         bytes: u64,
+        /// Its mode lets it be run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
     },
     Binary {
         bytes: u64,
