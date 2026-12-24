@@ -6,6 +6,7 @@ import dev.cagents.mobile.client.WakeLedgerStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
 
 /** What the computer last said of push wakes: [vapid] when it wakes phones, for the computer [instance]. */
 data class Offer(val instance: String, val vapid: String?)
@@ -16,6 +17,8 @@ data class Offer(val instance: String, val vapid: String?)
  * The push service, the worker and the app all use one in a process.
  */
 class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
+    /** Held while the computer is checked after a wake, so an older answer never shows over a newer one. */
+    val checking = Mutex()
 
     private val _enabled = MutableStateFlow(prefs.getBoolean(ENABLED, false))
     val enabled: StateFlow<Boolean> = _enabled.asStateFlow()
@@ -96,6 +99,7 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
             neededAt = prefs.getLong(NEEDED_AT, 0),
             checkedThrough = prefs.getLong(CHECKED_THROUGH, 0),
             lastCheckAt = prefs.getLong(LAST_CHECK_AT, -1).takeIf { it >= 0 },
+            triedThrough = prefs.getLong(TRIED_THROUGH, 0),
         )
         val next = change(ledger)
         if (next != ledger) {
@@ -104,6 +108,7 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
                 .putLong(NEEDED_AT, next.neededAt)
                 .putLong(CHECKED_THROUGH, next.checkedThrough)
                 .putLong(LAST_CHECK_AT, next.lastCheckAt ?: -1)
+                .putLong(TRIED_THROUGH, next.triedThrough)
                 .commit()
         }
         return next
@@ -167,6 +172,7 @@ class PushStore(private val prefs: SharedPreferences) : WakeLedgerStore {
         const val NEEDED_AT = "wakes.neededAt"
         const val CHECKED_THROUGH = "wakes.checkedThrough"
         const val LAST_CHECK_AT = "wakes.lastCheckAt"
+        const val TRIED_THROUGH = "wakes.triedThrough"
         const val SHOWN = "alerts.shown"
         const val SEEN = "alerts.seen"
     }
