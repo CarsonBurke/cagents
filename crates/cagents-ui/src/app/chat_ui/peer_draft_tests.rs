@@ -304,7 +304,9 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
         views::ChatPaneSuccession,
     };
 
-    for proven in [false, true] {
+    // The last case: this window asked for another account as well, and the
+    // other window's change came first.
+    for (proven, moving) in [(false, false), (true, false), (true, true)] {
         let mut peer = peer();
         let mut stopped = started(&peer.draft);
         stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -339,6 +341,29 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             unreachable!("the stopped chat attached");
         };
         runtime.replace_attachments(vec![Attachment::file(FILE)]);
+        let refused = moving.then(|| {
+            let target = peer.app.chat_ui.next_target(peer.card);
+            peer.app.chat_ui.phases.insert(
+                peer.card,
+                Phase::Starting(Box::new(Attempt {
+                    target,
+                    intent: chat::Intent::Restore,
+                    session: stopped.account_successor(),
+                    disconnect: None,
+                    upgrade_committed: false,
+                    upgrade_unsaved: false,
+                    resume_committed: false,
+                    shared_attachment: None,
+                    reopening_admission: None,
+                    recovery: Some(AccountRecovery {
+                        source: stopped.clone(),
+                        committed: false,
+                        submit: None,
+                    }),
+                })),
+            );
+            target
+        });
 
         let mut resumed = stopped.clone();
         resumed.id = TerminalId::new();
@@ -398,6 +423,16 @@ fn a_peers_retained_resume_keeps_this_windows_unsent_draft() {
             proven
         );
         let attached = attempt_target(&peer);
+        if let Some(refused) = refused {
+            assert_ne!(attached, refused, "the chat that goes on is attached");
+            drop(peer.app.handle_chat_ui(Action::Ready(
+                refused,
+                Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+                    "The conversation changed",
+                )))))),
+            )));
+            assert_eq!(attempt_target(&peer), attached);
+        }
         let handle = ClientHandle::fixture(
             resumed.clone(),
             Snapshot {
