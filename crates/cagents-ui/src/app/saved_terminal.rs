@@ -135,7 +135,7 @@ pub(super) fn attachment(
                 TerminalContinuity::RelaunchAvailable { .. } | TerminalContinuity::Exited { .. }
             )
         {
-            return Err("The existing terminal has uncertain ownership".into());
+            return Err("cagents can't confirm which pane the running terminal belongs to".into());
         }
         return Ok(Some(hosted.session.clone()));
     }
@@ -214,7 +214,7 @@ fn confirm_disconnected(
                     .iter()
                     .any(|previous| previous.id == source.id))
     }) {
-        return Err("Terminal ownership changed while checking recovery; reconnect again".into());
+        return Err("The terminal changed while cagents was checking it. Reconnect again".into());
     }
     Ok(())
 }
@@ -893,7 +893,7 @@ impl Cagents {
                     "Not connected. The saved command was not restarted. Reconnect checks for the original terminal. Nothing runs again until you choose."
                 }
                 Disposition::Unavailable => {
-                    "The existing terminal could not be verified. Reconnect to check again; the saved command has not been restarted."
+                    "cagents couldn't check whether the terminal is still running. Reconnect to check again; the saved command has not been restarted."
                 }
             }
         };
@@ -994,7 +994,7 @@ impl Cagents {
             Directory::Missing => {
                 "The saved directory is missing. Restore it before restarting, or choose another folder for a separate terminal."
             }
-            Directory::Unknown => "The saved directory has not been verified.",
+            Directory::Unknown => "cagents hasn't checked that the saved folder is still there.",
             Directory::Available => {
                 "Opening another folder or terminal does not change this saved command."
             }

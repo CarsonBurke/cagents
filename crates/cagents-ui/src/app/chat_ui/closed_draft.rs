@@ -267,10 +267,7 @@ mod tests {
         assert!(runtime.closed_elsewhere);
         assert_eq!(runtime.unsent_text(), "unsent\nkeep exact spaces  ");
         assert!(Arc::ptr_eq(&runtime.snapshot.items[0], &report));
-        assert_eq!(
-            runtime.conversation_status(false).1,
-            "Closed · draft retained"
-        );
+        assert_eq!(runtime.conversation_status(false).1, "Closed · draft kept");
         assert!(runtime.expected_remote_close_error(
             "Exact native chat is not hosted; explicit recovery is required"
         ));
@@ -282,7 +279,7 @@ mod tests {
         let text = visible_text(&app, target.card).join("\n");
         // The footer no longer repeats the state; the closed card says it.
         assert!(text.contains("Closed in another window"), "{text}");
-        assert!(!text.contains("Closed · draft retained"), "{text}");
+        assert!(!text.contains("Closed · draft kept"), "{text}");
         assert!(
             text.contains("Copy draft") && text.contains("Discard draft text"),
             "{text}"

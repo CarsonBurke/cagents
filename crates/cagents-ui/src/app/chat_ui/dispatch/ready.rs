@@ -225,7 +225,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -270,7 +270,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {
@@ -315,7 +315,7 @@ impl Cagents {
                             .as_ref()
                             .ok_or_else(|| {
                                 crate::session::ChatRebindError::Failed(
-                                    "Session storage is unavailable".into(),
+                                    "cagents can't save right now".into(),
                                 )
                             })
                             .and_then(|writer| {

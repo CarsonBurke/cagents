@@ -3993,7 +3993,7 @@ impl Cagents {
         if stale_actor {
             self.notices.record(TransientNotice::warning(
                 Raised::Background,
-                "Kept the current pane session because an incoming session update could not be verified"
+                "Kept this pane's chat as it was, because an update to it couldn't be checked",
             ));
         }
     }

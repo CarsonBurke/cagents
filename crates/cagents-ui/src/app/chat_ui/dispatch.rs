@@ -1022,7 +1022,7 @@ impl Cagents {
                         // The failed start then closes the replacement by its
                         // chat ID, as for any account recovery that failed.
                         drop(ready.fail(format!(
-                            "The account change was not saved: {failure}. The original chat is retained."
+                            "The account change was not saved: {failure}. The chat stays on its original account."
                         )));
                     }
                 }

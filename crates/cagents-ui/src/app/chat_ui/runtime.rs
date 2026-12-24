@@ -2619,7 +2619,7 @@ impl Runtime {
     /// Readiness for the updater's saved-pane gate; no provider is launched here.
     pub(in crate::app) fn restored_pane_ready(&self) -> Result<bool, String> {
         if self.is_draft() {
-            return Err("A hosted chat became an unstarted draft".into());
+            return Err("The chat came back as an unsent draft".into());
         }
         if self.disconnected {
             return Err(self

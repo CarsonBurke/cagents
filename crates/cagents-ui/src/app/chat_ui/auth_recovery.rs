@@ -480,9 +480,9 @@ pub(super) fn view(
         format!("{state} · {}", recovery.label)
     } else {
         captions.extend(verification.map(str::to_owned));
-        captions.push("Open accounts to add or link this session’s account, then return here to sign in and resume. Your draft is retained.".to_owned());
+        captions.push("Open Accounts to add or link this chat’s account, then return here to sign in and resume. Your draft is kept.".to_owned());
         controls.push(open_accounts());
-        "Sign-in required · Unregistered session account".into()
+        "Sign-in required · This chat’s account isn’t in Accounts".into()
     };
     let incident = runtime
         .failure_ui

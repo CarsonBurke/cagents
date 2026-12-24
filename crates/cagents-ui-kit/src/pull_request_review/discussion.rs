@@ -81,7 +81,7 @@ pub fn pending_snapshot(
             }
             let id = comment.id.clone().ok_or_else(|| {
                 Outcome::Refused(
-                    "A pending comment has no verified identity yet, so nothing was submitted. Check the updated review, then submit again.".into(),
+                    "GitHub hasn't confirmed a pending comment yet, so nothing was submitted. Check the updated review, then submit again.".into(),
                 )
             })?;
             comments.push(PendingComment {

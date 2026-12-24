@@ -1231,7 +1231,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         0 => iced::widget::Space::new().into(),
         count => design::caption(if linked {
             format!(
-                "{count} open {} this home. The background service refuses to forget it while a hosted process uses it.",
+                "{count} open {} this home. It can't be removed while in use.",
                 if count == 1 { "card uses" } else { "cards use" }
             )
         } else {
