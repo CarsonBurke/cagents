@@ -67,7 +67,7 @@ mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, HeldRun, RESUMED_SIGN_IN_KEY, Selection,
-    UNVERIFIED_BEHIND, UpdateSuspension, ended_by_update,
+    UNVERIFIED_BEHIND, UpdateSuspension, ended_by_update, steers::Waiting,
 };
 pub(super) use limit_waits::{KeptSettings, LimitWait, WaitPhase, WaitsFor};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
@@ -347,6 +347,9 @@ pub(crate) struct Registry {
     /// Signalled whenever a message is left, by any connection opened from
     /// this one.
     mail_posted: std::sync::Arc<mailbox::MailPosted>,
+    /// Runs steered into a turn whose answer nobody waits for any longer; see
+    /// [`Self::await_unanswered`].
+    unanswered: std::collections::BTreeSet<crate::model::RunId>,
     /// Shared by every connection opened from this one; see
     /// [`super::lock::WriteTurn`].
     write_turn: std::sync::Arc<super::lock::WriteTurn>,
@@ -479,6 +482,7 @@ impl Registry {
                 Default::default(),
             )),
             mail_posted: Default::default(),
+            unanswered: Default::default(),
             write_turn: super::lock::WriteTurn::for_database(path),
         }
     }

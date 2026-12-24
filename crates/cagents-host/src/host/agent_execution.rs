@@ -44,6 +44,7 @@ mod resume;
 mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
+mod steers;
 pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
@@ -701,7 +702,8 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
 }
 
 /// Gives an existing agent `request` as a run: now, when its provider can
-/// take it, or once its current work and what waits before it end.
+/// take it, or at the next step of its current work where that takes prompts,
+/// or once that work and what waits before it end.
 /// `interrupt` puts it ahead of what waits and stops that work, so it goes as
 /// soon as the work has ended; an error says when nothing was stopped.
 pub(super) fn prompt(
@@ -713,6 +715,28 @@ pub(super) fn prompt(
     let Destination::Existing(agent) = request.destination else {
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
+    if !interrupt {
+        return follow_up(host, authority, agent, request, false);
+    }
+    let courier = host.services().mailbox();
+    // The prompt is not to go into the turn that it stops.
+    let stopping = courier
+        .as_ref()
+        .map(|courier| courier.steers().stopping(agent));
+    let prompted = follow_up(host, authority, agent, request, true);
+    drop(stopping);
+    // Where nothing was stopped, that turn can take it after all.
+    mailbox::wake(host);
+    prompted
+}
+
+fn follow_up(
+    host: &SharedHost,
+    authority: &Authority,
+    agent: AgentId,
+    request: Submit,
+    interrupt: bool,
+) -> Result<(Accepted, Start), crate::agent_execution::AcceptanceError> {
     let (accepted, decision) = accept(host, authority, request, interrupt)?;
     let (start, target) = decision.map_err(|error| unstarted(host, &accepted, error))?;
     if let (Start::Queued { behind }, Some(target)) = (&start, target) {
@@ -890,6 +914,10 @@ fn accept_with_acknowledgment(
     }
     announce(host, &registry);
     let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
+    if matches!(start, Ok((Start::Queued { .. }, _))) {
+        // The turn under way may take it.
+        mailbox::wake(host);
+    }
     Ok((accepted, start))
 }
 
@@ -3600,8 +3628,12 @@ pub(super) fn close_owned(
     // revalidates the durable open/accepted record before creating any child.
     // That includes every prompt still waiting behind the current run.
     let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    for current in store.unfinished_agent_runs(id)? {
-        store.cancel_agent_run_at_close(&current, now())?;
+    for unfinished in store.unfinished_agent_runs(id)? {
+        // One that another's turn took ends with that one.
+        let current = store.agent_run(unfinished.id)?;
+        if !current.state.is_terminal() {
+            store.cancel_agent_run_at_close(&current, now())?;
+        }
     }
     let result = store.close_agent(&origin, id)?;
     drop(store);
@@ -4235,16 +4267,31 @@ fn control(
             // Messages others sent stay queued as runs, in order, and still
             // arrive once the interrupted turn ends.
             let registry = registry(host)?;
+            let courier = host.services().mailbox();
+            // One on its way into the turn is withdrawn too, if it does not
+            // get there.
+            let steered = |run: RunId, withdraw: bool| {
+                courier
+                    .as_ref()
+                    .is_some_and(|courier| courier.steers().is_pending(run, withdraw))
+            };
             let (unfinished, queued) = {
                 let store = registry.lock().unwrap_or_else(|p| p.into_inner());
                 let unfinished = store.unfinished_agent_runs(id)?;
                 let queued = unfinished
                     .iter()
                     .map(|run| {
-                        Ok(match store.agent_run_is_queued(run.id)? {
-                            false => Queued::No,
-                            true if store.run_is_message(run.id)? => Queued::Message,
-                            true => Queued::Prompt,
+                        let message = store.run_is_message(run.id)?;
+                        Ok(if !store.agent_run_is_queued(run.id)? {
+                            if steered(run.id, !message) {
+                                Queued::Steered
+                            } else {
+                                Queued::No
+                            }
+                        } else if message {
+                            Queued::Message
+                        } else {
+                            Queued::Prompt
                         })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
@@ -4253,6 +4300,8 @@ fn control(
             #[derive(PartialEq)]
             enum Queued {
                 No,
+                /// The provider has yet to say whether the turn took it.
+                Steered,
                 Prompt,
                 Message,
             }
@@ -4281,7 +4330,7 @@ fn control(
                 }
                 return Err(error);
             }
-            for (run, queued) in unfinished.iter().zip(queued) {
+            for (run, queued) in unfinished.iter().zip(&queued) {
                 match queued {
                     Queued::Prompt => {
                         if finish_failure_registry(
@@ -4296,7 +4345,7 @@ fn control(
                     Queued::Message => {
                         interrupted.next.get_or_insert(run.id);
                     }
-                    Queued::No => {}
+                    Queued::No | Queued::Steered => {}
                 }
             }
             let withdrawn = interrupted.withdrawn.len();
@@ -4377,6 +4426,10 @@ fn control(
                         .map_err(stopped)?;
                 }
                 (None, _) => {}
+            }
+            if let Some(courier) = courier.filter(|_| queued.contains(&Queued::Steered)) {
+                courier.steers().wait_answered(id);
+                note_refused(&registry, id, &unfinished, &mut interrupted)?;
             }
             None
         }
@@ -4472,6 +4525,34 @@ fn control(
     let mut requests = handle.as_ref().map(displayed_requests).unwrap_or_default();
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
+}
+
+/// Adds to `interrupted` what became of the prompts on their way into the turn
+/// that was stopped, of those `unfinished` before, where it did not take them:
+/// the owner's are withdrawn, and a message waits again.
+fn note_refused(
+    registry: &SharedRegistry,
+    agent: AgentId,
+    unfinished: &[Run],
+    interrupted: &mut Interrupted,
+) -> Result<(), String> {
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for run in unfinished {
+        if interrupted.withdrawn.contains(&run.id) {
+            continue;
+        }
+        let run = store.agent_run(run.id)?;
+        if run.state == State::Cancelled && run.result.diagnostic.as_deref() == Some(WITHDRAWN) {
+            interrupted.withdrawn.push(run.id);
+        }
+    }
+    for run in store.unfinished_agent_runs(agent)? {
+        if store.agent_run_is_queued(run.id)? && store.run_is_message(run.id)? {
+            interrupted.next = Some(run.id);
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Interrupts an owned agent as [`control`] does, and says which prompts of

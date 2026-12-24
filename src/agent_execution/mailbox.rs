@@ -553,6 +553,13 @@ impl FramedPrompt {
         Self { text, lengths }
     }
 
+    /// Has `next` follow in the same prompt, as [`Self::batch`] would.
+    pub fn append(&mut self, next: Self) {
+        self.text.push_str(BETWEEN_FRAMES);
+        self.text.push_str(&next.text);
+        self.lengths.extend(next.lengths);
+    }
+
     pub fn evidence(&self, seal: &Seal, recipient: TerminalId) -> FrameEvidence {
         FrameEvidence {
             digest: seal.delivery_key(recipient, &digest(&self.text)),

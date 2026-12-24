@@ -5,6 +5,7 @@
 use super::{
     HostedSession, NEW_WORK_HELD, NO_LIVE_PROVIDER, Provider, SharedHost, agent_gate, announce,
     live_chat, mailbox, no_live_provider, provider, registry, resume, start_gate, status,
+    steers,
 };
 use crate::{
     agent_execution::{AppliedSettings, Authority, Settings},
@@ -325,6 +326,11 @@ pub(in crate::host) fn change(
             .map_err(store_error)?
         {
             return Err(invalid(TAKEN_OVER));
+        }
+        // The prompts from here on are for the settings asked for, which a
+        // turn under way doesn't take.
+        if !commands.is_empty() && !handle.is_idle() {
+            steers::settings_changed(host, id);
         }
         let mut error = None;
         for command in &commands {

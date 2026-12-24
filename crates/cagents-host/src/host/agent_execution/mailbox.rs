@@ -5,16 +5,19 @@
 //! recipient decides what to do with it, as with any prompt.
 //!
 //! The courier gives a message to an idle conversation as a prompt. A busy
-//! one whose agent takes a steered message into its turn as it is sent, as
-//! Antigravity's does, has it steered into the running turn, as the person's
-//! own steered message would be, so an agent that works one turn for hours
-//! still hears from other sessions while it works. A busy one whose agent
-//! takes no such steer, or whose turn answers a correlated run, receives it
-//! after its turn. Either way the courier never
-//! answers a question meant for the user, and it acts as an execution
-//! client, not as a person, so delivering never takes over a delegated
-//! agent. Sending hands the message over at once where it can, so the
-//! sender learns how it arrived.
+//! one whose provider can say whether it took a message during a turn has it
+//! steered into the running turn, as the person's own steered message would
+//! be, so an agent that works one turn for hours still hears from other
+//! sessions while it works. The turn can be answering a run, whose answer may
+//! then take the message into account. A busy one whose provider takes no such
+//! steer receives it after its turn. Either way the courier never answers a
+//! question meant for the user, and it acts as an execution client, not as a
+//! person, so delivering never takes over a delegated agent. Sending hands the
+//! message over at once where it can, so the sender learns how it arrived.
+//!
+//! An agent cagents hosts takes a message as a run of its own, as it does its
+//! owner's prompts. Those waiting go into the turn under way in the same way,
+//! oldest first, and [`super::steers`] says what becomes of them.
 //!
 //! What the person wrote during a turn goes before any message: the courier
 //! neither starts nor steers a turn while the provider holds a message they
@@ -44,7 +47,7 @@ use crate::{
         AcceptanceError, Accepted, Authority, Lineage, Origin,
         directory::{Member, Scope, UsageLimit},
         mailbox::{
-            Delivery, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
+            Delivery, FrameEvidence, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
             Receipt, Recognizer, Seal, Sent, State, Taken, To,
         },
     },
@@ -209,24 +212,22 @@ fn deliver_recorded(
     result
 }
 
-/// Gives the courier's prompt to `session` as `entry` says, recording its
-/// evidence first, as [`deliver_recorded`] does, and returns once the
-/// conversation has it, with the digest a refusal must retire.
-fn begin_recorded(
+/// Has `begin` give the courier's prompt to `session`, recording its evidence
+/// first, as [`deliver_recorded`] does, and returns once the conversation has
+/// it, with the digest a refusal must retire.
+pub(super) fn begin_recorded(
     frames: &DeliveredFrames,
     seal: &Seal,
     session: TerminalId,
-    handle: &chat::runtime::Handle,
-    entry: chat::runtime::CourierEntry,
     prompt: FramedPrompt,
-    wait: Duration,
+    begin: impl FnOnce(String, FrameEvidence) -> Result<chat::runtime::CourierAnswer, Rejection>,
 ) -> Result<(chat::runtime::CourierAnswer, Option<[u8; 32]>), Rejection> {
     let evidence = prompt.evidence(seal, session);
     let digest = evidence.digest;
     let inserted = frames
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
-    let result = handle.begin_courier_prompt(prompt.text, entry, Some(evidence), wait);
+    let result = begin(prompt.text, evidence);
     let recorded = inserted.then_some(digest);
     match result {
         Ok(answer) => Ok((answer, recorded)),
@@ -241,7 +242,7 @@ fn begin_recorded(
 
 /// Retires the evidence of a prompt its conversation refused, which never
 /// reached its history.
-fn forget_refused(frames: &DeliveredFrames, session: TerminalId, recorded: Option<[u8; 32]>) {
+pub(super) fn forget_refused(frames: &DeliveredFrames, session: TerminalId, recorded: Option<[u8; 32]>) {
     if let Some(digest) = recorded
         && let Err(error) = frames.forget(session, digest)
     {
@@ -714,8 +715,9 @@ fn to_agent(
             reason: "A usage limit stops its conversation; it receives the message once the limit resets".into(),
         })));
     }
-    // A busy agent takes it too, as a run that waits behind its current work:
-    // the order of its runs is then the order they were accepted in.
+    // A busy agent takes it too, as a run behind its current work: the order
+    // of its runs is then the order they were accepted in. The courier steers
+    // it into that work where the provider takes prompts during a turn.
     let handoff = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1640,6 +1642,9 @@ struct Inner {
     yielding: Mutex<BTreeMap<TerminalId, u64>>,
     /// The limited conversations that go on under another account.
     continuations: super::continuation::Continuations,
+    /// The prompts of runs that providers have yet to say they took into a
+    /// turn.
+    steers: super::steers::Steers,
     #[cfg(test)]
     scanned_generation: Mutex<Option<u64>>,
     #[cfg(test)]
@@ -1659,6 +1664,14 @@ struct Told {
 /// Wakes the courier. Cheap enough to call on every activity edge.
 #[derive(Clone)]
 pub(in crate::host) struct Handle(Arc<Inner>);
+
+pub(super) struct WeakHandle(Weak<Inner>);
+
+impl WeakHandle {
+    pub(super) fn upgrade(&self) -> Option<Handle> {
+        self.0.upgrade().map(Handle)
+    }
+}
 
 impl Handle {
     pub(in crate::host) fn wake(&self) {
@@ -1680,6 +1693,31 @@ impl Handle {
 
     pub(super) fn continuations(&self) -> &super::continuation::Continuations {
         &self.0.continuations
+    }
+
+    pub(super) fn steers(&self) -> &super::steers::Steers {
+        &self.0.steers
+    }
+
+    pub(super) fn shared_registry(&self) -> &SharedRegistry {
+        &self.0.registry
+    }
+
+    pub(super) fn registry(&self) -> std::sync::MutexGuard<'_, super::Registry> {
+        self.0.registry.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn seal(&self) -> &Seal {
+        &self.0.seal
+    }
+
+    pub(super) fn frames(&self) -> Option<&DeliveredFrames> {
+        self.0.frames.as_deref()
+    }
+
+    /// The courier for as long as someone else keeps it.
+    pub(super) fn downgrade(&self) -> WeakHandle {
+        WeakHandle(Arc::downgrade(&self.0))
     }
 
     /// Keep unclaimed inputs durable during an update. Follow the
@@ -1814,6 +1852,7 @@ impl Courier {
             replanned: Mutex::new(BTreeSet::new()),
             yielding: Mutex::new(BTreeMap::new()),
             continuations: Default::default(),
+            steers: Default::default(),
             #[cfg(test)]
             scanned_generation: Mutex::new(None),
             #[cfg(test)]
@@ -2132,6 +2171,8 @@ impl Handle {
         let compaction_due = self.deliver_compactions(host, &limits);
         let continuation_due = self.0.continuations.step(self, host, &limits, super::now());
         let delivery = self.deliver_messages(host, &limits);
+        // The messages that just became runs go too.
+        let steers_wait = self.steer_waiting(host, &limits);
         self.0.devices.kick_with_room(&self.0.registry);
         self.poll_late_answers();
         let (released, delivery_failed) = delivery?;
@@ -2145,6 +2186,7 @@ impl Handle {
         };
         // A held update fence wakes the courier when it releases.
         let retry = (queued_failed
+            || steers_wait
             || (delivery_failed && update != UpdateWait::Held)
             || update == UpdateWait::Retry
             || !watching_accounts && !limits.is_empty())
@@ -2905,10 +2947,8 @@ impl Handle {
                 frames,
                 &self.0.seal,
                 session,
-                handle,
-                entry,
                 FramedPrompt::batch(given, now),
-                wait,
+                |text, evidence| handle.begin_courier_prompt(text, entry, Some(evidence), wait),
             ),
             _ => {
                 let text = self.0.seal.seal_all(given, now);
@@ -2970,9 +3010,7 @@ impl Handle {
         let frames = self.0.frames.clone();
         #[cfg(test)]
         let answering = tests::Answering::new(&self.0.answering);
-        let pending = PendingAnswer {
-            answer,
-            finish: Box::new(move |outcome| {
+        self.await_answer(answer, session, move |outcome| {
                 #[cfg(test)]
                 let _answering = answering;
                 work.finish(!matches!(outcome, Err(Rejection::Refused(_))));
@@ -2995,7 +3033,20 @@ impl Handle {
                     HandOver::Retry => courier.retry_delivery(),
                     _ => {}
                 }
-            }),
+            });
+    }
+
+    /// Has `finish` take the answer of `session` once it comes, on a thread of
+    /// its own.
+    pub(super) fn await_answer(
+        &self,
+        answer: chat::runtime::CourierAnswer,
+        session: TerminalId,
+        finish: impl FnOnce(Result<(), Rejection>) + Send + 'static,
+    ) {
+        let pending = PendingAnswer {
+            answer,
+            finish: Box::new(finish),
         };
         // Thread creation is fallible. Keep custody until the waiter can
         // take it, so the courier can still collect the exact answer.
@@ -3055,7 +3106,7 @@ impl Handle {
         !state.late_answers.is_empty()
     }
 
-    fn retry_delivery(&self) {
+    pub(super) fn retry_delivery(&self) {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.delivery_retry_at.is_none() {
             state.delivery_retry_at = Some(super::now().saturating_add(RETRY.as_millis() as u64));
@@ -3117,7 +3168,7 @@ fn answered(
 
 /// Whether a conversation that refused the courier's messages reports, in
 /// an edge, when it may take them.
-fn refusal_waits(handle: &chat::runtime::Handle, entry: chat::runtime::CourierEntry) -> bool {
+pub(super) fn refusal_waits(handle: &chat::runtime::Handle, entry: chat::runtime::CourierEntry) -> bool {
     match entry {
         // A turn the person started, or what they queued with the provider,
         // ends in an edge. A refusal that leaves the conversation free

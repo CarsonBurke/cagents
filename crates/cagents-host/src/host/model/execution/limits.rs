@@ -743,11 +743,12 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let records = tx
-            .prepare(
+            .prepare(&format!(
                 "SELECT record FROM agent_runs r
-                 WHERE state IN ('running', 'waiting')
+                 WHERE state IN ('running', 'waiting') AND NOT ({taken})
                    AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions u WHERE u.run = r.id)",
-            )
+                taken = super::steers::is_taken("r"),
+            ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)

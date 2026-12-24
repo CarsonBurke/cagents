@@ -553,6 +553,15 @@ impl Handle {
                 Owner::Remote(remote) => remote.state().steers_runs,
             }
     }
+    /// Whether the conversation takes the prompts of runs into its turns at
+    /// all, now or not. [`Self::retained_runs`] then lists each it was given
+    /// until its provider refuses it or its outcome is recorded.
+    pub fn retains_steered_runs(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => false,
+            Owner::Remote(remote) => remote.state().steers_runs,
+        }
+    }
     pub fn accepts_mailbox_evidence(&self) -> bool {
         match &self.0 {
             Owner::Local(_) => true,

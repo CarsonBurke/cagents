@@ -10,7 +10,7 @@ use super::super::{
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
     advance_agent_run_in, channel_open, decode, encode, is_live_agent, pin_agent_directory_in,
-    read_agent, require_checkout, require_placement, saved_conversation,
+    read_agent, require_checkout, require_placement, saved_conversation, steers::STEERED,
 };
 use crate::{
     agent_execution::{
@@ -520,15 +520,15 @@ impl Registry {
     }
 }
 
-/// Moves the agent's prompts and messages that wait unsent behind `run`, in
-/// their order. An agent's runs are ordered by rowid, so moving them there
+/// Moves the agent's prompts and messages that wait behind `run`, in their
+/// order, with those its provider has yet to say it took into the turn. An agent's runs are ordered by rowid, so moving them there
 /// holds over a restart, for an older daemon too. A run the provider already
 /// had, which carries on past a usage limit or an update, keeps its place, as
 /// does the agent's first task.
 fn requeue_behind(tx: &Transaction<'_>, agent: AgentId, run: RunId) -> Result<(), String> {
     let waiting = tx
         .prepare_cached(&format!(
-            "SELECT r.id FROM agent_runs r WHERE r.agent = ?1 AND {UNSENT}
+            "SELECT r.id FROM agent_runs r WHERE r.agent = ?1 AND (({UNSENT}) OR ({STEERED}))
                AND r.rowid < (SELECT rowid FROM agent_runs WHERE id = ?2)
                AND r.rowid > (SELECT min(rowid) FROM agent_runs WHERE agent = ?1)
                AND NOT EXISTS(SELECT 1 FROM agent_run_limits l WHERE l.run = r.id)

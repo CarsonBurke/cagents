@@ -66,6 +66,9 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                 .runs
                 .extend(aliases.iter().map(|alias| (run, alias.clone())));
         }
+        if handle.retains_steered_runs() {
+            retained.steering.extend(aliases.iter().cloned());
+        }
         retained.actors.extend(aliases);
     }
     retained.runs.extend(held_runs(host, registry.as_ref()));

@@ -3,6 +3,7 @@
 mod admission;
 pub(super) mod limits;
 pub(super) mod saved_conversation;
+pub(in crate::host) mod steers;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
@@ -895,7 +896,8 @@ impl Registry {
     /// each of these runs' outcomes: it carries the turn to the next daemon
     /// with no way to record how it ends, or stops the turn's process.
     /// Runs that already ended, or that the update already stopped, are left
-    /// as they are. Returns the runs it marked.
+    /// as they are, as are those another's turn has, which follow that one.
+    /// Returns the runs it marked.
     pub(in crate::host) fn mark_update_carried_runs(
         &mut self,
         runs: &[(RunId, UpdateSuspension)],
@@ -909,8 +911,12 @@ impl Registry {
         for (run, suspension) in runs {
             let inserted = tx
                 .execute(
-                    "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
-                     SELECT id, ?2, ?3 FROM agent_runs WHERE id = ?1 AND state IN ('running', 'waiting')",
+                    &format!(
+                        "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
+                         SELECT id, ?2, ?3 FROM agent_runs r
+                         WHERE id = ?1 AND state IN ('running', 'waiting') AND NOT ({taken})",
+                        taken = steers::is_taken("r"),
+                    ),
                     params![
                         run.to_string(),
                         now_ms,
@@ -1144,7 +1150,8 @@ impl Registry {
                    EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1)
                  FROM agent_runs active JOIN live_agents a ON a.id = active.agent
                  WHERE active.state IN ('running', 'waiting')
-                   AND a.session_id IS NOT NULL {target}"
+                   AND NOT ({taken}) AND a.session_id IS NOT NULL {target}",
+                taken = steers::is_taken("active"),
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -3507,7 +3514,7 @@ impl Registry {
                 } else {
                     end
                 };
-                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting')"))
+                let records = tx.prepare(&format!("SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1 AND r.state IN ('accepted', 'running', 'waiting') ORDER BY r.rowid"))
                     .map_err(|e| e.to_string())?.query_map([agent.id.to_string()], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)))
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>).map_err(|e| e.to_string())?;
                 // A stop leaves unsent queued prompts for the resumed
@@ -3516,7 +3523,7 @@ impl Registry {
                 // looked. Closing the agent withdraws them with everything else.
                 // A run a confirmed update stopped ended because of the
                 // update, so the prompts behind it still go after it.
-                let records = records
+                let mut records = records
                     .into_iter()
                     .map(|(record, unsent)| {
                         let run: Run = decode(&record)?;
@@ -3528,10 +3535,31 @@ impl Registry {
                         Ok((run, unsent, suspended))
                     })
                     .collect::<Result<Vec<_>, String>>()?;
-                let cut_short = records
-                    .iter()
-                    .any(|(_, unsent, suspended)| !unsent && suspended.is_none());
+                // Where the turn goes on, so does what it took in, and a
+                // prompt its provider had yet to answer goes again behind it.
+                let goes_on = end == ProcessEnd::Stopped
+                    && pending.is_none()
+                    && match records.first() {
+                        Some((run, _, suspended)) => {
+                            waits_to_go_on(&tx, run.id)?
+                                || *suspended == Some(UpdateSuspension::Stopped)
+                                    && continues_after_update(&tx, run)?
+                        }
+                        None => false,
+                    };
+                if goes_on {
+                    for (run, unsent, _) in records.iter_mut().skip(1) {
+                        *unsent = *unsent || steers::release_in(&tx, run.id)?;
+                    }
+                }
+                let cut_short = records.iter().any(|(run, unsent, suspended)| {
+                    !unsent && suspended.is_none() && run.taken_into().is_none()
+                });
                 for (mut run, unsent, suspended) in records {
+                    if run.taken_into().is_some() {
+                        changed |= steers::settle_taken(&tx, run, now_ms)?.state.is_terminal();
+                        continue;
+                    }
                     if unsent && end == ProcessEnd::Stopped && pending.is_none() && !cut_short {
                         continue;
                     }
@@ -4094,14 +4122,18 @@ impl Registry {
             .db
             .prepare(
                 &format!("SELECT r.record FROM agent_runs r WHERE r.state IN ('accepted', 'running', 'waiting')
-                 AND NOT ({UNSENT})"),
+                 AND NOT ({UNSENT}) ORDER BY r.rowid"),
             )
             .map_err(|error| error.to_string())?
             .query_map([], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         for record in records {
-            let run: Run = decode(&record)?;
+            // One ahead of it that ended may have ended it too.
+            let run = self.agent_run(decode::<Run>(&record)?.id)?;
+            if run.state.is_terminal() {
+                continue;
+            }
             let agent = self.agent(run.agent)?;
             let retained_actor = agent.session.as_ref().filter(|source| {
                 matches!(source, HostedSession::Chat(chat) if
@@ -4116,6 +4148,20 @@ impl Registry {
                         .any(|(id, held)| *id == run.id && held == source)
                 })
             {
+                // Nobody waits any longer for what its provider says of a
+                // steer, so its helper is asked.
+                if steers::is_steered(&self.db, run.id)? {
+                    self.await_unanswered([run.id]);
+                }
+                continue;
+            }
+            if !agent.closed
+                && retained_actor.is_some_and(|source| retained.steering.contains(source))
+                && self.release_untaken(&run)?
+            {
+                continue;
+            }
+            if self.settle_left_steer(&run, now_ms)? {
                 continue;
             }
             // A run a confirmed update stopped ended because of the update,
@@ -4175,6 +4221,17 @@ impl Registry {
             )?;
         }
         Ok(())
+    }
+
+    /// [`steers::settle_left`], in a transaction of its own.
+    fn settle_left_steer(&mut self, run: &Run, now_ms: u64) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let settled = steers::settle_left(&tx, run, now_ms)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(settled)
     }
 
     /// Has `run` go on from where it was cut off. False where it can't.
@@ -4331,6 +4388,10 @@ pub(in crate::host) struct Retained {
     /// Each descriptor an adopted helper's conversation goes by, whether or
     /// not it owns a run.
     pub actors: Vec<HostedSession>,
+    /// Those of `actors` whose helper takes the prompts of runs into a turn. It
+    /// lists each run it was given, from before its provider sees the prompt,
+    /// until it refuses it or its outcome is recorded.
+    pub steering: Vec<HostedSession>,
 }
 
 /// A retained actor's semantic cursor and run transition share this
@@ -4431,6 +4492,11 @@ fn apply_run_update(
     settler: Settler,
 ) -> Result<Run, ExecutionError> {
     let id = run.id;
+    if let Update::Finished { state, result } = &update
+        && let Some(run) = steers::finish(tx, &run, *state, result, now_ms, settler)?
+    {
+        return Ok(run);
+    }
     match update {
         Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
@@ -4565,6 +4631,16 @@ fn apply_run_update(
             run.finished_ms = Some(now_ms);
         }
     }
+    let run = write_run(tx, run)?;
+    if run.state.is_terminal() {
+        steers::end_with(tx, &run, now_ms)?;
+        return Ok(run);
+    }
+    steers::settle_taken(tx, run, now_ms)
+}
+
+/// Stores `run` as it now is, as its next revision.
+fn write_run(tx: &Transaction<'_>, mut run: Run) -> Result<Run, ExecutionError> {
     run.revision = run
         .revision
         .checked_add(1)
@@ -4572,7 +4648,7 @@ fn apply_run_update(
     tx.execute(
         "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4 WHERE id = ?1",
         params![
-            id.to_string(),
+            run.id.to_string(),
             state_key(run.state),
             run.revision,
             encode(&run)?
@@ -4828,7 +4904,9 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
 
 /// The same interruption blocks acceptance, determines standing and holds a
 /// slot. Its terminal result remains available even after acknowledgment.
+/// A run another's turn took leaves that to the other.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
+    AND COALESCE(json_extract(r.record, '$.provider_key'), '') NOT LIKE 'taken-into:%'
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 
 /// Why a prompt waiting behind a run that a stop cut short was not sent.
