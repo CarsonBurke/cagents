@@ -403,13 +403,20 @@ device before joining its account list.
 New Claude homes receive a one-time copy of `settings.json` and user-scoped
 `mcpServers`. This preserves hooks, permissions, status-line settings and MCP
 definitions while allowing Claude to replace its settings file normally.
+The copy goes without any API key, `apiKeyHelper`, token or cloud provider the
+settings set, because Claude would charge the new account's work to it instead of
+to the plan you sign in to. `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`
+go with it, and stay when no key is set. Your own file isn't changed, and cagents
+says what was left out when the sign-in opens. To use a key in an account, add it to
+that account's `settings.json`. Settings that aren't valid JSON can't be copied,
+so cagents asks you to correct them first.
 Subsequent edits are independent, except that new native chats in managed Claude
 homes use the current system `permissions.defaultMode`, rather than the copied
 account default. Explicit chat or agent permission choices and project settings
 take precedence. Existing chats keep their selected mode; linked Claude
 homes keep their own defaults. Instructions and extension directories remain
 linked. Provider login data and project trust state are not copied. User-authored
-settings and MCP definitions can themselves include environment values or headers;
+settings and MCP definitions can themselves include other environment values or headers;
 those configuration values remain in the private local account home.
 
 Claude sessions that cagents starts keep their subagents' prompt cache for an

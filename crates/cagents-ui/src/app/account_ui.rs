@@ -2322,6 +2322,8 @@ pub enum Action {
         provider: Provider,
         device: bool,
         recovery: Option<BlockedCodeRecovery>,
+        /// The credentials its settings were copied without, by name.
+        left_out: Vec<String>,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     LoginTick,

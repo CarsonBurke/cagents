@@ -5501,6 +5501,7 @@ fn code_home_ready(recovery: BlockedCodeRecovery, key: uuid::Uuid) -> Message {
         provider: Provider::Codex,
         device: true,
         recovery: Some(recovery),
+        left_out: Vec::new(),
         result: Ok((
             key,
             PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
@@ -5519,6 +5520,7 @@ fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
             provider: Provider::Codex,
             device: true,
             recovery: Some(recovery),
+            left_out: Vec::new(),
             result: Err("fixture preparation error".into()),
         })
     };
@@ -9977,4 +9979,33 @@ async fn pressing_install_again_opens_the_install_wherever_it_is() {
         "{} messages",
         sent.len()
     );
+}
+
+#[test]
+fn an_account_added_without_a_key_from_the_settings_says_so() {
+    let ready = |left_out: &[&str]| {
+        let key = uuid::Uuid::from_u128(901);
+        let home = PathBuf::from("/cagents-fixture/accounts/claude").join(key.to_string());
+        Message::AccountUi(Action::HomeReady {
+            provider: Provider::Claude,
+            device: false,
+            recovery: None,
+            left_out: left_out.iter().map(|name| (*name).to_owned()).collect(),
+            result: Ok((key, home, "/opt/bin/claude".into(), None)),
+        })
+    };
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(&["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"]));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert_eq!(
+        notice_messages(&app),
+        [
+            "Your Claude settings were copied without ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL, so this account uses the sign-in you choose."
+        ]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(ready(&[]));
+    assert_eq!(app.account_ui.logins.len(), 1);
+    assert!(notice_messages(&app).is_empty());
 }

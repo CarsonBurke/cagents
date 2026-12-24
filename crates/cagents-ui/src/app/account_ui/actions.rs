@@ -1536,6 +1536,7 @@ impl Cagents {
                         created.recipe,
                         None,
                     );
+                    self.tell_left_out(created.key, &created.left_out);
                     Task::batch([task, self.reload_registry()])
                 }
                 // Refused before the home was made, so pressing Add again
@@ -2196,8 +2197,16 @@ impl Cagents {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
-            } => self.open_account_login(provider, device, recovery, result),
+            } => {
+                let key = result.as_ref().ok().map(|(key, ..)| *key);
+                let task = self.open_account_login(provider, device, recovery, result);
+                if let Some(key) = key {
+                    self.tell_left_out(key, &left_out);
+                }
+                task
+            }
             Action::LoginTick => self.check_logins(),
             Action::LoginRefusedBusy(key) => {
                 if let Some(login) = self
@@ -3573,18 +3582,48 @@ impl Cagents {
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
-                Ok((key, home, program, search_path))
+                let left_out =
+                    account::claude_settings::left_out(provider, system.as_deref(), &home)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                Ok((left_out, (key, home, program, search_path)))
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
+            let (left_out, result) = match result {
+                Ok((left_out, ready)) => (left_out, Ok(ready)),
+                Err(error) => (Vec::new(), Err(error)),
+            };
             Message::AccountUi(Action::HomeReady {
                 provider,
                 device,
                 recovery,
+                left_out,
                 result,
             })
         })
+    }
+
+    /// Says which credentials the settings of the account being added were
+    /// copied without, once its sign-in is open. The reader would otherwise
+    /// expect the key to go on working there. It stays until dismissed, since
+    /// they are looking at the sign-in when it appears.
+    pub(super) fn tell_left_out(&mut self, key: uuid::Uuid, left_out: &[String]) {
+        if left_out.is_empty() || !self.account_ui.logins.iter().any(|login| login.key == key) {
+            return;
+        }
+        self.status = Some(
+            TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "Your Claude settings were copied without {}, so this account uses the sign-in you choose.",
+                    left_out.join(", ")
+                ),
+            )
+            .until_dismissed(),
+        );
     }
 
     pub(super) fn open_account_login(

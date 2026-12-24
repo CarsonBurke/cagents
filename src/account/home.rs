@@ -15,7 +15,8 @@
 //! authors is therefore linked from the system home into each new managed
 //! home ([`shared_entries`]); everything else - the login above all, but also
 //! history, caches and per-account state - stays the account's own. Claude
-//! settings and user MCP definitions are seeded as independent copies.
+//! settings and user MCP definitions are seeded as independent copies, the
+//! settings without any credential they set ([`super::claude_settings`]).
 //!
 //! An entry is only on the list once the CLI has been seen to keep the link:
 //!
@@ -498,7 +499,7 @@ fn open_configuration(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
-fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = open_configuration(path)? else {
         return Ok(None);
     };
@@ -531,10 +532,10 @@ fn copy_configuration(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn seed_claude(system_home: &Path, home: &Path) -> io::Result<()> {
-    copy_configuration(
-        &system_home.join("settings.json"),
-        &home.join("settings.json"),
-    )?;
+    use super::claude_settings::{FILE, for_new_account};
+    if let Some(bytes) = read_configuration(&system_home.join(FILE))? {
+        write_configuration(&home.join(FILE), &for_new_account(bytes)?)?;
+    }
     let global = claude_global_path(
         system_home,
         std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|value| !value.is_empty()),

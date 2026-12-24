@@ -30,6 +30,7 @@ pub use cagents_repository::timestamp::parse_rfc3339;
 pub mod cache;
 pub mod capacity;
 pub mod claude;
+pub mod claude_settings;
 pub mod codex;
 pub mod forecasts;
 #[cfg(feature = "host")]
