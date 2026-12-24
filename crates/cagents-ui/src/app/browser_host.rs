@@ -357,8 +357,11 @@ impl Cagents {
             return;
         }
         self.status = Some(match opened {
-            Ok(file_manager::Opened::WithApplication | file_manager::Opened::ShownInFolder) => {
+            Ok(file_manager::Opened::WithApplication) => {
                 TransientNotice::success(Raised::Asked, "Opened in the system browser")
+            }
+            Ok(file_manager::Opened::ShownInFolder(held)) => {
+                TransientNotice::warning(Raised::Asked, held.notice("This file"))
             }
             // The person closed the desktop's chooser: nothing to report.
             Ok(file_manager::Opened::Dismissed) => return,

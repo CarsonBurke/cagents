@@ -98,7 +98,7 @@ pub fn installed() -> Vec<Editor> {
         let icon = data
             .iter()
             .flat_map(|directory| desktops.iter().map(move |name| directory.join(name)))
-            .find_map(|path| desktop_icon(&path))
+            .find_map(|path| desktop_value(&path, "Icon"))
             .unwrap_or_else(|| fallback_icon.into());
         editors.push(Editor {
             choice: SidebarEditor {
@@ -112,7 +112,8 @@ pub fn installed() -> Vec<Editor> {
     editors
 }
 
-fn desktop_directories() -> Vec<PathBuf> {
+/// Where desktop entries are, the person's own first.
+pub(crate) fn desktop_directories() -> Vec<PathBuf> {
     let mut directories = Vec::new();
     if let Some(home) = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -130,12 +131,13 @@ fn desktop_directories() -> Vec<PathBuf> {
     directories
 }
 
-fn desktop_icon(path: &Path) -> Option<String> {
+/// The value of `key` in the desktop entry at `path`, as it is written.
+pub(crate) fn desktop_value(path: &Path, key: &str) -> Option<String> {
     use std::io::Read;
     let mut text = String::new();
     fs::File::open(path)
         .ok()?
-        .take(64 * 1024)
+        .take(1024 * 1024)
         .read_to_string(&mut text)
         .ok()?;
     let mut entry = false;
@@ -143,10 +145,13 @@ fn desktop_icon(path: &Path) -> Option<String> {
         if line.starts_with('[') {
             entry = line == "[Desktop Entry]";
         }
-        if entry && let Some(icon) = line.strip_prefix("Icon=") {
-            let icon = icon.trim();
-            if !icon.is_empty() && !icon.contains('\0') {
-                return Some(icon.into());
+        if entry
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim_end() == key
+        {
+            let value = value.trim_start();
+            if !value.is_empty() && !value.contains('\0') {
+                return Some(value.into());
             }
         }
     }

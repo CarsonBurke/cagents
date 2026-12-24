@@ -14,11 +14,13 @@ import tomllib
 import unittest
 from unittest import mock
 from urllib.parse import parse_qsl
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.dont_write_bytecode = True
 import script_loader  # noqa: E402
+import warm_target as warm  # noqa: E402
 
 ci = script_loader.load_repo_script(ROOT, "scripts/rust-ci", name="rust_ci", register=False)
 WORKFLOW = (ROOT / ".github/workflows/rust.yml").read_text()
@@ -417,6 +419,8 @@ print("said by", os.path.basename(sys.argv[0]))
                 driver.chmod(0o755)
                 environment = ci.lane_environment("cli")
                 self.assertEqual(ci.lane_environment("ui")["CARGO_PROFILE_TEST_DEBUG"], "0")
+                # What the build scripts take for "leave the checkout's commit alone".
+                self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 3)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
@@ -650,6 +654,10 @@ class Verdicts(unittest.TestCase):
             self.assertEqual(self.judged(0, 1, warning, "test result: ok. 3 passed; 0 failed\n" + CLOSING), ("failed", "lint"))
 
 
+# The steps that leave a run's build output to later ones.
+KEEPING = ["Pack the build output for later runs", "Keep the build output"]
+
+
 def steps():
     """The workflow's steps, by name: each one's text."""
     return dict(re.findall(r"^      - name: (.+)\n((?:(?!      - name: ).*\n)*)", WORKFLOW, re.MULTILINE))
@@ -666,7 +674,7 @@ class Workflow(unittest.TestCase):
         triggers = WORKFLOW[WORKFLOW.index("\non:"):WORKFLOW.index("\npermissions:")]
         self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["push", "workflow_dispatch"])
         self.assertIn("  push:\n    branches:\n      - main\n    paths-ignore:\n", triggers)
-        self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n"])
+        self.assertEqual(re.findall(r"permissions:\n((?:  +.+\n)+)", WORKFLOW), ["  contents: read\n  # To start from what an earlier run of main built.\n  actions: read\n"])
         self.assertNotIn("secrets.", WORKFLOW)
         self.assertNotIn("actions/cache", WORKFLOW)
         checkouts = WORKFLOW.count("uses: actions/checkout@")
@@ -679,7 +687,9 @@ class Workflow(unittest.TestCase):
         [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
-        self.assertEqual(set(limits), {"Build and lint", "Test"})
+        self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
+                                       "Keep the verdict and logs", "Pack the build output for later runs",
+                                       "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
     def test_every_job_tests_the_events_own_commit(self):
@@ -740,9 +750,11 @@ class Workflow(unittest.TestCase):
             text = re.sub(r"^        timeout-minutes: \d+\n", "", steps()[step], flags=re.MULTILINE)
             self.assertEqual(text, "        if: steps.plan.outputs.needed == 'true'\n"
                              f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n\n")
-        # Only the upload of the logs may fail without failing the lane.
-        self.assertEqual(WORKFLOW.count("continue-on-error"), 1)
-        self.assertIn("continue-on-error: true", steps()["Keep the verdict and logs"])
+        # Without main's output the lane builds everything, and what is kept once
+        # the lane is judged may be lost without failing it.
+        lenient = [name for name, text in steps().items() if "continue-on-error: true" in text]
+        self.assertEqual(lenient, ["Start from main's build output", "Keep the verdict and logs", *KEEPING])
+        self.assertEqual(WORKFLOW.count("continue-on-error"), len(lenient))
         self.assertNotIn("|| true", WORKFLOW)
         # GitHub's own shell stops a step at its first failed command.
         self.assertNotIn("shell:", WORKFLOW)
@@ -759,6 +771,13 @@ class Workflow(unittest.TestCase):
                          [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the pinned Zig", "Download Ghostty's release"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'host'"])
+        self.assertEqual(conditions.pop("Verify the source remains unchanged"), [f"{needed} && !cancelled()"])
+        self.assertIn("        id: source\n", steps()["Verify the source remains unchanged"])
+        # Only main's own runs leave anything that another run builds on, and only
+        # of the sources their commit has.
+        self.assertEqual([conditions.pop(name) for name in KEEPING],
+                         [["steps.source.outcome == 'success' && github.event_name == 'push' && !cancelled()"],
+                          ["steps.keep.outcome == 'success' && !cancelled()"]])
         self.assertEqual({condition for found in conditions.values() for condition in found}, {needed})
         self.assertTrue(all(len(found) == 1 for found in conditions.values()), conditions)
         self.assertEqual(re.findall(r"^    if:", WORKFLOW, re.MULTILINE), [])
@@ -794,6 +813,147 @@ class Workflow(unittest.TestCase):
     def test_a_job_waits_only_for_a_runner(self):
         # A group for the jobs would have them wait for one another first.
         self.assertEqual(re.findall(r"^( *)concurrency:", WORKFLOW, re.MULTILINE), [""])
+
+
+class WarmStart(unittest.TestCase):
+    """What Cargo would compare: each source's time with that of the output built from it."""
+
+    HOUR = 3600 * 10 ** 9
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="rust-ci-")
+        self.addCleanup(temporary.cleanup)
+        self.scratch = Path(temporary.name)
+        (self.scratch / "rust-ci").mkdir()
+        self.runs, self.now = [], 10 ** 18
+        self.enterContext(mock.patch.object(warm.time, "time_ns", lambda: self.now))
+        self.origin = self.scratch / "origin"
+        self.write({"src/lib.rs": "a", "src/deep/b.rs": "b", "Cargo.toml": ""})
+
+    def git(self, *arguments):
+        subprocess.run(["git", "-C", str(self.origin), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false", *arguments], check=True, capture_output=True)
+
+    def write(self, files):
+        """Commits FILES, by path; None takes one away."""
+        for path, text in files.items():
+            (self.origin / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.origin / path).write_text(text) if text is not None else (self.origin / path).unlink()
+        if not (self.origin / ".git").exists():
+            self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change")
+
+    # What a run finds on GitHub: the outputs earlier ones kept.
+    def newest(self, lane, branch):
+        if not self.runs:
+            raise warm.Cold("none")
+        return self.runs[-1]
+
+    def download(self, kept, path):
+        with zipfile.ZipFile(path, "w") as packed:
+            for file in kept.iterdir():
+                packed.write(file, file.name)
+
+    def run_lane(self, builds=(), renews=True):
+        """One run at the origin's head, which builds the outputs it is told to; returns
+        its checkout and what `start` said."""
+        root = self.scratch / f"run-{self.now}"
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(root)], check=True)
+        said = warm.start(root, root / "target", self.scratch / "rust-ci/warm.json", "ui", self, renews=renews)
+        self.assertEqual((root / "target/tmp").is_dir(), said.startswith("starting from"), said)
+        for name in builds:
+            output = root / "target/debug" / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text("built")
+            os.utime(output, ns=(self.now + 5, self.now + 5))
+        # Cargo makes this once, and tests put files there.
+        self.assertEqual(list(root.glob("target/tmp/*")), [])
+        (root / "target/tmp").mkdir(parents=True, exist_ok=True)
+        (root / "target/tmp/scratch").write_text("")
+        self.runs.append(self.scratch / f"kept-{self.now}")
+        warm.keep(root / "target", self.scratch / "rust-ci/warm.json", self.runs[-1], SHA)
+        self.now += self.HOUR
+        return root, said
+
+    def stale(self, root, output, *sources):
+        built = (root / "target/debug" / output).stat().st_mtime_ns
+        return [source for source in sources if (root / source).stat().st_mtime_ns > built]
+
+    def test_only_what_changed_is_newer_than_what_was_built(self):
+        self.run_lane(["lib"])
+        self.write({"src/deep/b.rs": "changed", "src/new.rs": ""})
+        root, said = self.run_lane()
+        self.assertIn(f"starting from main's output at {SHA}", said)
+        self.assertEqual(self.stale(root, "lib", ".", "Cargo.toml", "src", "src/lib.rs", "src/deep", "src/deep/b.rs", "src/new.rs"),
+                         [".", "src", "src/deep", "src/deep/b.rs", "src/new.rs"])
+
+    def test_output_a_run_did_not_rebuild_stays_older_than_a_change_it_missed(self):
+        self.run_lane(["lib"])
+        self.write({"src/lib.rs": "changed"})
+        self.run_lane()  # It failed before it built this again.
+        root, _ = self.run_lane()
+        self.assertEqual(self.stale(root, "lib", "src/lib.rs", "Cargo.toml"), ["src/lib.rs"])
+
+    def test_content_that_comes_back_is_new(self):
+        self.run_lane(["lib"])
+        self.write({"src/lib.rs": "changed", "src/deep/b.rs": None})
+        self.run_lane(["lib"])
+        self.write({"src/lib.rs": "a", "src/deep/b.rs": "b"})
+        root, _ = self.run_lane()
+        self.assertEqual(self.stale(root, "lib", "src/lib.rs", "src/deep/b.rs"), ["src/lib.rs", "src/deep/b.rs"])
+
+    def test_main_starts_over_once_a_day_and_a_request_does_not(self):
+        self.run_lane(["lib"])
+        self.now += warm.CLEAN_HOURS * self.HOUR
+        root, said = self.run_lane(renews=False)
+        self.assertTrue((root / "target/debug/lib").exists(), said)
+        root, said = self.run_lane()
+        self.assertIn("building from nothing: the output goes back", said)
+        self.assertFalse((root / "target/debug").exists())
+        # That run is the first of a new chain.
+        self.assertIn("first built 1.0 hours ago", self.run_lane()[1])
+
+    def test_a_broken_download_costs_only_the_warm_start(self):
+        self.run_lane(["lib"])
+        (self.runs[-1] / warm.ARCHIVE).write_bytes(b"cut short")
+        root, said = self.run_lane()
+        self.assertIn("building from nothing: ", said)
+        self.assertFalse((root / "target/debug").exists())
+
+    def test_clippy_settings_that_come_or_go_start_over(self):
+        self.run_lane(["lib"])
+        self.write({"crates/a/clippy.toml": ""})
+        self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
+        self.assertIn("starting from", self.run_lane()[1])
+        self.write({"crates/a/clippy.toml": None})
+        self.assertIn("building from nothing: Clippy's settings", self.run_lane()[1])
+
+    def test_a_start_stopped_halfway_leaves_nothing_to_build_on(self):
+        self.run_lane(["lib"])
+        with mock.patch.object(warm, "give", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.run_lane()
+        self.assertFalse((self.scratch / f"run-{self.now}" / "target").exists())
+        self.assertNotIn("warm-target", os.listdir(self.scratch / "rust-ci"))
+
+    def test_only_a_push_to_main_here_is_built_on(self):
+        artifact = {"id": 1, "expired": False, "created_at": "2026-12-24T10:00:00Z",
+                    "workflow_run": {"id": 7, "head_branch": "main", "repository_id": 1, "head_repository_id": 1}}
+        run = {"event": "push", "path": warm.WORKFLOW}
+
+        def newest(artifact, run):
+            github = warm.GitHub("a/b")
+            github.read = lambda path: run if path == "actions/runs/7" else {"artifacts": [artifact]}
+            return github.newest("ui", "main")
+
+        self.assertEqual(newest(artifact, run)["id"], 1)
+        of = artifact["workflow_run"]
+        for changed, by in ((artifact | {"expired": True}, run), (artifact | {"workflow_run": of | {"head_branch": "fix"}}, run),
+                            (artifact | {"workflow_run": of | {"head_repository_id": 2}}, run),
+                            (artifact, run | {"event": "workflow_dispatch"}), (artifact, run | {"event": "pull_request"}),
+                            (artifact, run | {"path": ".github/workflows/mobile.yml"})):
+            with self.subTest(changed=changed, by=by), self.assertRaises(warm.Cold):
+                newest(changed, by)
 
 
 if __name__ == "__main__":
