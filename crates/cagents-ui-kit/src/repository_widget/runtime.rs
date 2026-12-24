@@ -123,6 +123,7 @@ impl RepositoryRuntime {
             diff_basis: DiffBasis::IndexToWorktree,
             basis_resolution: None,
             auto_save: true,
+            auto_close: true,
             wrap: crate::settings::EditorWrap::default(),
             wrap_diff: None,
             opened_diff_offset: None,
@@ -3006,7 +3007,7 @@ impl RepositoryRuntime {
     ///
     /// A snippet is inserted as its literal
     /// [`crate::lsp::LspSnippet::text`] — equal to
-    /// [`LspCompletionEdit::new_text`], so the text is right — and its tab
+    /// [`crate::lsp::LspCompletionEdit::new_text`], so the text is right — and its tab
     /// stops are not entered. `text_editor` has no multi-caret or placeholder
     /// concept to enter them with; a following pass that adds one can consume
     /// [`crate::lsp::LspSnippet::stops`], which is why they are carried this
@@ -3127,6 +3128,47 @@ impl RepositoryRuntime {
         // `push_lsp_change`, because it owns its own version bookkeeping —
         // and therefore the one that has to renew the find count by hand.
         self.refresh_find_matches();
+        true
+    }
+
+    /// One level of the open buffer's indentation, while it can be edited.
+    pub fn editor_indentation(&mut self) -> Option<crate::editor_indent::Indentation> {
+        if !self.editable_surface_visible() {
+            return None;
+        }
+        match &mut self.document {
+            DocumentState::Editable(document) => Some(document.indentation()),
+            _ => None,
+        }
+    }
+
+    /// Lays the buffer out as its language server answered, as one undo step
+    /// that leaves the caret on the text it was on. Reports whether anything
+    /// changed.
+    pub fn apply_formatting(&mut self, edits: &[LspTextEdit]) -> bool {
+        if !self.editable_surface_visible() {
+            return false;
+        }
+        // A keystroke recorded but not yet materialised describes the buffer
+        // as it was before this; it has to be said first.
+        self.flush_lsp_change();
+        let DocumentState::Editable(document) = &mut self.document else {
+            return false;
+        };
+        let text = document.content.text();
+        let Some(updated) = with_edits(&text, edits, |line, new_text| {
+            // Servers write LF whatever the file does.
+            document.with_buffer_endings(line, new_text)
+        }) else {
+            return false;
+        };
+        if updated == text {
+            return false;
+        }
+        // Only the lines that differ are edited, however the server put it:
+        // some answer with the whole file, others with a change per space.
+        let edits = document.carry_text(&updated);
+        self.push_lsp_edits(edits);
         true
     }
 

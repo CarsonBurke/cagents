@@ -28,11 +28,13 @@ mod file_host;
 mod runtime;
 mod save_and_reload;
 mod trail;
+mod typing;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use trail::Travel;
+pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
@@ -94,9 +96,7 @@ use crate::{
         language::{self, DocumentLanguage},
     },
     editor_history::{EditBuffer, EditKind, History, Replay, TextChange},
-    lsp::{
-        LspCompletionEdit, LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit,
-    },
+    lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
         CancellationToken, ChangeArea, ChangeKind, ChangedPath, ConflictKind, DiffBasis,
@@ -557,6 +557,8 @@ pub enum EditorLspAction {
     Hover(Option<LspPosition>),
     Definition(Option<LspPosition>),
     References(Option<LspPosition>),
+    /// Lays the whole file out.
+    Format,
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -842,6 +844,11 @@ pub enum RepositoryAction {
         ticket: u64,
         before: Arc<str>,
         result: Result<Option<WorkingDiffOutcome>, String>,
+    },
+    /// Edits whole lines, those the caret or the selection is on.
+    EditLines {
+        card: CardId,
+        edit: LineEdit,
     },
     EditorAction {
         card: CardId,
@@ -1237,6 +1244,7 @@ impl RepositoryAction {
             | Self::OpenCommittedFile { card, .. }
             | Self::SelectBranchBase { card, .. }
             | Self::EditorAction { card, .. }
+            | Self::EditLines { card, .. }
             | Self::Language { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
@@ -1517,6 +1525,13 @@ struct EditorDocument {
     /// buffer whose lines showed none is not read whole again; only the
     /// lines around the caret are, for indentation typed or pasted since.
     indentation_read: bool,
+    /// Whether an opening bracket or quote brings its closer with it.
+    auto_close: bool,
+    /// The closers typing put in on the caret's line and has not typed over.
+    closers: typing::Closers,
+    /// The brackets last found beside the caret, for the text and caret they
+    /// were found at.
+    matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -2477,14 +2492,54 @@ fn protocol_edit(
 /// Byte range one completion edit replaces, or `None` when it cannot be
 /// addressed against `text` at all.
 ///
-/// [`LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
+/// [`crate::lsp::LspCompletionEdit::replace_range`] is deliberately ignored: choosing the
 /// wider replace range over the insert range is a user preference nothing in
 /// this application exposes yet, and guessing it would silently eat the
 /// identifier the caret sits inside.
-fn completion_span(text: &str, edit: &LspCompletionEdit) -> Option<Range<usize>> {
+fn completion_span(text: &str, edit: &crate::lsp::LspCompletionEdit) -> Option<Range<usize>> {
     let start = byte_offset(text, edit.range.start)?;
     let end = byte_offset(text, edit.range.end)?;
     (start <= end).then_some(start..end)
+}
+
+/// `text` with `edits` made, each addressing `text` as it stands, and their
+/// new text put in as `ending` answers for the line it goes to. `None` when an
+/// edit names no place in `text` or two overlap, which has no defined meaning.
+///
+/// Read in one pass, as a server may answer with thousands of edits.
+fn with_edits<'t>(
+    text: &str,
+    edits: &'t [LspTextEdit],
+    ending: impl Fn(usize, &'t str) -> Cow<'t, str>,
+) -> Option<String> {
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    let offset = |at: LspPosition| {
+        let line = usize::try_from(at.line).ok()?;
+        let start = *starts.get(line)?;
+        let end = starts.get(line + 1).map_or(text.len(), |next| next - 1);
+        let content = &text[start..end];
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        Some(start + byte_column(content, at.character))
+    };
+    let mut spans = edits
+        .iter()
+        .map(|edit| {
+            let (start, end) = (offset(edit.range.start)?, offset(edit.range.end)?);
+            (start <= end).then_some((start..end, edit))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    // Stable, as edits inserting at one place go in the order given.
+    spans.sort_by_key(|(span, _)| (span.start, span.end));
+    let mut updated = String::with_capacity(text.len());
+    let mut taken = 0;
+    for (span, edit) in spans {
+        updated.push_str(text.get(taken..span.start)?);
+        updated.push_str(&ending(edit.range.start.line as usize, &edit.new_text));
+        taken = span.end;
+    }
+    updated.push_str(&text[taken..]);
+    Some(updated)
 }
 
 enum FileListState {
@@ -3236,6 +3291,7 @@ pub struct RepositoryRuntime {
     /// be, while that is the whole story of the diff surface.
     basis_resolution: Option<BasisResolution>,
     auto_save: bool,
+    auto_close: bool,
     wrap: crate::settings::EditorWrap,
     /// Whether comparisons wrap in this pane, once the reader chose.
     wrap_diff: Option<bool>,

@@ -1045,6 +1045,7 @@ impl Application for Editor {
                     let editor_interaction = matches!(
                         &action,
                         RepositoryAction::EditorAction { .. }
+                            | RepositoryAction::EditLines { .. }
                             | RepositoryAction::OpenFind { .. }
                             | RepositoryAction::OpenReplace { .. }
                     );
@@ -1893,6 +1894,7 @@ impl Application for Editor {
                     self.shortcut_draft = self.shortcuts.clone();
                     for tab in &mut self.tabs {
                         tab.runtime.set_auto_save(self.settings.editor_auto_save);
+                        tab.runtime.set_auto_close(self.settings.editor_auto_close);
                         tab.runtime
                             .set_line_height(self.settings.terminal_line_height);
                         tab.runtime.set_syntax_theme(self.settings.syntax_theme());
@@ -1993,6 +1995,13 @@ impl Application for Editor {
                         .collect();
                     tasks.push(self.save_settings(false));
                     Task::batch(tasks)
+                }
+                Message::AutoClose(enabled) => {
+                    self.settings.editor_auto_close = enabled;
+                    for tab in &mut self.tabs {
+                        tab.runtime.set_auto_close(enabled);
+                    }
+                    self.save_settings(false)
                 }
                 Message::WrapLines(enabled) => {
                     self.settings.editor_wrap_lines = enabled;
@@ -2223,7 +2232,7 @@ impl Application for Editor {
                         && !self.modal_open()
                         // The editor's own binding has already asked.
                         && !captured
-                        && is_completion_chord(key, *physical_key, *modifiers)
+                        && cagents_ui_kit::interaction::completion_chord(key, *physical_key, *modifiers)
                     {
                         return self.update(Message::Complete);
                     }
@@ -2448,7 +2457,7 @@ impl Application for Editor {
             // Both act at the caret, which only Edit shows.
             if tab.attachment.document.is_some() && tab.runtime.editable_surface_visible() {
                 toolbar_controls.push(toolbar_actions(vec![
-                    // Completion is a fixed chord; see `is_completion_chord`.
+                    // Completion is a fixed chord; see `interaction::completion_chord`.
                     icon_button(Icon::InsertText, "Complete")
                         .chord(Some("Ctrl+Space"))
                         .on_press_maybe((!self.modal_open()).then_some(Message::Complete))

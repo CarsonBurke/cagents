@@ -127,6 +127,7 @@ pull_request_open_target = "review"
 managed_worktree_directory = ".worktrees/"
 worktree_sort = "newest"
 editor_auto_save = true
+editor_auto_close = true
 editor_wrap_lines = false
 editor_wrap_prose = true
 editor_syntax_theme = "auto"
@@ -247,6 +248,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
+| `editor_auto_close` | boolean | `true` | Typing an opening bracket or quote in the editor adds the closing one after it |
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |

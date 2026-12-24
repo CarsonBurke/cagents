@@ -86,6 +86,9 @@ impl EditorDocument {
             editorconfig: crate::editor_indent::EditorConfig::default(),
             detected_indentation: None,
             indentation_read: false,
+            auto_close: false,
+            closers: Default::default(),
+            matched_brackets: Default::default(),
         }
     }
 
@@ -185,7 +188,11 @@ impl EditorDocument {
     pub(super) fn apply(&mut self, action: text_editor::Action) -> Applied {
         match action {
             text_editor::Action::Edit(edit) => {
-                if let Some(applied) = self.apply_indentation(&edit) {
+                self.settle_closers();
+                if let Some(applied) = self
+                    .apply_paired(&edit)
+                    .or_else(|| self.apply_indentation(&edit))
+                {
                     return applied;
                 }
                 let edit = match edit {
@@ -698,6 +705,7 @@ impl EditorDocument {
 
     /// Puts `text` over a clean buffer as one step the user can undo.
     pub(super) fn carry_text(&mut self, text: &str) -> Vec<Option<LspTextEdit>> {
+        self.closers = Default::default();
         match self
             .replace_changed_lines(text)
             .or_else(|| self.replace_text_in_place(text, |_, _, cursor, scroll| (cursor, scroll)))
@@ -719,6 +727,7 @@ impl EditorDocument {
     /// Each entry describes one replacement in the order it was applied; an
     /// entry is `None` where the replacement had no protocol range.
     pub(super) fn step_history(&mut self, redo: bool) -> Option<Vec<Option<LspTextEdit>>> {
+        self.closers = Default::default();
         let mut buffer = ProtocolTracked {
             content: &mut self.content,
             edits: Vec::new(),
@@ -797,6 +806,7 @@ impl EditorDocument {
         text: String,
         disk_hash: blake3::Hash,
     ) -> Vec<Option<LspTextEdit>> {
+        self.closers = Default::default();
         self.saved_text = text;
         self.disk_hash = disk_hash;
         let replaced = self.history.revision();

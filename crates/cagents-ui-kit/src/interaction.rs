@@ -597,6 +597,28 @@ pub fn latin_key(
         .map(|key| key.to_ascii_lowercase())
 }
 
+/// Whether a key press asks the language server for completions: Ctrl+Space,
+/// on macOS as well, where Spotlight has Cmd+Space.
+///
+/// The space bar has no `Named` variant in this toolkit, and a press with a
+/// modifier usually carries no text, so the physical key is the reliable
+/// signal; the character is for backends that do report it.
+pub fn completion_chord(
+    key: &cosmic::iced::keyboard::Key,
+    physical_key: cosmic::iced::keyboard::key::Physical,
+    modifiers: cosmic::iced::keyboard::Modifiers,
+) -> bool {
+    use cosmic::iced::keyboard::{
+        Key,
+        key::{Code, Physical},
+    };
+    modifiers.control()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && (matches!(physical_key, Physical::Code(Code::Space))
+            || matches!(key, Key::Character(value) if value == " "))
+}
+
 pub fn font_zoom_chord(
     key: &cosmic::iced::keyboard::Key,
     physical: cosmic::iced::keyboard::key::Physical,

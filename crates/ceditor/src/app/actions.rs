@@ -437,6 +437,7 @@ impl Editor {
         runtime.set_standalone(true);
         runtime.set_note(untitled);
         runtime.set_auto_save(self.settings.editor_auto_save);
+        runtime.set_auto_close(self.settings.editor_auto_close);
         drop(runtime.set_wrap(self.settings.editor_wrap()));
         runtime.set_line_height(self.settings.terminal_line_height);
         runtime.set_syntax_theme(self.settings.syntax_theme());

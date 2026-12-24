@@ -1137,6 +1137,11 @@ vec![settings_group("", "", fields),            settings_group(
                         field: SettingsField::EditorAutoSave,
                         value: enabled.to_string(),
                     },
+                    draft.editor_auto_close,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::EditorAutoClose,
+                        value: enabled.to_string(),
+                    },
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::EditorWrapLines,
                         value: enabled.to_string(),
@@ -3536,6 +3541,7 @@ mod keyboard_table_tests {
             ("Editor font family", SettingsField::EditorFontFamily),
             ("Editor font size", SettingsField::EditorFontSize),
             ("Auto-save", SettingsField::EditorAutoSave),
+            ("Auto-close", SettingsField::EditorAutoClose),
             ("Word wrap", SettingsField::EditorWrapLines),
             ("Syntax theme", SettingsField::EditorSyntaxTheme),
             (
