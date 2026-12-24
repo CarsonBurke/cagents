@@ -470,6 +470,26 @@ fn background_loads_share_one_projection() {
     assert_eq!(shared.differences(&each), Vec::<String>::new());
 }
 
+/// A message that is no part of the run finds what the loads left owed both
+/// projected and reconciled, in that order.
+#[test]
+fn another_message_settles_the_loads_before_it() {
+    let (mut app, loads) = RestoredWorkspace::new().app();
+    drop(app.project_workspace(false));
+    app.shared_projection.enable();
+    let before = projections();
+    for load in loads {
+        drop(app.update(load));
+    }
+    assert!(!app.pending_repository_reconciliation.is_empty());
+    assert_eq!(projections() - before, 0);
+    // Owes nothing itself: the loads' projection and the reconciliation's.
+    drop(app.update(Message::NavigationSaveDue(u64::MAX)));
+    assert!(app.pending_repository_reconciliation.is_empty());
+    assert_eq!(projections() - before, 2);
+    assert_projected(&mut app);
+}
+
 /// Repaint ticks leave a run's projection owed; the run's own message, or any
 /// message that is no part of the run, runs it once.
 #[test]
