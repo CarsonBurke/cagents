@@ -126,6 +126,9 @@ once one has gone ahead of it. The command prints
 `agent wait` with the whole ID of the prompt's own run for that reason; a prefix
 finds only the run that `agent list` shows.
 
+An interrupt also stops a turn the agent began by itself, such as when its
+background work ended, although no run of yours is active.
+
 From Claude Code 2.1.323, an interrupt ends the turn and leaves its background
 subagents running; `--including-subagents` stops them with it, or stops those it
 left running once the turn has ended. With Codex it stops each of them as well
