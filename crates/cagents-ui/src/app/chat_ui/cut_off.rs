@@ -57,7 +57,7 @@ impl CutOff {
             None => "Commands and subagents you had running may have stopped, so look at which still run before you start any again.".into(),
         };
         format!(
-            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. {running} If you had asked a question or for permission and it has no answer above, ask again."
+            "{stopped}{commands} Check what you had already done, then carry on from where you left off. A command, push, message or comment may have gone through even if its result isn't above, so find out before you do it again. {running} If you had asked a question or for permission and it has no answer above, ask again. If messages reach you through cagents, run `cagents inbox --all`: one that had just arrived may not be above."
         )
     }
 }
