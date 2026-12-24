@@ -2009,6 +2009,19 @@ impl SidebarState {
         }
     }
 
+    /// Drops the commit message written for the worktree at `path`, which was
+    /// deleted with the changes it was about.
+    pub fn forget_unsent_commit(&mut self, path: &Path) {
+        self.parked_commit_drafts.remove(path);
+        if self
+            .active_worktree
+            .as_ref()
+            .is_some_and(|key| key.canonical_path == path)
+        {
+            self.commit_draft = CommitDraft::default();
+        }
+    }
+
     pub(super) fn revise_commit_draft(&mut self) {
         self.commit_generation = self.commit_generation.wrapping_add(1);
         self.commit_draft.revision = self.commit_generation;
@@ -2581,9 +2594,9 @@ impl SidebarState {
             SidebarAction::ConfirmDiscard { .. } | SidebarAction::CancelDiscard => {
                 self.discard = None;
             }
-            SidebarAction::DismissDiscardUndo { key } => {
+            SidebarAction::DismissDiscardUndo { key, recovery } => {
                 if let Some(undos) = self.discard_undos.get_mut(key) {
-                    undos.pop();
+                    undos.retain(|undo| undo.recovery != *recovery);
                 }
             }
             SidebarAction::RequestStageConflictMarkers {

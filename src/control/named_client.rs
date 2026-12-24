@@ -91,6 +91,16 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// The channel every window puts the panes it holds outside any channel
+    /// into; see [`crate::terminal_ipc::named::CheckoutChannel`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn checkout_channel(
+        &mut self,
+        request: crate::terminal_ipc::named::CheckoutChannel,
+    ) -> Result<Option<crate::terminal_ipc::named::CheckoutChannelReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// Reads what stopped agents left unfinished, or settles it as the
     /// person; see [`crate::chat::unfinished`]. `Ok(None)` from a daemon that
     /// predates it.
@@ -272,6 +282,35 @@ impl ControlClient {
         }
     }
 
+    /// Whether [`Self::start_attached`] is served.
+    pub fn starts_attached(&self) -> bool {
+        self.supports(crate::terminal_ipc::named::StartAttached::CAPABILITY)
+    }
+
+    /// Starts a new agent whose first message carries `attachments`; see
+    /// [`crate::terminal_ipc::named::StartAttached`].
+    pub fn start_attached(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        request: crate::agent_execution::Submit,
+        attachments: Vec<crate::chat::Attachment>,
+    ) -> Result<crate::agent_execution::Accepted, ControlError> {
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            crate::terminal_ipc::named::StartAttached {
+                authority,
+                request,
+                attachments,
+            },
+            Instant::now() + super::AGENT_SUBMIT_TIMEOUT,
+        )?
+        .map(|started| started.accepted)
+        .ok_or(ControlError::UnexpectedResponse {
+            expected: "a started agent",
+            actual: "another agent reply",
+        })
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a
@@ -360,6 +399,20 @@ impl ControlClient {
         let reply = self.request_named_until(
             crate::terminal_ipc::named::WorkSentBack { scope },
             Instant::now() + SENT_BACK_TIMEOUT,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
+    /// What merging a pull request would do, or the merge itself, for the
+    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
+    /// can't merge, which is sent nothing.
+    pub fn merge_pull_request(
+        &mut self,
+        request: cagents_repository::github::merging::Request,
+    ) -> Result<Option<cagents_repository::github::merging::Reply>, ControlError> {
+        let reply = self.request_named_until(
+            crate::terminal_ipc::named::MergePullRequest(request),
+            Instant::now() + cagents_repository::github::merging::DEADLINE,
         )?;
         Ok(reply.map(|reply| reply.0))
     }

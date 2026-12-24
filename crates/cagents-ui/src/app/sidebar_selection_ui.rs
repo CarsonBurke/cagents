@@ -8,6 +8,9 @@ use crate::{
 #[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) dialog: Option<Dialog>,
+    /// A confirmed deletion waiting while the unsaved editors it named are
+    /// saved or discarded.
+    pub(super) resolving: Option<Dialog>,
 }
 
 #[cfg(test)]
@@ -759,6 +762,61 @@ pub(in crate::app) mod tests {
         assert!(app.channel_ui.is_deleting(ids[0]));
     }
 
+    /// #2876: a group with unsaved editors asks about each, as deleting one
+    /// channel does, and goes on or stays whole with the answers.
+    #[test]
+    fn unsaved_editors_are_resolved_before_the_group_goes() {
+        for discard in [true, false] {
+            let (mut app, _, ids) = fixture();
+            let durable = Arc::make_mut(&mut app.durable);
+            let template = durable.cards[0].clone();
+            let editors = [CardId::new(), CardId::new()];
+            for (index, editor) in editors.into_iter().enumerate() {
+                let mut state = template.clone();
+                state.id = editor;
+                durable.cards.push(state);
+                durable.channels[index].cards.push(editor);
+                app.cards.insert(
+                    editor,
+                    CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(editor))),
+                );
+            }
+            select(&mut app, &ids[..2]);
+            drop(app.begin_sidebar_group_delete());
+            let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
+            assert_eq!(
+                dialog.blocked(),
+                0,
+                "unsaved editors are offered, not refused"
+            );
+            drop(app.update_sidebar_selection(Action::Confirm));
+            let asked = |app: &Cagents| {
+                app.dialogs
+                    .dirty_repository_close
+                    .as_ref()
+                    .map(|close| close.card)
+            };
+            let first = asked(&app).expect("the first editor is asked about");
+            assert!(ids[..2].iter().all(|id| !app.channel_ui.is_deleting(*id)));
+            drop(app.update(Message::DiscardAndCloseRepository(first)));
+            let second = asked(&app).expect("then the second");
+            assert_ne!(first, second);
+            assert!(ids[..2].iter().all(|id| !app.channel_ui.is_deleting(*id)));
+            if discard {
+                drop(app.update(Message::DiscardAndCloseRepository(second)));
+            } else {
+                drop(app.update(Message::CancelRepositoryClose));
+            }
+            assert_eq!(asked(&app), None);
+            assert!(app.sidebar_selection_ui.dialog.is_none());
+            assert!(app.sidebar_selection_ui.resolving.is_none());
+            for id in &ids[..2] {
+                assert_eq!(app.channel_deletion_started(*id), discard);
+            }
+            assert_eq!(app.editor_holds_unsaved_work(second), !discard);
+        }
+    }
+
     #[test]
     fn model_refresh_prunes_removed_rows_without_another_sidebar_click() {
         let (mut app, _, ids) = fixture();
@@ -984,18 +1042,7 @@ impl Cagents {
                 } else if self.channel_ui.is_deleting(id) {
                     Some("Channel deletion is already in progress.".into())
                 } else {
-                    self.unsaved_channel_editors(&channel.cards)
-                        .first()
-                        .map(|editor| {
-                            format!(
-                                "Save or discard the unsaved changes in \"{}\" first.",
-                                self.unsaved_editor_name(*editor)
-                            )
-                        })
-                        .or_else(|| {
-                            self.channel_deletion_blocker(&channel.cards)
-                                .map(str::to_owned)
-                        })
+                    self.channel_move_blocker(&channel.cards).map(str::to_owned)
                 };
                 Ok(Target {
                     row,
@@ -1082,6 +1129,7 @@ impl Cagents {
                     error: None,
                 };
                 let confirmation = dialog.question().skippable();
+                self.sidebar_selection_ui.resolving = None;
                 self.sidebar_selection_ui.dialog = Some(dialog);
                 if let Some(confirmation) = confirmation {
                     self.dismiss_confirmation(confirmation);
@@ -1098,6 +1146,13 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// The unsaved editors of a confirmed group are saved or discarded: goes
+    /// on as Confirm does, which checks every member again.
+    pub(super) fn resume_sidebar_group_delete(&mut self) -> Task<Message> {
+        self.sidebar_selection_ui.dialog = self.sidebar_selection_ui.resolving.take();
+        self.update_sidebar_selection(Action::Confirm)
     }
 
     pub(super) fn update_sidebar_selection(&mut self, action: Action) -> Task<Message> {
@@ -1132,10 +1187,17 @@ impl Cagents {
         // have changed a path, removed a row, or dirtied a worktree while
         // confirmation was open.
         dialog.error = None;
+        let mut unsaved = VecDeque::new();
         for target in &mut dialog.targets {
             match self.selected_row_target(target.row) {
                 Ok(current) if current.directory == target.directory => {
                     target.blocker = current.blocker;
+                    unsaved.extend(
+                        current
+                            .consent
+                            .iter()
+                            .flat_map(|consent| consent.unsaved.iter().map(|(card, _)| *card)),
+                    );
                     if let (Some(shown), Some(now)) = (&target.consent, &current.consent)
                         && !shown.covers(now)
                     {
@@ -1162,6 +1224,12 @@ impl Cagents {
                 self.dismiss_confirmation(confirmation);
             }
             return self.focus_sidebar_selection();
+        }
+        if !unsaved.is_empty() {
+            // Each unsaved editor is offered Save first, as deleting its
+            // channel alone would; the group goes on once all are resolved.
+            self.sidebar_selection_ui.resolving = Some(dialog);
+            return self.begin_dirty_close(DirtyCloseIntent::SelectedChannels, unsaved);
         }
         let mut tasks = Vec::new();
         let mut started = false;
@@ -1345,6 +1413,17 @@ impl Cagents {
                 .flat_map(|consent| consent.working_agents(&self.sidebar_state))
                 .collect::<Vec<_>>();
             rows.extend(self.stopped_cards(&working).map(super::notice_warning));
+            rows.extend(
+                channel_ui::unsaved_editors_notice(
+                    dialog
+                        .targets
+                        .iter()
+                        .filter_map(|target| target.consent.as_ref())
+                        .flat_map(|consent| &consent.unsaved),
+                    dialog.targets.len(),
+                )
+                .map(super::notice_warning),
+            );
             let (cascade, note) = self.group_cascade(dialog);
             rows.extend(cascade.map(super::notice_body));
             rows.extend(note.map(super::notice_detail));

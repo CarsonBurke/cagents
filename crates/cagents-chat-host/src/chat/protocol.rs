@@ -83,6 +83,14 @@ pub fn prune_saved_transcripts<G>(
     transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
+/// The stops updates made, which their providers record as they would the
+/// person's own.
+fn turns_stopped_by_updates() -> HashSet<String> {
+    saved::root().map_or_else(HashSet::new, |root| {
+        crate::update::stopped_turns::load(&root)
+    })
+}
+
 /// The step that shows context a hook added for the model, whichever
 /// provider ran the hook.
 pub(crate) const HOOK_CONTEXT: &str = "Hook context";

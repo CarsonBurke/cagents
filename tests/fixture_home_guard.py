@@ -82,6 +82,7 @@ CASES = (
     Case("provider-stdout-noise.py", "HOME", "omp-pipe", name="stdout_noise_omp_home"),
     Case("provider-stdout-noise.py", "CODEX_HOME", "codex-pipe", name="stdout_noise_codex_config"),
     Case("factory-day.py", "CLAUDE_CONFIG_DIR", "day-work"),
+    Case("browser-import-profiles.py", "HOME"),
     Case("claude-long-history.py", "HOME", "long-history"),
     Case("claude-damaged-history.py", "HOME", "damaged-history"),
     Case("claude-steered-history.py", "HOME", "steered-history"),
@@ -109,7 +110,7 @@ SCENES = (
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
     "plan-card-scene.sh", "plan-reopen-scene.sh",
-    "reasoning-row-scene.sh",
+    "reasoning-row-scene.sh", "result-in-chat-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
@@ -177,6 +178,7 @@ EXTERNAL_GUARDED = {
     "step-failures-scene.sh": "NewWriterContracts",
     "candidates-triage-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
+    "mobile-computers-scene.sh": "NewWriterContracts",
     "website-scene.py": "NewWriterContracts",
     "website-scene.sh": "NewWriterContracts",
 }
@@ -1550,6 +1552,35 @@ class NewWriterContracts(Home):
         ):
             with self.subTest(script=script):
                 self.assert_untouched(["bash", str(FIXTURES / f"{script}-scene.sh"), *args], variable, path)
+
+    def test_computers_scene_refuses_a_home_its_pairing_did_not_mark(self):
+        scene = self.copy_of_computers_scene("exit 0")
+        result = self.run_command(["bash", str(scene), "start", "unused"])
+        self.assert_refusal(result, "CLAUDE_CONFIG_DIR", self.task / "computers/workstation/home/.claude")
+        self.assertEqual(list((self.task / "computers").iterdir()), [])
+
+    def test_computers_scene_accepts_the_home_its_pairing_marked(self):
+        # The first seeding command stands for all: it runs once the guard let it.
+        scene = self.copy_of_computers_scene(
+            f'[ "$1" = start ] || exit 1; mkdir -p "$CAGENTS_PAIR_FIXTURE"; : >"$CAGENTS_PAIR_FIXTURE/{MARKER}"')
+        result = self.run_command(["bash", str(scene), "start", "unused"])
+        self.assertNotIn("refusing", result.stderr)
+        self.assertTrue((self.task / "computers/workstation/home/journal/.git").is_dir(), result.stderr)
+
+    def copy_of_computers_scene(self, pairing):
+        """The scene in a checkout whose pairing fixture only runs `pairing`."""
+        fixtures = self.task / "checkout/tests/fixtures"
+        (fixtures / "lib").mkdir(parents=True)
+        shutil.copy2(SHELL_HELPER, fixtures / "lib")
+        scripts = self.task / "checkout/scripts"
+        scripts.mkdir()
+        pair = scripts / "mobile-pair-fixture"
+        pair.write_text(f"#!/bin/bash\n{pairing}\n")
+        pair.chmod(0o700)
+        computers = self.task / "computers"
+        computers.mkdir(mode=0o700)
+        self.env["CAGENTS_COMPUTERS"] = str(computers)
+        return Path(shutil.copy2(FIXTURES / "mobile-computers-scene.sh", fixtures))
 
     def test_image_scene_refuses_unmarked_output(self):
         self.marked()

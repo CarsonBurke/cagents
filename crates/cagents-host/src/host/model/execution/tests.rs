@@ -4164,7 +4164,16 @@ fn a_new_agents_directory_is_recorded_as_it_is_accepted() {
         &std::fs::metadata(directory.path()).unwrap(),
     );
     let accepted = registry
-        .submit_agent_with_spec(&Origin::User, &request, None, Some(identity), None, 1)
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            Selection {
+                directory: Some(identity),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
         .unwrap();
     assert_eq!(
         registry.agent_directory(accepted.agent.id).unwrap(),
@@ -4176,7 +4185,16 @@ fn a_new_agents_directory_is_recorded_as_it_is_accepted() {
         ..identity
     };
     let repeated = registry
-        .submit_agent_with_spec(&Origin::User, &request, None, Some(other), None, 2)
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            Selection {
+                directory: Some(other),
+                ..Default::default()
+            },
+            None,
+            2,
+        )
         .unwrap();
     assert!(!repeated.created);
     assert_eq!(
@@ -4190,6 +4208,118 @@ fn a_new_agents_directory_is_recorded_as_it_is_accepted() {
         registry.agent_directory(accepted.agent.id).unwrap(),
         Some(other)
     );
+}
+
+/// A first message's files are accepted with it, and a retry, whose files are
+/// kept at other paths, is still the same request.
+#[test]
+fn a_first_message_keeps_its_attachments_and_a_retry_changes_none() {
+    let (mut registry, _directory, request) = fixture();
+    let attached = |path: &str| vec![crate::chat::Attachment::file(path)];
+    let first = attached("/uploads/1/notes.pdf");
+    let submit = |registry: &mut Registry, attachments: &[crate::chat::Attachment], now| {
+        registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &request,
+                Selection {
+                    attachments,
+                    ..Default::default()
+                },
+                None,
+                now,
+            )
+            .unwrap()
+    };
+    let accepted = submit(&mut registry, &first, 1);
+    let run = accepted.run.id;
+    assert_eq!(registry.agent_request(run).unwrap(), request);
+    assert_eq!(registry.agent_request_attachments(run).unwrap(), first);
+
+    let again = submit(&mut registry, &attached("/uploads/2/notes.pdf"), 2);
+    assert!(!again.created);
+    assert_eq!(again.run.id, run);
+    assert_eq!(registry.agent_request_attachments(run).unwrap(), first);
+    // As does one that names none, once the phone's files are gone.
+    assert_eq!(
+        registry
+            .submit_agent(&Origin::User, &request, 3)
+            .unwrap()
+            .run
+            .id,
+        run
+    );
+}
+
+/// The first prompt sent again after its provider asked to sign in has what
+/// it carried, and only for its own agent.
+#[test]
+fn a_first_prompt_sent_again_after_sign_in_carries_what_it_did() {
+    let (mut registry, _directory, request) = fixture();
+    let files = vec![
+        crate::chat::Attachment::file("/uploads/1/notes.pdf"),
+        crate::chat::Attachment::file("/uploads/2/build \"log\".txt"),
+    ];
+    let mut failed = |key: &str| {
+        let accepted = registry
+            .submit_agent_with_spec(
+                &Origin::User,
+                &Submit {
+                    idempotency_key: key.into(),
+                    ..request.clone()
+                },
+                Selection {
+                    attachments: &files,
+                    ..Default::default()
+                },
+                None,
+                1,
+            )
+            .unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, source())
+            .unwrap();
+        let started = registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: key.into(),
+                },
+                2,
+            )
+            .unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Failed,
+                    result: ResultSummary::default(),
+                },
+                3,
+            )
+            .unwrap();
+        accepted
+    };
+    let [first, other, third] = ["first", "other", "third"].map(&mut failed);
+    let mut resent = |agent, run| {
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    name: None,
+                    destination: Destination::Existing(agent),
+                    prompt: request.prompt.clone(),
+                    idempotency_key: format!("{RESUMED_SIGN_IN_KEY}{run}"),
+                },
+                4,
+            )
+            .unwrap();
+        registry.agent_request_attachments(accepted.run.id).unwrap()
+    };
+    assert_eq!(resent(first.agent.id, first.run.id), files);
+    assert!(resent(other.agent.id, third.run.id).is_empty());
 }
 
 /// A channel beside the agent's own, to move its pane into: worktree
@@ -5564,7 +5694,7 @@ fn a_turn_an_update_stopped_carries_on_as_the_same_run() {
         )
         .unwrap();
     assert_eq!(done.state, State::Succeeded);
-    assert_eq!(done.result.text, "finished");
+    assert_eq!(done.result.text, "partial\n\nfinished");
     assert!(
         !registry
             .agent_run_resumes_after_update(head.run.id)
@@ -6040,7 +6170,13 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
-        registry.submit_agent_with_spec(origin, &request, None, None, Some(acknowledges), 16)
+        registry.submit_agent_with_spec(
+            origin,
+            &request,
+            Selection::default(),
+            Some(acknowledges),
+            16,
+        )
     };
     let foreign = capacity_child_origin(&mut registry);
     assert!(
@@ -6146,7 +6282,13 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
 
     let follow_up = follow_up(first.agent.id, "continue");
     let continue_run = |registry: &mut Registry, request: &Submit, interrupted| {
-        registry.submit_agent_with_spec(&Origin::User, request, None, None, Some(interrupted), 13)
+        registry.submit_agent_with_spec(
+            &Origin::User,
+            request,
+            Selection::default(),
+            Some(interrupted),
+            13,
+        )
     };
     let second = continue_run(&mut registry, &follow_up, first.run.id).unwrap();
     assert!(registry.claim_agent_dispatch(&second, 14).unwrap());
@@ -6756,7 +6898,16 @@ fn an_agent_is_held_to_an_account_only_by_the_request_that_named_it() {
         ..asked.clone()
     };
     let routed = registry
-        .submit_agent_with_spec(&Origin::User, &request, Some(&chosen), None, None, 1)
+        .submit_agent_with_spec(
+            &Origin::User,
+            &request,
+            Selection {
+                spec: Some(&chosen),
+                ..Default::default()
+            },
+            None,
+            1,
+        )
         .unwrap()
         .agent;
     registry

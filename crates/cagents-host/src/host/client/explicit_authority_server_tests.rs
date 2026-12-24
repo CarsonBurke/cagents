@@ -834,6 +834,90 @@ fn hosted_socket_peer_needs_session_authority_for_user_scoped_requests() {
     server.finish();
 }
 
+/// An agent opens connections to the daemon as itself, and as if it were the
+/// person by leaving out who it is. Neither may merge, or ask about it.
+#[test]
+fn no_connection_an_agent_opens_can_merge_a_pull_request() {
+    use crate::{
+        github::merging::{Asked, Confirmed, MergeMessage, MergeMethod, Request},
+        github_identity::{GitHubRepoKey, PullRequestKey},
+    };
+
+    const SOCKET: &str = "CAGENTS_TEST_MERGING_AGENT_SOCKET";
+    let key = PullRequestKey::new(
+        GitHubRepoKey::new("merging.invalid", None, "o", "r").unwrap(),
+        1,
+    )
+    .unwrap();
+    let requests = [
+        Request::Ask(Asked {
+            pull_request: key.clone(),
+            shown: None,
+        }),
+        Request::Merge(Box::new(Confirmed {
+            pull_request: key,
+            head: "a".repeat(40),
+            base: "main".into(),
+            method: MergeMethod::Squash,
+            message: Some(MergeMessage {
+                title: "Mine now".into(),
+                body: String::new(),
+            }),
+            despite: Vec::new(),
+        })),
+    ];
+    let refusal = |client: &mut ControlClient, request: &Request| match client
+        .merge_pull_request(request.clone())
+    {
+        Err(ControlError::Remote { code, message, .. }) => (code, message),
+        answer => panic!("{answer:?}"),
+    };
+    let name = thread::current().name().unwrap().to_owned();
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        let mut unsaid = ControlClient::connect(Path::new(&socket)).unwrap();
+        let mut itself = ControlClient::connect(Path::new(&socket)).unwrap();
+        itself.authenticate(Authority::from_environment()).unwrap();
+        for request in &requests {
+            let (code, message) = refusal(&mut unsaid, request);
+            assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
+            let (code, message) = refusal(&mut itself, request);
+            assert_eq!(code, ProtocolErrorCode::PermissionDenied, "{message}");
+            assert!(message.contains("Only the person merges"), "{message}");
+        }
+        fs::write("merging-checked", b"ok").unwrap();
+        return;
+    }
+
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut bootstrap) = PrivateServer::start(&root, false);
+    let mut agent = terminal(&root, "merging-agent");
+    agent.launch.program = std::env::current_exe().unwrap().to_str().unwrap().into();
+    agent.launch.arguments = vec!["--exact".into(), name, "--nocapture".into()];
+    agent
+        .launch
+        .environment
+        .insert(SOCKET.into(), server.socket.to_str().unwrap().into());
+    agent.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: agent.launch.clone(),
+        last_exit: None,
+    };
+    bootstrap.spawn(agent.clone(), Default::default()).unwrap();
+    let marker = agent.launch.working_directory.join("merging-checked");
+    wait_until("the agent is refused on each connection", || {
+        marker.exists()
+    });
+    // The person is let in, as far as the service this host doesn't run.
+    for request in &requests {
+        let (code, message) = refusal(&mut bootstrap, request);
+        assert_eq!(code, ProtocolErrorCode::Internal, "{message}");
+        assert!(message.contains("Work service"), "{message}");
+    }
+    drop(bootstrap);
+    server.finish();
+}
+
 #[test]
 fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_before_effects() {
     let name = thread::current().name().unwrap().to_owned();

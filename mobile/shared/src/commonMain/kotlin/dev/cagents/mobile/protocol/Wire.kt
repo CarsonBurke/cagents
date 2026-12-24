@@ -16,6 +16,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -59,6 +60,7 @@ sealed interface ServerLine {
         val changes: WorkChanges? = null,
         val saved: SavedConversations? = null,
         val next: WorkNext? = null,
+        val merge: MergeOffer? = null,
         val done: WorkDone? = null,
         val accounts: Accounts? = null,
         val limit: LimitWait? = null,
@@ -113,6 +115,7 @@ fun decodeServerLine(line: String): ServerLine {
             changes = obj["changes"]?.let { WireJson.decodeFromJsonElement<WorkChanges>(it) },
             saved = obj["saved"]?.let { WireJson.decodeFromJsonElement<SavedConversations>(it) },
             next = obj["next"]?.let { WireJson.decodeFromJsonElement<WorkNext>(it) },
+            merge = obj["merge"]?.let { WireJson.decodeFromJsonElement<MergeOffer>(it) },
             done = obj["done"]?.let { WireJson.decodeFromJsonElement<WorkDone>(it) },
             accounts = obj["accounts"]?.let { WireJson.decodeFromJsonElement<Accounts>(it) },
             limit = obj["limit"]?.let { WireJson.decodeFromJsonElement<LimitWait>(it) },
@@ -307,6 +310,24 @@ sealed class Call(val op: String) {
             put("title", title)
             if (body.isNotEmpty()) put("body", body)
             if (draft) put("draft", true)
+        }
+    }
+
+    /** Reads what merging the pull request of [item] would do; [shown] is the commit of it the person was looking at. */
+    data class AskMerge(val item: String, val shown: String? = null) : Call("work.merge_question") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            shown?.let { put("shown", it) }
+        }
+    }
+
+    /** Merges what the [MergeOffer] named [seen] described: with [anyway], despite all it said stands against it. */
+    data class MergePullRequest(val item: String, val seen: String, val message: MergeWords? = null, val anyway: Boolean = false) : Call("work.merge") {
+        override fun params() = buildJsonObject {
+            put("item", item)
+            put("seen", seen)
+            message?.let { put("message", WireJson.encodeToJsonElement(it)) }
+            if (anyway) put("anyway", true)
         }
     }
 
@@ -737,6 +758,41 @@ sealed class Call(val op: String) {
 
         // The first message is the person's own words; it stays out of logs.
         override fun toString() = "StartSession($channel, ${surface.wire}, $provider, $idempotencyKey)"
+    }
+
+    /**
+     * Starts a chat as [StartSession] does, whose first message carries
+     * [images] and then the [files] staged on this connection, under
+     * [Feature.StartAttachments]. [prompt] is never blank. A repeat with the
+     * same key needs its files staged only when none was started.
+     */
+    data class StartAttached(
+        val channel: String,
+        val provider: String,
+        val permissionMode: String?,
+        val prompt: String,
+        val idempotencyKey: String,
+        val images: List<ImageAttachment>,
+        val files: List<String>,
+        val model: String? = null,
+        val reasoning: String? = null,
+        val account: String? = null,
+    ) : Call("session.start_attached") {
+        override fun params() = buildJsonObject {
+            put("channel", channel)
+            put("provider", provider)
+            permissionMode?.let { put("permission_mode", it) }
+            model?.let { put("model", it) }
+            reasoning?.let { put("reasoning", it) }
+            account?.let { put("account", it) }
+            put("prompt", prompt)
+            put("idempotency_key", idempotencyKey)
+            if (images.isNotEmpty()) put("images", imageUploads(images))
+            if (files.isNotEmpty()) put("files", buildJsonArray { files.forEach { add(JsonPrimitive(it)) } })
+        }
+
+        // As a start without them, it stays out of logs, and so does what goes with it.
+        override fun toString() = "StartAttached($channel, $provider, $idempotencyKey)"
     }
 }
 

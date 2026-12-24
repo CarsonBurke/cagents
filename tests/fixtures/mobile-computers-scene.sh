@@ -14,6 +14,7 @@
 # /var/tmp/cagents-computers-$USER).
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
+. "$here/tests/fixtures/lib/fixture-home.sh"
 root=${CAGENTS_COMPUTERS:-/var/tmp/cagents-computers-$USER}
 names=(workstation laptop home-server)
 seeding=()
@@ -94,6 +95,8 @@ start)
     chmod 700 "$root"
     for name in "${names[@]}"; do
         on "$name" start "$2" --name "$name" --limit "${3:-7200}"
+        # Seeding writes there, and only the fixture's own home may take that.
+        require_fixture_home CLAUDE_CONFIG_DIR "$root/$name/home/.claude"
         "seed_$name" &
         seeding+=("$!")
     done

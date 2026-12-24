@@ -1107,6 +1107,28 @@ fn card_descriptions_are_omitted_for_older_clients_and_preserved_for_current() {
     assert_eq!((&seen, following), (&item, 9));
 }
 
+/// When the checks were read is new to an older client, which is sent the read
+/// it knows.
+#[test]
+fn check_reads_are_omitted_for_older_clients_and_preserved_for_current() {
+    use crate::{terminal_ipc::CHECK_READS, work::Read};
+
+    let read = Read {
+        at_unix_ms: 9,
+        ..Read::new("someone", 0)
+    };
+    let older = encoding_for(CHECK_READS - 1, || postcard::to_stdvec(&read)).unwrap();
+    assert_eq!(
+        [older, vec![0]].concat(),
+        postcard::to_stdvec(&read).unwrap()
+    );
+
+    let read = Read::new("someone", 7);
+    let bytes = postcard::to_stdvec(&(&read, 9u32)).unwrap();
+    let (seen, following): (Read, u32) = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!((seen, following), (read, 9));
+}
+
 #[test]
 fn conversation_pull_request_changed_files_is_omitted_for_older_clients_and_preserved_for_current()
 {

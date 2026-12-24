@@ -33,7 +33,7 @@ const OTHERS_CHECKS_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long one whose checks went unread waits to be asked about again.
 const OTHERS_UNREAD_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long GitHub is given to work out whether someone else's pull request
-/// merges before it is asked once more: usually it knows within seconds.
+/// merges before it is asked again: usually it knows within seconds.
 const OTHERS_MERGE_KNOWN_AFTER: Duration = Duration::from_secs(10);
 /// How long someone else's open pull request stands. A merged one stands
 /// while its branch stays at the commit it was found for.
@@ -46,7 +46,8 @@ const REPOSITORY_FOR: Duration = Duration::from_secs(60 * 60);
 /// Checks GitHub doesn't date are read again at least this often while
 /// someone reads the project, such as a rerun of a finished check.
 const RELIST_WATCHED: Duration = Duration::from_secs(5 * 60);
-/// How many readings in a row wait for GitHub to say what merges cleanly.
+/// How many readings in a row wait for GitHub to say whether a pull request
+/// merges cleanly.
 const MERGES_SETTLE_IN: u8 = 3;
 const RELIST_UNWATCHED: Duration = Duration::from_secs(30 * 60);
 /// A probe GitHub refused, such as for a repository with issues disabled, is
@@ -237,6 +238,10 @@ pub(super) struct Target {
 /// found, with the read that found it.
 type OtherLookup = (Instant, String, Option<(PullRequest, Option<Read>)>);
 
+/// When each pull request last read as still being worked out, and how often
+/// it was asked about again.
+type Unsettled = BTreeMap<u64, (Instant, u8)>;
+
 /// Facts a poll reuses from earlier ones.
 #[derive(Debug)]
 pub(super) struct Memory {
@@ -247,10 +252,10 @@ pub(super) struct Memory {
     others: BTreeMap<String, OtherLookup>,
     /// Which of those pull requests' checks went unread, and when.
     unread: BTreeMap<u64, Instant>,
-    /// Those GitHub was still working out the merging of, and when they said
-    /// so. Asking is what sets it to work, so each is asked about once more,
-    /// `OTHERS_MERGE_KNOWN_AFTER` later.
-    unsettled: BTreeMap<u64, Instant>,
+    /// Those GitHub was still working out the merging of. Asking is what sets
+    /// it to work, so each is asked about up to `MERGES_SETTLE_IN` times
+    /// more, `OTHERS_MERGE_KNOWN_AFTER` apart.
+    unsettled: Unsettled,
     listings: Listings,
     listing: Option<ListingLease>,
 }
@@ -340,7 +345,7 @@ impl Memory {
                 read_at,
                 pull_requests: snapshot.pull_requests.clone(),
                 failed_check_pages: HashSet::new(),
-                unsettled_merges: u8::from(snapshot.pull_requests.iter().any(merge_unsettled)),
+                unsettled_merges: unsettled_merges(&snapshot.pull_requests),
                 viewer: validator.viewer.clone(),
                 probe: Probe::from_etag(validator.etag.clone()),
                 probed_at: None,
@@ -447,10 +452,11 @@ struct Listing {
     pull_requests: Vec<PullRequest>,
     /// Page failures inform refresh cadence only and are never persisted.
     failed_check_pages: HashSet<u64>,
-    /// How many readings in a row GitHub was still working out whether some
-    /// open pull request merges cleanly. Reading that is what sets it to work,
-    /// and the answer moves nothing the probe watches.
-    unsettled_merges: u8,
+    /// The open pull requests GitHub was still working out whether they merge
+    /// cleanly, each with how many readings in a row at the same commit.
+    /// Reading that is what sets it to work, and the answer moves nothing the
+    /// probe watches.
+    unsettled_merges: BTreeMap<u64, u8>,
     /// Who `@me` was, whose pull requests the probe asks about.
     viewer: String,
     probe: Probe,
@@ -484,29 +490,47 @@ impl Listing {
     }
 
     /// Whether GitHub should know by the next poll what it was still working
-    /// out. One that never says is not asked again before the listing is old.
+    /// out of some pull request. One it never says that of is not waited for
+    /// before the listing is old.
     fn merges_settling(&self) -> bool {
-        (1..=MERGES_SETTLE_IN).contains(&self.unsettled_merges)
+        self.unsettled_merges
+            .values()
+            .any(|readings| *readings <= MERGES_SETTLE_IN)
     }
 
     /// Follows `previous`, whose answers on merging stand for the same commits
     /// while GitHub works them out again, as it does once the base moves.
     fn follow(&mut self, previous: &Self) {
-        if self.unsettled_merges == 0 {
+        if self.unsettled_merges.is_empty() {
             return;
         }
-        self.unsettled_merges = previous.unsettled_merges.saturating_add(1);
         let known = previous
             .pull_requests
             .iter()
             .map(|known| (known.number, known))
             .collect::<BTreeMap<_, _>>();
         for pull_request in &mut self.pull_requests {
-            if let Some(known) = known.get(&pull_request.number) {
-                keep_merge(pull_request, known);
+            let Some(known) = known.get(&pull_request.number) else {
+                continue;
+            };
+            if known.head_ref_oid == pull_request.head_ref_oid
+                && let Some(readings) = self.unsettled_merges.get_mut(&pull_request.number)
+                && let Some(before) = previous.unsettled_merges.get(&pull_request.number)
+            {
+                *readings = before.saturating_add(1);
             }
+            keep_merge(pull_request, known);
         }
     }
+}
+
+/// Those of `pull_requests` GitHub is still working out, as read once.
+fn unsettled_merges(pull_requests: &[PullRequest]) -> BTreeMap<u64, u8> {
+    pull_requests
+        .iter()
+        .filter(|pull_request| merge_unsettled(pull_request))
+        .map(|pull_request| (pull_request.number, 1))
+        .collect()
 }
 
 /// Whether GitHub is still working out if a pull request merges cleanly.
@@ -804,7 +828,7 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
                     found.summarize();
                     unsettled.remove(&found.number);
                     if merge_unsettled(&found) {
-                        memory.unsettled.insert(found.number, Instant::now());
+                        memory.unsettled.insert(found.number, (Instant::now(), 0));
                     }
                     if let Some((_, _, Some((held, _)))) = memory.others.get(&head.branch) {
                         keep_details(&mut found, held);
@@ -831,12 +855,13 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
 /// counts and a branch's answer only sums up: a batch of them per poll, and
 /// one whose checks went unread before, alone, since it may be what fails a
 /// batch. Until read, each shows what its branch's answer said. Those an
-/// earlier poll left `unsettled` are read in the room left, once each.
+/// earlier poll left `unsettled` are read in the room left, a few times each
+/// and those read least first.
 fn list_other_checks<E: crate::repository::ProcessExecutor>(
     gh: &GitHubService<E>,
     memory: &mut Memory,
     snapshot: &mut Snapshot,
-    mut unsettled: BTreeMap<u64, Instant>,
+    mut unsettled: Unsettled,
     cancellation: &CancellationToken,
 ) {
     let numbers = |wanted: &dyn Fn(&PullRequest) -> bool| {
@@ -853,13 +878,15 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
     memory
         .unread
         .retain(|number, _| lacking.contains(number) || unsettled.contains_key(number));
-    let settled = unsettled
+    let mut settled = unsettled
         .iter()
-        .filter(|(_, at)| at.elapsed() >= OTHERS_MERGE_KNOWN_AFTER)
-        .map(|(number, _)| *number);
+        .filter(|(_, (at, _))| at.elapsed() >= OTHERS_MERGE_KNOWN_AFTER)
+        .map(|(number, (_, again))| (*again, *number))
+        .collect::<Vec<_>>();
+    settled.sort_unstable();
     let first = lacking
         .into_iter()
-        .chain(settled)
+        .chain(settled.into_iter().map(|(_, number)| number))
         .filter(|number| !memory.unread.contains_key(number))
         .take(crate::github::PULL_REQUEST_CHECKS_BATCH)
         .collect::<Vec<_>>();
@@ -890,8 +917,9 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
             };
             memory.unread.remove(&number);
             memory.unsettled.remove(&number);
-            if unsettled.remove(&number).is_none() && merge_unsettled(&full) {
-                memory.unsettled.insert(number, Instant::now());
+            let again = unsettled.remove(&number).map_or(0, |(_, again)| again + 1);
+            if again < MERGES_SETTLE_IN && merge_unsettled(&full) {
+                memory.unsettled.insert(number, (Instant::now(), again));
             }
             for (branch, (_, _, found)) in &mut memory.others {
                 if let Some((held, _)) = found
@@ -1142,7 +1170,7 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
     Ok(Listing {
         at: Instant::now(),
         read_at,
-        unsettled_merges: u8::from(pull_requests.iter().any(merge_unsettled)),
+        unsettled_merges: unsettled_merges(&pull_requests),
         pull_requests,
         failed_check_pages: read.failed_check_pages,
         viewer: read.viewer,
@@ -1481,10 +1509,10 @@ mod tests {
     }
 
     /// Reading someone else's pull request is what sets GitHub to work out
-    /// whether it conflicts, so a later poll asks once more rather than
+    /// whether it conflicts, so later polls ask a few times more rather than
     /// leaving that unsaid for as long as the lookup stands.
     #[test]
-    fn a_merge_of_someone_elses_is_asked_about_once_more() {
+    fn a_merge_of_someone_elses_is_asked_about_again_a_few_times() {
         let executor = Arc::new(Others::default());
         let gh = GitHubService::new("gh", executor.clone());
         let mut memory = Memory::default();
@@ -1520,7 +1548,7 @@ mod tests {
             }
         };
         let wait = |memory: &mut Memory| {
-            for at in memory.unsettled.values_mut() {
+            for (at, _) in memory.unsettled.values_mut() {
                 *at = at.checked_sub(OTHERS_MERGE_KNOWN_AFTER).unwrap();
             }
         };
@@ -1529,7 +1557,7 @@ mod tests {
 
         says("UNKNOWN");
         assert_eq!(poll(&mut memory, "a"), (both(), None, true));
-        // A refresh before GitHub can know doesn't spend the one read.
+        // A refresh before GitHub can know asks nothing.
         assert_eq!(poll(&mut memory, "a"), (vec![], None, true));
         wait(&mut memory);
         // Nor does one that fails, which waits as any that went unread.
@@ -1553,7 +1581,17 @@ mod tests {
         wait(&mut memory);
         assert_eq!(poll(&mut memory, "a"), (once(), Some(true), false));
 
-        // One that never comes costs one request for as long as the lookup
+        // GitHub can take longer than until the next poll.
+        memory = Memory::default();
+        says("UNKNOWN");
+        assert_eq!(poll(&mut memory, "a"), (both(), None, true));
+        wait(&mut memory);
+        assert_eq!(poll(&mut memory, "a"), (once(), None, true));
+        says("CONFLICTING");
+        wait(&mut memory);
+        assert_eq!(poll(&mut memory, "a"), (once(), Some(false), false));
+
+        // One that never comes costs a few requests for as long as the lookup
         // stands, and says that it is awaited.
         memory = Memory::default();
         says("UNKNOWN");
@@ -1565,7 +1603,7 @@ mod tests {
                 requests
             })
             .collect::<Vec<_>>();
-        assert_eq!(asked, [both(), once()].concat());
+        assert_eq!(asked, [both(), once(), once(), once()].concat());
 
         // One GitHub answers at once is asked about no more.
         says("MERGEABLE");
@@ -1588,7 +1626,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut memory = Memory::default();
         let mut poll = || {
-            for at in memory.unsettled.values_mut() {
+            for (at, _) in memory.unsettled.values_mut() {
                 *at = at.checked_sub(OTHERS_MERGE_KNOWN_AFTER).unwrap();
             }
             let mut snapshot = Snapshot {
@@ -1621,7 +1659,10 @@ mod tests {
         assert_eq!(poll(), ("lookup 15, checks 10".into(), 10));
         // The last five, and five of the ten to ask about again.
         assert_eq!(poll(), ("checks 10".into(), 15));
-        assert_eq!(poll(), ("checks 10".into(), 15));
+        // Each of the fifteen is asked about three times.
+        for _ in 0..4 {
+            assert_eq!(poll(), ("checks 10".into(), 15));
+        }
         assert_eq!(poll(), (String::new(), 15));
     }
 
@@ -1984,6 +2025,55 @@ mod tests {
             );
         }
         assert_eq!(poll(Freshness::Watched), (vec!["probe"], Some(false)));
+    }
+
+    #[test]
+    fn a_merge_github_never_settles_ends_no_other_s_wait() {
+        let read = |of: &[(u64, &str, &str)], previous: Option<&Listing>| {
+            let pull_requests = of
+                .iter()
+                .map(|&(number, oid, mergeable)| {
+                    let mut listed = pull_request(number, "feature", oid, "OPEN", FIRST);
+                    listed.mergeable = Some(RemoteValue(mergeable.into()));
+                    listed
+                })
+                .collect::<Vec<_>>();
+            let mut listing = Listing {
+                at: Instant::now(),
+                read_at: FIRST.parse().unwrap(),
+                unsettled_merges: unsettled_merges(&pull_requests),
+                pull_requests,
+                failed_check_pages: HashSet::new(),
+                viewer: "me".into(),
+                probed_at: Some(Instant::now()),
+                failed: None,
+                probe: Probe::Unknown,
+            };
+            if let Some(previous) = previous {
+                listing.follow(previous);
+            }
+            listing
+        };
+        let stuck = [(1, "a", "UNKNOWN"), (2, "a", "MERGEABLE")];
+        let mut listing = read(&stuck, None);
+        for _ in 0..MERGES_SETTLE_IN {
+            assert!(listing.merges_settling());
+            listing = read(&stuck, Some(&listing));
+        }
+        assert!(!listing.merges_settling());
+
+        // The base moved, and GitHub works the other out again.
+        let both = [(1, "a", "UNKNOWN"), (2, "a", "UNKNOWN")];
+        for _ in 0..MERGES_SETTLE_IN {
+            listing = read(&both, Some(&listing));
+            assert!(listing.merges_settling());
+        }
+        listing = read(&both, Some(&listing));
+        assert!(!listing.merges_settling());
+
+        // So it does for commits just pushed.
+        let pushed = [(1, "b", "UNKNOWN"), (2, "a", "UNKNOWN")];
+        assert!(read(&pushed, Some(&listing)).merges_settling());
     }
 
     #[test]
@@ -2445,7 +2535,7 @@ mod tests {
                 .map(|&(number, updated)| pull_request(number, "a", "a", "OPEN", updated))
                 .collect(),
             failed_check_pages: HashSet::new(),
-            unsettled_merges: 0,
+            unsettled_merges: BTreeMap::new(),
             viewer: "me".into(),
             probed_at: Some(Instant::now()),
             failed: None,

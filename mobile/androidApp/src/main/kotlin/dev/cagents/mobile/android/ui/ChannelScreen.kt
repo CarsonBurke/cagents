@@ -77,6 +77,7 @@ import androidx.window.core.layout.WindowSizeClass
 import dev.cagents.mobile.client.ChannelPlace
 import dev.cagents.mobile.client.RowMark
 import dev.cagents.mobile.client.RowState
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.place
 import dev.cagents.mobile.client.placeOf
@@ -386,12 +387,14 @@ private fun Tabs(
         bar = {
             val note = worktreeNote(showing, place)
             val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
-            val failed = RowMark.stateOf(showing, dismissed) == RowState.Failed
+            val state = RowMark.stateOf(showing, dismissed)
+            val failed = state == RowState.Failed
+            val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) else null
             SessionBar(
                 heading = if (conversation != null) {
-                    SessionHeading.of(showingView, conversation.state, note, failed)
+                    SessionHeading.of(showingView, conversation.state, note, failed, limit)
                 } else {
-                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed)
+                    SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
                 },
                 fallbackTitle = sessionTitle(showing),
                 onBack = frame.onBack,
@@ -402,7 +405,7 @@ private fun Tabs(
                 tabs = TabsBadge(
                     // A tab still starting counts, as the strip of tabs showed it.
                     count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),
-                    othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed).needsYou() },
+                    othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed)?.needsYou == true },
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
@@ -566,9 +569,6 @@ private fun PlaceTitle(place: ChannelPlace?, key: String, among: String?, short:
     }
 }
 
-/** Whether a tab in [this] state waits on the person, as one asking or failed does. */
-private fun dev.cagents.mobile.client.RowState?.needsYou(): Boolean = this != null && this != dev.cagents.mobile.client.RowState.Working
-
 /**
  * The channel's tabs, as the desktop's strip has them, behind the bar's
  * title: what each is and is doing, the one showing marked, an agent still
@@ -585,12 +585,14 @@ private fun TabsSheet(
     onNewTab: (() -> Unit)?,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+        Column(Modifier.keepSheetInView(sheet).verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 8.dp)) {
             Box(Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)) { PlaceTitle(place, place.key, among, short = false) }
             Column(Modifier.selectableGroup()) {
                 place.tabs.forEachIndexed { index, session ->
                     val state = RowMark.stateOf(session, dismissed)
+                    val limit = if (state == RowState.Limited) limitHeadline(session, rememberLocalClock()) else null
                     val current = session.id == selected
                     ListItem(
                         leadingContent = {
@@ -609,7 +611,7 @@ private fun TabsSheet(
                         supportingContent = {
                             Text(
                                 listOfNotNull(
-                                    stateText(session),
+                                    limit ?: stateText(session),
                                     "Terminal".takeIf { session.surface == SessionSurface.Terminal },
                                     worktreeNote(session, place),
                                 ).joinToString(" · "),
