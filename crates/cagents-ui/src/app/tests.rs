@@ -10388,6 +10388,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             worktree_root: Some(healthy_path.clone()),
             is_bare: false,
         }),
+        primary: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
