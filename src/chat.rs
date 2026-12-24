@@ -2244,6 +2244,27 @@ impl Command {
         }
     }
 
+    /// Whether this needs the provider back in a conversation the daemon let
+    /// it go from while it was idle. Anything else is answered from what the
+    /// conversation still holds.
+    pub fn resumes_parked(&self) -> bool {
+        matches!(
+            self,
+            Self::Prompt { .. }
+                | Self::Slash { .. }
+                | Self::Compact
+                | Self::Branch { .. }
+                | Self::ListBranches
+                | Self::SetModel { .. }
+                | Self::SetFastMode { .. }
+                | Self::SetPermissionMode { .. }
+                | Self::RefreshPermissions
+                | Self::UpdatePermissionSettings { .. }
+                | Self::DismissPermissionDenial { .. }
+                | Self::SetInterruptMode { .. }
+        )
+    }
+
     /// Whether files go to the provider with this command.
     pub fn carries_attachments(&self) -> bool {
         matches!(

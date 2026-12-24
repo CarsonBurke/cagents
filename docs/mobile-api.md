@@ -404,6 +404,12 @@ Several conversations can be watched at once.
 A watched conversation counts as being looked at, so the computer keeps its
 history current; unwatch it when the app goes to the background.
 
+A conversation whose idle provider the computer stopped is watched, and reads,
+as any other idle one. What needs the provider, such as `send`, resumes it
+first and is answered once that is done; when it can't be resumed, the error
+says why and nothing was sent. The conversation may then go on in the session
+list under another id with the same `lineage`; the watch keeps following it.
+
 A change that the computer was still making when its watch ended, such as when
 the conversation was unwatched or watched again, is answered with
 `outcome_unknown`: it may still be made. So is one the provider took and never
