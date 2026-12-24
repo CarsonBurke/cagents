@@ -879,7 +879,8 @@ fn content_text(content: &Value) -> Option<String> {
         let Some(text) = part["text"].as_str() else {
             continue;
         };
-        if internal(text) {
+        // Told by its end, which the cut below takes from a long one.
+        if internal(text) || crate::agent_execution::mailbox::looks_like_delivery(text.trim()) {
             continue;
         }
         if !joined.is_empty() {
@@ -1122,6 +1123,7 @@ mod tests {
     fn a_message_from_another_session_is_not_the_users() {
         let report = "[cagents message from Builder (1a2b3c4d)]\nThe release is blocked\n[Reply in a shell: cagents reply 5e6f7a8b \"…\"]";
         let owner = "[cagents message from Builder (1a2b3c4d); it started you as its agent]\nCheck the release\n[Your final answer this turn is the result they read]";
+        let long = report.replace("release", &"release ".repeat(8 * 1024));
         let mut quoted = report.to_owned();
         quoted.push_str("\nWhat does this mean?");
         let directory = tempfile::tempdir().unwrap();
@@ -1136,6 +1138,7 @@ mod tests {
                     "type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":report}}),
                 claude_reply("Done."),
                 claude_user(json!(owner)),
+                claude_user(json!([{"type":"text","text":long}])),
             ],
         );
         let scan = read(Provider::Claude, &path, None);
