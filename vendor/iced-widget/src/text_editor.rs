@@ -1021,7 +1021,10 @@ where
                     // Every editor hears the release; only the one the press
                     // was in may publish.
                     if state.drag_click.take().is_some()
-                        && let Some(selection) = self.content.selection()
+                        && let Some(selection) = self
+                            .content
+                            .selection()
+                            .filter(|selection| !selection.is_empty())
                     {
                         clipboard.write(clipboard::Kind::Primary, selection);
                     }

@@ -815,6 +815,13 @@ mod tests {
             "{actions:?}"
         );
         assert_eq!(content.text().trim_end(), "one lineone line");
+
+        // A double click where there is no text to select publishes nothing.
+        let mut empty = text_editor::Content::with_text("");
+        for _ in 0..2 {
+            send(&mut empty, 1.0, pressed(mouse::Button::Left));
+            assert_eq!(send(&mut empty, 1.0, released()).1, "one line");
+        }
     }
 
     #[test]
