@@ -7751,7 +7751,9 @@ fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
     let draft = |app: &mut Cagents, listed: &[chat::Skill]| {
         let card = draft_chat(app);
         let runtime = chat_runtime_mut(app, card);
-        Arc::make_mut(&mut runtime.snapshot).skills = listed.to_vec();
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_mode = Some("readOnly".into());
+        snapshot.skills = listed.to_vec();
         runtime.replace_draft(text_editor::Content::with_text("/review the layout"));
         (card, runtime.target)
     };
@@ -7819,6 +7821,129 @@ fn a_draft_naming_a_skill_starts_only_where_the_skill_is_the_same() {
             "The account with usage left doesn't have the same skill. Choose an account, or remove the skill, and send again."
         )
     );
+}
+
+/// A local draft that names a skill, whose permissions aren't known, starts
+/// on the account it shows while that one has usage left. One that names
+/// none is routed as before.
+#[test]
+fn a_skill_draft_with_unknown_permissions_stays_while_its_account_has_usage() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let storage = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            storage.path().join("unknown-mode-test.sqlite3"),
+            "chat-unknown-mode-test",
+        );
+        let shown = Account::system(provider).id();
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        let draft = |app: &mut Cagents, text: &str| {
+            let card = draft_with_unknown_permissions(app, provider, text);
+            (card, chat_runtime(app, card).target)
+        };
+        let started = |app: &Cagents, card: CardId| {
+            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            app.chat_account(provider, &checkpoint.candidate.launch.recipe)
+        };
+
+        let (_, plain) = draft(&mut app, "Fix the layout");
+        drop(app.handle_chat_ui(Action::Submit(plain, PromptMode::Send)));
+        assert!(app.chat_ui.capacity_routes.contains_key(&plain));
+
+        let (card, target) = draft(&mut app, "/review the layout");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+        assert_eq!(started(&app, card), Some(shown.clone()));
+
+        // Its account was out when it was sent, and has usage again by the
+        // time the daemon answers.
+        let (card, target) = draft(&mut app, "/review the layout");
+        report_codex_quota(&mut app, &shown, false);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        report_codex_quota(&mut app, &shown, true);
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&alternate),
+        )));
+        assert_eq!(started(&app, card), Some(shown));
+    }
+}
+
+/// A draft on `provider`'s system account whose permissions nothing has
+/// reported, which offers a skill `/review` names.
+fn draft_with_unknown_permissions(app: &mut Cagents, provider: Provider, text: &str) -> CardId {
+    let card = draft_chat_for_provider(app, provider);
+    let runtime = chat_runtime_mut(app, card);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = None;
+    snapshot.skills = vec![chat::Skill {
+        name: "review".into(),
+        description: String::new(),
+        invocation: if provider == Provider::Codex {
+            "[$review](/skills/review/SKILL.md)".into()
+        } else {
+            "/review".into()
+        },
+    }];
+    runtime.replace_draft(text_editor::Content::with_text(text));
+    card
+}
+
+/// A device draft whose permissions aren't known, whether their read is under
+/// way or gave none, starts on the account it shows while that one has usage
+/// left. Once it is out, the message is kept where the mode has to be known.
+#[test]
+fn a_device_draft_with_unknown_permissions_stays_while_its_account_has_usage() {
+    if !on_fixture_device(
+        "a_device_draft_with_unknown_permissions_stays_while_its_account_has_usage",
+    ) {
+        return;
+    }
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let storage = tempfile::tempdir().unwrap();
+        open_session_at(
+            &mut app,
+            storage.path().join("device-unknown-mode-test.sqlite3"),
+            "chat-device-unknown-mode-test",
+        );
+        let shown = Account::system(provider).id();
+        let alternate = app.account_ui.add_managed_fixture(provider, 105);
+        for read in [Some(u64::MAX), None] {
+            let card = draft_with_unknown_permissions(&mut app, provider, "Fix the layout");
+            let runtime = chat_runtime_mut(&mut app, card);
+            runtime.draft_permission.pending = read;
+            let target = runtime.target;
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            assert!(!app.chat_ui.capacity_routes.contains_key(&target));
+            let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+            assert_eq!(
+                app.chat_account(provider, &checkpoint.candidate.launch.recipe),
+                Some(shown.clone())
+            );
+        }
+
+        let card = draft_with_unknown_permissions(&mut app, provider, "Fix the layout");
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime.draft_permission.pending = Some(u64::MAX);
+        let target = runtime.target;
+        report_codex_quota(&mut app, &shown, false);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+        drop(app.handle_chat_ui(Action::CapacityRouted(
+            target,
+            receipt,
+            route_draft_reply(&alternate),
+        )));
+        assert!(!app.chat_start_pending(card));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "Fix the layout"
+        );
+    }
 }
 
 /// A draft in a device window starts on the account the device's daemon

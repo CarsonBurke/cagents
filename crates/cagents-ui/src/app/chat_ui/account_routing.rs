@@ -12,9 +12,10 @@ pub(super) struct SkilledDraft {
 }
 
 impl SkilledDraft {
-    /// Whether every skill the draft names is the same one on `account`. An
-    /// account's own home may lack it, or have a copy that differs. Reads
-    /// the account's skills, so it blocks.
+    /// Whether `account` has every skill the draft names, invoked the same
+    /// way. Codex invokes one by its real path, so a copy in the account's
+    /// own home is another skill; elsewhere one of the same name counts as
+    /// the same, whatever it says. Reads the account's skills, so it blocks.
     pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
         self.launches
             .remove(account)
@@ -89,6 +90,19 @@ impl Runtime {
     fn starts_where_shown(&self) -> bool {
         let text = self.composer.text();
         slash_invocation(&text, &self.snapshot).is_some() || resume_invocation(&text).is_some()
+    }
+
+    /// Whether this draft stays on the account it shows while that one has
+    /// usage left, because the permissions it starts with aren't known and
+    /// another account's default may allow more. A local draft that names no
+    /// skill is routed all the same.
+    fn stays_with_unknown_permissions(&self) -> bool {
+        matches!(
+            self.session.launch.provider,
+            Provider::Claude | Provider::Codex
+        ) && self.chosen_permission_mode().is_none()
+            && (crate::device::is_remote()
+                || names_skill(&self.composer.text(), &self.snapshot.skills))
     }
 
     /// Why Send starts this draft on another account than the reader's
@@ -1647,7 +1661,9 @@ impl Cagents {
     /// account. The daemon reserves that account for the conversation until
     /// it is hosted, so drafts sent together spread out instead of all
     /// starting on the account that looked emptiest. One that names a skill
-    /// goes only where that skill is the same. Drafts pinned to an account,
+    /// goes only where that skill is the same. One whose permissions aren't
+    /// known may stay on the account it shows; see
+    /// [`Runtime::stays_with_unknown_permissions`]. Drafts pinned to an account,
     /// in a pane on another device than the window's or with only one account
     /// to choose from start as they are.
     pub(super) fn route_chat_draft(&mut self, target: Target) -> Task<Message> {
@@ -1859,6 +1875,13 @@ impl Cagents {
         let provider = launch.provider;
         let directory = &launch.recipe.working_directory;
         let preferred = self.chat_account(provider, &launch.recipe)?;
+        if runtime.stays_with_unknown_permissions()
+            && !self
+                .known_account(&preferred)
+                .is_some_and(|account| self.routing_account_blocked(&account))
+        {
+            return None;
+        }
         let model = runtime.chosen_model();
         Some(crate::terminal_ipc::named::ChatAccountRoute {
             chat,
@@ -1995,16 +2018,22 @@ impl Cagents {
                 None => None,
             },
             CapacityRouteOutcome::Routed(routed) => {
+                // The account shown may have usage again since it was asked.
+                let stays = shown_out.is_none()
+                    && self
+                        .chat_runtime(target)
+                        .is_some_and(Runtime::stays_with_unknown_permissions);
                 if current.as_ref() == Some(&routed.account) {
                     None
+                } else if !self.draft_routes_through_daemon(target) {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "The account settings changed while choosing its account. Review them and send again.",
+                    );
+                } else if stays {
+                    None
                 } else {
-                    if !self.draft_routes_through_daemon(target) {
-                        return self.decline_send(
-                            target,
-                            SendRefusal::AccountUnavailable,
-                            "The account settings changed while choosing its account. Review them and send again.",
-                        );
-                    }
                     let Some(account) =
                         self.listed_provider_account(route.launch.provider, &routed.account)
                     else {

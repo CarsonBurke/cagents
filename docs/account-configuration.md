@@ -227,8 +227,12 @@ hasn't listed its models lately is still considered. Choosing an account
 reserves it for that chat until the daemon hosts it, so chats sent
 together spread across accounts instead of all starting on the one that looked
 emptiest. A first message that names a skill goes to another account only when
-that account has the same skill. A device window's chats are placed the same
-way, among the device's accounts, by the device's daemon. A chat sent to a
+that account has the skill too. For Codex it must be the same file, as when both
+homes link one skills folder; for other providers a skill of the same name is
+enough. A device window's chats are placed the same way, among the device's
+accounts, by the device's daemon. A Claude or Codex chat that names a skill or
+is in a device window stays on the account its draft shows, while that account
+has usage left, if the permissions it starts with aren't known. A chat sent to a
 daemon that predates this routing starts on the account its draft shows.
 
 Agents and commands arrive many at a time and nobody watches them, so they also
