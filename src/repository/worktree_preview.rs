@@ -3,17 +3,20 @@
 //! and follows the same order, but never asks a remote.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// The branches a repository had when it was asked about a new worktree.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRefs {
     /// Where to ask Git about them.
     pub directory: PathBuf,
     refs: RefListing,
+    /// Only their names: a URL can hold a password, and these leave the
+    /// computer for a window on another.
     remotes: Vec<RemoteRecord>,
     default_base: Option<BaseRevision>,
     /// The local branches some worktree has checked out.
-    in_use: HashSet<String>,
+    in_use: BTreeSet<String>,
 }
 
 /// What a request would create.
@@ -70,13 +73,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Err(error) if cancellation.is_cancelled() => return Err(error),
             Err(error) => {
                 tracing::debug!(%error, "the branches in use could not be read");
-                HashSet::new()
+                BTreeSet::new()
             }
         };
         Ok(WorktreeRefs {
             directory,
             refs,
-            remotes,
+            remotes: remotes
+                .into_iter()
+                .map(|remote| RemoteRecord {
+                    name: remote.name,
+                    fetch_url: None,
+                    push_url: None,
+                    gh_resolved: None,
+                })
+                .collect(),
             default_base,
             in_use,
         })
@@ -370,6 +381,12 @@ mod tests {
         });
         assert_eq!(start("theirs", ""), theirs);
         assert_eq!(start("origin/theirs", ""), theirs);
+        assert!(
+            !serde_json::to_string(&refs)
+                .unwrap()
+                .contains(root.path().join("origin").to_str().unwrap()),
+            "a remote's URL stays here"
+        );
         // Refused, or known only once it is asked for.
         for (branch, base) in [
             ("", ""),

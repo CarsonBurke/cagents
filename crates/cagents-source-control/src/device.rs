@@ -139,6 +139,16 @@ fn repository(
     let _guard = lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    if lock.is_some()
+        && limits
+            .as_ref()
+            .is_some_and(DeadlineExecutor::waited_too_long)
+    {
+        return preflight_failed(
+            "Another change in this worktree took too long, so this one wasn't started. Try again."
+                .into(),
+        );
+    }
     if let Some(selected) = &selected
         && let Err(error) = cagents::repository::check_checkout_location(selected)
     {
@@ -193,6 +203,8 @@ impl cagents::process::ProcessExecutor for MentionExecutor<'_> {
 /// window's wait and pile up behind each other on the device.
 struct DeadlineExecutor {
     deadline: std::time::Instant,
+    /// A change that starts later than this would likely be cut off half way.
+    latest_start: std::time::Instant,
     /// The longest any one command may run.
     per_command: std::time::Duration,
     /// A review's: its output is capped to fit in the answer, and its Git
@@ -313,11 +325,17 @@ impl DeadlineExecutor {
             RepositoryRequest::Review { .. } => (Duration::from_secs(100), Duration::from_secs(60)),
             _ => return None,
         };
+        let deadline = std::time::Instant::now() + budget;
         Some(Self {
-            deadline: std::time::Instant::now() + budget,
+            deadline,
+            latest_start: deadline - per_command / 2,
             per_command,
             review: matches!(request, RepositoryRequest::Review { .. }),
         })
+    }
+
+    fn waited_too_long(&self) -> bool {
+        std::time::Instant::now() > self.latest_start
     }
 }
 

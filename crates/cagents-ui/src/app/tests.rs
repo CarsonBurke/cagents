@@ -6552,6 +6552,43 @@ impl AppFrames {
     }
 }
 
+/// The palette, a rename and a dialog each open over a control outside the
+/// panes and give the keyboard back to it, not to the pane in front.
+#[test]
+fn what_opened_over_a_control_gives_the_keyboard_back_to_it() {
+    use keyboard::key::Named;
+
+    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+    let focus = |id: &widget::Id| -> Task<Message> {
+        iced::widget::operation::focus(id.clone()).map(cosmic::Action::App)
+    };
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, focus(&toolbar));
+    assert_eq!(frames.focused, Some(toolbar.clone()));
+
+    let open = app.update(Message::Palette(palette_ui::Action::Open));
+    frames.settle(&mut app, open);
+    assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.palette.is_open());
+    assert_eq!(frames.focused, Some(toolbar.clone()), "the palette");
+
+    let open = app.update(Message::ChromeUi(chrome_ui::Action::Rename(card)));
+    frames.settle(&mut app, open);
+    assert_ne!(frames.focused, Some(toolbar.clone()));
+    frames.press(&mut app, Named::Escape);
+    assert_eq!(frames.focused, Some(toolbar.clone()), "a rename");
+
+    app.resume_ui.open = true;
+    frames.settle(&mut app, focus(&resume_ui::focus_id()));
+    assert_eq!(frames.focused, Some(resume_ui::focus_id()));
+    frames.press(&mut app, Named::Escape);
+    assert!(!app.resume_ui.open);
+    assert_eq!(frames.focused, Some(toolbar), "a dialog");
+}
+
 #[test]
 fn pull_request_failure_refocuses_the_form_when_nothing_covers_it() {
     for result in pull_request_failures() {

@@ -487,11 +487,25 @@ fn a_browsing_snapshot_names_the_devices_ignored_entries() {
     assert!(ignored.ignored.is_empty() && ignored.ignored_directories.is_empty());
 }
 
+/// One that waited for the worktree too long would be cut off half way.
+#[test]
+fn a_device_change_starts_only_with_most_of_its_time_left() {
+    let fetch = RepositoryRequest::Fetch {
+        worktree: "/srv/demo".into(),
+        remote: "origin".into(),
+    };
+    let mut limits = DeadlineExecutor::for_request(&fetch).unwrap();
+    assert!(!limits.waited_too_long());
+    limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    assert!(limits.waited_too_long());
+}
+
 #[test]
 fn an_expired_device_push_does_not_start_another_git_command() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now(),
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(30),
         review: false,
     };
@@ -509,6 +523,7 @@ fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + UNDO_JOIN,
+        latest_start: std::time::Instant::now(),
         per_command: std::time::Duration::from_secs(60),
         review: false,
     };
@@ -636,6 +651,7 @@ fn a_device_github_request_runs_under_a_deadline() {
 
     let executor = DeadlineExecutor {
         deadline: std::time::Instant::now() + Duration::from_secs(60),
+        latest_start: std::time::Instant::now(),
         per_command: Duration::from_millis(200),
         review: false,
     };

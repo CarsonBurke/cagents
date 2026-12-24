@@ -476,8 +476,9 @@ impl Cagents {
     }
 
     /// Gives the keyboard back once a dialog has closed: to the dialog it
-    /// covered, or else to the focused pane's own control, or to the toolbar
-    /// with no pane open. Call it after the dialog's state is gone.
+    /// covered, or else to where it was as the dialog opened, or, where that
+    /// has gone, to the focused pane's own control, or to the toolbar with no
+    /// pane open. Call it after the dialog's state is gone.
     pub(super) fn focus_after_dialog(&mut self) -> Task<Message> {
         let target = match self.top_modal() {
             Some(ModalLayer::DaemonHealth) => return self.focus_daemon_health_after_cover(),
@@ -491,14 +492,17 @@ impl Cagents {
                 Some(card) => {
                     self.input_focus.keyboard_owed = self.owes_chat_input(card).then_some(card);
                     self.rest_composer_of(card);
-                    Some(self.card_keyboard_focus(card))
+                    let pane = self.card_keyboard_focus(card);
+                    return self.return_from_dialogs(pane);
                 }
                 // A button, which is ringed only for someone on the keyboard.
                 None => {
-                    return crate::interaction::leave_keyboard_on(widget::Id::new(
-                        TOOLBAR_FOCUS_ID,
-                    ))
-                    .map(cosmic::Action::App);
+                    let toolbar = widget::Id::new(TOOLBAR_FOCUS_ID);
+                    if crate::interaction::pointer_pressed_last() {
+                        return crate::interaction::leave_keyboard_on(toolbar)
+                            .map(cosmic::Action::App);
+                    }
+                    return self.return_from_dialogs(toolbar);
                 }
             },
         };
