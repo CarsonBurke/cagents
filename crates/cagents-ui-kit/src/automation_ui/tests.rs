@@ -7477,7 +7477,8 @@ fn a_placeholder_is_written_into_the_prompt_by_a_press() {
     state.update(Action::Prompt(text_editor::Action::Edit(
         text_editor::Edit::Paste(Arc::new("Steward ".into())),
     )));
-    let lack = |state: &State| steward_lack(&state.draft.as_ref().unwrap().prompt.text());
+    let lack =
+        |state: &State| draft_view::steward_lack(&state.draft.as_ref().unwrap().prompt.text());
     assert!(lack(&state).unwrap().starts_with("So far it names no item"));
     state.update(Action::Placeholder(2));
     assert_eq!(

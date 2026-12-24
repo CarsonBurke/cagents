@@ -50,7 +50,7 @@ pub(super) fn launch_description<'a>(
     let place = if checkout == agent.target.directory {
         directory
     } else {
-        format!("{directory}, a worktree of {}", folder_name(checkout))
+        format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
     let mut lines = Vec::new();
     // One started by hand starts now, whatever starts the others.
