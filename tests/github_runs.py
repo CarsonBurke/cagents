@@ -78,7 +78,9 @@ class Reading(unittest.TestCase):
                                *arguments], check=True, capture_output=True, text=True).stdout.strip()
 
     def commit(self, message):
-        self.git("-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", message)
+        (self.repo / "code").write_text(message)
+        self.git("-C", str(self.repo), "add", ".")
+        self.git("-C", str(self.repo), "commit", "-q", "-m", message)
         return self.git("-C", str(self.repo), "rev-parse", "HEAD")
 
     def run_at(self, number, conclusion, path=RUST, attempt=1, **more):
@@ -358,6 +360,34 @@ Post job cleanup."""))
         self.run_at(4, "success", path=SCRIPTS)
         self.assertEqual(len(self.read()[1]), 1)
 
+    def test_a_run_off_the_list_is_judged_though_the_list_stays_as_it_was(self):
+        self.run_at(1, None, status="in_progress")
+        self.read()
+        going, self.runs = self.runs[0], []
+        self.run_at(2, "success", path=SCRIPTS)
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going)]]
+        self.read()
+        self.answers = [["actions/runs/101", 200, {}, json.dumps(going | {"status": "completed", "conclusion": "success"})]]
+        self.assertEqual(self.read()[0][RUST]["passed"], self.commits[1])
+        self.assertEqual(len(self.read()[1]), 1)
+
+    def test_runs_that_ended_off_the_list_are_not_asked_for_while_another_stays_unread(self):
+        self.run_at(1, None, status="in_progress")
+        self.run_at(2, None, path=SCRIPTS, status="in_progress")
+        self.read()
+        ended = {run["path"]: run | {"status": "completed"} for run in self.runs}
+        self.runs = []
+        self.answers = [["runs/101/jobs", 502, {}, ""],
+                        ["actions/runs/101", 200, {}, json.dumps(ended[RUST] | {"conclusion": "failure"})],
+                        ["actions/runs/102", 200, {}, json.dumps(ended[SCRIPTS] | {"conclusion": "success"})]]
+        self.assertEqual(list(self.read()[0]), [SCRIPTS])
+        _, asked = self.read()
+        self.assertEqual([path for path in asked if path.startswith("actions/runs/10")],
+                         ["actions/runs/101", "actions/runs/101/jobs?per_page=100"])
+        self.job(1)
+        self.assertEqual(self.read()[0][RUST]["lanes"], ["cli"])
+        self.assertEqual(len(self.read()[1]), 1)
+
     def test_a_workflow_nobody_answers_for_leaves_the_others_their_turn(self):
         self.run_at(1, "failure")
         self.run_at(2, "failure", path=SCRIPTS)
@@ -385,6 +415,18 @@ Post job cleanup."""))
         said = quiet()
         self.assertIn(f"ended since the one at {self.commits[1][:12]}", said)
         self.assertTrue(said.endswith(" change 2"), said)
+        # What the workflow does not run for is not waited for.
+        self.git("-C", str(self.repo), "checkout", "-q", "--detach", self.commits[1])
+        for path in ("docs/a/b.md", "website/index.html", "mobile/app.kt"):
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text("new\n")
+        # As the last change, so that only those files differ.
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commit("change 1"))
+        self.assertIsNone(quiet())
+        (self.repo / "docs/a/b.sh").write_text("new\n")
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commit("a script"))
+        self.assertTrue(quiet().endswith(" a script"))
+        self.git("-C", str(self.repo), "update-ref", "refs/remotes/origin/main", self.commits[4])
         # A run in progress says nothing yet, and one that ends does.
         self.run_at(4, None, status="in_progress")
         self.read()
@@ -401,9 +443,20 @@ Post job cleanup."""))
             self.read()
             self.assertIsNone(quiet())
             self.read(wait=github_runs.QUIET)
-        self.assertRegex(quiet(), r"could not be read since [\d-]+ [\d:]+ UTC: no network")
+        self.assertRegex(quiet(), r"could not all be read since [\d-]+ [\d:]+ UTC: no network")
         self.read()
         self.assertIsNone(quiet())
+        # Neither is a failure whose jobs stay unread passed over.
+        self.answers = []
+        self.run_at(4, "failure", attempt=3)
+        self.read()
+        self.assertIsNone(quiet())
+        self.read(wait=github_runs.QUIET)
+        self.assertIn("could not all be read", quiet())
+
+    def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
+        listed = (ROOT / RUST).read_text().partition("paths-ignore:\n")[2]
+        self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)
 
     def test_a_log_without_a_verdict_blames_no_lane(self):
         self.run_at(1, "failure")

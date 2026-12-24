@@ -1730,7 +1730,7 @@ def report_github_runs(repository, directory, github_repository, *, locked=False
                                 retry_after if isinstance(retry_after, (int, float)) else 0)
     except Exception as error:
         print(f"main-build-sentinel: GitHub's runs on main could not be read: {error!r}", file=sys.stderr, flush=True)
-        return
+        said = {}
     for path, title in github_runs.TITLES.items():
         if entry := said.get(path):
             # scripts/gh-test-sentinel reads the lanes, which only an unrepaired failure lists.
