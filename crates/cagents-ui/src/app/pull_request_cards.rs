@@ -957,7 +957,9 @@ mod tests {
 
     #[test]
     fn answering_a_pull_request_is_looking_at_it_and_a_reply_from_github_is_not() {
-        use review::discussion_ui::{Action as Discussion, Outcome};
+        use crate::pull_request_review::{
+            discussion::Outcome, discussion_ui::Action as Discussion,
+        };
         let fenced = |action| {
             Action::Discussion(Discussion::Fenced {
                 generation: 1,
