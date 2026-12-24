@@ -176,6 +176,28 @@ fn a_finished_update_reports_what_changed_and_what_to_do() {
 }
 
 #[test]
+fn a_wait_names_what_it_waits_for_and_no_key_a_window_lacks() {
+    let mut shown = Vec::new();
+    let stderr = [
+        "The update installs once input sent to these terminals reaches their programs:",
+        "  build",
+        "  shell",
+        "Ctrl-C cancels the update.",
+        "build's program has read its input.",
+    ];
+    let (report, failed) = read_progress(stderr.into_iter().map(str::to_owned), |line| {
+        shown.push(line);
+    });
+    assert_eq!(
+        shown[2],
+        "The update installs once input sent to these terminals reaches their programs: build, shell"
+    );
+    assert_eq!(shown[3..], ["build's program has read its input."]);
+    assert!(!report.iter().any(|line| line.contains("Ctrl-C")));
+    assert_eq!(failed, None);
+}
+
+#[test]
 fn a_failed_update_keeps_the_devices_explanation_without_its_progress() {
     let error = "rr has work that would stop: a native turn in api.";
     // The CLI writes its progress and then the failure's JSON to stderr.

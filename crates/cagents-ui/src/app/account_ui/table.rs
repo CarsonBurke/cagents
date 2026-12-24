@@ -736,7 +736,8 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             }))
             .into(),
         );
-        if device.is_none() || !missing(Provider::Codex) {
+        // A device always signs in with a code, which the item above does.
+        if device.is_none() {
             items.push(
                 crate::ui_controls::popover_item(
                     crate::ui_controls::provider_icon(Provider::Codex),
