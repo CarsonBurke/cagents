@@ -1793,11 +1793,6 @@ impl Cagents {
                 }
             };
             *session = replacement.clone();
-            let outputs = &mut self.terminal_recovery.previous_outputs;
-            match &transcript {
-                Some(path) => outputs.insert(card, path.clone()),
-                None => outputs.remove(&card),
-            };
             Some((expected_terminal_id, replacement, transcript))
         } else {
             None

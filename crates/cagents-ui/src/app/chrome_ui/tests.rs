@@ -42,30 +42,26 @@ fn a_restarted_terminals_menu_opens_what_it_replaced() {
     let label = "Open previous output".to_owned();
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
-    let ends = |app: &mut crate::app::Cagents, path: &str| {
-        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
-            panic!("terminal fixture");
-        };
-        session.transcript_path = Some(path.into());
-        session.continuity = crate::model::TerminalContinuity::Exited {
-            last_exit: crate::model::TerminalExit {
-                code: Some(1),
-                signal: None,
-                occurred_at_unix_ms: 1,
-            },
-        };
-    };
-    ends(&mut app, "/fixture/first.log");
+    fn terminal(app: &mut crate::app::Cagents, card: CardId) -> &mut TerminalSession {
+        match &mut app.card_state_mut(card).unwrap().kind {
+            CardKind::Terminal(session) => session,
+            _ => panic!("terminal fixture"),
+        }
+    }
+    let first = terminal(&mut app, card).id;
+    let saved = |id: TerminalId| Path::new("/fixture").join(format!("{id}.log"));
+    terminal(&mut app, card).transcript_path = Some(saved(first));
     assert!(!pane_menu_labels(&app, card).contains(&label));
-    drop(app.retry_card(card));
-    assert!(pane_menu_labels(&app, card).contains(&label));
-    assert_eq!(
-        app.previous_output(card),
-        Some(Path::new("/fixture/first.log"))
-    );
 
-    // The ended terminal is still there when its replacement couldn't start.
-    ends(&mut app, "/fixture/first.log");
+    let session = terminal(&mut app, card);
+    session.id = TerminalId::new();
+    session.predecessor = Some(first);
+    session.transcript_path = Some(saved(session.id));
+    assert!(pane_menu_labels(&app, card).contains(&label));
+    assert_eq!(app.previous_output(card), Some(saved(first)));
+
+    // A sign-in saves nothing, and neither did the one before it.
+    terminal(&mut app, card).transcript_path = None;
     assert!(!pane_menu_labels(&app, card).contains(&label));
 }
 

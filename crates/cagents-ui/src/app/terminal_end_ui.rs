@@ -856,18 +856,15 @@ impl Cagents {
         }
     }
 
-    /// What the terminal in `card` saved before Restart or Retry replaced it.
-    /// A replacement that couldn't start leaves the ended terminal in place,
-    /// whose own controls open the same file.
-    pub(super) fn previous_output(&self, card: CardId) -> Option<&Path> {
+    /// Where the terminal that the one in `card` replaced, as by Restart, saved
+    /// its output: beside the new one's, under its own name.
+    pub(super) fn previous_output(&self, card: CardId) -> Option<PathBuf> {
         let CardKind::Terminal(session) = &self.card_state(card)?.kind else {
             return None;
         };
-        self.terminal_recovery
-            .previous_outputs
-            .get(&card)
-            .filter(|path| session.transcript_path.as_ref() != Some(*path))
-            .map(PathBuf::as_path)
+        let replaced = session.predecessor?;
+        let output = session.transcript_path.as_ref()?;
+        Some(output.with_file_name(format!("{replaced}.log")))
     }
 
     pub(super) fn open_previous_output(&mut self, card: CardId) -> Task<Message> {

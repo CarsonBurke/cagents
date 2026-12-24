@@ -39,9 +39,6 @@ pub(super) struct RecoveryState {
     pub(super) recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     pub(super) retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
-    /// Where each pane's terminal saved its output before the last Restart or
-    /// Retry replaced it.
-    pub(super) previous_outputs: HashMap<CardId, PathBuf>,
     pub(super) pending_handoffs: HashMap<TerminalId, TerminalSession>,
     /// The handoffs above that a user's return to terminal started, with their
     /// cards, until a flush has saved them. Others are ordinary terminal starts.
