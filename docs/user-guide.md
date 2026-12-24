@@ -1386,11 +1386,12 @@ nothing.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory with a bounded timeout.
-Exit zero permits the prompt; another exit skips it. Cancellation and timeout
+Exit zero permits the prompt; another exit skips it, however much it prints. Cancellation and timeout
 terminate and reap the precheck's descendants before releasing capacity. An
 uncertain result after daemon loss is recorded as interrupted and never resent
 automatically. Precheck supervision uses two short-lived helper processes per
-active precheck, with at most four prechecks at once.
+active precheck, with at most four prechecks at once. A scheduled run that is due
+while four are running waits for one to end, for up to 15 minutes.
 
 A run that reaches the limit on concurrent agent runs is not failed. It stays
 **Queued** and its details say how many runs hold the slots. It starts when

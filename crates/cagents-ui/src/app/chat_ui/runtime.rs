@@ -2726,8 +2726,13 @@ impl Runtime {
     /// transparently on the next user action without showing stopped/resume
     /// recovery controls.
     pub(in crate::app) fn silently_parked(&self) -> bool {
-        self.snapshot.provider_parked
-            && self.resumes_in_place()
+        self.snapshot.provider_parked && self.resumes_on_send()
+    }
+
+    /// Whether nothing but its provider being started again stands between
+    /// this conversation and a message.
+    fn resumes_on_send(&self) -> bool {
+        self.resumes_in_place()
             && !self.resume_failed
             && !self.disconnected
             && !self.closed_elsewhere
@@ -2740,8 +2745,19 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
+    /// Whether sending starts the provider again and then delivers the
+    /// message: once it was parked, or ended without anything going wrong, as
+    /// a finished automation run's does. After a failure, or with messages
+    /// still waiting from before, starting it again is the reader's to choose.
     pub(in crate::app) fn can_send_after_idle_resume(&self) -> bool {
         self.silently_parked()
+            || (self.resumes_on_send()
+                && self.snapshot.error.is_none()
+                && !self.snapshot.busy
+                && self.snapshot.requests.is_empty()
+                && self.queued.is_none()
+                && self.followups.is_empty()
+                && self.commands.unsent().next().is_none())
     }
 
     pub(in crate::app) fn observed_activity(&self, state: crate::agent::ActivityState) -> Activity {
@@ -2799,7 +2815,7 @@ impl Runtime {
     /// press is never dropped for a reason they don't show.
     pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
@@ -2817,7 +2833,7 @@ impl Runtime {
         transitioning: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
-        let parked = self.silently_parked();
+        let parked = self.can_send_after_idle_resume();
         let available = self.composer_available(transitioning);
         let commands = available
             && (snapshot.ready || parked)
