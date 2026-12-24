@@ -61,7 +61,7 @@ pub enum AgentCommand {
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs"
+            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs. For Claude or Codex, one the agent's account doesn't list still starts, with a warning that names those it does"
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]

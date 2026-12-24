@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    agent::Provider,
-    agent_execution::{Surface, Target},
-};
+use crate::agent_execution::{Surface, Target};
 
 fn spec(provider: Provider, directory: &std::path::Path) -> Spec {
     Spec {
@@ -185,4 +182,49 @@ fn a_named_model_keeps_its_own_effort_and_a_missing_one_can_mean_the_providers()
     assert_eq!(spec.model, None);
     assert_eq!(spec.reasoning_effort, None);
     assert_eq!(spec.permission_mode.as_deref(), Some("manual"));
+}
+
+/// A model or effort a request names that the account's list lacks is passed
+/// on and said, except a Claude name that needs no listing.
+#[test]
+fn a_named_model_or_effort_the_account_does_not_list_is_said() {
+    let directory = std::path::Path::new("/project");
+    let said = |provider, model: &str, effort: Option<&str>, listed: &[&str]| {
+        let named = Spec {
+            model: Some(model.into()),
+            reasoning_effort: effort.map(str::to_owned),
+            ..spec(provider, directory)
+        };
+        unlisted(&named, Some(&catalog(listed)))
+    };
+    let codex = ["gpt-a", "gpt-b"];
+    assert_eq!(
+        said(Provider::Codex, "gpt-c", Some("high"), &codex).as_deref(),
+        Some(
+            "Codex doesn't list gpt-c for this account, so the agent may stop or run on another model. It lists: gpt-a, gpt-b."
+        )
+    );
+    assert_eq!(said(Provider::Codex, "gpt-b", Some("high"), &codex), None);
+    assert_eq!(
+        said(Provider::Codex, "gpt-b", Some("max"), &codex).as_deref(),
+        Some(
+            "Codex doesn't list max effort for gpt-b, so the agent may run at another. It lists: low, high."
+        )
+    );
+    let claude = ["default", "opus"];
+    for model in ["default", "opus", "opus[1m]", "opusplan", "claude-old-1"] {
+        assert_eq!(
+            said(Provider::Claude, model, None, &claude),
+            None,
+            "{model}"
+        );
+    }
+    assert!(said(Provider::Claude, "opuss", None, &claude).is_some());
+    // An ACP chat refuses one itself, and no list says nothing.
+    assert_eq!(said(Provider::Muse, "gone", None, &["spark"]), None);
+    let named = Spec {
+        model: Some("gpt-c".into()),
+        ..spec(Provider::Codex, directory)
+    };
+    assert_eq!(unlisted(&named, None), None);
 }

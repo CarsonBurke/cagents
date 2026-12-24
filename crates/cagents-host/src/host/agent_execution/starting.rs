@@ -11,8 +11,9 @@
 
 use crate::{
     account::{Account, observations::CatalogObservation},
+    agent::Provider,
     agent_execution::{Spec, valid_reasoning_effort},
-    chat::permission_mode,
+    chat::{draft_model, permission_mode},
     new_agents::{self, Defaults, Replaced},
     settings::AppSettings,
 };
@@ -151,6 +152,54 @@ impl Starting {
         }
         Ok(replaced)
     }
+}
+
+/// What to say of the model or effort that `named`, a request's own spec,
+/// asks for where the account's list, `catalog`, lacks it. It is passed on
+/// all the same: a provider can run what it doesn't list, such as a model
+/// named by its full identifier, but it can also refuse it or run another.
+/// Only Claude and Codex are spoken for: an ACP provider's chat refuses it
+/// itself, and Oh My Pi's names aren't compared.
+pub(super) fn unlisted(named: &Spec, catalog: Option<&CatalogObservation>) -> Option<String> {
+    let (catalog, model) = (catalog?, named.model.as_deref()?);
+    let provider = named.provider;
+    let claude = provider == Provider::Claude;
+    if !claude && provider != Provider::Codex {
+        return None;
+    }
+    let listed = catalog
+        .models
+        .iter()
+        .find(|listed| listed.id == model)
+        // Claude Code takes more spellings than it lists.
+        .or_else(|| {
+            claude
+                .then(|| draft_model::listed(&catalog.models, model))
+                .flatten()
+        });
+    let Some(listed) = listed else {
+        if claude && (model.contains("claude") || model == "opusplan") {
+            return None;
+        }
+        let ids: Vec<_> = catalog
+            .models
+            .iter()
+            .map(|listed| listed.id.as_str())
+            .collect();
+        return Some(format!(
+            "{} doesn't list {model} for this account, so the agent may stop or run on another model. It lists: {}.",
+            provider.label(),
+            ids.join(", ")
+        ));
+    };
+    let effort = named.reasoning_effort.as_deref()?;
+    (!catalog.takes_reasoning(provider, &listed.id, effort)).then(|| {
+        format!(
+            "{} doesn't list {effort} effort for {model}, so the agent may run at another. It lists: {}.",
+            provider.label(),
+            listed.reasoning.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]
