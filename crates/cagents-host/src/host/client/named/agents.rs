@@ -278,7 +278,7 @@ pub(super) fn lost(
             operation: crate::agent_execution::Operation::List,
         },
     )?;
-    let lost = crate::host::agent_execution::lost(host, &authority)
+    let lost = crate::host::agent_execution::losses(host, &authority)
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
     reply::<AgentsLost>(frame, proof, AgentsLostReply(lost), Vec::new())
 }

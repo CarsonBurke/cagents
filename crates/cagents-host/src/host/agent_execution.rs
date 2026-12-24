@@ -4705,7 +4705,7 @@ pub(in crate::host) fn interrupt(
 /// What each open agent whose status the caller may read lost when it
 /// stopped, those the person didn't start included; see
 /// [`crate::terminal_ipc::named::AgentsLost`].
-pub(in crate::host) fn lost(
+pub(in crate::host) fn losses(
     host: &SharedHost,
     authority: &Authority,
 ) -> Result<Vec<crate::terminal_ipc::named::AgentLost>, String> {
@@ -4728,6 +4728,7 @@ pub(in crate::host) fn lost(
             Some(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why: unfinished.lost(session)?,
+                name: agent.name,
             })
         })
         .collect())

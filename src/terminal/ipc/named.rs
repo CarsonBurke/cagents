@@ -659,9 +659,8 @@ impl Operation for InterruptAgent {
 
 /// Reads what each open agent whose status `authority` may read lost when it
 /// was cut off or crashed, in a line, until it works again or the person
-/// settles it. An
-/// agent's last run may have succeeded with a command still running, so its
-/// run alone doesn't say.
+/// settles it. An agent's last run may have succeeded with a command still
+/// running, so its run alone doesn't say.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentsLost {
     pub authority: crate::agent_execution::Authority,
@@ -675,6 +674,8 @@ pub struct AgentsLostReply(#[serde(with = "automation_reply_json")] pub Vec<Agen
 pub struct AgentLost {
     pub agent: crate::model::AgentId,
     pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 impl Operation for AgentsLost {
@@ -3682,6 +3683,7 @@ mod tests {
         let reply = AgentsLostReply(vec![AgentLost {
             agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
             why: "cut off; 1 command was still running: Build".into(),
+            name: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);

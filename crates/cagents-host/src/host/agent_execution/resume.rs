@@ -193,6 +193,12 @@ fn listed(
             }
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
+            // A window may have reopened the conversation under this ID since
+            // it was cut off under another.
+            let lost = unfinished.as_ref().and_then(|record| match &read {
+                Ok(Some(source)) => record.lost(source),
+                _ => record.lost_in(id),
+            });
             if let Ok(Some(source)) = &read
                 && agent
                     .or(bound.as_ref())
@@ -230,11 +236,7 @@ fn listed(
                     provider,
                     title: member.session.title.clone(),
                     agent: agent.map(|agent| agent.id),
-                    failure: member.failure.clone().or_else(|| {
-                        unfinished
-                            .as_ref()
-                            .and_then(|record| record.lost_in(member.session.id))
-                    }),
+                    failure: member.failure.clone().or(lost),
                 },
             )
         },

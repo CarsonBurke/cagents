@@ -533,7 +533,7 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
         Some("cut off; 1 command was still running: Run host tests")
     );
     let lost = |authority: &Authority| -> Vec<_> {
-        super::super::lost(&host, authority)
+        super::super::losses(&host, authority)
             .unwrap()
             .into_iter()
             .map(|lost| (lost.agent, lost.why))
@@ -543,23 +543,48 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
     let known = vec![(accepted.agent.id, why().unwrap())];
     assert_eq!(lost(&person), known);
     // The person reads it of an agent another one started too, as they read
-    // its status; an agent reads only its own.
+    // its status; an agent reads only that of its own.
+    let project = root.join("project");
+    let other = submit(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            }),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: "other".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
     let agent = registry(&host)
         .unwrap()
         .lock()
         .unwrap()
-        .retained_agent_authority(session.id)
+        .retained_agent_authority(session_of(&host, other.agent.id).id)
         .unwrap();
     assert!(lost(&agent).is_empty());
-    let other = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
+    let origin = serde_json::to_string(&super::super::origin(&host, &agent).unwrap()).unwrap();
     registry(&host)
         .unwrap()
         .lock()
         .unwrap()
         .fixture_connection()
         .execute(
-            "UPDATE agents SET origin=?1, record=json_set(record,'$.origin',json(?1))",
-            [other],
+            "UPDATE agents SET origin=?1, record=json_set(record,'$.origin',json(?1)) WHERE id=?2",
+            [origin, accepted.agent.id.to_string()],
         )
         .unwrap();
     assert_eq!(lost(&person), known);
