@@ -670,9 +670,9 @@ impl Cagents {
             return refresh;
         }
         if workspace_admitted
-            && let Some((account, generation, revision)) = self.automatic_chat_account(target, mode)
+            && let Some((account, revision)) = self.automatic_chat_account(target, mode)
         {
-            return self.send_on_automatic_account(target, account, generation, revision, mode);
+            return self.send_on_automatic_account(target, account, revision, mode);
         }
         if workspace_admitted
             && let Some((current, runtime)) = self.automatic_chat_source(target, mode)

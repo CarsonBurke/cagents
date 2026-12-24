@@ -302,6 +302,8 @@ impl SwitchCancel {
         if request.cancelled {
             return Err(switch_withdrawn());
         }
+        // A switch can be asked for again after an earlier answer.
+        request.answered = false;
         request.asked = Some(stream.try_clone().map_err(|error| StartFailure {
             message: error.to_string(),
             recovery: crate::chat::Recovery::NotAdmitted,
