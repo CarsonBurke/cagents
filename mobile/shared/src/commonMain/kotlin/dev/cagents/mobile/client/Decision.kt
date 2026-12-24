@@ -30,7 +30,7 @@ enum class Stake {
 }
 
 private val REFUSALS = listOf("deny", "decline", "reject", "cancel", "abort")
-private val BREADTH = listOf("session", "always", "every", "remember")
+private val BREADTH = listOf("session", "always", "every", "remember", "in this chat")
 
 // How a label starts for an answer that keeps a rule past its request
 // (`action_label` in the bridge's translate.rs, which writes them for the phone). What follows names the rule, and a
