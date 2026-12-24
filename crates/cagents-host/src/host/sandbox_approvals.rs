@@ -826,7 +826,7 @@ fn prepare_prompt(prompt: &SandboxRequest, sandbox: &str) -> Result<PreparedProm
                 ),
                 Some(detail_block),
                 Some(ApprovalLine {
-                    tool: "Terminal".to_owned(),
+                    tool: "Terminal outside sandbox".to_owned(),
                     target: ApprovalTarget::Command(summary_parts.join(" ")),
                     // Always inspect the full card (program, args, cwd, env, unset)
                     // before allowing.
@@ -897,7 +897,7 @@ fn prepare_prompt(prompt: &SandboxRequest, sandbox: &str) -> Result<PreparedProm
                 ),
                 Some(detail_block),
                 Some(ApprovalLine {
-                    tool: "Terminal input".to_owned(),
+                    tool: "Type outside sandbox".to_owned(),
                     target: ApprovalTarget::Argument(summary_target),
                     // Always inspect the full card (target + exact escaped input)
                     // before allowing.
@@ -920,7 +920,7 @@ fn prepare_prompt(prompt: &SandboxRequest, sandbox: &str) -> Result<PreparedProm
                 ),
                 Some(detail_block),
                 Some(ApprovalLine {
-                    tool: "Browser".to_owned(),
+                    tool: "Browser outside sandbox".to_owned(),
                     target: ApprovalTarget::Argument(quoted_url),
                     // Always inspect the full exact URL card before allowing.
                     whole: false,
@@ -952,7 +952,7 @@ fn prepare_prompt(prompt: &SandboxRequest, sandbox: &str) -> Result<PreparedProm
             ),
             None,
             Some(ApprovalLine {
-                tool: "Browser DevTools".to_owned(),
+                tool: "Browser DevTools outside sandbox".to_owned(),
                 target: ApprovalTarget::Argument("one DevTools connection".to_owned()),
                 whole: true,
             }),

@@ -15765,6 +15765,70 @@ fn pane_navigation_past_an_end_preserves_editor_and_find_focus() {
     }
 }
 
+/// Closing a pane hands the keyboard to the next one, or to the toolbar while
+/// that one is out of view. A field chosen before the close has landed keeps
+/// what is typed into it; going to a pane afterwards still moves the keyboard.
+#[test]
+fn a_close_leaves_the_keyboard_where_it_was_put_meanwhile() {
+    use crate::workspace::FocusTarget;
+    for (width, in_view) in [(320.0, true), (1920.0, false)] {
+        for (search, navigate) in [(false, false), (true, false), (true, true)] {
+            let mut app = context_inspector_test_app(false);
+            app.sidebar_model.projects.push(restored_sidebar_project(
+                ProjectId::new(),
+                "Fixture",
+                Path::new("/fixture"),
+            ));
+            let mut settings = terminal_card_state();
+            settings.kind = CardKind::Settings;
+            let (closing, next) = (settings.id, terminal_card_state());
+            let survivor = next.id;
+            install_workspace(&mut app, [settings, next], Some(closing));
+            app.cards.insert(closing, CardRuntime::Settings);
+            app.cards.insert(survivor, CardRuntime::Loading);
+            for card in [closing, survivor] {
+                let _ = app
+                    .workspace
+                    .set_card_width(card, crate::workspace::CardWidth::Fixed(width));
+            }
+            let update = app.workspace.resize_viewport(640.0);
+            drop(app.apply_viewport(update, false, DurableChange::None));
+
+            let request = app.request_card_removal(closing);
+            assert_eq!(
+                app.workspace.pending_close().unwrap().target,
+                if in_view {
+                    FocusTarget::Card(survivor)
+                } else {
+                    FocusTarget::WorkspaceToolbar
+                }
+            );
+            let choice = if search {
+                app.update(Message::FocusProjectSearch)
+            } else {
+                Task::none()
+            };
+            let commit = app.update(Message::CommitClose(closing));
+            assert_eq!(app.workspace.focused(), Some(survivor));
+            let navigation = if navigate {
+                app.focus_workspace_card(survivor)
+            } else {
+                Task::none()
+            };
+            let expected = if search && !navigate {
+                sidebar::search_focus_id()
+            } else {
+                app.card_keyboard_focus(survivor)
+            };
+            assert_eq!(
+                focused(&app, request.chain(choice).chain(commit).chain(navigation)),
+                Some(expected),
+                "in view: {in_view}, search: {search}, navigate: {navigate}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_unmounted_pane_focus_query_does_not_blur_its_tab() {
     let mut app = context_inspector_test_app(false);
@@ -19494,6 +19558,77 @@ fn staging_shortcut_works_on_a_non_latin_layout() {
         app.source_control_mutations[&worktree.canonical_path].kind,
         MutationKind::Stage
     );
+}
+
+#[test]
+fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
+    let sibling = Path::new("/repo/fix-sidebar");
+    let staged = |act: &dyn Fn(CardId, &RepositoryRuntime) -> RepositoryAction, worktree: &Path| {
+        let mut app = context_inspector_test_app(true);
+        let shown = install_panel(&mut app);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.descriptor.worktree = worktree.to_path_buf();
+        drop(runtime.working_diff_task(card));
+        let action = act(card, &runtime);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        assert!(app.source_control_is_bound(&shown));
+        drop(app.update(Message::Repository(action)));
+        assert!(
+            !app.source_control_mutations
+                .contains_key(&shown.canonical_path)
+        );
+        (
+            app.source_control_mutations
+                .get(worktree)
+                .map(|mutation| mutation.kind),
+            app.status.is_some(),
+        )
+    };
+    let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {
+        card,
+        hunk: runtime.shown_hunk(0).unwrap(),
+        stage: true,
+    };
+    let file = |card, _: &RepositoryRuntime| RepositoryAction::StageSelected { card, stage: true };
+    assert_eq!(staged(&hunk, sibling), (Some(MutationKind::Stage), false));
+    assert_eq!(staged(&file, sibling), (Some(MutationKind::Stage), false));
+    // No open project lists this one, and the press is answered.
+    assert_eq!(staged(&hunk, Path::new("/gone")), (None, true));
+}
+
+#[test]
+fn undo_in_a_diff_brings_back_the_change_reverted_there() {
+    let mut app = context_inspector_test_app(true);
+    install_panel(&mut app);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    drop(runtime.working_diff_task(card));
+    let hunk = runtime.shown_hunk(0).unwrap();
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let text = |app: &Cagents| match &app.cards[&card] {
+        CardRuntime::Repository(runtime) => runtime.editor_text().unwrap(),
+        _ => panic!("the diff's pane"),
+    };
+    drop(
+        app.update(Message::Repository(RepositoryAction::RevertHunk {
+            card,
+            hunk,
+        })),
+    );
+    assert_eq!(text(&app), "removed\nkept\n");
+    let undo = || {
+        KeyPress::character("z")
+            .code(keyboard::key::Code::KeyZ)
+            .modifiers(keyboard::Modifiers::COMMAND)
+    };
+    // A field that took the chord keeps it.
+    drop(app.update(undo().message(true)));
+    assert_eq!(text(&app), "removed\nkept\n");
+    drop(app.update(undo().message(false)));
+    assert_eq!(text(&app), "added\nkept\n");
 }
 
 #[test]

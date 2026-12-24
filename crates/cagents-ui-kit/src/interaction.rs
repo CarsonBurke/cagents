@@ -49,7 +49,9 @@ mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{Passing, RowKind, RowMark, focus_row, passing_control};
 mod focus_fallback;
-pub use focus_fallback::{Watch, focus_fallbacks, region_focus_fallback};
+pub use focus_fallback::{
+    Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
+};
 mod attended;
 pub use attended::{Announcement, attended};
 mod focus_report;

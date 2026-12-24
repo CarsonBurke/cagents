@@ -3263,6 +3263,7 @@ impl Runtime {
             Length::Fill
         };
         let transcript_last = content.is_empty();
+        let transcript_slot_id = card_control_id(target.card, "chat-transcript-slot");
         let above_slot: Element<'_, Message> =
             widget::column::with_children(above.into_iter().enumerate().map(|(index, child)| {
                 let mut padding = iced::Padding::from([0.0, step::GAP_M]).top(if index == 0 {
@@ -3301,10 +3302,14 @@ impl Runtime {
             .width(Length::Fill)
             .into();
         let mut content = vec![
-            widget::column![above_slot, transcript_slot, below_slot]
-                .align_x(Alignment::Center)
-                .height(body_height)
-                .into(),
+            widget::column![
+                above_slot,
+                widget::container(transcript_slot).id(transcript_slot_id.clone()),
+                below_slot
+            ]
+            .align_x(Alignment::Center)
+            .height(body_height)
+            .into(),
         ];
         let has_draft = self.composer_has_draft();
         let modes = self.submit_modes();
@@ -3464,6 +3469,7 @@ impl Runtime {
                         ))));
                     }
                     text_editor::Binding::from_key_press(press)
+                        .map(|binding| noting_copy(target, binding))
                 })
                 .into()
         } else {
@@ -3480,7 +3486,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
-            let answers_requests = available && self.request_for_keys().is_some();
+            let answers_requests = available && self.waiting_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3715,18 +3721,7 @@ impl Runtime {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
-                        // What is copied is noted first, with the images its
-                        // references name, so a paste into another draft
-                        // brings them along.
-                        Some(copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut)) => {
-                            Some(text_editor::Binding::Sequence(vec![
-                                text_editor::Binding::Custom(action(Action::ComposerCopied(
-                                    target,
-                                ))),
-                                copy,
-                            ]))
-                        }
-                        binding => binding,
+                        binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
                 .into()
@@ -3878,7 +3873,7 @@ impl Runtime {
         // be toggled in Settings or from the bar's context menu.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
-        // Where a pane shown in another project's channel works, at every
+        // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
             status.push(crate::interaction::tooltip_above(
@@ -3892,9 +3887,7 @@ impl Runtime {
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
                 ),
-                format!(
-                    "{works_in}\nShown in this channel; its files and branch stay where it works"
-                ),
+                format!("{works_in}\nOnly shown here; its files and branch stay where it works"),
             ));
         } else if status_bar.branch
             && fit != FooterFit::Tight
@@ -4162,9 +4155,9 @@ impl Runtime {
             super::super::layout::pane
         };
         let pane_height = if fitted { Length::Shrink } else { Length::Fill };
-        let pane = widget::container(arrange(
-            // The first block holds the transcript, which runs on down to
-            // the next block when it ends that one: see `transcript` above.
+        // The first block holds the transcript, which runs on down to
+        // the next block when it ends that one: see `transcript` above.
+        let body: Element<'_, Message> =
             widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
                 if index == 0 {
                     child
@@ -4185,7 +4178,19 @@ impl Runtime {
             .align_x(Alignment::Center)
             .height(body_height)
             .width(Length::Fill)
-            .into(),
+            .into();
+        // A request answered on another device, a queued message that was
+        // sent, Stop when the turn ends: whatever had the keyboard here and
+        // goes leaves it in the message box. The conversation's rows come and
+        // go as they scroll, and keep to themselves.
+        let body = crate::interaction::region_focus_fallback_beside(
+            body,
+            crate::interaction::Watch::Leaving,
+            card_control_id(target.card, "chat-composer"),
+            transcript_slot_id,
+        );
+        let pane = widget::container(arrange(
+            body,
             // Drawn a control's inset further out than the composer's glyphs,
             // which every footer item then restores: see `footer_cell`.
             // Right-clicking anywhere on the status bar opens its customization
