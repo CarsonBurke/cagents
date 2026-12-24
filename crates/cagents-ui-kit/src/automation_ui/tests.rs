@@ -6524,6 +6524,21 @@ fn exact_no_run_receipt_is_read_only_even_without_a_current_definition_and_at_na
 }
 
 #[test]
+fn a_notice_of_a_chat_that_could_not_be_closed_opens_its_receipt() {
+    let id = Uuid::new_v4();
+    let mut page = notice_page(id, 42);
+    page.events[0].cause = crate::automations::LifecycleCause::ReleaseBlocked;
+    let mut state = State::default();
+    assert!(state.show_lifecycle_receipt(id, 42, Ok(page)));
+    let texts = Outline::of(&state, 280.0, 600.0).texts;
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text == crate::automations::LifecycleCause::ReleaseBlocked.label())
+    );
+}
+
+#[test]
 fn expired_foreign_or_malformed_lifecycle_reply_never_substitutes_a_latest_row() {
     let id = Uuid::new_v4();
     let mut wrong_actor = notice_page(id, 42);

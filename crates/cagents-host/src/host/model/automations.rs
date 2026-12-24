@@ -1421,7 +1421,9 @@ impl Registry {
         if automation.blocked.as_ref() == Some(&diagnostic) && !automation.enabled {
             return Ok(());
         }
-        automation.blocked = Some(diagnostic);
+        // One blocked already, by a run nobody knows the outcome of or by this
+        // in other words, has told the reader.
+        let told = automation.blocked.replace(diagnostic).is_some();
         automation.enabled = false;
         automation.next = None;
         automation.updated_ms = now_ms;
@@ -1432,6 +1434,14 @@ impl Registry {
             LifecycleCause::ReleaseBlocked,
             Some(firing.id),
         )?;
+        if !told {
+            automation_notifications::queue(
+                &tx,
+                &automation,
+                LifecycleCause::ReleaseBlocked,
+                Some(firing.id),
+            )?;
+        }
         tx.commit().map_err(|e| e.to_string())
     }
 

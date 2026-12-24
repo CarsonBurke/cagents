@@ -1492,8 +1492,7 @@ impl Handle {
             Ok(agent_execution::Reconciliation::UserOwned) => {
                 registry.block_automation_release(
                     firing.id,
-                    "Interactive work now owns this agent. Close it before scheduling more runs."
-                        .into(),
+                    "You took over this chat. End it, then enable the automation again.".into(),
                     now,
                 )?;
                 return Ok(false);
@@ -1520,7 +1519,7 @@ impl Handle {
             Err(error) => {
                 registry.block_automation_release(
                     firing.id,
-                    format!("The run ended, but its session could not be released: {error}"),
+                    format!("The run ended, but its chat could not be closed. End the chat, then enable the automation again. {error}"),
                     now,
                 )?;
                 Ok(false)
