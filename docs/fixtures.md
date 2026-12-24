@@ -1343,7 +1343,7 @@ If `fixture-rate-limits-audit` exists, the peer appends one line at the start
 of each stdio usage read.
 `fixture-signed-out` in an account home revokes its login: reads of the account
 say that it is signed out, and a turn fails with Codex's own words for it.
-Remove the file to sign it in again.
+`codex logout` writes it. Remove the file to sign the account in again.
 
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-switch`
 in the fixture `HOME`. In a debug daemon whose `HOME` is inside a
