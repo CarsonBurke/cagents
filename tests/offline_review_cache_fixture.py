@@ -336,6 +336,38 @@ class OfflineReviewCache(unittest.TestCase):
         self.assertEqual(row["mergedAt"], merged["mergedAt"])
         self.assertEqual(row["fixtureMergeMessage"], {"title": "Mine", "body": "One\n\nTwo"})
 
+    def test_a_comment_is_kept_and_a_refused_one_is_not(self):
+        printed = json.loads(self.helper("--live", "--pictures").stdout)
+        config = self.fixture / "home" / ".config"
+
+        def comment(body):
+            answer = self.gh_run(
+                "api", "--include", "graphql", "-f",
+                "query=mutation($pull:ID!,$body:String!){addComment(input:{subjectId:$pull,body:$body}){clientMutationId}}",
+                "-f", "pull=PR_fixture57", "-f", f"body={body}", check=False)
+            return answer.returncode, json.loads(answer.stdout.split("\n\n", 1)[1])
+
+        def comments():
+            answer = self.graphql("query($number:Int!){repository{pullRequest(number:$number){comments(first:50,")
+            return json.loads(answer.stdout.split("\n\n", 1)[1])[
+                "data"]["repository"]["pullRequest"]["comments"]["nodes"]
+
+        self.assertEqual(comments(), [])
+        self.assertEqual(comment("Reads well"), (0, {"data": {"addComment": {"clientMutationId": None}}}))
+        (config / "fixture-forge-comment-error").write_text("Comments are locked.\n")
+        status, refused = comment("Once more")
+        self.assertEqual((status, refused["errors"][0]["message"]), (1, "Comments are locked."))
+        self.assertEqual([(row["author"]["login"], row["body"]) for row in comments()], [("fixture", "Reads well")])
+
+        # The description's pictures are the project's own, on no branch checked out.
+        seed = json.loads((config / "fixture-forge-prs.json").read_text())[0]
+        pictures = re.findall(r"/blob/([0-9a-f]+)/(pr-screenshots/[a-z-]+\.png)\?raw=true", seed["body"])
+        self.assertEqual([path for _, path in pictures],
+                         ["pr-screenshots/invoices-before.png", "pr-screenshots/invoices-after.png"])
+        for oid, path in pictures:
+            self.assertEqual(self.git(self.fixture / "project", "cat-file", "-t", f"{oid}:{path}"), "blob")
+        self.assertEqual(json.loads(self.helper("--live", "--pictures").stdout), printed)
+
     def test_a_device_review_is_seeded_in_the_device_s_project(self):
         device = self.fixture / "devices" / "fixture-device" / "home"
         refused = self.helper("--live", "--device", "fixture-device", check=False)

@@ -28,6 +28,8 @@
 #       body}, are its reviews, oldest first. Those that can hold it back
 #       are COMMENTED ones, and each author's last of the others. They are by
 #       someone who can push unless authorCanPushToRepository is false.
+#       fixtureComments are the comments on the pull request itself, in the
+#       shape of the review query's nodes. Posting one adds it here.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
 #       only its head.
 #   home/.config/fixture-forge-base-checks.json  An array of checks in the
@@ -52,6 +54,8 @@
 #       read by the daemon fails; the windows' reads still answer.
 #   home/.config/fixture-forge-discussion-error  What gh says on stderr
 #       when loading discussion, while the review context and files still load.
+#   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
+#       comment on a pull request.
 #   avatars/OWNER.image  Copied into the app's avatar cache, with a fresh
 #       modification time, whenever the app resolves a repository. Any PNG,
 #       JPEG, GIF or WebP up to 1 MiB and 1024x1024 pixels.
@@ -577,6 +581,8 @@ review_read() {
             {reviewThreads: connection(.fixtureReviewThreads // []; null)}
          elif $section == "reviews" then
             {reviews: connection(.fixtureReviews // []; null)}
+         elif $section == "comments" then
+            {comments: connection(.fixtureComments // []; null)}
          elif $section == "checkout" then
             checkout_head
          else
@@ -632,6 +638,32 @@ merge_pull_request() {
     mv -- "$next" "$pull_requests"
     jq -nc --arg id "$node" --arg now "$now" '{data: {mergePullRequest: {pullRequest:
         {id: $id, state: "MERGED", updatedAt: $now, mergedAt: $now}}}}'
+}
+
+# addComment on a seed, found by its node id, by the viewer.
+add_comment() {
+    check_seed
+    ! "$include" || headers '200 OK' graphql
+    if [ -f "$config/fixture-forge-comment-error" ]; then
+        refusal=$(cat -- "$config/fixture-forge-comment-error")
+        jq -nc --arg message "$refusal" '{data: {addComment: null},
+            errors: [{type: "FORBIDDEN", path: ["addComment"], message: $message}]}'
+        printf 'gh: %s\n' "$refusal" >&2
+        exit 1
+    fi
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg id "$node" --arg now "$now" --arg login "$login" --arg body "$merge_body" '
+        map(if .id == $id then
+            (.fixtureComments // [] | length + 1) as $count
+            | .updatedAt = $now
+            | .fixtureComments += [{id: "IC_fixture\($count)", author: {login: $login}, body: $body,
+                createdAt: $now, url: "\(.url)#issuecomment-\($count)"}]
+            else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    printf '%s\n' '{"data":{"addComment":{"clientMutationId":null}}}'
 }
 
 # markFileAsViewed and unmarkFileAsViewed on a seed's fixtureReviewFiles,
@@ -720,6 +752,7 @@ api() {
                     allLimit=*) all_limit=${1#allLimit=} ;;
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
+                    pull=*) node=${1#pull=} ;;
                     path=*) review_path=${1#path=} ;;
                     head=*) merge_head=${1#head=} ;;
                     method=*) merge_method=${1#method=} ;;
@@ -1015,6 +1048,7 @@ api() {
                 | 'mutation($pr:ID!){f0:markFileAsViewed('* \
                 | 'mutation($pr:ID!){f0:unmarkFileAsViewed('*) set_viewed ;;
             'mutation('*'){mergePullRequest('*) merge_pull_request ;;
+            'mutation('*'){addComment('*) add_comment ;;
             'query('*'){node(id:$pullRequest){... on PullRequest{mergeHeadline:'*) merge_message ;;
             *'pullRequest(number:'*) review_not_found ;;
             *) unsupported api graphql ;;

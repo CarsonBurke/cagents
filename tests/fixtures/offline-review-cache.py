@@ -10,6 +10,10 @@ Add --website, with --live in a fresh fixture, for the website's review: the
 pull request also keys src/handler.rs and adds tests/cache.rs, and GitHub
 reports docs/caching.md and src/handler.rs as already viewed.
 
+Add --pictures, with --live, for a pull request whose description shows
+pictures of the page before and after, from a branch of the project's own
+history, as this repository's pull requests do.
+
 Add --device NAME, with --live, to review it in a window on the fixture
 device NAME instead: the project is devices/NAME/home/project, made if
 missing, and the device's gh and Git load the review there. The forge is the
@@ -205,6 +209,16 @@ Every page is rendered once more after the deploy, so it goes out in two steps:
 - `Accept-Language` has to match exactly, so `de-AT` still gets English.
 - The CDN keys by path too. That is #58.
 """
+# {before} and {after} are where the pictures are.
+PICTURED = """Invoices now show how many days they are overdue, and the overdue ones come first.
+
+| Before | After |
+| --- | --- |
+| ![Before]({before}) | ![After]({after}) |
+
+The oldest is at the top. An invoice paid late keeps no mark.
+"""
+PICTURES = Path(__file__).resolve().parent / "result-in-chat-scene"
 # The draft's line, on the head side of src/cache.rs.
 ANCHORED = '    format!("{locale}:{path}")'
 DRAFT = "An empty locale makes this key \":/path\". Should it fall back to the default locale first?"
@@ -215,11 +229,11 @@ def fail(message):
     raise SystemExit(2)
 
 
-def git(directory, *arguments, date="2026-11-18T10:00:00Z"):
+def git(directory, *arguments, date="2026-11-18T10:00:00Z", given=None):
     directory = require_fixture_home("fixture repository", directory)
     environment = {**os.environ, **GIT_ENVIRONMENT, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
     return subprocess.run(["git", "-C", str(directory), *arguments], env=environment, check=True,
-                          stdout=subprocess.PIPE, text=True).stdout.strip()
+                          input=given, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
 def commit(directory, files, message, date):
@@ -270,6 +284,18 @@ def prepare_commits(project, website=False):
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/head", head)
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/base", base)
     return {"base": base, "head": head, "merge_base": git(project, "merge-base", base, head)}
+
+
+def commit_pictures(project):
+    """A commit that holds only the pictures, on a branch of its own as origin has it. Returns its oid."""
+    reference = f"refs/remotes/origin/{BRANCH}-screenshots"
+    if not git(project, "for-each-ref", reference):
+        rows = [f"100644 blob {git(project, 'hash-object', '-w', '--', str(picture))}\t{picture.name}"
+                for picture in sorted(PICTURES.glob("*.png"))]
+        tree = git(project, "mktree", given="\n".join(rows) + "\n")
+        top = git(project, "mktree", given=f"040000 tree {tree}\tpr-screenshots\n")
+        git(project, "update-ref", reference, git(project, "commit-tree", top, "-m", "Pictures of the invoices"))
+    return git(project, "rev-parse", reference)
 
 
 def pull_request(oids):
@@ -417,8 +443,8 @@ def write(path, content):
 
 
 def arguments(given):
-    """(live, website, device) from the command line, or a usage failure."""
-    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website] [--device NAME]]"
+    """(live, website, pictures, device) from the command line, or a usage failure."""
+    usage = f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website | --pictures] [--device NAME]]"
     device = None
     if "--device" in given:
         at = given.index("--device")
@@ -427,13 +453,13 @@ def arguments(given):
             fail(usage)
         device = given[at + 1]
         given = given[:at] + given[at + 2:]
-    if given not in ([], ["--live"], ["--live", "--website"]) or (device and not given):
+    if given not in ([], ["--live"], ["--live", "--website"], ["--live", "--pictures"]) or (device and not given):
         fail(usage)
-    return bool(given), "--website" in given, device
+    return bool(given), "--website" in given, "--pictures" in given, device
 
 
 def main():
-    live, website, device = arguments(sys.argv[1:])
+    live, website, pictures, device = arguments(sys.argv[1:])
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -484,6 +510,11 @@ def main():
     if live:
         pr = seed_live_review(fixture, project, config, oids, entries,
                               {"docs/caching.md", "src/handler.rs"} if website else ())
+        if pictures:
+            at = f"{REMOTE}/blob/{commit_pictures(project)}/pr-screenshots"
+            pr["title"] = "Show overdue invoices first"
+            pr["body"] = PICTURED.format(before=f"{at}/invoices-before.png?raw=true",
+                                         after=f"{at}/invoices-after.png?raw=true")
         if not website:
             pr["fixtureReviewThreads"] = [{
                 "id": "PRRT_fixture57",
