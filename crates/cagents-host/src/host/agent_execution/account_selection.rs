@@ -653,30 +653,24 @@ pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> 
 /// Where the conversation `chat` runs as can go on once its account is out.
 pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
     let accounts = AccountSelection::installation()?;
-    let (repository, recorded) = match super::registry(host) {
+    let (repository, asked) = match super::registry(host) {
         Ok(registry) => {
             let store = registry.lock().unwrap_or_else(|p| p.into_inner());
             // Its project may be closed by now, and its worktree gone.
             if let Some(agent) = store.agent_for_session(chat.id)? {
                 let asked = store.agent_hold(&agent)?;
-                (
-                    Some(agent.spec.target.repository),
-                    Hold::recorded(&chat.launch.recipe).or(asked),
-                )
+                (Some(agent.spec.target.repository), asked)
             } else {
                 let projects = store.projects()?;
                 // Placing the directory reads the disk.
                 drop(store);
                 let directory = &chat.launch.recipe.working_directory;
-                (
-                    place_among(directory, &projects).project,
-                    Some(Hold::of_chat(&chat.launch.recipe)),
-                )
+                (place_among(directory, &projects).project, None)
             }
         }
         // Conversations work without it. The window that asks has checked
         // the projects it shows.
-        Err(_) => (None, Hold::recorded(&chat.launch.recipe)),
+        Err(_) => Default::default(),
     };
     Ok(accounts.registry.reach(
         repository.as_deref(),
@@ -685,7 +679,7 @@ pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<
             .running(host, chat)
             .or_else(|| accounts.bound(&chat.launch))
             .as_ref(),
-        recorded,
+        Hold::recorded(&chat.launch.recipe).or(asked),
         accounts.homes.as_ref(),
     ))
 }

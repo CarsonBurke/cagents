@@ -1075,16 +1075,9 @@ impl Hold {
             .insert(AUTOMATIC_MARKER.into(), marker.into());
     }
 
-    /// What the launch of someone's own conversation says. One from before
-    /// that was kept doesn't say that anyone chose its account, so nobody is
-    /// taken to have.
-    pub fn of_chat(recipe: &crate::model::LaunchRecipe) -> Self {
-        Self::recorded(recipe).unwrap_or(Self::Preferred)
-    }
-
     /// What the launch says, where it says anything;
-    /// [`Registry::reach`](super::registry::Registry::reach) answers for an
-    /// agent's that doesn't, and for the project's own choice.
+    /// [`Registry::reach`](super::registry::Registry::reach) answers for the
+    /// rest and for the project's own choice.
     pub fn recorded(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
         recipe
             .environment

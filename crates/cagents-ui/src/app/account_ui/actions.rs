@@ -4326,36 +4326,19 @@ impl Cagents {
             })
     }
 
-    /// Whose choice says where the conversation `session` goes while its
-    /// account is out, or None where it goes on under any other.
-    pub(in crate::app) fn account_held_by(&self, session: &chat::Session) -> Option<HeldBy> {
-        let recipe = &session.launch.recipe;
-        // One that doesn't say who chose its account is an agent's, whose
-        // account may have been settled for it, or someone's own.
-        let recorded = Hold::recorded(recipe).or_else(|| {
-            let agents = &self.workspace_model.agents;
-            let runs_agent = agents.iter().any(|agent| {
-                let hosted = agent.session.as_ref();
-                hosted.is_some_and(|hosted| hosted.id() == session.id)
-            });
-            (!runs_agent).then(|| Hold::of_chat(recipe))
-        });
-        self.launch_held_by(session.launch.provider, recipe, recorded)
-    }
-
-    /// [`Self::account_held_by`] for a conversation launched as `recipe`, given
-    /// what is `recorded` of who chose its account.
-    fn launch_held_by(
+    /// Whose choice says where a conversation launched as `recipe` goes while
+    /// its account is out, or None where it goes on under any other.
+    pub(in crate::app) fn account_held_by(
         &self,
         provider: Provider,
         recipe: &LaunchRecipe,
-        recorded: Option<Hold>,
     ) -> Option<HeldBy> {
         let registry = &self.account_ui.registry;
         let account = self
             .running_account(provider, recipe)
             .and_then(|choice| self.account_ui.account(&choice.id))
             .map(|state| &state.account);
+        let recorded = Hold::recorded(recipe);
         // Every composer drawn asks, so its project is looked for only
         // where some project has an account of its own.
         if registry.projects_choose(provider)
@@ -4381,13 +4364,13 @@ impl Cagents {
         }
     }
 
-    /// Where the conversation `session` can go on once its account is out.
-    pub(in crate::app) fn account_reach(&self, session: &chat::Session) -> Reach {
-        let provider = session.launch.provider;
-        match self.account_held_by(session) {
+    /// Where a conversation launched as `recipe` can go on once its account
+    /// is out.
+    pub(in crate::app) fn account_reach(&self, provider: Provider, recipe: &LaunchRecipe) -> Reach {
+        match self.account_held_by(provider, recipe) {
             None => Reach::Anywhere,
             Some(HeldBy::ProjectElsewhere) => self
-                .project_for_directory(&session.launch.recipe.working_directory)
+                .project_for_directory(&recipe.working_directory)
                 .and_then(|(_, _, repository)| {
                     self.account_ui.registry.fixed_account(
                         repository,
@@ -4748,22 +4731,7 @@ impl Cagents {
             .map(|index| &offered.accounts[index])
     }
 
-    /// The accounts the conversation `session` could run on, as
-    /// [`Self::chat_accounts`] says, also where an agent runs it.
-    pub(in crate::app) fn session_accounts(
-        &self,
-        session: &chat::Session,
-    ) -> Option<ChatAccounts<'_>> {
-        let accounts = self.chat_accounts(session.launch.provider, &session.launch.recipe)?;
-        let held = self.account_held_by(session);
-        Some(ChatAccounts {
-            held,
-            rerouted: accounts.rerouted.filter(|_| held.is_none()),
-            ..accounts
-        })
-    }
-
-    /// The accounts someone's conversation launched as `recipe` could run on, for
+    /// The accounts a conversation launched as `recipe` could run on, for
     /// its composer's picker, or `None` where there is nothing to choose
     /// between and nothing worth naming: one account, and it is the system
     /// default.
@@ -4790,7 +4758,7 @@ impl Cagents {
         if !choosable && gauge.is_none() {
             return None;
         }
-        let held = self.launch_held_by(provider, recipe, Some(Hold::of_chat(recipe)));
+        let held = self.account_held_by(provider, recipe);
         Some(ChatAccounts {
             current: current.map_or("Other home", |current| current.label.as_str()),
             gauge,
