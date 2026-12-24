@@ -4053,9 +4053,11 @@ fn answerable_provider(
     let Some(HostedSession::Chat(session)) = &agent.session else {
         return Err("The agent has no live provider to control".into());
     };
-    host.chat_presentation()
+    let handle = host
+        .chat_presentation()
         .non_completed_handle_for_process(session)
-        .ok_or_else(|| no_live_provider(host, session))
+        .ok_or_else(|| no_live_provider(host, session))?;
+    Ok((agent, run, handle))
 }
 
 /// Why nothing can control the provider of `session`. That of a held agent
@@ -4243,7 +4245,10 @@ fn control(
             Origin::Automation { .. } => {
                 "An automation started this agent. `cagents automation cancel` stops its run".into()
             }
-            _ => unowned_status(id),
+            _ => {
+                "This caller does not own the agent, so it can't interrupt it. Stop it in its pane in cagents"
+                    .into()
+            }
         });
     }
     let gate = agent_gate(host, id);

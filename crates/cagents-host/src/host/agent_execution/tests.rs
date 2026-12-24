@@ -5608,6 +5608,13 @@ fn only_an_agents_owner_controls_it_and_only_the_person_also_reads_its_requests(
             .unwrap()
             .is_empty()
     );
+    for operation in [
+        Operation::Status(child.agent.id),
+        Operation::Run(child.run.id),
+    ] {
+        let reply = process(&host, owner.clone(), operation);
+        assert!(matches!(reply, Ok(Reply::Status { .. })), "{reply:?}");
+    }
     let interrupt = Operation::Control {
         agent: child.agent.id,
         command: Control::Interrupt {
