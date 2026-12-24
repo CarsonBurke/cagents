@@ -3,6 +3,16 @@
 use super::*;
 use cosmic::app::Task;
 
+/// What the page in pane `opener` asked to open.
+#[cfg(target_os = "linux")]
+pub(super) struct OpenedByPage {
+    pub(super) opener: CardId,
+    /// The person goes on reading the page meanwhile.
+    pub(super) background: bool,
+    /// The window it has open already. Without one, its address opens afresh.
+    pub(super) window: Option<crate::browser::PageWindow>,
+}
+
 impl Cagents {
     /// Plan where to start and which shared source the daemon must replace.
     /// If the source no longer matches, report the terminal the pane still names.
@@ -1588,15 +1598,34 @@ impl Cagents {
         self.add_browser_pane(url, None)
     }
 
-    /// Opens `url`, in the window the page in a pane already has open for it
-    /// if there is one. That window's pane goes beside its page's, wherever
-    /// that is filed, and takes the keyboard only from it: a page may open
-    /// one after the person has gone on to something else.
+    /// The last of the panes beside `opener` that its page opened, or
+    /// `opener` itself: links opened behind a page line up in the order the
+    /// person pressed them.
+    #[cfg(target_os = "linux")]
+    fn last_page_opened_by(&self, opener: CardId) -> CardId {
+        self.workspace
+            .order()
+            .skip_while(|card| *card != opener)
+            .skip(1)
+            .take_while(|card| {
+                matches!(
+                    self.cards.get(card),
+                    Some(CardRuntime::Browser(browser)) if browser.opener == Some(opener)
+                )
+            })
+            .last()
+            .unwrap_or(opener)
+    }
+
+    /// Opens `url`, for the page that asked if one did, in the window that
+    /// page already has open for it if there is one. Its pane goes beside its
+    /// page's, wherever that is filed, and takes the keyboard only from it: a
+    /// page may open one after the person has gone on to something else.
     #[cfg(target_os = "linux")]
     pub(super) fn add_browser_pane(
         &mut self,
         url: Url,
-        window: Option<(CardId, crate::browser::PageWindow)>,
+        page: Option<OpenedByPage>,
     ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
@@ -1619,7 +1648,9 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
-        let (opener, window) = window.unzip();
+        let (opener, background, window) = page.map_or((None, false, None), |page| {
+            (Some(page.opener), page.background, page.window)
+        });
         // The page's pane closed meanwhile, and its window goes with it.
         if opener.is_some_and(|opener| {
             self.card_state(opener)
@@ -1629,10 +1660,12 @@ impl Cagents {
         }
         let shown = opener.is_none_or(|opener| self.workspace.card(opener).is_some());
         // A pane being renamed, or what the palette searches, keeps the
-        // keyboard from a window the page opens meanwhile.
-        let focus = opener.is_none_or(|opener| {
-            self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
-        });
+        // keyboard from a window the page opens meanwhile, as the page does
+        // from a link the person opened behind it.
+        let focus = !background
+            && opener.is_none_or(|opener| {
+                self.workspace.focused() == Some(opener) && !self.workspace_inputs_blocked()
+            });
         let scope = self
             .active_workspace
             .clone()
@@ -1687,7 +1720,13 @@ impl Cagents {
         let width_fraction = self.new_pane_fraction(self.settings.default_column_fraction);
         let (index, durable_index) = opener.map_or_else(
             || self.pane_insertion_indices(),
-            |opener| self.pane_insertion_indices_after(opener),
+            |opener| {
+                self.pane_insertion_indices_after(if background {
+                    self.last_page_opened_by(opener)
+                } else {
+                    opener
+                })
+            },
         );
         let durable_index = opener
             .filter(|_| !shown)
@@ -1733,7 +1772,7 @@ impl Cagents {
                 Some(self.fail_runtime_notice(Raised::Asked, card_id, error, PaneFailure::Open));
         }
         if !shown {
-            if let Some(opener) = opener {
+            if let Some(opener) = opener.filter(|_| !background) {
                 self.hand_filed_focus(opener, card_id);
             }
             self.persist();

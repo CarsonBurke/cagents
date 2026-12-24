@@ -2145,7 +2145,7 @@ impl Cagents {
                 {
                     runtime.close_footer_menus();
                 }
-                if command_wakes_parked_chat(&command)
+                if command.resumes_parked()
                     && self
                         .chat_runtime(target)
                         .is_some_and(Runtime::can_send_after_idle_resume)
@@ -3955,7 +3955,7 @@ impl Cagents {
                     .schedules_change_at()
                     .is_some_and(|at| at <= now)
                 {
-                    self.refresh_sidebar_channels();
+                    self.refresh_limit_rows();
                 }
             }
             Action::RelabelTimes => {

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.ModelGroup
 import dev.cagents.mobile.client.ResolvedStart
 import dev.cagents.mobile.client.StartChoices
+import dev.cagents.mobile.client.current
 import dev.cagents.mobile.client.defaultReasoningLabel
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.reasoningLabel
@@ -89,9 +90,10 @@ internal fun chatModels(catalog: Catalog, state: ConversationState, onChoose: (m
     if (catalog.models.isEmpty()) {
         emptyList()
     } else {
+        val on = catalog.current(state.model)
         listOf(
             ModelSection(null, null, catalog.models.map { model ->
-                val current = model.id == state.model
+                val current = model == on
                 ModelOption(model.id, model.label, selected = current) {
                     // Without a level the provider returns to its default; keep the current one where the new model has it.
                     if (!current) onChoose(model.id, reasoningFor(model, state.reasoning))
@@ -102,7 +104,7 @@ internal fun chatModels(catalog: Catalog, state: ConversationState, onChoose: (m
 
 /** The reasoning efforts of the model a chat is on. */
 internal fun chatEfforts(catalog: Catalog, state: ConversationState, onChoose: (model: String, effort: String?) -> Unit): List<EffortOption> {
-    val model = catalog.models.firstOrNull { it.id == state.model } ?: return emptyList()
+    val model = catalog.current(state.model) ?: return emptyList()
     return model.reasoning.map { level ->
         EffortOption(reasoningLabel(level), level == state.reasoning) { if (level != state.reasoning) onChoose(model.id, level) }
     }

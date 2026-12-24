@@ -63,7 +63,11 @@ struct CallBody {
     diffs_left_out: usize,
     /// How many parts of its content have nothing this can show as text.
     unread: usize,
+    /// Whether its changes do something to line breaks that no patch shows.
+    line_breaks_unseen: bool,
     locations: Vec<String>,
+    /// How many more files the call names than `locations` has.
+    locations_left_out: usize,
     /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
     /// bodies serialize through the non-self-describing `postcard` spill cache.
     input_json: Option<String>,
@@ -235,15 +239,21 @@ impl Calls {
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
             body.unread = unread;
+            body.line_breaks_unseen = content.iter().any(|block| {
+                block["type"] == "diff"
+                    && change_description::unseen_line_breaks(
+                        block["oldText"].as_str().unwrap_or_default(),
+                        block["newText"].as_str().unwrap_or_default(),
+                    )
+            });
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
-            body.locations = locations
+            let mut paths = locations
                 .iter()
-                .filter_map(|location| location["path"].as_str())
-                .take(MAX_DIFFS)
-                .map(str::to_owned)
-                .collect();
+                .filter_map(|location| location["path"].as_str());
+            body.locations = paths.by_ref().take(MAX_DIFFS).map(str::to_owned).collect();
+            body.locations_left_out = paths.count();
             body_changed = true;
         }
         if !update["rawInput"].is_null() {
@@ -495,6 +505,11 @@ impl Calls {
                 "{} more of its changes can\u{2019}t be shown here.",
                 body.diffs_left_out
             ));
+        } else if body.locations_left_out > 0 {
+            unsaid.push(format!(
+                "{} more of the files it names can\u{2019}t be shown here.",
+                body.locations_left_out
+            ));
         }
         if body.unread > 0 {
             unsaid.push(format!(
@@ -513,6 +528,11 @@ impl Calls {
             subject
                 .notes
                 .extend(change_description::may_replace(diffs).map(str::to_owned));
+            if body.line_breaks_unseen {
+                subject
+                    .notes
+                    .push(change_description::LINE_BREAKS_UNSEEN.into());
+            }
             // A command may come with the changes it is expected to make.
             subject.literal = command.map(|(line, _)| line).unwrap_or_default();
             subject.detail(
