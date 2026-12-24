@@ -891,8 +891,6 @@ impl Action {
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
             | Self::ReadingMoved(target)
-            // The read it answers projected what it cleared.
-            | Self::UpdatesAcknowledged(target, ..)
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)

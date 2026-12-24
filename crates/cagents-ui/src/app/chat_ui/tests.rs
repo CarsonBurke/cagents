@@ -18349,41 +18349,22 @@ fn a_chat_keeps_cached_labels_until_its_inspector_confirms_an_empty_read() {
     }
 }
 
-/// While an agent works its inspector is told again and again what it already
-/// shows. Only news reaches the rest of the window.
+/// What a conversation set going shows in its inspector alone, so hearing of it
+/// leaves the rest of the window as it is.
 #[test]
-fn an_inspector_told_what_it_shows_projects_nothing() {
-    use crate::app::pull_request_ui::{Action as Inspector, ConversationWatch};
+fn a_conversations_activity_projects_nothing() {
     use crate::app::terminal_output_tests::projections;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.workspace.resize_viewport(1600.0);
     let card = live_chat(&mut app, Some("session"));
     app.open_pane_inspector_now(card);
     let conversation = chat_runtime(&app, card).session.id;
-    let target = chat_runtime(&app, card).target;
-    let listed = |revision, list: &crate::work::ConversationPullRequests| {
-        Message::PullRequestUi(Inspector::Conversation(ConversationWatch::Listed {
-            conversation,
-            revision,
-            list: Arc::new(list.clone()),
-            first: false,
-        }))
-    };
-    let mut list = pull_request_links::fixture::fixture_list();
-    drop(app.update(listed(1, &list)));
-
-    let before = projections();
-    drop(app.update(listed(2, &list)));
-    drop(app.update(Message::PullRequestUi(Inspector::Conversation(
-        ConversationWatch::Lost {
-            conversation,
-            error: "the daemon is restarting".into(),
-        },
-    ))));
     let listing = Arc::new(crate::app::chat_activity::Listing {
         children_truncated: true,
         ..Default::default()
     });
+
+    let before = projections();
     drop(
         app.update(Message::ChatActivity(crate::app::chat_activity::Read {
             conversation,
@@ -18391,19 +18372,7 @@ fn an_inspector_told_what_it_shows_projects_nothing() {
         })),
     );
     assert!(Arc::ptr_eq(&chat_runtime(&app, card).activity, &listing));
-    let acknowledged = |result| Message::ChatUi(Action::UpdatesAcknowledged(target, result, true));
-    drop(app.update(acknowledged(Ok(()))));
-    drop(app.update(acknowledged(Err("not saved".into()))));
-    assert_eq!(
-        chat_runtime(&app, card).error.as_deref(),
-        Some("not saved"),
-        "a failure still shows in its chat"
-    );
     assert_eq!(projections(), before);
-
-    list.pull_requests.pop();
-    drop(app.update(listed(3, &list)));
-    assert_eq!(projections(), before + 1, "a changed list is news");
 }
 
 #[test]

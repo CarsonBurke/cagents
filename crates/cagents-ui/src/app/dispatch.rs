@@ -2969,13 +2969,6 @@ impl Cagents {
                 // held for its channel or project start.
                 Task::batch([task, self.release_admitted_first_sends()])
             }
-            Message::PullRequestUi(pull_request_ui::Action::Conversation(watch)) => {
-                let (task, changed) = self.follow_conversation(watch);
-                if !changed && !self.update_tail_may_close_or_commit() {
-                    projection = Projection::Unchanged;
-                }
-                task
-            }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
             Message::ChatActivity(read) => {
                 self.chat_activity_read(read);

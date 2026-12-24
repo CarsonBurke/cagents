@@ -230,9 +230,7 @@ struct Chosen {
 }
 
 impl State {
-    /// Takes a report of the watched conversation, and says whether it changed
-    /// what the inspector lists.
-    pub(super) fn update(&mut self, watch: Watch, seen: &Observations) -> bool {
+    pub(super) fn update(&mut self, watch: Watch, seen: &Observations) {
         match watch {
             Watch::Listed {
                 conversation,
@@ -242,7 +240,7 @@ impl State {
             } => {
                 if self.conversation != Some(conversation) || (!first && revision <= self.revision)
                 {
-                    return false;
+                    return;
                 }
                 self.revision = revision;
                 // A daemon that has only begun reading the conversation
@@ -250,10 +248,10 @@ impl State {
                 // already held stays until that read says otherwise, so its
                 // Work section doesn't vanish for a read and come back.
                 if unread(&list) && self.list.is_some() {
-                    return false;
+                    return;
                 }
                 self.listed = Some(list);
-                self.show_pull_requests(seen).is_some()
+                self.show_pull_requests(seen);
             }
             // The last list stays: it is what was true, and the daemon's own
             // health is reported elsewhere.
@@ -261,8 +259,7 @@ impl State {
                 conversation,
                 error,
             } => {
-                tracing::debug!(%conversation, %error, "chat pull requests unavailable");
-                false
+                tracing::debug!(%conversation, %error, "chat pull requests unavailable")
             }
         }
     }
