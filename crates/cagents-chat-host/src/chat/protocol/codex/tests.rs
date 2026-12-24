@@ -12457,7 +12457,20 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     ] {
         assert!(quick(request).is_empty(), "{}", request.description);
     }
-    assert_eq!(summary(&other_directory).summary, "Run: rm -rf build");
+    assert_eq!(
+        summary(&other_directory).summary,
+        "Run: rm -rf build (in /work/other)"
+    );
+    // Writing anywhere is what this asks, whatever the reason shows.
+    assert_eq!(
+        summary(&file_change).summary,
+        "Write anywhere in / (asks for more)"
+    );
+    assert!(
+        summary(&permissions)
+            .summary
+            .starts_with("Additional permissions: ")
+    );
     // A fence in the reason changes nothing: the line is the command Codex
     // runs, which is all the request asks.
     assert_eq!(

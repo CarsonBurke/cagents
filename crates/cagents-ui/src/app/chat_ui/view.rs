@@ -2523,6 +2523,23 @@ fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Mes
     ]))
 }
 
+/// `binding`, noting first what it copies or cuts from the composer, with the
+/// images its references name, so a paste into another draft brings them along.
+fn noting_copy(
+    target: Target,
+    binding: text_editor::Binding<Message>,
+) -> text_editor::Binding<Message> {
+    match binding {
+        copy @ (text_editor::Binding::Copy | text_editor::Binding::Cut) => {
+            text_editor::Binding::Sequence(vec![
+                text_editor::Binding::Custom(action(Action::ComposerCopied(target))),
+                copy,
+            ])
+        }
+        binding => binding,
+    }
+}
+
 /// One row of the composer's completion list.
 ///
 /// A row shows a short skill name, says what it does, and says whether it is a

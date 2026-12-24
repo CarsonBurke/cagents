@@ -653,7 +653,7 @@ WORKERS = 5
 # workers busy, up to MAX_JOBS. A suite longer than SHARD_SECONDS is split into
 # shards so that it packs too. A suite with no recorded duration counts as
 # UNRECORDED_SECONDS until a run records one.
-MAX_JOBS = 4
+MAX_JOBS = 6
 JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15

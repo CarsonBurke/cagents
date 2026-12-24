@@ -178,7 +178,8 @@ impl DeviceReview {
     ) -> Result<ReviewMutationOutcome<T>, GitHubError> {
         let unknown = |message: &str| ReviewMutationOutcome::OutcomeUnknown {
             failure: cagents::process::process_failure(
-                &cagents::process::CommandSpec::new("gh"),
+                // Its answer was lost on the way here, whatever gh did there.
+                &cagents::process::CommandSpec::new(self.device.as_deref().unwrap_or("The device")),
                 cagents::process::ProcessFailureKind::Io,
                 message,
                 true,

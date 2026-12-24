@@ -76,12 +76,33 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let text = runtime.unsent_text();
+        // The clipboard holds text alone. A paste brings the images it names,
+        // so one the draft never named is named here.
+        let attachments = runtime.unsent_attachments();
+        let text = chat::naming_images(runtime.unsent_text(), attachments);
         if text.is_empty() {
             return Task::none();
         }
+        let copied = draft_images::Copied::of(text.clone(), attachments);
+        let left_out: Vec<_> = attachments
+            .iter()
+            .filter(|attachment| attachment.reference.is_none())
+            .map(Attachment::label)
+            .collect();
         let task = self.handle_chat_ui(Action::CopyLiteral(text));
-        self.status = Some(TransientNotice::success(Raised::Asked, "Copied draft"));
+        self.chat_ui.copied_images = copied;
+        self.status = Some(if left_out.is_empty() {
+            TransientNotice::success(Raised::Asked, "Copied draft")
+        } else {
+            TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "Copied draft without {}. Attach {} again in the other chat.",
+                    left_out.join(", "),
+                    if left_out.len() == 1 { "it" } else { "them" },
+                ),
+            )
+        });
         task
     }
 
@@ -111,6 +132,16 @@ impl Runtime {
         !self.unsent_composer().is_empty()
     }
 
+    /// Whether the unsent draft holds anything a copy takes along: its text,
+    /// or an image the copy can name.
+    fn has_copyable_draft(&self) -> bool {
+        self.has_unsent_text()
+            || self
+                .unsent_attachments()
+                .iter()
+                .any(|attachment| attachment.reference.is_some())
+    }
+
     pub(super) fn expected_remote_close_error(&self, error: &str) -> bool {
         self.closed_elsewhere
             && error == "Exact native chat is not hosted; explicit recovery is required"
@@ -138,7 +169,7 @@ impl Runtime {
             widget::flex_row(vec![
                 widget::button::custom(design::caption("Copy draft"))
                     .class(crate::ui_controls::control_style(false, None))
-                    .on_press_maybe(has_text.then(|| Message::ChatUi(Action::CopyClosedDraft(target, revision))))
+                    .on_press_maybe(self.has_copyable_draft().then(|| Message::ChatUi(Action::CopyClosedDraft(target, revision))))
                     .into(),
                 widget::button::custom(design::caption("Discard draft text"))
                     .class(crate::ui_controls::control_style(false, None))
@@ -416,6 +447,56 @@ mod tests {
         ));
         drop(app.reconcile_shared_views());
         assert!(app.card_state(target.card).unwrap().existence.is_open());
+    }
+
+    /// "Copy draft" brings the draft's images to the chat it is pasted into,
+    /// named in its text or not, and says which files stay behind (#1958).
+    #[test]
+    fn copying_a_closed_draft_brings_its_images_and_says_what_stays() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let token = image.reference.as_ref().unwrap().token();
+            for (draft, file, copied, said) in [
+                (
+                    format!("Look at {token}"),
+                    None,
+                    format!("Look at {token}"),
+                    "Copied draft",
+                ),
+                (String::new(), None, token.clone(), "Copied draft"),
+                (
+                    "Read this".to_owned(),
+                    Some("/fixture/notes.txt"),
+                    format!("Read this {token}"),
+                    "Copied draft without notes.txt. Attach it again in the other chat.",
+                ),
+            ] {
+                let (mut app, target, channel, _) = fixture(&draft);
+                let attachments = std::iter::once(image.clone())
+                    .chain(file.map(Attachment::file))
+                    .collect();
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .replace_attachments(attachments);
+                retire(&mut app, channel, target.card);
+                assert!(runtime(&app, target).has_copyable_draft());
+                let revision = runtime(&app, target).revision;
+                let written =
+                    actions(app.handle_chat_ui(Action::CopyClosedDraft(target, revision)));
+                assert!(
+                    matches!(&written[..], [iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { contents, .. })] if *contents == copied)
+                );
+                assert_eq!(app.status.as_ref().unwrap().message, said);
+
+                let card = crate::app::chat_ui::tests::draft_chat(&mut app);
+                let other = crate::app::chat_ui::tests::chat_runtime(&app, card).target;
+                let ticket = app.chat_runtime_mut(other).unwrap().begin_text_paste();
+                drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(copied.clone())))));
+                let pasted = runtime(&app, other);
+                assert_eq!(pasted.composer.text(), copied);
+                assert_eq!(pasted.attachments, [image.clone()]);
+            }
+        });
     }
 
     #[test]

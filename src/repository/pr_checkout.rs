@@ -14,14 +14,14 @@ mod tests;
 
 const CONFIG_LIMIT: u64 = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrCheckoutTracking {
     RemoteBranch,
     /// A local review branch deliberately has no upstream and cannot push a PR.
     ReadOnly,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExistingPrCheckoutRequest {
     pub repository: PathBuf,
     pub worktree: PathBuf,
@@ -35,7 +35,7 @@ pub struct ExistingPrCheckoutRequest {
     pub tracking: PrCheckoutTracking,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrCheckoutDisposition {
     /// Explicitly open the captured local HEAD without changing its contents.
     /// This does not claim that it equals the reviewed PR head.
@@ -78,7 +78,7 @@ impl PrCheckoutFailure {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct DirectoryIdentity {
     path: PathBuf,
     device: u64,
@@ -98,7 +98,7 @@ impl DirectoryIdentity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct TrackingSnapshot {
     remote: Vec<String>,
     merge: Vec<String>,
@@ -106,8 +106,9 @@ struct TrackingSnapshot {
     push_default: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct ExistingPrCheckoutPlan {
+/// The state of an existing checkout that a confirmation rests on.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct CheckoutEvidence {
     request: ExistingPrCheckoutRequest,
     worktree: DirectoryIdentity,
     git_dir: DirectoryIdentity,
@@ -122,12 +123,11 @@ pub struct ExistingPrCheckoutPlan {
     notice: String,
 }
 
-impl fmt::Debug for ExistingPrCheckoutPlan {
+impl fmt::Debug for CheckoutEvidence {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // This plan passes through Debug application messages. Configuration
-        // may contain authorization headers and remote URLs may carry tokens.
+        // Configuration may contain authorization headers and remote URLs may carry tokens.
         formatter
-            .debug_struct("ExistingPrCheckoutPlan")
+            .debug_struct("CheckoutEvidence")
             .field("request", &self.request)
             .field("worktree", &self.worktree)
             .field("git_dir", &self.git_dir)
@@ -139,15 +139,47 @@ impl fmt::Debug for ExistingPrCheckoutPlan {
     }
 }
 
+impl CheckoutEvidence {
+    fn path(&self) -> &Path {
+        &self.worktree.path
+    }
+
+    fn plan(&self) -> Result<ExistingPrCheckoutPlan, String> {
+        let evidence = serde_json::to_vec(self).map_err(|error| error.to_string())?;
+        Ok(ExistingPrCheckoutPlan {
+            request: self.request.clone(),
+            path: self.worktree.path.clone(),
+            local_head: self.current_head.clone(),
+            disposition: self.disposition,
+            notice: self.notice.clone(),
+            evidence: crate::digest::sha256_hex(evidence),
+        })
+    }
+}
+
+/// What a person confirms before an existing worktree is used for a pull
+/// request, and the digest of everything the confirmation rests on. The
+/// checkout's configuration can hold credentials, so it stays where it was
+/// read: reconciling reads it again there and refuses unless it still matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExistingPrCheckoutPlan {
+    request: ExistingPrCheckoutRequest,
+    path: PathBuf,
+    local_head: Oid,
+    disposition: PrCheckoutDisposition,
+    notice: String,
+    evidence: String,
+}
+
 impl ExistingPrCheckoutPlan {
     pub fn request(&self) -> &ExistingPrCheckoutRequest {
         &self.request
     }
     pub fn path(&self) -> &Path {
-        &self.worktree.path
+        &self.path
     }
     pub fn local_head(&self) -> &Oid {
-        &self.current_head
+        &self.local_head
     }
     pub fn disposition(&self) -> PrCheckoutDisposition {
         self.disposition
@@ -161,7 +193,7 @@ impl ExistingPrCheckoutPlan {
 /// This is not a process-family exit certificate or cleanup authorization.
 /// Children closing inherited authority can remain untracked owned writers;
 /// their containment/protection is a separate lifecycle composition contract.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedPrCheckout {
     disposition: PrCheckoutDisposition,
     path: PathBuf,
@@ -289,7 +321,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         request: &ExistingPrCheckoutRequest,
         cancellation: &CancellationToken,
     ) -> Result<ExistingPrCheckoutPlan, PrCheckoutFailure> {
-        self.prepare_existing_pr_checkout_inner(request, false, false, cancellation)
+        self.confirmable_pr_checkout(request, false, false, cancellation)
     }
 
     /// Prepare an explicitly acknowledged opening of the existing local HEAD.
@@ -301,7 +333,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         request: &ExistingPrCheckoutRequest,
         cancellation: &CancellationToken,
     ) -> Result<ExistingPrCheckoutPlan, PrCheckoutFailure> {
-        self.prepare_existing_pr_checkout_inner(request, true, false, cancellation)
+        self.confirmable_pr_checkout(request, true, false, cancellation)
     }
 
     /// Confirm only missing upstream configuration while opening captured local
@@ -312,7 +344,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         request: &ExistingPrCheckoutRequest,
         cancellation: &CancellationToken,
     ) -> Result<ExistingPrCheckoutPlan, PrCheckoutFailure> {
-        let plan = self.prepare_existing_pr_checkout_inner(request, true, true, cancellation)?;
+        let plan = self.confirmable_pr_checkout(request, true, true, cancellation)?;
         if plan.disposition != PrCheckoutDisposition::RepairTrackingPreservingLocal {
             return Err(PrCheckoutFailure::refused(
                 &request.worktree,
@@ -322,20 +354,39 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(plan)
     }
 
-    fn recheck_existing_pr_checkout(
+    fn confirmable_pr_checkout(
         &self,
-        plan: &ExistingPrCheckoutPlan,
+        request: &ExistingPrCheckoutRequest,
+        preserve_local: bool,
+        repair_preserving_local: bool,
         cancellation: &CancellationToken,
     ) -> Result<ExistingPrCheckoutPlan, PrCheckoutFailure> {
+        self.prepare_existing_pr_checkout_inner(
+            request,
+            preserve_local,
+            repair_preserving_local,
+            cancellation,
+        )?
+        .plan()
+        .map_err(|error| PrCheckoutFailure::refused(&request.worktree, error))
+    }
+
+    /// Reads the checkout again as `disposition` was prepared from it.
+    fn recheck_existing_pr_checkout(
+        &self,
+        request: &ExistingPrCheckoutRequest,
+        disposition: PrCheckoutDisposition,
+        cancellation: &CancellationToken,
+    ) -> Result<CheckoutEvidence, PrCheckoutFailure> {
         let preserve = matches!(
-            plan.disposition,
+            disposition,
             PrCheckoutDisposition::OpenPreservingLocal
                 | PrCheckoutDisposition::RepairTrackingPreservingLocal
         );
         self.prepare_existing_pr_checkout_inner(
-            &plan.request,
+            request,
             preserve,
-            plan.disposition == PrCheckoutDisposition::RepairTrackingPreservingLocal,
+            disposition == PrCheckoutDisposition::RepairTrackingPreservingLocal,
             cancellation,
         )
     }
@@ -346,9 +397,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         preserve_local: bool,
         repair_preserving_local: bool,
         cancellation: &CancellationToken,
-    ) -> Result<ExistingPrCheckoutPlan, PrCheckoutFailure> {
+    ) -> Result<CheckoutEvidence, PrCheckoutFailure> {
         let refuse = |detail: String| PrCheckoutFailure::refused(&request.worktree, detail);
-        let prepare = || -> Result<ExistingPrCheckoutPlan, String> {
+        let prepare = || -> Result<CheckoutEvidence, String> {
             ValidatedBranchName::parse(request.branch.as_str())
                 .map_err(|error| error.to_string())?;
             ValidatedBranchName::parse(request.head_branch.as_str())
@@ -604,7 +655,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 PrCheckoutDisposition::RepairTracking => "Configure the missing PR upstream and open the existing worktree.".to_owned(),
                 PrCheckoutDisposition::FastForwardAndRepair => "Configure the missing upstream, verify the fetched PR head, then fast-forward and open the existing clean worktree.".to_owned(),
             };
-            Ok(ExistingPrCheckoutPlan {
+            Ok(CheckoutEvidence {
                 request: request.clone(),
                 worktree,
                 git_dir,
