@@ -459,7 +459,24 @@ print("said by", os.path.basename(sys.argv[0]))
                 self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 3)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
+                self.assertTrue(os.access(environment["RUSTC_WRAPPER"], os.X_OK))
                 self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
+
+    def test_the_workspaces_crates_alone_get_the_parallel_frontend(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as home:
+            compiler = Path(home, "clippy-driver")
+            compiler.write_text('#!/bin/sh\necho "$RUSTC_BOOTSTRAP" "$@"\n')
+            compiler.chmod(0o755)
+            environment = {name: value for name, value in os.environ.items() if not name.startswith(("CAGENTS_", "RUSTC"))}
+            environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(ci.members(ROOT))
+            # As a lane leaves the checkout: without what only the build host's slots need.
+            wrapper = shutil.copy(ROOT / ci.COMPILER, home)
+            for package, threads in ((ROOT, True), (ROOT / "crates/cagents-ui", True), (Path(home), False)):
+                with self.subTest(package=package):
+                    said = subprocess.run([wrapper, compiler, "rustc", "--crate-name", "a"], check=True, capture_output=True, text=True,
+                                          env={**environment, "CARGO_MANIFEST_DIR": str(package)}).stdout.split()
+                    self.assertEqual(said, ["a", "rustc", "--crate-name", "a", "-Zthreads=8", "-Zallow-features="] if threads
+                                     else ["rustc", "--crate-name", "a"])
 
     def test_a_lane_only_the_build_host_runs_is_refused(self):
         with self.assertRaises(ci.Refused):
