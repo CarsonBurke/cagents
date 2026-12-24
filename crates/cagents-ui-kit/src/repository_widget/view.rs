@@ -4984,8 +4984,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
 
         let child_layout = layout.children().next().expect("diff content");
         let mut accessible = if let Some(text) = &self.accessible_text {
-            // The pinned native Rich widget draws spans but emits no nodes.
-            // Keep the source label separate from its old/new line context.
+            // The text's own node knows nothing of its place in the diff. This
+            // one stands for it, with the line numbers apart from the source.
             let mut node = Node::new(Role::Paragraph);
             node.set_label(text.text);
             match text.lines {
