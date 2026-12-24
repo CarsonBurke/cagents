@@ -6790,9 +6790,11 @@ fn group_mutations_cover_folded_files_and_preserve_rename_halves() {
     let stage = group_commands(&source, group, false)
         .into_iter()
         .filter_map(|command| command.action)
-        .find_map(|action| match resolve_group_command(&source, &action) {
-            Some(SidebarAction::Stage { selection, .. }) => Some(selection),
-            _ => None,
+        .find_map(|action| {
+            match resolve_group_command(&SidebarState::default(), &source, &action) {
+                Some(SidebarAction::Stage { selection, .. }) => Some(selection),
+                _ => None,
+            }
         })
         .unwrap();
     assert_eq!(stage.len(), 2);
@@ -7043,6 +7045,10 @@ struct PanelKeys {
     tree: Option<Tree>,
     height: f32,
     modal_open: bool,
+    /// Held with every key pressed.
+    modifiers: cosmic::iced::keyboard::Modifiers,
+    /// Whether the panel kept any of the last events for itself.
+    captured: bool,
 }
 
 impl PanelKeys {
@@ -7053,6 +7059,8 @@ impl PanelKeys {
             tree: None,
             height: 4_000.0,
             modal_open: false,
+            modifiers: cosmic::iced::keyboard::Modifiers::empty(),
+            captured: false,
         }
     }
 
@@ -7074,8 +7082,37 @@ impl PanelKeys {
         operation: Option<&mut dyn cosmic::iced::advanced::widget::Operation>,
         keys: &[(cosmic::iced::keyboard::Key, bool)],
     ) -> Vec<SidebarAction> {
-        use cosmic::iced::advanced::{Shell, clipboard, mouse};
-        use cosmic::iced::{Event, Rectangle, keyboard, time::Instant, window};
+        use cosmic::iced::{Event, advanced::mouse, keyboard};
+
+        let keys: Vec<_> = keys
+            .iter()
+            .map(|(key, repeat)| {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key.clone(),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: self.modifiers,
+                    text: None,
+                    repeat: *repeat,
+                })
+            })
+            .collect();
+        self.send(source, operation, mouse::Cursor::Unavailable, keys)
+    }
+
+    /// As [`Self::show`], for any `events` with the pointer at `cursor`.
+    fn send(
+        &mut self,
+        source: &SourceControlModel,
+        operation: Option<&mut dyn cosmic::iced::advanced::widget::Operation>,
+        cursor: cosmic::iced::advanced::mouse::Cursor,
+        events: Vec<cosmic::iced::Event>,
+    ) -> Vec<SidebarAction> {
+        use cosmic::iced::advanced::{Shell, clipboard};
+        use cosmic::iced::{Event, Rectangle, time::Instant, window};
 
         let mut model = panel_model();
         model.source_control = Some(source.clone());
@@ -7092,17 +7129,20 @@ impl PanelKeys {
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
         let mut messages = Vec::new();
+        let mut captured = false;
         let mut send = |element: &mut Element<'_, SidebarAction>, tree: &mut Tree, event| {
+            let mut shell = Shell::new(&mut messages);
             element.as_widget_mut().update(
                 tree,
                 &event,
                 Layout::new(&node),
-                mouse::Cursor::Unavailable,
+                cursor,
                 &self.renderer,
                 &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
+                &mut shell,
                 &viewport,
             );
+            captured |= shell.is_event_captured();
         };
         let frame = Event::Window(window::Event::RedrawRequested(Instant::now()));
         send(&mut element, &mut tree, frame);
@@ -7114,24 +7154,11 @@ impl PanelKeys {
                 operation,
             );
         }
-        for (key, repeat) in keys {
-            send(
-                &mut element,
-                &mut tree,
-                Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key.clone(),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(),
-                    text: None,
-                    repeat: *repeat,
-                }),
-            );
+        for event in events {
+            send(&mut element, &mut tree, event);
         }
         self.tree = Some(tree);
+        self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
         messages
@@ -7147,6 +7174,76 @@ impl PanelKeys {
         self.show(source, None, &[(key, false)])
     }
 
+    /// Presses the row of `path` in `area` with `modifiers` held.
+    fn click(
+        &mut self,
+        source: &SourceControlModel,
+        area: ChangeArea,
+        path: &str,
+        modifiers: cosmic::iced::keyboard::Modifiers,
+    ) -> Vec<SidebarAction> {
+        use cosmic::iced::{Event, Point, advanced::mouse, keyboard};
+
+        let mark = change_row_mark(
+            &source.key,
+            PanelSection::for_area(area),
+            crate::interaction::RowKind::Item,
+            repo_path(path),
+        );
+        let mut found = MarkedControls::default();
+        self.show(source, Some(&mut found), &[]);
+        let row = found.controls.iter().find(|row| row.mark == mark);
+        let middle = row.expect("the row is listed").middle;
+        self.send(
+            source,
+            None,
+            mouse::Cursor::Available(Point::new(100.0, middle)),
+            vec![
+                Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Keyboard(keyboard::Event::ModifiersChanged(
+                    keyboard::Modifiers::empty(),
+                )),
+            ],
+        )
+    }
+
+    /// Answers `asked` as the application does, the keyboard included.
+    fn answer(&mut self, source: &SourceControlModel, asked: &[SidebarAction]) {
+        use cosmic::iced::advanced::widget::operation::Outcome;
+        use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+
+        answer_picks(source, &mut self.state, asked);
+        for action in asked {
+            let SidebarAction::SelectChanges {
+                key,
+                area,
+                path,
+                gesture,
+                ..
+            } = action
+            else {
+                continue;
+            };
+            let task: cosmic::iced::Task<()> = focus_picked_row(None, key, *area, path, *gesture);
+            let Some(mut actions) = cosmic::iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) =
+                actions.next().now_or_never()
+            else {
+                panic!("it asks the widgets");
+            };
+            loop {
+                self.show(source, Some(walk.as_mut()), &[]);
+                match walk.finish() {
+                    Outcome::Chain(next) => walk = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+
     /// Presses Space and says what that stages or unstages.
     fn space(&mut self, source: &SourceControlModel) -> Option<(&'static str, String)> {
         let asked = self.press(source, cosmic::iced::keyboard::Key::Character(" ".into()));
@@ -7157,6 +7254,14 @@ impl PanelKeys {
             }
             SidebarAction::Unstage { selection, .. } => {
                 ("unstage", selection[0].path.display().into_owned())
+            }
+            picked @ SidebarAction::ChangePicked { .. } => {
+                match resolve_group_command(&self.state, source, &picked) {
+                    Some(SidebarAction::Stage { selection, .. }) => {
+                        ("stage", format!("{} picked", selection.len()))
+                    }
+                    other => panic!("{other:?}"),
+                }
             }
             other => panic!("{other:?}"),
         })
@@ -7195,6 +7300,8 @@ struct FocusedRow {
     top: f32,
     bottom: f32,
     view: f32,
+    /// The middle of the row, from the top of the panel.
+    middle: f32,
 }
 
 /// Reads the panel's marked controls, focusing the one that is `target`.
@@ -7240,6 +7347,7 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
                 top,
                 bottom: top + bounds.height,
                 view: view.height,
+                middle: view.y + top + bounds.height / 2.0,
             });
             self.marked = true;
         }
@@ -7332,6 +7440,10 @@ fn space_stages_one_file_after_another_and_delete_asks_about_the_focused_one() {
     clicks.extend(false, [repo_path("a.rs")]);
     source.set_index_clicks(Some(Arc::new(clicks)));
     assert_eq!(panel.space(&source), None);
+    assert!(
+        panel.captured,
+        "left to the window, Space would press the row and open the file"
+    );
     assert!(panel.press(&source, Key::Named(Named::Delete)).is_empty());
 
     // It has left for a section that wasn't there, and the next one has the
@@ -7568,6 +7680,351 @@ fn space_unstages_one_file_after_another() {
     assert_eq!(panel.space(&source), unstage("a.rs"));
     let source = changed_files(&["b.rs"], &["a.rs", "c.rs"]);
     assert_eq!(panel.space(&source), unstage("b.rs"));
+}
+
+/// The panel with files to pick, answering what they ask of the selection as
+/// the application does.
+fn answer_picks(source: &SourceControlModel, state: &mut SidebarState, actions: &[SidebarAction]) {
+    for action in actions {
+        if let SidebarAction::SelectChanges {
+            area,
+            path,
+            gesture,
+            open,
+            ..
+        } = action
+        {
+            let picked = state.select_changes(source, *area, path, *gesture, open.as_ref());
+            state.pick_changes(picked.expect("the row is listed"));
+        } else {
+            state.apply(action);
+        }
+    }
+}
+
+fn picked_paths(source: &SourceControlModel, state: &SidebarState) -> Vec<String> {
+    state
+        .picked_changes(source)
+        .into_iter()
+        .map(|(_, row)| row.entry.path.display().into_owned())
+        .collect()
+}
+
+/// Staged `s.rs`; unstaged `a.rs`, `src/b.rs` and `z.rs`; new `n.rs`.
+fn files_to_pick() -> SourceControlModel {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = [
+        ("s.rs", ChangeArea::Staged, ChangeKind::Modified),
+        ("a.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("src/b.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("z.rs", ChangeArea::Unstaged, ChangeKind::Modified),
+        ("n.rs", ChangeArea::Untracked, ChangeKind::Untracked),
+    ]
+    .map(|(path, area, kind)| changed(repo_path(path), area, kind, None))
+    .to_vec();
+    SourceControlModel::ready(main_key(), &snapshot)
+}
+
+fn pick(
+    state: &mut SidebarState,
+    source: &SourceControlModel,
+    area: ChangeArea,
+    path: &str,
+    gesture: ChangeGesture,
+) {
+    let picked = state.select_changes(source, area, &repo_path(path), gesture, None);
+    state.pick_changes(picked.expect("the row is listed"));
+}
+
+#[test]
+fn a_range_runs_over_folders_and_sections_but_never_to_the_other_side() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::tree().state;
+    let (staged, unstaged, untracked) = (
+        ChangeArea::Staged,
+        ChangeArea::Unstaged,
+        ChangeArea::Untracked,
+    );
+    pick(&mut state, &source, unstaged, "a.rs", ChangeGesture::Anchor);
+    assert_eq!(picked_paths(&source, &state), [""; 0]);
+    let range = ChangeGesture::Range { extend: false };
+    pick(&mut state, &source, untracked, "n.rs", range);
+    let all: BTreeSet<_> = picked_paths(&source, &state).into_iter().collect();
+    assert!(all.contains("a.rs") && all.contains("n.rs"), "{all:?}");
+    assert!(!all.contains("s.rs") && !all.contains("src"), "{all:?}");
+
+    // Back toward the anchor, the range shrinks.
+    pick(&mut state, &source, unstaged, "a.rs", range);
+    assert_eq!(picked_paths(&source, &state), ["a.rs"]);
+    // Past the last file there is nothing more to add.
+    pick(
+        &mut state,
+        &source,
+        untracked,
+        "n.rs",
+        ChangeGesture::Toggle,
+    );
+    pick(
+        &mut state,
+        &source,
+        untracked,
+        "n.rs",
+        ChangeGesture::Step { down: true },
+    );
+    assert_eq!(picked_paths(&source, &state), ["n.rs"]);
+
+    pick(&mut state, &source, unstaged, "a.rs", ChangeGesture::Group);
+    assert_eq!(picked_paths(&source, &state).len(), 3);
+    // A file of the other side starts over.
+    pick(&mut state, &source, staged, "s.rs", ChangeGesture::Toggle);
+    assert_eq!(picked_paths(&source, &state), ["s.rs"]);
+    pick(&mut state, &source, unstaged, "a.rs", range);
+    assert_eq!(picked_paths(&source, &state), ["a.rs"]);
+}
+
+#[test]
+fn a_picked_file_that_is_not_listed_as_it_was_is_never_acted_on() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::tree().state;
+    pick(
+        &mut state,
+        &source,
+        ChangeArea::Unstaged,
+        "a.rs",
+        ChangeGesture::Group,
+    );
+    let stage = SidebarAction::ChangePicked {
+        key: main_key(),
+        command: ChangeGroupCommand::Stage,
+    };
+    let staged = |state: &SidebarState, source: &SourceControlModel| match resolve_group_command(
+        state, source, &stage,
+    ) {
+        Some(SidebarAction::Stage { selection, .. }) => selection
+            .into_iter()
+            .map(|selection| selection.path.display().into_owned())
+            .collect::<BTreeSet<_>>(),
+        None => BTreeSet::new(),
+        other => panic!("{other:?}"),
+    };
+    let named = |paths: &[&str]| -> BTreeSet<String> {
+        paths.iter().map(|path| (*path).to_owned()).collect()
+    };
+    assert_eq!(
+        staged(&state, &source),
+        named(&["a.rs", "src/b.rs", "z.rs"])
+    );
+
+    // Folded away, it can't be seen to be picked.
+    let fold = SidebarAction::ToggleChangeDirectory {
+        key: main_key(),
+        scope: ChangeTreeScope::Area(ChangeArea::Unstaged),
+        path: repo_path("src"),
+        innermost: repo_path("src"),
+    };
+    state.apply(&fold);
+    assert_eq!(staged(&state, &source), named(&["a.rs", "z.rs"]));
+    state.apply(&fold);
+
+    // An agent deletes one and commits another before the next read.
+    let mut snapshot = snapshot();
+    snapshot.status.entries = [
+        ("a.rs", ChangeKind::Deleted),
+        ("src/b.rs", ChangeKind::Modified),
+    ]
+    .map(|(path, kind)| changed(repo_path(path), ChangeArea::Unstaged, kind, None))
+    .to_vec();
+    let next = SourceControlModel::ready(main_key(), &snapshot);
+    assert_eq!(staged(&state, &next), named(&["src/b.rs"]));
+    state.retain_picked_changes(&next);
+    assert_eq!(
+        staged(&state, &source),
+        named(&["src/b.rs"]),
+        "one that comes back isn't picked"
+    );
+
+    // Neither is one of another worktree with the same files.
+    let mut elsewhere = files_to_pick();
+    elsewhere.key.worktree_id = WorktreeId::new();
+    assert!(state.picked_changes(&elsewhere).is_empty());
+}
+
+#[test]
+fn shift_and_the_arrow_keys_pick_files_that_one_key_stages_or_discards() {
+    use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
+
+    let source = files_to_pick();
+    let mut panel = PanelKeys::new();
+    let held = |panel: &mut PanelKeys, modifiers, key: Key| {
+        panel.modifiers = modifiers;
+        let asked = panel.press(&source, key);
+        panel.modifiers = Modifiers::empty();
+        answer_picks(&source, &mut panel.state, &asked);
+        asked.len()
+    };
+    let down = Key::Named(Named::ArrowDown);
+    let listed: Vec<_> = source
+        .group(ChangeArea::Unstaged)
+        .unwrap()
+        .listed()
+        .map(|row| row.entry.path.display().into_owned())
+        .collect();
+    panel.focus(&source, ChangeArea::Unstaged, &listed[1], 0);
+    assert_eq!(held(&mut panel, Modifiers::SHIFT, down.clone()), 1);
+    assert_eq!(picked_paths(&source, &panel.state), listed[1..]);
+    let on = panel.focused(&source).expect("a row has the keyboard").mark;
+    let third = change_row_mark(
+        &main_key(),
+        PanelSection::Unstaged,
+        crate::interaction::RowKind::Item,
+        repo_path(&listed[2]),
+    );
+    assert_eq!(on, third, "the keyboard goes along");
+
+    // On to the new files, over their heading.
+    assert_eq!(held(&mut panel, Modifiers::SHIFT, down.clone()), 1);
+    assert_eq!(picked_paths(&source, &panel.state).len(), 3);
+    assert_eq!(panel.space(&source), Some(("stage", "3 picked".to_owned())));
+
+    let asked = panel.press(&source, Key::Named(Named::Delete));
+    let discard = resolve_group_command(&panel.state, &source, &asked[0]);
+    let Some(SidebarAction::RequestDiscard { request, .. }) = discard else {
+        panic!("{discard:?}");
+    };
+    assert!(!request.confirmed);
+    assert_eq!(request.tracked.len(), 2);
+    assert_eq!(request.untracked, [repo_path("n.rs")]);
+
+    // Without Shift the arrows only move, and a file that isn't picked is
+    // acted on alone.
+    panel.press(&source, Key::Named(Named::Home));
+    panel.focus(&source, ChangeArea::Unstaged, &listed[0], 0);
+    assert_eq!(
+        panel.space(&source),
+        Some(("stage", listed[0].clone())),
+        "{listed:?}"
+    );
+    assert_eq!(picked_paths(&source, &panel.state).len(), 3);
+
+    let escape = panel.press(&source, Key::Named(Named::Escape));
+    answer_picks(&source, &mut panel.state, &escape);
+    assert_eq!(picked_paths(&source, &panel.state), [""; 0]);
+    assert!(
+        panel.press(&source, Key::Named(Named::Escape)).is_empty(),
+        "with nothing picked it is left to the rest of the window"
+    );
+
+    assert_eq!(
+        held(&mut panel, Modifiers::SHIFT, Key::Character(" ".into())),
+        1
+    );
+    assert_eq!(picked_paths(&source, &panel.state), [listed[0].clone()]);
+    assert_eq!(
+        held(&mut panel, Modifiers::COMMAND, Key::Character("a".into())),
+        1
+    );
+    assert_eq!(picked_paths(&source, &panel.state), listed);
+}
+
+#[test]
+fn files_picked_with_the_pointer_are_what_the_next_key_is_for() {
+    use cosmic::iced::keyboard::Modifiers;
+
+    let source = files_to_pick();
+    let mut panel = PanelKeys::new();
+    // The keyboard is on another file, which nobody picks.
+    panel.focus(&source, ChangeArea::Unstaged, "z.rs", 0);
+    for (path, held) in [("a.rs", Modifiers::empty()), ("src/b.rs", Modifiers::CTRL)] {
+        let asked = panel.click(&source, ChangeArea::Unstaged, path, held);
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        // The press moves the focus to the list's own pane first, away from
+        // the one that showed the open file.
+        panel.state.select_file(&main_key(), None);
+        panel.answer(&source, &asked);
+        if held.is_empty() {
+            // Letting go of the button opens it.
+            panel.state.apply(&SidebarAction::OpenChange {
+                key: main_key(),
+                path: repo_path(path),
+                area: ChangeArea::Unstaged,
+            });
+        }
+    }
+    assert_eq!(
+        picked_paths(&source, &panel.state),
+        ["src/b.rs", "a.rs"],
+        "the open file goes with the next"
+    );
+    assert_eq!(panel.space(&source), Some(("stage", "2 picked".to_owned())));
+
+    // Taking a file out leaves the rest, and a click alone picks none.
+    let asked = panel.click(&source, ChangeArea::Unstaged, "a.rs", Modifiers::CTRL);
+    panel.answer(&source, &asked);
+    assert_eq!(picked_paths(&source, &panel.state), ["src/b.rs"]);
+    // A range starts at the file clicked last, also one just taken out.
+    let asked = panel.click(&source, ChangeArea::Untracked, "n.rs", Modifiers::SHIFT);
+    panel.answer(&source, &asked);
+    assert_eq!(
+        picked_paths(&source, &panel.state),
+        ["a.rs", "z.rs", "n.rs"]
+    );
+    let asked = panel.click(&source, ChangeArea::Unstaged, "z.rs", Modifiers::empty());
+    panel.answer(&source, &asked);
+    assert_eq!(picked_paths(&source, &panel.state), [""; 0]);
+}
+
+#[test]
+fn a_changed_files_menu_is_about_the_files_picked_with_it() {
+    let source = files_to_pick();
+    let mut state = PanelKeys::new().state;
+    let labels = |state: &SidebarState, area, path: &str| {
+        let row = source.group(area).unwrap().visible_path(&repo_path(path));
+        let row = row.unwrap();
+        let is_picked = state.change_is_picked(&source.key, area, row);
+        let picked = if is_picked {
+            state.count_picked_changes(&source)
+        } else {
+            PickedChanges::default()
+        };
+        worktree_panel::change_menu(&source, area, row, is_picked, picked, FileMenus::default())
+            .into_iter()
+            .flatten()
+            .map(|(label, _, action, _)| {
+                assert!(action.is_some(), "{label}");
+                label
+            })
+            .collect::<Vec<_>>()
+    };
+    let paths = ["Copy path", "Copy relative path", "Show in file manager"];
+    let with_paths = |commands: &[&'static str]| [commands, &paths].concat();
+    assert_eq!(
+        labels(&state, ChangeArea::Unstaged, "a.rs"),
+        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Staged, "s.rs"),
+        with_paths(&["Open", "Unstage", "Select", "Select all"])
+    );
+    pick(
+        &mut state,
+        &source,
+        ChangeArea::Unstaged,
+        "a.rs",
+        ChangeGesture::Group,
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Unstaged, "a.rs"),
+        [
+            "Stage 3 files",
+            "Discard 3 files…",
+            "Deselect",
+            "Clear selection"
+        ]
+    );
+    assert_eq!(
+        labels(&state, ChangeArea::Untracked, "n.rs"),
+        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+    );
 }
 
 #[test]
@@ -8155,7 +8612,7 @@ fn a_group_command_leaves_out_the_rows_already_clicked() {
             area: ChangeArea::Unstaged,
             command: ChangeGroupCommand::Stage,
         };
-        match resolve_group_command(source, &action) {
+        match resolve_group_command(&SidebarState::default(), source, &action) {
             Some(SidebarAction::Stage { selection, .. }) => selection
                 .into_iter()
                 .map(|selection| selection.path)
@@ -8191,7 +8648,11 @@ fn a_discard_leaves_out_what_is_being_staged_or_unstaged() {
         area: ChangeArea::Unstaged,
         command: ChangeGroupCommand::Discard,
     };
-    let discarded = |source: &SourceControlModel| match resolve_group_command(source, &discard) {
+    let discarded = |source: &SourceControlModel| match resolve_group_command(
+        &SidebarState::default(),
+        source,
+        &discard,
+    ) {
         Some(SidebarAction::RequestDiscard { request, .. }) => {
             assert!(!request.confirmed && request.untracked.is_empty());
             request
@@ -16993,7 +17454,7 @@ fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
         .into_iter()
         .find_map(|command| command.action)
         .unwrap();
-    let command = resolve_group_command(&source, &command).unwrap();
+    let command = resolve_group_command(&SidebarState::default(), &source, &command).unwrap();
     let SidebarAction::Stage { selection, .. } = command else {
         panic!("expected stage-all");
     };
@@ -17861,7 +18322,7 @@ fn a_change_row_stages_unstages_and_discards_exactly_its_own_path() {
             .into_iter()
             .next()
             .and_then(|command| command.action)
-            .and_then(|action| resolve_group_command(&source, &action)),
+            .and_then(|action| resolve_group_command(&SidebarState::default(), &source, &action)),
         Some(SidebarAction::Stage {
             key,
             selection: unstaged.visible_selection(),
@@ -17898,9 +18359,11 @@ fn a_discard_is_raised_unconfirmed_and_only_the_dialog_can_confirm_it() {
     let request = group_commands(&source, group, false)
         .into_iter()
         .filter_map(|command| command.action)
-        .find_map(|action| match resolve_group_command(&source, &action) {
-            Some(SidebarAction::RequestDiscard { request, .. }) => Some(request),
-            _ => None,
+        .find_map(|action| {
+            match resolve_group_command(&SidebarState::default(), &source, &action) {
+                Some(SidebarAction::RequestDiscard { request, .. }) => Some(request),
+                _ => None,
+            }
         })
         .expect("the unstaged group offers a discard");
     assert!(

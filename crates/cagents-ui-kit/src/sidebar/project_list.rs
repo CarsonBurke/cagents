@@ -8,7 +8,7 @@ pub(super) use super::context_menus::{
 pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
-use super::context_menus::{RowOffers, context_controls_with_display};
+use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
@@ -2488,39 +2488,18 @@ fn stand_in_menu(
             entries.push(Item::Button(
                 "Try again".to_owned(),
                 Some(Icon::Refresh.handle()),
-                StandInCommand(retry),
+                RunAction(retry),
             ));
         }
         if let Some(remove) = &remove {
             entries.push(Item::Button(
                 "Remove project…".to_owned(),
                 Some(Icon::Delete.handle()),
-                StandInCommand(remove),
+                RunAction(remove),
             ));
         }
         items(&std::collections::HashMap::new(), entries)
     })
-}
-
-/// A stand-in row's menu entry, which presses what the row's own control
-/// does.
-#[derive(Clone, Copy, Debug)]
-struct StandInCommand<'a>(&'a SidebarAction);
-
-impl PartialEq for StandInCommand<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl Eq for StandInCommand<'_> {}
-
-impl widget::menu::Action for StandInCommand<'_> {
-    type Message = SidebarAction;
-
-    fn message(&self) -> SidebarAction {
-        self.0.clone()
-    }
 }
 
 pub(super) fn worktree_group_focus_id(project: ProjectId) -> widget::Id {
