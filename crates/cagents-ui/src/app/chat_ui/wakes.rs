@@ -64,12 +64,16 @@ pub(super) fn stream(source: &Source) -> Pin<Box<dyn Stream<Item = Tagged> + Sen
 }
 
 impl Pace {
-    /// Waits for a wake, then for the others until the next delivery is due.
+    /// Waits for a wake, then for the others until the next delivery is due or
+    /// a connection is lost: a chat that was starting reads the reason from
+    /// that wake, and forgets the connection when its start ends without it.
     /// `None` once the channel is closed and empty.
     async fn gather(&mut self) -> Option<()> {
         let first = self.receiver.recv().await.ok()?;
         self.keep(first);
-        while let Ok(Ok(wake)) = timeout_at(self.due, self.receiver.recv()).await {
+        while !self.lost_connection()
+            && let Ok(Ok(wake)) = timeout_at(self.due, self.receiver.recv()).await
+        {
             self.keep(wake);
         }
         while let Ok(wake) = self.receiver.try_recv() {
@@ -77,6 +81,10 @@ impl Pace {
         }
         self.due = self.due.max(Instant::now() - INTERVAL) + INTERVAL;
         Some(())
+    }
+
+    fn lost_connection(&self) -> bool {
+        matches!(self.ready.back(), Some((_, Wake::Disconnected(_))))
     }
 
     /// `Changed` says only that there is a newer snapshot to read, so one that
@@ -158,6 +166,22 @@ mod tests {
         }
         tokio::time::advance(INTERVAL / 5).await;
         assert_eq!(ready(&mut stream), [chats[1], chats[2], chats[0]]);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_lost_connection_is_handed_over_at_once() {
+        let (sender, mut stream) = channel();
+        let chats = [CardId::new(), CardId::new()].map(target);
+        for _ in 0..2 {
+            sender.try_send((chats[0], Wake::Changed)).unwrap();
+            assert_eq!(ready(&mut stream), [chats[0]]);
+        }
+        sender.try_send((chats[0], Wake::Changed)).unwrap();
+        assert_eq!(ready(&mut stream), []);
+        sender
+            .try_send((chats[1], Wake::Disconnected("gone".into())))
+            .unwrap();
+        assert_eq!(ready(&mut stream), chats);
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
