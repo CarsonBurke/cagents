@@ -377,8 +377,13 @@ fn unpassed(pull_request: &serde_json::Value) -> Option<Vec<Against>> {
         .map(|check| check.summary(&link))
     {
         let name = (check.workflow.clone(), check.name.clone());
-        // GitHub writes every time in UTC, so their text orders them.
-        if (last.get(&name)).is_none_or(|earlier| earlier.started_at <= check.started_at) {
+        // GitHub writes every time in UTC, so their text orders them. A run
+        // still to finish is the later one, and may have no start yet.
+        let order = |check: &PullRequestCheck| {
+            let pending = check.work_state() == Some(CheckState::Pending);
+            (pending, check.started_at.clone())
+        };
+        if (last.get(&name)).is_none_or(|earlier| order(earlier) <= order(&check)) {
             last.insert(name, check);
         }
     }
