@@ -3,7 +3,9 @@
 use super::revised::Revised;
 use std::collections::{HashMap, HashSet};
 
-pub use crate::chat::find::{Author, Excerpt, HIGHLIGHT_LIMIT, Query, Reading, Seen, terms};
+pub use crate::chat::find::{
+    Author, Excerpt, HIGHLIGHT_LIMIT, Passage, Query, Reading, Seen, terms,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use crate::chat::find::{contains, first, ranges};
 
