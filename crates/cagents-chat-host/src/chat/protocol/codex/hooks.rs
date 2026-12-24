@@ -13,14 +13,13 @@ use super::*;
 pub(super) struct Submissions {
     /// The running turn, or the one to start next.
     turn: Turn,
-    /// The turns before it with refusals not yet told, oldest first.
+    /// The turns before it with refusals not yet told, or that may have taken
+    /// a message from the queue, oldest first.
     ended: Vec<Turn>,
     /// What Codex's queue holds, in its order.
     queued: Vec<Queued>,
     /// What left the queue unasked, for a turn not yet seen to start.
     departed: Vec<Submission>,
-    /// The queued message asked to start next.
-    starting: Option<String>,
     /// Whether the message whose hooks run now was refused. Several hooks can
     /// refuse one.
     refused: bool,
@@ -32,12 +31,23 @@ pub(super) struct Submissions {
 struct Turn {
     /// Oldest first.
     taken: Vec<Submission>,
-    /// Whether its first message may have come from the queue: nothing here
-    /// was sent for it, and no listing since it started says whether one
-    /// left. Codex also starts turns of its own.
-    unsettled: bool,
+    first: First,
     /// Its refusals not yet told.
     held: Vec<Refusal>,
+}
+
+/// What is known of a turn's first message.
+#[derive(Default, PartialEq)]
+enum First {
+    /// It heads what the turn took.
+    #[default]
+    Known,
+    /// It may have come from the queue: nothing here was sent for the turn,
+    /// and no listing since it started says whether one left. Codex also
+    /// starts turns of its own.
+    Unsettled,
+    /// It may be one that left the queue, and no listing will say.
+    Unnamed,
 }
 
 impl Turn {
@@ -45,13 +55,13 @@ impl Turn {
     /// not yet shown. A first message that may have left the queue goes
     /// unnamed rather than be taken for one sent after it.
     fn tell(&mut self, queued: &mut [Queued]) -> Vec<(Refusal, Option<Submission>)> {
-        if self.held.is_empty() {
-            return Vec::new();
-        }
-        let mut unnamed = std::mem::take(&mut self.unsettled);
-        if unnamed && let Some(head) = queued.iter_mut().find(|queued| !queued.told) {
+        let first = std::mem::take(&mut self.first);
+        if first == First::Unsettled
+            && let Some(head) = queued.iter_mut().find(|queued| !queued.told)
+        {
             head.told = true;
         }
+        let mut unnamed = first != First::Known;
         std::mem::take(&mut self.held)
             .into_iter()
             .map(|refusal| {
@@ -149,7 +159,7 @@ impl Submissions {
         self.queued
             .retain(|queued| queued.submission.client != client);
         if self.queued.len() < waiting {
-            self.turn.unsettled = false;
+            self.turn.first = First::Known;
         }
     }
 
@@ -160,10 +170,24 @@ impl Submissions {
             .filter(|old| !old.told && !self.queued.iter().any(|queued| queued.id == old.id))
             .map(|old| old.submission)
             .collect::<std::collections::VecDeque<_>>();
-        for turn in self.turns() {
-            if std::mem::take(&mut turn.unsettled)
-                && let Some(first) = gone.pop_front()
-            {
+        let unsettled = |turn: &&mut Turn| turn.first == First::Unsettled;
+        let mut spare = self
+            .turns()
+            .filter(unsettled)
+            .count()
+            .saturating_sub(gone.len());
+        for turn in self.turns().filter(unsettled) {
+            // With fewer gone than turns that may have taken one, Codex
+            // started some itself. Which is unknown, so the latest are
+            // taken to be the queue's, and what the others refused goes
+            // unnamed.
+            if spare > 0 && !gone.is_empty() {
+                spare -= 1;
+                turn.first = First::Unnamed;
+                continue;
+            }
+            turn.first = First::Known;
+            if let Some(first) = gone.pop_front() {
                 // Ahead of any sent into the turn since.
                 turn.taken.insert(0, first);
             }
@@ -175,34 +199,26 @@ impl Submissions {
         self.queued.retain(|queued| queued.id != id);
     }
 
-    pub(super) fn starting(&mut self, id: String) {
-        self.starting = Some(id);
-    }
-
     /// Whether only a listing of the queue asked for from now on can say what
     /// the turn was given.
     pub(super) fn turn_started(&mut self) -> bool {
-        let asked = self.starting.take();
         let mut departed = std::mem::take(&mut self.departed);
-        self.turn.unsettled = false;
+        self.turn.first = First::Known;
         if !self.turn.taken.is_empty() {
             return false;
         }
-        let asked = asked.and_then(|id| self.queued.iter().position(|queued| queued.id == id));
         if !departed.is_empty() {
             self.turn.taken.push(departed.remove(0));
-        } else if let Some(at) = asked {
-            self.turn.taken.push(self.queued.remove(at).submission);
-        } else {
-            self.turn.unsettled = !self.queued.is_empty();
+        } else if !self.queued.is_empty() {
+            self.turn.first = First::Unsettled;
         }
-        self.turn.unsettled
+        self.turn.first == First::Unsettled
     }
 
     pub(super) fn turn_ended(&mut self) {
         let turn = std::mem::take(&mut self.turn);
         self.departed.clear();
-        if !turn.held.is_empty() {
+        if !turn.held.is_empty() || turn.first == First::Unsettled {
             self.ended.push(turn);
         }
     }
@@ -214,7 +230,7 @@ impl Submissions {
 
     /// Whether a refusal waits for a listing of the queue.
     fn waiting(&self) -> bool {
-        self.turn.unsettled || !self.ended.is_empty()
+        self.turn.first == First::Unsettled || !self.ended.is_empty()
     }
 
     /// The refusals that can be told now, in order: those up to the first
@@ -222,13 +238,14 @@ impl Submissions {
     fn settled(&mut self, unlisted: bool) -> Vec<(Refusal, Option<Submission>)> {
         let mut told = Vec::new();
         while let Some(turn) = self.ended.first_mut() {
-            if turn.unsettled && !unlisted {
+            if turn.first == First::Unsettled && !unlisted {
                 return told;
             }
             told.append(&mut turn.tell(&mut self.queued));
             self.ended.remove(0);
         }
-        if unlisted || !self.turn.unsettled {
+        // With none held, a later refusal asks the queue again.
+        if !self.turn.held.is_empty() && (unlisted || self.turn.first != First::Unsettled) {
             told.append(&mut self.turn.tell(&mut self.queued));
         }
         told
@@ -635,6 +652,55 @@ mod tests {
         assert_eq!(
             list(&mut codex, json!([])),
             ["one", BLOCKED, "sent", BLOCKED]
+        );
+    }
+
+    /// Codex starts turns of its own, and one can end before its message is
+    /// recorded or refused.
+    #[test]
+    fn the_queue_is_shared_out_among_the_turns_that_may_have_used_it() {
+        const BLOCKED: &str = "A hook blocked this message.";
+        // A turn of Codex's own refused a steer; the next took the queue's.
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one")]));
+        codex.submissions.turn_started();
+        send(&mut codex, "steered", PromptMode::Steer);
+        held(&mut codex);
+        codex.submissions.turn_ended();
+        codex.submissions.turn_started();
+        assert_eq!(list(&mut codex, json!([])), [BLOCKED]);
+        assert_eq!(blocked(&mut codex).as_deref(), Some("one"));
+
+        // One stopped while its message's hooks ran.
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one"), queued("two")]));
+        codex.submissions.turn_started();
+        codex.submissions.turn_ended();
+        codex.submissions.turn_started();
+        list(&mut codex, json!([]));
+        assert_eq!(blocked(&mut codex).as_deref(), Some("two"));
+    }
+
+    /// Codex starts the queue's head, and can refuse to start another.
+    #[test]
+    fn a_message_asked_to_start_is_not_taken_for_the_one_that_did() {
+        let mut codex = adapter();
+        codex.queue_available = true;
+        list(&mut codex, json!([queued("one"), queued("two")]));
+        let asked = codex
+            .command(Command::StartQueued { id: "two".into() })
+            .unwrap();
+        codex
+            .receive(json!({"id":asked.writes[0]["id"],
+                "error":{"code":-32600,"message":"thread already has an active or pending turn"}}))
+            .unwrap();
+        turn(&mut codex, "turn/started");
+        held(&mut codex);
+        assert_eq!(
+            list(&mut codex, json!([queued("two")])),
+            ["one", "A hook blocked this message."]
         );
     }
 

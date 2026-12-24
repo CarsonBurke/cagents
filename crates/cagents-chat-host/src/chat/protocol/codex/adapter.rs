@@ -405,10 +405,7 @@ impl Adapter for Codex {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => {
-                        self.submissions.starting(id.clone());
-                        ("thread/queue/start", id, Pending::QueueStart)
-                    }
+                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
