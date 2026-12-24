@@ -33,11 +33,82 @@ const LASTING_TOOL_APPROVALS: [(&str, &str); 2] = [
     (chat::ALLOW_TOOL_ALWAYS, "always"),
 ];
 
+/// Whether a form's `_meta` says that it asks to approve an MCP tool's call.
+/// Codex says so of its own forms, and a server can of one it sends itself.
+pub(super) fn asks_for_tool(meta: &Value) -> bool {
+    meta["codex_approval_kind"] == "mcp_tool_call"
+}
+
+/// Codex runs the person's connectors as one MCP server of its own.
+const CONNECTORS: &str = "codex_apps";
+
+/// What a form that asks to approve an MCP tool's call asks, as `subject`'s
+/// parts and, returned, in one text: its own words, whose tool it is and what
+/// the tool would be given. Codex names the server, so that says whose request
+/// this is whatever the server's own words say.
+pub(super) fn tool_call(params: &Value, child: bool, subject: &mut chat::Subject) -> String {
+    let meta = &params["_meta"];
+    let message = params["message"].as_str().unwrap_or_default().trim();
+    subject.heading = if child {
+        "Allow this MCP tool for a subagent?"
+    } else {
+        "Allow this MCP tool?"
+    }
+    .into();
+    subject.reason = message.into();
+    let mut description = message.to_owned();
+    // Its words may name it by what it is for alone.
+    if let Some(tool) = meta["tool_name"].as_str()
+        && !message.contains(tool)
+    {
+        subject.detail("Tool", tool);
+        description.push_str(&format!("\nTool: {tool}"));
+    }
+    match params["serverName"].as_str() {
+        Some(CONNECTORS) => {
+            if let Some(connector) = meta["connector_name"].as_str() {
+                subject.detail("Connector", connector);
+                description.push_str(&format!("\nConnector: {connector}"));
+            }
+        }
+        Some(server) => {
+            subject.detail("MCP server", server);
+            description.push_str(&format!("\nAsked for by the MCP server {server}."));
+        }
+        None => subject.unshown = "Codex didn\u{2019}t say which MCP server this is for.".into(),
+    }
+    let input = &meta["tool_params"];
+    // It leaves the input out of a call without any, and so may a version
+    // that doesn't send it.
+    if input.is_null() && subject.unshown.is_empty() {
+        subject.unshown = "Codex didn\u{2019}t say what the tool would be given.".into();
+    }
+    if !subject.unshown.is_empty() {
+        description.push_str(&format!("\n{}", subject.unshown));
+    }
+    // A surface sets the text up to the first fence as prose and the rest as
+    // it is, so none of these words may open the input's early.
+    let mut description = description.replace("```", "'''");
+    if input.is_null() {
+        return description;
+    }
+    if crate::chat::readable::is_empty(&input.to_string()) {
+        subject.notes.push("The tool is given no input.".into());
+        return description;
+    }
+    subject.literal = crate::chat::readable::value(input);
+    description.push_str(&format!(
+        "\n\n```text\n{}\n```",
+        subject.literal.trim_end_matches('\n')
+    ));
+    description
+}
+
 /// The lasting answers Codex offers to a form, given its `_meta`: none unless
 /// it asks to approve an MCP tool's call.
 pub(super) fn lasting_tool_approvals(meta: &Value) -> impl Iterator<Item = (String, Value)> {
     let offers = |persist: &str| {
-        meta["codex_approval_kind"] == "mcp_tool_call"
+        asks_for_tool(meta)
             && match &meta["persist"] {
                 Value::Array(offered) => offered.iter().any(|one| one == persist),
                 offered => offered == persist,
