@@ -1683,9 +1683,21 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
-    /// One record summarizes missed deadlines regardless of downtime length.
-    /// `next` may be the latest due occurrence still eligible for catch-up;
-    /// the following claim then fences that new exact persisted deadline.
+    /// Whether automation `id` is due, but keeps its turn until a precheck of
+    /// another ends.
+    pub(crate) fn awaits_precheck_slot(&self, id: Uuid, now_ms: u64) -> Result<bool, String> {
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM automations a WHERE a.id=?2 AND {})",
+                    awaits_precheck_slot()
+                ),
+                params![now_ms, id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// Pauses an automation whose schedule can't be worked out any more, and
     /// says why in its history and to the person.
     pub(crate) fn pause_unschedulable_automation(
@@ -1731,6 +1743,9 @@ impl Registry {
             account: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
+        if automation.definition.precheck.is_some() {
+            history::record_never_launched(&tx, &firing)?;
+        }
         refuse_start(&tx, &mut automation, &mut firing, diagnostic, true, now_ms)?;
         tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
             .map_err(|error| error.to_string())?;
@@ -1743,6 +1758,9 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())
     }
 
+    /// One record summarizes missed deadlines regardless of downtime length.
+    /// `next` may be the latest due occurrence still eligible for catch-up;
+    /// the following claim then fences that new exact persisted deadline.
     pub(crate) fn skip_automation_deadlines(
         &mut self,
         id: Uuid,
@@ -1769,6 +1787,8 @@ impl Registry {
             occurrence: expected.clone(),
         };
         let key = occurrence_key(revision, &trigger);
+        // It waited for a precheck slot until it was too late to start.
+        let no_slot = automation.definition.precheck.is_some() && precheck_slots_full(&tx)?;
         let firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -1783,9 +1803,18 @@ impl Registry {
             finished_ms: Some(now_ms),
             agent: None,
             run: None,
-            skip: Some(SkipReason::MissedDeadline),
+            skip: Some(if no_slot {
+                SkipReason::Capacity
+            } else {
+                SkipReason::MissedDeadline
+            }),
             diagnostic: Some(format!(
-                "Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
+                "{}Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
+                if no_slot {
+                    "All precheck slots were occupied. "
+                } else {
+                    ""
+                },
                 next.local,
                 automation
                     .definition
@@ -2936,8 +2965,7 @@ impl Registry {
         }
         let mut capacity_full = false;
         if automation.active_firing.is_none() && automation.definition.precheck.is_some() {
-            let count: usize = tx.query_row(&format!("SELECT count(*) FROM automations a JOIN automation_firings f ON f.id=a.active_firing WHERE {HOLDS_PRECHECK}"), [], |row| row.get(0)).map_err(|error| error.to_string())?;
-            if count >= crate::automations::MAX_CONCURRENT_PRECHECKS {
+            if precheck_slots_full(&tx)? {
                 // A merge waits for a slot rather than being used up.
                 if matches!(
                     trigger,
@@ -3379,11 +3407,24 @@ fn awaits_precheck_slot() -> String {
     format!(
         "(a.next_due_ms > ?1 - {grace} AND a.active_firing IS NULL
           AND json_type(a.record, '$.definition.precheck') IS 'object'
-          AND (SELECT count(*) FROM automations o JOIN automation_firings f ON f.id=o.active_firing
-               WHERE {HOLDS_PRECHECK}) >= {slots})",
+          AND {full})",
         grace = crate::automations::MISFIRE_GRACE_MS,
-        slots = crate::automations::MAX_CONCURRENT_PRECHECKS,
+        full = slots_full(),
     )
+}
+
+/// Whether every slot for a precheck is taken.
+fn slots_full() -> String {
+    format!(
+        "(SELECT count(*) FROM automations o JOIN automation_firings f ON f.id=o.active_firing
+          WHERE {HOLDS_PRECHECK}) >= {}",
+        crate::automations::MAX_CONCURRENT_PRECHECKS,
+    )
+}
+
+fn precheck_slots_full(db: &rusqlite::Connection) -> Result<bool, String> {
+    db.query_row(&format!("SELECT {}", slots_full()), [], |row| row.get(0))
+        .map_err(|error| error.to_string())
 }
 
 /// Why an automation can't change while its run waits, and what lets it.

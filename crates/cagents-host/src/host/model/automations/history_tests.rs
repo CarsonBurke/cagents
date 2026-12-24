@@ -604,9 +604,26 @@ fn a_scheduled_run_waits_for_a_precheck_slot_while_it_may_still_start() {
     // Once too late to start, its turn is recorded as missed.
     let late = at + crate::automations::MISFIRE_GRACE_MS;
     assert_eq!(due(&registry, late), [waits]);
+    assert!(!registry.awaits_precheck_slot(waits, late).unwrap());
 
     history_stop_precheck(&mut registry, &owners[0].firing, at, true);
     assert_eq!(due(&registry, at), [waits], "a slot is free");
+    // Another that takes it first leaves this one its turn.
+    let first = registry.automation(owners[0].firing.automation).unwrap();
+    history_claim_manual(&mut registry, first.id, first.execution_revision, at);
+    assert!(registry.awaits_precheck_slot(waits, at).unwrap());
+    // What it missed says that no slot was free, not that nothing ran.
+    let automation = registry.automation(waits).unwrap();
+    let skipped = registry
+        .skip_automation_deadlines(
+            waits,
+            automation.execution_revision,
+            &history_occurrence(1),
+            history_occurrence(17),
+            late,
+        )
+        .unwrap();
+    assert_eq!(skipped.skip, Some(crate::automations::SkipReason::Capacity));
 }
 
 #[test]

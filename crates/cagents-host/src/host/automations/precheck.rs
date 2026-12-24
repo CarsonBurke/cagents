@@ -66,14 +66,36 @@ pub(super) fn run(
 
 fn detail(message: &str, stderr: &[u8], stdout: &[u8]) -> String {
     let mut text = message.to_owned();
+    // Half for each, so that neither hides what the other says.
+    let share = MAX_DIAGNOSTIC_BYTES.saturating_sub(message.len()) / 2;
     for bytes in [stderr, stdout] {
         if !bytes.is_empty() {
             text.push('\n');
-            text.push_str(&String::from_utf8_lossy(bytes));
+            text.push_str(end(
+                &String::from_utf8_lossy(bytes),
+                share.saturating_sub(1),
+            ));
         }
     }
     truncate(&mut text, MAX_DIAGNOSTIC_BYTES);
     text
+}
+
+/// The end of `output`, where a command says why it failed, in whole lines
+/// where it has any.
+fn end(output: &str, limit: usize) -> &str {
+    if output.len() <= limit {
+        return output;
+    }
+    let mut start = output.len() - limit;
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    let kept = &output[start..];
+    match kept.split_once('\n') {
+        Some((_, lines)) if !lines.is_empty() => lines,
+        _ => kept,
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +127,7 @@ mod tests {
             run(
                 &SystemProcessExecutor,
                 &Precheck {
-                    command: format!("yes noise | head -c 1048576; {command}"),
+                    command: format!("yes noise | head -c 1048576 | tee /dev/stderr; {command}"),
                     timeout_seconds: 30,
                 },
                 Path::new("/"),

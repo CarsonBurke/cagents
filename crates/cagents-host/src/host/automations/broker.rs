@@ -873,12 +873,13 @@ impl Handle {
                 previous
             };
             let routed = self.route(host, automation.id);
-            let claim = self
-                .0
-                .registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .claim_automation_routed(
+            let claim = {
+                let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+                // One started just before it may have taken the last slot.
+                if registry.awaits_precheck_slot(automation.id, now)? {
+                    return Ok(());
+                }
+                registry.claim_automation_routed(
                     automation.id,
                     automation.execution_revision,
                     Some(expected),
@@ -890,7 +891,8 @@ impl Handle {
                     None,
                     &routed.route,
                     now,
-                )?;
+                )?
+            };
             routed.accepted(claim.accepted.as_ref());
             *checking |= claim.created
                 && claim.firing.state == FiringState::Prechecking
@@ -1123,6 +1125,7 @@ impl Handle {
             if let Err(error) =
                 self.start_due(host, &automation, now, &mut checking, &mut slot_delay)
             {
+                tracing::warn!(%error, automation = %automation.id, "a due automation could not start");
                 failed.get_or_insert(error);
             }
         }
