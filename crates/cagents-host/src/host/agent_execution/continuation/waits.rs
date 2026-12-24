@@ -17,15 +17,15 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
-    Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
-    Stop, Turn, Who,
+    ATTEMPTS, Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, LONGEST_RETRY, Lineage,
+    MODE_NOT_SAVED, NEAR_RESET, Outcome, RECENT, RECHECK, RETRY, RUN_ATTEMPTS, Registry,
+    SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State, Stop, Turn, Who,
     account_selection::{self, AccountSelection},
     after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
     unfinished, with_registry,
 };
 use crate::{
-    account::{Account, AccountId},
+    account::AccountId,
     agent::Provider,
     agent_execution::{HostedSession, directory::UsageLimit, same_chat_process},
     chat::{Launch, Session, Snapshot},
@@ -74,6 +74,8 @@ pub(super) struct Followed {
     /// Whether that is the process the limit stopped, whose settings and
     /// limit are its own.
     original: bool,
+    /// Until when it has been followed without a gap since it stopped.
+    tended: Option<u64>,
     /// Don't look at the accounts before this.
     look: Option<u64>,
     /// Since when its directory is missing.
@@ -102,9 +104,40 @@ impl Followed {
         }
     }
 
+    /// It is followed now, also while something else has to end first: a
+    /// subagent, or the moves of others.
+    fn tend(&mut self, wait: &LimitWait, now: u64) {
+        if !self.lost(wait, now) {
+            self.tended = Some(now);
+        }
+    }
+
+    /// Whether nothing followed it for a while, as while the computer slept.
+    fn lost(&self, wait: &LimitWait, now: u64) -> bool {
+        now > after(self.tended.unwrap_or(wait.stopped_ms), RECENT)
+    }
+
     /// Whether it was last seen in the process the limit stopped.
     pub(super) fn original(&self) -> bool {
         self.original
+    }
+}
+
+#[cfg(test)]
+impl Followed {
+    /// How many attempts in a row were refused.
+    pub(super) fn failures(&self) -> u8 {
+        self.failures
+    }
+
+    /// The next refused attempt is the last.
+    pub(super) fn nearly_given_up(&mut self) {
+        self.failures = RUN_ATTEMPTS - 1;
+    }
+
+    /// Nothing has followed it for `gap`.
+    pub(super) fn left_alone_for(&mut self, gap: Duration) {
+        self.tended = Some(now() - gap.as_millis() as u64);
     }
 }
 
@@ -167,6 +200,12 @@ enum Look {
     Begin(Box<Begin>),
 }
 
+/// How long to wait after `failures` refused attempts in a row.
+fn pause(failures: u8) -> Duration {
+    let doublings = u32::from(failures.saturating_sub(1)).min(8);
+    (RETRY * 2u32.pow(doublings)).min(LONGEST_RETRY)
+}
+
 impl Asked {
     /// Until when the account that refused it then is left alone.
     fn not_before(&self) -> u64 {
@@ -201,6 +240,7 @@ impl Continuations {
             _ => 1,
         };
         state.asked.insert(lineage, Asked { at, again });
+        state.unsaid.remove(&lineage);
     }
 
     pub(super) fn asked_lately(&self, lineage: Lineage, now: u64) -> bool {
@@ -289,9 +329,20 @@ impl Continuations {
                 return Stepped::Look(Some(after(now, RETRY)));
             }
         };
-        self.state()
-            .waits
-            .retain(|lineage, _| waits.iter().any(|wait| wait.lineage == *lineage));
+        {
+            let mut state = self.state();
+            let State {
+                waits: followed,
+                unsaid,
+                ..
+            } = &mut *state;
+            let waits_still = |lineage: &Lineage| waits.iter().any(|wait| wait.lineage == *lineage);
+            followed.retain(|lineage, _| waits_still(lineage));
+            unsaid.retain(|lineage, _| waits_still(lineage));
+            for wait in &waits {
+                followed.entry(wait.lineage).or_default().tend(wait, now);
+            }
+        }
         if mailbox::defers_for_update(host) {
             // The release of the update wakes the courier.
             return Stepped::Look(None);
@@ -413,7 +464,7 @@ impl Continuations {
             let forgotten = original
                 && wait.waits_for.is_none()
                 && wait.automation.is_none()
-                && now > after(wait.stopped_ms, RECENT);
+                && followed.lost(&wait, now);
             if forgotten || wait.run.is_some() && overdue(&wait, now) {
                 return Ok(Look::Over(stopped));
             }
@@ -587,43 +638,50 @@ impl Continuations {
         Ok(())
     }
 
-    /// Settles what an attempt left of the wait of `lineage`, which it made
-    /// for `turn` of `chat`.
+    /// Settles what an attempt left of `begun`, the wait as it was then, which
+    /// it made for `turn` of `chat`.
     pub(super) fn conclude(
         &self,
         courier: &mailbox::Handle,
         host: &SharedHost,
-        lineage: Lineage,
+        begun: &LimitWait,
         chat: TerminalId,
         turn: Option<Turn>,
         outcome: &Outcome,
     ) {
         let now = now();
+        let lineage = begun.lineage;
         let (after_, stopped) = {
             let mut state = self.state();
             let followed = state.waits.entry(lineage).or_default();
             // What the person asked for outlasts what came in between.
             followed.pressed &= matches!(outcome.after, After::Look | After::Refused);
             followed.overdue = false;
+            followed.failures = match outcome.after {
+                After::Refused => followed.failures.saturating_add(1),
+                After::Look | After::Closed => followed.failures,
+                _ => 0,
+            };
             let look = match outcome.after {
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
                 After::Closed => Some(REOPEN),
-                After::Refused | After::Slot => Some(RETRY),
+                After::Refused => Some(pause(followed.failures)),
+                After::Slot => Some(RETRY),
                 _ => None,
             };
             followed.look = look.map(|look| after(now, look));
-            followed.failures = match outcome.after {
-                After::Refused => followed.failures + 1,
-                After::Look | After::Closed => followed.failures,
-                _ => 0,
-            };
             followed.closed = match outcome.after {
                 After::Closed => followed.closed + 1,
                 After::Look => followed.closed,
                 _ => 0,
             };
-            let given_up = followed.failures >= super::ATTEMPTS || followed.closed >= MOST_REOPENS;
+            let attempts = if begun.run.is_some() {
+                RUN_ATTEMPTS
+            } else {
+                ATTEMPTS
+            };
+            let given_up = followed.failures >= attempts || followed.closed >= MOST_REOPENS;
             followed.pressed &= !given_up;
             if outcome.successor.is_some() {
                 followed.original = false;
@@ -1190,31 +1248,22 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let Some(on) = &wait.on else {
         return Ok(false);
     };
-    // Asked again also where it waited for its own alone: the person may
-    // have chosen another account for its project since.
-    let reach = account_selection::reach(host, &wait.session)?;
-    let (others, barred) = accounts.others(provider, on, &reach);
-    if others.is_empty() {
-        return Ok(false);
-    }
-    let mut left = with_registry(host, |registry| {
-        registry.accounts_left(wait.lineage, accounts.now())
-    })?;
-    left.insert(on.clone());
-    left.extend(barred.iter().map(Account::id));
     // Close to the reset, an agent isn't moved by an old reading alone.
     let near = waits
         .until_ms
         .is_some_and(|until| until <= after(accounts.now(), NEAR_RESET));
     let accounts = accounts.unattended(wait.run.is_some() && !near);
-    Ok(accounts
-        .decide(&account_selection::Work::GoOn {
-            provider,
-            left: &left,
-            model,
-            reasoning_effort: effort,
-        })
-        .is_ok())
+    // Asked again also where it waited for its own alone: the person may
+    // have chosen another account for its project since.
+    super::others_have_room(
+        host,
+        &accounts,
+        wait.lineage,
+        &wait.session,
+        on,
+        model,
+        effort,
+    )
 }
 
 /// Whether the usage `wait` is for has been back so long that starting the old
@@ -1228,6 +1277,16 @@ fn overdue(wait: &LimitWait, now: u64) -> bool {
         waits.until_ms.unwrap_or(waits.seen_ms)
     });
     now > after(back, OVERDUE)
+}
+
+/// Whether a conversation goes on by itself once an account has usage again.
+pub(in crate::host) fn waits_for_usage(host: &SharedHost) -> bool {
+    let now = now();
+    with_registry(host, |registry| registry.limit_waits()).is_ok_and(|waits| {
+        waits
+            .iter()
+            .any(|wait| wait.phase == WaitPhase::Waiting && !overdue(wait, now))
+    })
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

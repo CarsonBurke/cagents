@@ -714,7 +714,7 @@ fn to_agent(
                 .into(),
         })));
     }
-    if limited {
+    if limited && !super::continuation::has_room_elsewhere(host, &agent) {
         // The courier may still find another conversation in the lineage
         // that can take it. The limited one itself is ineligible.
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {

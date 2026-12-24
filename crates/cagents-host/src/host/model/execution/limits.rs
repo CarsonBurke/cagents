@@ -705,6 +705,12 @@ impl Registry {
         may_go_on(&self.db, &agent).map_err(Into::into)
     }
 
+    /// Whether a run of `agent` that a usage limit stops would be
+    /// [held](Self::agent_run_is_held), rather than end there.
+    pub(in crate::host) fn agent_goes_on_by_itself(&self, agent: &Agent) -> Result<bool, String> {
+        may_go_on(&self.db, agent).map_err(Into::into)
+    }
+
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.
     pub(in crate::host) fn agent_waits_at_limit(&self, agent: AgentId) -> Result<bool, String> {
         self.db

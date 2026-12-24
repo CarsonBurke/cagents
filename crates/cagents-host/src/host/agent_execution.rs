@@ -1666,7 +1666,8 @@ fn continues_after_update(
     Err(failed(reason.into()))
 }
 
-/// The usage limit that stops `agent`'s live conversation, if one does.
+/// The usage limit that stops `agent`'s live conversation, if one does and a
+/// run given to it now wouldn't go on under another account.
 fn usage_limit(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -1689,7 +1690,8 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(provider, &handle))
+    let limit = current_chat_limit(provider, &handle);
+    Ok(limit.filter(|_| !continuation::has_room_elsewhere(host, &agent)))
 }
 
 pub(super) fn current_chat_limit(

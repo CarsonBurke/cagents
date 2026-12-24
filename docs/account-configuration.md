@@ -274,7 +274,7 @@ on it. A provider's default is where new work starts first. While it is
 exhausted or signed out, chats, agents, commands and shell terminals
 start on another account, and on the default again once it has usage. The
 Accounts pane and the status bar show which account they start on meanwhile. An
-automation is saved with the default. Choose **Automatic** in Settings →
+automation goes by the same choice unless you name an account in it. Choose **Automatic** in Settings →
 Accounts to have cagents compare every account for each new chat; clear
 a project choice to inherit the provider's. Existing saved chats retain
 their previous account.
@@ -284,7 +284,8 @@ next message moves it to another, unless that account was chosen for the chat
 or its project. The composer's footer names the account in use. The same
 goes for a chat an agent starts, where naming an account chooses it. A
 chat saved before cagents recorded that choice may move if Automatic chose its
-account or it is on the provider's default.
+account or it is on the provider's default. One you resume from a provider's own
+history may move while the provider is on Automatic.
 
 When the account runs out during a turn, the chat does not wait for that
 message. It moves to an account with usage left and is asked once to finish the
@@ -305,7 +306,9 @@ asked to finish the stopped turn first. If the chat's process has already ended
 by then, the chat still arrives under the other account and waits for you there,
 or is closed there; a message sent in that moment is refused and stays in the
 composer. The chat does not return to an account before that account's usage
-does.
+does. If the other account can't run it just then, the chat is opened again where
+it was and the move is tried again up to four times, or ten for an agent's run,
+with a longer pause after each.
 
 A chat whose sign-in ran out during a turn never moves by itself. Beside **Sign
 in again** it offers **Continue on** another account that has usage left, or
@@ -361,7 +364,9 @@ An agent's run goes on the same way and stays the same run, so whoever waits
 for it gets its real result, hours later if need be. It fails with the limit
 that stopped it when limits have stopped it five times, each within ten minutes
 of the last, when its usage was back for more than a day before it could go on,
-or when you move or reopen its chat yourself before it goes on.
+or when you move or reopen its chat yourself before it goes on. A limited agent
+also takes a new prompt when it may move and another account has room, and
+moves as it starts on it. Otherwise its owner is told at once that it is out.
 
 Codex can refuse a turn at the limit before it begins. An agent's run is then
 sent again whole, since the chat never had its prompt. Your own chat
