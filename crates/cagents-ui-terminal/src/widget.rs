@@ -598,6 +598,21 @@ impl TerminalGeometry {
         cursor.position_in(visible_grid)
     }
 
+    /// The point of the grid nearest to `position`, which is in this layout's
+    /// coordinates and may lie outside: where a drag past an edge has got to.
+    /// It stays a pixel short of the far edges, which are no cell's.
+    fn nearest_position(self, position: Point) -> Point {
+        let last = |pixels: u32| pixels.saturating_sub(1) as f32 / self.scale_factor;
+        Point::new(
+            (position.x - self.grid_bounds.x)
+                .min(last(self.screen_width_px()))
+                .max(0.0),
+            (position.y - self.grid_bounds.y)
+                .min(last(self.screen_height_px()))
+                .max(0.0),
+        )
+    }
+
     /// The grid cell a pointer position - as returned by
     /// [`Self::cursor_position`] - falls in.
     ///
@@ -3406,7 +3421,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             {
                 let button = map_iced_button(*button);
                 state.release_button(button);
-                if let Some(position) = geometry.cursor_position(cursor).or(state.last_cursor) {
+                if let Some(position) = cursor
+                    .position()
+                    .map(|position| geometry.nearest_position(position))
+                    .or(state.last_cursor)
+                {
                     state.last_cursor = Some(position);
                     self.send_mouse(
                         state,
@@ -3449,8 +3468,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 shell.capture_event();
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(position) = geometry.cursor_position(cursor) {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let over_grid = geometry.cursor_position(cursor);
+                // A program follows its drag past the edges, as a selection
+                // here does. It hears of a hover only over the grid.
+                let reported = if state.held_buttons.is_empty() {
+                    over_grid
+                } else {
+                    Some(geometry.nearest_position(drag_position(cursor, *position)))
+                };
+                if let Some(position) = reported {
                     state.last_cursor = Some(position);
                     // A child that never enabled mouse reporting discards every
                     // motion report, yet each one still costs a request frame,
@@ -3459,7 +3486,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // can be observed - tracking enabled, or a drag in progress
                     // - and then only on a cell crossing.
                     let cell = Self::cell_at(&snapshot, geometry, position);
-                    if state.link_hover_cell != Some(cell) {
+                    if over_grid.is_some() && state.link_hover_cell != Some(cell) {
                         let spans = state
                             .links
                             .borrow_mut()
@@ -3495,6 +3522,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     // Leaving and re-entering the grid is a fresh motion even
                     // when the pointer lands back on the same cell.
                     state.last_motion_cell = None;
+                }
+                if over_grid.is_none() {
                     state.link_hover_cell = None;
                     if !state.link_hover_spans.is_empty() {
                         state.link_hover_spans.clear();
