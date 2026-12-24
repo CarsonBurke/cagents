@@ -850,6 +850,9 @@ pub(super) struct State {
     pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
     /// Worktree closes that can be published again using their original source.
     worktree_close_retries: HashMap<CardId, PendingPaneClose>,
+    /// Worktree chat closes refused before the chat had stopped, with why.
+    /// Each is sent once more when it has, and none while it still runs.
+    worktree_closes_after_stop: HashMap<CardId, (PendingPaneClose, String)>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
@@ -1218,6 +1221,7 @@ impl State {
             quarantined,
             detached_closes,
             worktree_close_retries,
+            worktree_closes_after_stop,
             adoptions,
             chat_adoptions,
             restorations,
@@ -1290,6 +1294,7 @@ impl State {
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
             worktree_close_retries: worktree_close_retries.clone(),
+            worktree_closes_after_stop: worktree_closes_after_stop.clone(),
             adoptions: adoptions.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
