@@ -93,6 +93,28 @@ impl Cagents {
         task
     }
 
+    /// Runs the install in `card`'s ended terminal again, and follows it also
+    /// where another run of cagents started it.
+    pub(in crate::app) fn install_again(&mut self, card: CardId) -> Task<Message> {
+        let provider = self
+            .ended_terminal(card)
+            .and_then(|session| install::installs(&session.launch));
+        if let Some(provider) = provider
+            && !self
+                .account_ui
+                .installs
+                .iter()
+                .any(|install| install.card == card)
+        {
+            self.account_ui.installs.push(Install {
+                provider,
+                card,
+                step: Step::Running,
+            });
+        }
+        self.retry_card(card)
+    }
+
     /// Follows the installs started here, at the end of an update.
     pub(in crate::app) fn sync_installs(&mut self) -> Task<Message> {
         if self.account_ui.installs.is_empty() {

@@ -1065,7 +1065,9 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     let texts = texts.0;
     let count = |wanted: &str| texts.iter().filter(|text| text.as_str() == wanted).count();
     assert_eq!(
-        count("Codex CLI not found on PATH. Install it; Accounts will pick it up automatically."),
+        count(
+            "Codex CLI not found on PATH. Install runs its maker's own command in a terminal here."
+        ),
         1
     );
     assert_eq!(count("Install Codex"), 1);

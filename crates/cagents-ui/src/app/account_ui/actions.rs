@@ -2413,6 +2413,7 @@ impl Cagents {
                 Task::none()
             }
             Action::Install(provider) => self.install_agent(provider),
+            Action::InstallAgain(card) => self.install_again(card),
             Action::Installed(card) => self.leave_install(card),
             Action::RenameCommit => {
                 let Some((id, draft)) = self.account_ui.table.rename.take() else {

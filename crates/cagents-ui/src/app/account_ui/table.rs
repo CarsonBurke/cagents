@@ -1152,11 +1152,11 @@ fn group<'a>(
             ),
             None if missing => match crate::device::selected() {
                 Some(device) => format!(
-                    "{}. Install it there; Accounts will pick it up automatically.",
+                    "{}. Install runs its maker's own command there.",
                     super::missing_device_cli(provider, &device.name)
                 ),
                 None => format!(
-                    "{} CLI not found on PATH. Install it; Accounts will pick it up automatically.",
+                    "{} CLI not found on PATH. Install runs its maker's own command in a terminal here.",
                     probe::cli_name(provider)
                 ),
             },

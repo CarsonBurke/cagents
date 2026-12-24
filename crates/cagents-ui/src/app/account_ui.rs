@@ -143,8 +143,7 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
-    /// The read `discovery_generation` counts, until it answers.
-    /// Whether the accounts and their CLIs are being looked for.
+    /// Whether the read `discovery_generation` counts has yet to answer.
     discovery_running: bool,
     /// The installs started in this window whose tab is still open.
     installs: Vec<installs::Install>,
@@ -2119,6 +2118,8 @@ pub enum Action {
     SendAgainShown(Option<CardId>),
     /// Installs a provider's CLI, in a terminal that shows it.
     Install(Provider),
+    /// Runs the install in `CardId`'s terminal again.
+    InstallAgain(CardId),
     /// The CLI that `CardId`'s terminal installed was found.
     Installed(CardId),
     Tick,

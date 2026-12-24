@@ -1046,7 +1046,9 @@ impl Cagents {
         if entry.show_relaunch {
             let plan = relaunch_plan;
             let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
+            let install = crate::account::install::installs(&entry.source.launch).is_some();
             let label = match plan {
+                _ if install => super::terminal_end_ui::TerminalRelaunch::InstallAgain.label(),
                 _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
                 Ok(super::Relaunch::Resume) => "Resume chat",
                 Ok(super::Relaunch::Picker(_)) => "Choose chat",

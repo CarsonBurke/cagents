@@ -141,8 +141,8 @@ impl TerminalRelaunch {
             | Self::Resume
             | Self::Choose
             | Self::Restart
-            | Self::SignInAgain
-            | Self::InstallAgain => Message::RetryCard(card),
+            | Self::SignInAgain => Message::RetryCard(card),
+            Self::InstallAgain => Message::AccountUi(super::account_ui::Action::InstallAgain(card)),
             Self::BackToChat | Self::Done => {
                 Message::AccountUi(super::account_ui::Action::LeaveSignIn(card))
             }
@@ -705,6 +705,7 @@ impl Cagents {
                 self.update_terminal_failure(super::terminal_failure::Action::NewTerminal(card))
             }
             TerminalRelaunch::BackToChat | TerminalRelaunch::Done => self.leave_sign_in(card),
+            TerminalRelaunch::InstallAgain => self.install_again(card),
             _ => self.retry_card(card),
         }
     }
