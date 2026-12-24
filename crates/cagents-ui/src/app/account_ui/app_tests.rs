@@ -2422,18 +2422,15 @@ fn choosing_a_default_with_a_conflicted_login_says_why() {
         Some("Same login, can't be chosen")
     );
     let before = app.default_account(Provider::Codex);
-    app.status = None;
     let _ = app.update(Message::AccountUi(Action::SetDefault(duplicate.clone())));
     assert_eq!(app.default_account(Provider::Codex), before);
-    let notice = &app
-        .status
-        .as_ref()
-        .expect("the refusal is explained")
-        .message;
     assert!(
-        notice.starts_with("New chats can't start on ")
-            && notice.contains("Signed in to the same login as"),
-        "{notice}"
+        app.notices.recent().any(|entry| {
+            let notice = &entry.notice.message;
+            notice.starts_with("New chats can't start on ")
+                && notice.contains("Signed in to the same login as")
+        }),
+        "the refusal is explained"
     );
 }
 

@@ -336,8 +336,8 @@ fn a_missing_figure_says_why() {
     .map(|(label, _, _)| label)
     .collect();
     for reason in [
-        "Claude reported no weekly limit for this account",
-        "Claude reported no extra usage for this account",
+        "Claude Code reported no weekly limit for this account",
+        "Claude Code reported no extra usage for this account",
     ] {
         assert!(labels.iter().any(|label| label == reason), "{labels:?}");
     }
