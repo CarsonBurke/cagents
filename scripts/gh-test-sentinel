@@ -42,6 +42,7 @@ status = module("gh_pr_status", "gh-pr-status")
 sentinel = module("main_build_sentinel", "main-build-sentinel")
 TITLE = sentinel.TEST_TITLE
 GITHUB_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.RUST]
+COMPILE_TITLE = sentinel.github_runs.TITLES[sentinel.github_runs.COMPILES]
 MAINTAINERS = ("OWNER", "MEMBER", "COLLABORATOR")
 LANE = re.compile(r"^- ([\w-]+): (?:exit (\d+) in |failed$)", re.MULTILINE)
 TESTED_AT = re.compile(r"(?:Main's tests (?:fail|pass)|of main failed) at `([0-9a-f]{7,64})`")
@@ -106,7 +107,8 @@ def main(argv=None):
     key = status.target(args.repo, args.hostname, 1)
     repository = key["repository"]
     where = repository["owner"], repository["name"], status.authority(key)
-    print(json.dumps({**read(*where), "github": read(*where, GITHUB_TITLE, "github-rust-sentinel")}))
+    print(json.dumps({**read(*where), "github": read(*where, GITHUB_TITLE, "github-rust-sentinel"),
+                      "github_compile": read(*where, COMPILE_TITLE, "github-compile-sentinel")}))
     return 0
 
 

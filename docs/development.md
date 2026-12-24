@@ -1202,8 +1202,8 @@ as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
-tell nobody when they fail. For each of the Rust, Script contracts, Script
-contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
+tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
+Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
 newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. A later
@@ -2713,10 +2713,11 @@ failure therefore belongs to one of the commits after the last run that passed.
 
 `.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
 compiles. For each lane it checks and lints every target, then the executable as a
-release selects it, which its verdict calls `shipped`. It links and runs nothing,
-and has its own queue, so it doesn't wait for tests. When it fails, the issue
-"Main GitHub sentinel: Rust compile failed" names the errors, and `Rust` may still
-be testing an earlier commit. A pass doesn't say that the tests link or pass.
+release selects it, which its verdict calls `shipped`. It links no executable and
+runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
+the issue "Main GitHub sentinel: Rust compile failed" names the errors and
+[holds landings](#landing-a-pull-request) into the lanes that fail, while `Rust` may
+still be testing an earlier commit. A pass doesn't say that the tests link or pass.
 
 A file under `scripts/` counts only for lanes that build Rust which uses it:
 `scripts/script_reads.py` finds the scripts Rust names as a whole string literal,
@@ -3379,9 +3380,10 @@ once more at the same head. If that merge finds the PR not mergeable, the
 conflict GitHub was still computing takes the conflict path too. A second
 `Base branch was modified` refusal stops the landing.
 
-Before anything else, it checks the two issues that list the lanes failing on
+Before anything else, it checks the three issues that list the lanes failing on
 `main`: **Main test sentinel: test failure** for those tested on fw16, and
-**Main GitHub sentinel: Rust failed** for GitHub's own run. From
+**Main GitHub sentinel: Rust failed** and **Main GitHub sentinel: Rust compile
+failed** for GitHub's own runs. From
 the PR's diff against its merge base with `main`, without asking GitHub, it
 works out which of the sentinel's lanes build something the PR changes. It
 resolves each lane's packages and features through the manifests at the PR's

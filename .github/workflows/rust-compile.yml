@@ -2,7 +2,7 @@ name: Rust compile
 
 # Says of main, minutes after a change lands, whether it compiles: every target of
 # the lanes rust.yml tests, linted, and each executable as a release selects it.
-# Nothing is linked or run, and it waits for none of that lane's tests.
+# It links no executable, runs no test and waits for none of theirs.
 on:
   # As rust.yml has it.
   push:
@@ -43,6 +43,9 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Choose where the logs go
+        run: printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
+
       # Only what build scripts look for: no test runs here.
       - name: Install native build dependencies
         run: |
@@ -52,7 +55,6 @@ jobs:
             libgl1-mesa-dev libssl-dev libudev-dev libwayland-dev libxkbcommon-dev
           sudo install -d -m 755 -o "$USER" /var/tmp/ct
           install -d -m 700 /var/tmp/ct/t
-          printf 'RUST_CI_OUT=%s\n' "$RUNNER_TEMP/rust-ci" >> "$GITHUB_ENV"
 
       - name: Install the pinned toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --no-self-update

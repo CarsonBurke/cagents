@@ -856,8 +856,8 @@ def lane_list(lanes):
 
 
 def check_test_sentinel(root, repository, number, description, head):
-    """Refuse to add to a lane main's tests already fail, on fw16 or in GitHub's
-    own run, unless the PR fixes it.
+    """Refuse to add to a lane that already fails on main, in fw16's tests or in
+    GitHub's own runs, unless the PR fixes it.
 
     Returns the sentinel issues that only the description says it repairs, so
     the squash message can carry the links for later landings to see."""
@@ -872,7 +872,8 @@ def check_test_sentinel(root, repository, number, description, head):
     report = read_sentinel(root, repository)
     found = [check_red_lanes(root, repository, number, description, head, base, lanes, *source)
              for source in ((report, "main's test sentinel", "main's tests fail"),
-                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"))]
+                            (report.get("github") or {}, "main's Rust run on GitHub", "main's Rust run on GitHub fails"),
+                            (report.get("github_compile") or {}, "main's Rust compile run on GitHub", "main does not compile on GitHub"))]
     return [issue for issue in found if issue is not None]
 
 

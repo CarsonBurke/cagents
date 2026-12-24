@@ -966,6 +966,8 @@ class CompileWorkflow(unittest.TestCase):
         found = steps(COMPILE_WORKFLOW)
         names = list(found)
         checks = {"Check and lint every target": "check", "Check the executable as it ships": "shipped"}
+        # Before anything can fail, since the verdict is recorded there.
+        self.assertEqual(names[1], "Choose where the logs go")
         for name, command in checks.items():
             self.assertIn(f"        run: python3 -I -B scripts/rust-ci {command} ${{{{ matrix.lane }}}}\n", found[name])
             self.assertLess(names.index("Install the pinned Zig"), names.index(name))
@@ -994,6 +996,36 @@ class CompileWorkflow(unittest.TestCase):
             name = re.search(r"^          name: (rust-warm-.+)$", workflow, re.MULTILINE)[1]
             self.assertEqual(name.replace("${{ matrix.lane }}", "ui"), warm.artifact_name("ui", path))
             self.assertTrue((ROOT / path).is_file())
+
+    def test_the_commands_ask_for_what_the_step_names(self):
+        said = {"stopped": [], "skipped_tests": []}
+        for options, workflow in (([], warm.WORKFLOW), (["--compile"], warm.COMPILE_WORKFLOW)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
+                    mock.patch.dict(os.environ, RUST_CI_OUT=out, GITHUB_EVENT_NAME="push"), \
+                    mock.patch.object(ci.warm_target, "start", return_value="") as start, \
+                    mock.patch.object(ci, "verdict", return_value=said) as tested, \
+                    mock.patch.object(ci, "compile_verdict", return_value=said) as compiled, \
+                    mock.patch.object(ci, "summary", return_value=""), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(ci.main(["warm", *options, "ui"]), 0)
+                self.assertEqual(start.call_args.args[4].workflow, workflow)
+                self.assertEqual(ci.main(["verdict", *options, "ui"]), 0)
+                self.assertEqual((tested.called, compiled.called), (not options, bool(options)))
+
+    def test_it_starts_only_from_its_own_workflows_output(self):
+        ours = {"head_branch": "main", "head_repository_id": 1, "repository_id": 1}
+        for workflow, other in ((warm.WORKFLOW, warm.COMPILE_WORKFLOW), (warm.COMPILE_WORKFLOW, warm.WORKFLOW)):
+            github, asked = warm.GitHub("o/r", workflow), []
+
+            def read(path):
+                asked.append(path)
+                if path.startswith("actions/artifacts"):
+                    return {"artifacts": [{"id": run, "created_at": str(run), "expired": False, "workflow_run": {**ours, "id": run}}
+                                          for run in (1, 2)]}
+                return {"event": "push", "path": other if path.endswith("/2") else f"{workflow}@refs/heads/main"}
+
+            with self.subTest(workflow=workflow), mock.patch.object(github, "read", read):
+                self.assertEqual(github.newest("ui", "main")["id"], 1)
+                self.assertTrue(asked[0].endswith(f"name={warm.artifact_name('ui', workflow)}"), asked)
 
 
 class WarmStart(unittest.TestCase):
