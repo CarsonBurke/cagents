@@ -419,6 +419,8 @@ print("said by", os.path.basename(sys.argv[0]))
                 driver.chmod(0o755)
                 environment = ci.lane_environment("cli")
                 self.assertEqual(ci.lane_environment("ui")["CARGO_PROFILE_TEST_DEBUG"], "0")
+                # What the build scripts take for "leave the checkout's commit alone".
+                self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
                 self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 3)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")

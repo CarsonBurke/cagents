@@ -304,15 +304,19 @@ def lane_environment(lane):
     """What the build gate gives a lane's tests: Clippy as the workspace's
     compiler, every core that memory allows, and nothing incremental, which a
     fresh machine could never reuse. Nothing here reads debug information, which
-    takes memory to compile and link, and room in what a later run starts from. The crates are downloaded by now, so a
-    network fault cannot look like a build failure."""
+    takes memory to compile and link, and room in what a later run starts from.
+    Nothing built here ships, so its version doesn't name the commit: a build
+    script that read the commit would make each one compile the executables, and
+    all that depends on their packages, again. The crates are downloaded by now,
+    so a network fault cannot look like a build failure."""
     sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True, capture_output=True, text=True).stdout.strip()
     driver = Path(sysroot, "bin/clippy-driver")
     if not os.access(driver, os.X_OK):
         raise Refused(f"{driver} is missing, so nothing would be linted")
     return {**os.environ, "RUSTC_WORKSPACE_WRAPPER": str(driver), "CARGO_INCREMENTAL": "0", "CARGO_NET_OFFLINE": "true",
             "CARGO_BUILD_JOBS": str(min(len(os.sched_getaffinity(0)), JOBS.get(lane, os.cpu_count()))),
-            "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0", "TMPDIR": str(TEMPORARY)}
+            "CARGO_PROFILE_DEV_DEBUG": "0", "CARGO_PROFILE_TEST_DEBUG": "0",
+            "CAGENTS_BUILD_METADATA": "", "CAGENTS_BUILD_METADATA_SUPPLIED": "1", "TMPDIR": str(TEMPORARY)}
 
 
 def open_files():
