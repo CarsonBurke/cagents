@@ -2582,6 +2582,15 @@ pub(super) fn set_enabled_in(
             return Err("Resolve the interrupted run before enabling this automation".into());
         }
     }
+    // A start claimed while it was last enabled is void. A run started by hand
+    // meanwhile isn't: what it may do is what is being enabled.
+    let keeps_runs = enabled && automation.active_firing.is_some() && {
+        let mut by_hand = true;
+        for held in automation.held() {
+            by_hand &= !read_firing(tx, held)?.trigger.follows_enabled();
+        }
+        by_hand
+    };
     automation.enabled = enabled;
     automation.next = next;
     let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
@@ -2589,7 +2598,9 @@ pub(super) fn set_enabled_in(
         .revision
         .checked_add(1)
         .ok_or("Automation revision overflow")?;
-    automation.execution_revision = automation.revision;
+    if !keeps_runs {
+        automation.execution_revision = automation.revision;
+    }
     automation.updated_ms = now_ms;
     write_revision(tx, &automation, &target_identity)?;
     write_automation(tx, &automation)?;
