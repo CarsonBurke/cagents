@@ -1466,6 +1466,33 @@ fn codex_paginated_resume_reads_the_first_meaningful_prompt_from_exact_rollout()
     )));
 }
 
+/// Answers go back by question id, and the card names a control by it.
+#[test]
+fn questions_that_share_an_id_are_refused_without_ending_the_chat() {
+    let question = json!({"id":"scope","header":"Scope","question":"Which?","options":[]});
+    let mut adapter = adapter();
+    let step = adapter
+        .receive(json!({"id":9,"method":"item/tool/requestUserInput",
+            "params":{"threadId":"thread-exact","turnId":"turn","itemId":"question",
+                "questions":[question.clone(), question]}}))
+        .unwrap();
+    assert_eq!(step.writes.len(), 1);
+    assert_eq!(step.writes[0]["id"], 9);
+    assert_eq!(step.writes[0]["error"]["code"], -32602);
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+    assert!(
+        step.events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: false, .. }))
+    );
+    assert!(adapter.requests.is_empty());
+}
+
 #[test]
 fn notification_questions_use_real_codex_prompts_and_same_id_revisions() {
     let question = |id: u64, text: &str| {

@@ -3534,7 +3534,7 @@ fn row_commands_scoped<'a>(
         "{}.{:?}.{}",
         key.worktree_id,
         area,
-        row.entry.path.as_path().display()
+        path_key(&row.entry.path)
     );
     if source.pending_index_change(area, &row.entry.path).is_some() {
         return Vec::new();
