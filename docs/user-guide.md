@@ -1312,7 +1312,7 @@ review.
 A run kept in the background is shown in that channel once it waits for you, so
 its row has the usual mark and **Next decision** reaches it. Reading the chat and
 answering what it asks leave the conversation with the automation: the row goes
-when the run ends, or once you leave the chat if you are still reading it then,
+when the run ends, or once you leave the chat if it is still in view then,
 and the next run continues the same conversation if the automation reuses one.
 Writing a message of your own in it, or opening the run from **Run history**,
 makes the conversation yours: it stays, and the next run starts a new one.

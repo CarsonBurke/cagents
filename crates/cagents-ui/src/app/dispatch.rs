@@ -2994,6 +2994,14 @@ impl Cagents {
                 }
             }
             Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneSeen {
+                card,
+                registry,
+                kept,
+            } => {
+                self.automation_pane_seen(card, registry, kept);
+                Task::none()
+            }
             Message::AutomationPaneLeft => self.reconcile_shared_views(),
             Message::AutomationPaneHoverReady(card) => {
                 if !self.card_holds_keyboard(card) {

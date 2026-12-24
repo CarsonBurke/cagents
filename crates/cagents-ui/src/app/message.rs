@@ -786,6 +786,12 @@ pub enum Message {
     AutomationUi(crate::automation_ui::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),
+    /// Whether the automation keeps the run whose pane came into view.
+    AutomationPaneSeen {
+        card: CardId,
+        registry: uuid::Uuid,
+        kept: bool,
+    },
     /// The person left a background run's pane that was held only for them.
     AutomationPaneLeft,
     /// The saved commands: their cached list and the pane's Commands view.
