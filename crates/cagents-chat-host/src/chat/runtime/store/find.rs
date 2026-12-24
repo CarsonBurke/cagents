@@ -797,7 +797,7 @@ mod tests {
             false,
         );
         let one = |query: &str| {
-            let found = store.find(&request(query, Start::Newest)).unwrap();
+            let found = store.reader().find(&request(query, Start::Newest)).unwrap();
             assert!(!format!("{found:?}").contains(query), "a log never has it");
             let [found] = &found.matches[..] else {
                 panic!("one match: {found:?}")
