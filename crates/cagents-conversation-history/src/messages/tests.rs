@@ -1,0 +1,447 @@
+use super::*;
+use crate::wire::Heard;
+use serde_json::{Value, json};
+use std::io::Write as _;
+
+/// An account of `provider` at `home`, and the folder its transcripts are in.
+fn account(home: &Path, provider: Provider) -> (chat::Launch, PathBuf) {
+    std::fs::create_dir_all(home).unwrap();
+    let account = crate::account::Account {
+        provider,
+        home: crate::account::AccountHome::Linked {
+            key: uuid::Uuid::new_v4(),
+            path: home.to_owned(),
+        },
+    };
+    let mut launch = chat::fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        PathBuf::from("/"),
+        &account,
+    )
+    .unwrap()
+    .launch;
+    if provider == Provider::Omp {
+        launch.recipe.environment.insert(
+            "PI_CODING_AGENT_DIR".into(),
+            home.to_string_lossy().into_owned(),
+        );
+    }
+    let folder =
+        provider
+            .session_root(&launch.recipe)
+            .unwrap()
+            .join(if provider == Provider::Claude {
+                "projects/project"
+            } else {
+                "sessions/native"
+            });
+    std::fs::create_dir_all(&folder).unwrap();
+    (launch, folder)
+}
+
+fn id(number: usize) -> String {
+    format!("f0e49307-af96-4edd-b23f-{number:012}")
+}
+
+fn lines(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+fn asks(text: &str) -> Value {
+    json!({"type":"user","sessionId":id(0),"cwd":"/work","message":{"content":text}})
+}
+
+fn answers(text: &str) -> Value {
+    json!({"type":"assistant","sessionId":id(0),"cwd":"/work","message":{"content":[
+        {"type":"thinking","thinking":"privately pondering"},{"type":"text","text":text}]}})
+}
+
+/// Reads everything `accounts` have, `length` bytes at a time.
+fn read(store: &Path, accounts: &[chat::Launch], length: u64) -> usize {
+    let cancel = AtomicBool::new(false);
+    let mut store = Store::open(store).unwrap();
+    let (left, _) = look_over(&mut store, accounts, &cancel).unwrap();
+    for unread in &left {
+        while !read_on(&mut store, unread, length, &cancel).unwrap() {}
+    }
+    left.len()
+}
+
+fn heard(store: &Path, query: &str) -> Vec<Heard> {
+    store::search(store, &Query::new(query)).unwrap()
+}
+
+fn found(store: &Path, query: &str) -> Vec<String> {
+    heard(store, query)
+        .into_iter()
+        .map(|heard| heard.conversation)
+        .collect()
+}
+
+#[test]
+fn every_message_is_found_and_nothing_else_a_transcript_records() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("cache/messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let mut records = vec![
+        asks("Fix the token refresh race"),
+        answers("It is in the retry path."),
+    ];
+    // Far more than the picker keeps of what was asked.
+    records.extend((0..200).map(|number| asks(&format!("Look at case {number} in detail"))));
+    records.extend([
+        asks("Mind the marmalade clause"),
+        answers("The Clementine branch had it."),
+        asks("Thanks"),
+        answers("Glad to help."),
+    ]);
+    let with = |mut record: Value, key: &str| {
+        record[key] = json!(true);
+        record
+    };
+    records.extend([
+        with(asks("hidden-meta"), "isMeta"),
+        with(asks("hidden-sidechain"), "isSidechain"),
+        with(answers("hidden-sidechain"), "isSidechain"),
+        with(asks("hidden-summary"), "isCompactSummary"),
+        with(answers("hidden-error"), "isApiErrorMessage"),
+        asks("<system-reminder>hidden-reminder</system-reminder>"),
+        json!({"type":"user","sessionId":id(0),"cwd":"/work","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t","content":"hidden-output"}]}}),
+    ]);
+    std::fs::write(folder.join(format!("{}.jsonl", id(0))), lines(&records)).unwrap();
+
+    let (codex, folder) = account(&root.path().join("codex"), Provider::Codex);
+    let item = |kind: &str, text: &str| {
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{
+            "type":kind,"content":[{"type":"text","text":text}]}}})
+    };
+    let codex_records = |id: &str, source: Value| {
+        lines(&[
+            json!({"type":"session_meta","payload":{"id":id,"cwd":"/work","source":source}}),
+            item("UserMessage", "Where does the marmalade go?"),
+            item("AgentMessage", "On the toast."),
+            json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"hidden-repeat"}}),
+        ])
+    };
+    std::fs::write(folder.join("a.jsonl"), codex_records(&id(1), json!("cli"))).unwrap();
+    // A subagent's rollout repeats its parent's messages.
+    std::fs::write(
+        folder.join("b.jsonl"),
+        codex_records(&id(2), json!({"subagent":"review"})),
+    )
+    .unwrap();
+
+    let (omp, folder) = account(&root.path().join("omp"), Provider::Omp);
+    std::fs::write(
+        folder.join("a.jsonl"),
+        lines(&[
+            json!({"type":"session","id":id(3),"cwd":"/work"}),
+            json!({"type":"message","message":{"role":"user","content":"Sort the oranges"}}),
+            json!({"type":"message","message":{"role":"assistant","content":[
+                {"type":"text","text":"Sorted by marmalade yield."}]}}),
+        ]),
+    )
+    .unwrap();
+
+    assert_eq!(read(&store, &[claude, codex, omp], STRETCH), 4);
+    let mut all = found(&store, "MARMALADE");
+    all.sort();
+    assert_eq!(all, [id(0), id(1), id(3)]);
+    assert_eq!(found(&store, "clementine"), [id(0)]);
+    assert_eq!(found(&store, "toast"), [id(1)]);
+    assert_eq!(found(&store, "oranges"), [id(3)]);
+    assert!(found(&store, "hidden").is_empty());
+    assert!(found(&store, "pondering").is_empty());
+    assert!(heard(&store, "  ").is_empty());
+
+    let clause = &heard(&store, "marmalade  clause")[0];
+    assert_eq!(clause.provider, Provider::Claude);
+    assert!(clause.whole && clause.by_reader);
+    assert_eq!(clause.passage.as_deref(), Some("Mind the marmalade clause"));
+    assert_eq!(clause.words, 0b11);
+}
+
+/// Words can be spread over a conversation: it says which it has, and the
+/// message with most of them is the one shown.
+#[test]
+fn a_conversation_says_which_words_were_said_in_it_and_the_closest_ranks_first() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let chats: [&[Value]; 4] = [
+        &[asks("the invoice"), answers("no more to say")],
+        &[
+            asks("an invoice"),
+            answers("its rounding of invoice totals"),
+        ],
+        &[asks("so much text\nabout invoice\n  rounding"), asks("bye")],
+        &[asks("nothing of the kind")],
+    ];
+    for (number, records) in chats.iter().enumerate() {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(path, lines(records)).unwrap();
+    }
+    read(&store, &[claude], STRETCH);
+    let heard = heard(&store, "Invoice rounding");
+    let said: Vec<_> = heard
+        .iter()
+        .map(|heard| (heard.conversation.as_str(), heard.words, heard.whole))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (id(2).as_str(), 0b11, true),
+            (id(1).as_str(), 0b11, false),
+            (id(0).as_str(), 0b01, false),
+        ]
+    );
+    assert_eq!(
+        heard[0].passage.as_deref(),
+        Some("so much text about invoice rounding")
+    );
+    assert_eq!(
+        heard[1].passage.as_deref(),
+        Some("its rounding of invoice totals")
+    );
+    assert!(!heard[1].by_reader);
+}
+
+#[test]
+fn a_match_deep_in_a_long_message_is_shown_with_the_words_around_it() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let long = format!(
+        "{}a remarkable préalable needle here {}",
+        "é filler ".repeat(12_000),
+        "tail ".repeat(5_000)
+    );
+    std::fs::write(
+        folder.join(format!("{}.jsonl", id(0))),
+        lines(&[asks("Start"), answers(&long)]),
+    )
+    .unwrap();
+    read(&store, &[claude], STRETCH);
+    let [heard] = heard(&store, "needle").try_into().unwrap();
+    let passage = heard.passage.unwrap();
+    assert!(passage.starts_with('…') && passage.ends_with('…'));
+    assert!(passage.contains("remarkable préalable needle here tail"));
+    assert!(passage.chars().count() < 250);
+}
+
+/// Reading stops and goes on between any two records without repeating or
+/// leaving out a message, and then reads only what is added.
+#[test]
+fn a_transcript_is_read_in_stretches_then_only_as_it_grows() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let path = folder.join(format!("{}.jsonl", id(0)));
+    let records: Vec<_> = (0..60).map(|n| asks(&format!("message-{n:03}"))).collect();
+    std::fs::write(&path, lines(&records)).unwrap();
+    let kept = || -> i64 {
+        rusqlite::Connection::open(&store)
+            .unwrap()
+            .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    let accounts = [claude];
+    assert_eq!(read(&store, &accounts, 300), 1);
+    assert_eq!(kept(), 60);
+    assert_eq!(read(&store, &accounts, 300), 0, "nothing changed");
+
+    let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+    // The last record is still being written.
+    let added = lines(&[asks("message-060"), asks("message-061")]);
+    let (whole, rest) = added.split_at(added.len() - 9);
+    file.write_all(whole.as_bytes()).unwrap();
+    assert_eq!(read(&store, &accounts, 300), 1);
+    assert_eq!(kept(), 61);
+    file.write_all(rest.as_bytes()).unwrap();
+    assert_eq!(read(&store, &accounts, 300), 1);
+    assert_eq!(kept(), 62);
+    assert_eq!(found(&store, "message-061"), [id(0)]);
+
+    // Rewritten in place, it says only what it says now.
+    std::fs::write(&path, lines(&[asks("rewritten")])).unwrap();
+    assert_eq!(read(&store, &accounts, 300), 1);
+    assert_eq!(kept(), 1);
+    assert!(found(&store, "message").is_empty());
+}
+
+#[test]
+fn a_deleted_conversation_is_forgotten_but_not_one_out_of_reach() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    for number in 0..2 {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(path, lines(&[asks("secret-plan")])).unwrap();
+    }
+    let accounts = [claude];
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan").len(), 2);
+
+    std::fs::remove_file(folder.join(format!("{}.jsonl", id(0)))).unwrap();
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan"), [id(1)]);
+
+    // A disk that isn't mounted takes the whole history away.
+    let projects = folder.parent().unwrap();
+    let away = projects.with_file_name("away");
+    std::fs::rename(projects, &away).unwrap();
+    read(&store, &accounts, STRETCH);
+    assert_eq!(found(&store, "secret-plan"), [id(1)]);
+    std::fs::rename(&away, projects).unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    read(&store, &accounts, STRETCH);
+    assert!(found(&store, "secret-plan").is_empty());
+    drop(Store::open(&store).unwrap());
+    let kept = std::fs::read(&store).unwrap();
+    assert!(memchr::memmem::find(&kept, b"secret-plan").is_none());
+}
+
+#[test]
+fn a_store_that_cannot_be_used_is_made_again_for_this_user_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("cache/messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    std::fs::write(
+        folder.join(format!("{}.jsonl", id(0))),
+        lines(&[asks("marmalade")]),
+    )
+    .unwrap();
+    let accounts = [claude];
+    assert!(heard(&store, "marmalade").is_empty(), "before any was kept");
+    read(&store, &accounts, STRETCH);
+    let mode = std::fs::metadata(&store).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=99")
+        .unwrap();
+    assert!(heard(&store, "marmalade").is_empty());
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert_eq!(found(&store, "marmalade"), [id(0)]);
+
+    std::fs::write(&store, "not a database ".repeat(4_096)).unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert_eq!(found(&store, "marmalade"), [id(0)]);
+}
+
+#[test]
+fn a_search_says_whether_everything_was_looked_through() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    for number in 0..3 {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(path, lines(&[asks("marmalade")])).unwrap();
+    }
+    let keeper = Keeper(Mutex::new(Status {
+        due: true,
+        running: true,
+        ..Status::new()
+    }));
+    let query = Query::new("marmalade");
+    let before = keeper.search(&store, &query).unwrap();
+    assert!(before.reading && before.heard.is_empty());
+    keeper.run(&store, || Ok(vec![claude.clone()]));
+    let after = keeper.search(&store, &query).unwrap();
+    assert_eq!((after.read, after.total, after.heard.len()), (3, 3, 3));
+    assert!(!after.reading && !after.failed);
+
+    // What was kept is still searched when reading on fails.
+    keeper.status().due = true;
+    keeper.run(&store, || Err("no accounts".into()));
+    let failed = keeper.search(&store, &query).unwrap();
+    assert_eq!(failed.heard.len(), 3);
+    assert!(failed.failed);
+}
+
+/// What a long history costs to read and to search. Run it alone, optimized:
+/// `--ignored --exact --nocapture`.
+#[test]
+#[ignore = "writes and reads about a gigabyte"]
+fn measure_a_history_of_twenty_thousand_conversations() {
+    const CONVERSATIONS: usize = 20_000;
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let words = [
+        "invoice",
+        "rounding",
+        "the",
+        "a",
+        "window",
+        "opens",
+        "when",
+        "store",
+        "reads",
+        "branch",
+        "again",
+        "of",
+        "and",
+        "tests",
+        "for",
+        "each",
+        "conversation",
+        "in",
+    ];
+    let said = |seed: usize, length: usize| -> String {
+        (0..length)
+            .map(|word| words[(seed * 31 + word * word * 7 + word) % words.len()])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let output = "x".repeat(4_000);
+    let mut bytes = 0;
+    let conversation = |number: usize, turns: usize| {
+        let mut text = String::new();
+        for turn in 0..turns {
+            text += &lines(&[
+                asks(&said(number + turn, 40)),
+                json!({"type":"user","sessionId":id(0),"cwd":"/work","message":{"content":[
+                    {"type":"tool_result","tool_use_id":"t","content":output}]}}),
+                answers(&said(number * 3 + turn, 160)),
+            ]);
+        }
+        if number % 5_000 == 17 {
+            text += &lines(&[asks("the needle nobody else mentions")]);
+        }
+        text
+    };
+    for number in 0..CONVERSATIONS {
+        // Most are short, and one is very long.
+        let turns = if number == 0 { 40_000 } else { 1 + number % 8 };
+        let text = conversation(number, turns);
+        bytes += text.len();
+        std::fs::write(folder.join(format!("{}.jsonl", id(number))), text).unwrap();
+    }
+    let accounts = [claude];
+    let began = Instant::now();
+    assert_eq!(read(&store, &accounts, STRETCH), CONVERSATIONS);
+    println!("{} MB read in {:?}", bytes >> 20, began.elapsed());
+    let began = Instant::now();
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
+    println!("looked over again in {:?}", began.elapsed());
+    let size = std::fs::metadata(&store).unwrap().len();
+    println!("store {} MB", size >> 20);
+    for query in ["needle", "invoice", "invoice rounding", "zebra", "a"] {
+        let mut took: Vec<_> = (0..5)
+            .map(|_| {
+                let began = Instant::now();
+                let heard = heard(&store, query).len();
+                (began.elapsed(), heard)
+            })
+            .collect();
+        took.sort();
+        println!("{query:?}: {} chats in {:?}", took[2].1, took[2].0);
+    }
+}

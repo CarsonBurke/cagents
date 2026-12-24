@@ -17,6 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// A record longer than this is skipped: it is tool output or an attachment,
 /// never a name, a prompt worth showing, or a declaration.
 const MAX_LINE_BYTES: usize = 256 * 1024;
+/// As [`MAX_LINE_BYTES`], for reading everything that was said: a prompt may
+/// hold a long paste, or carry pictures.
+#[cfg(feature = "host")]
+const MAX_SAID_BYTES: usize = 8 << 20;
+/// How much of one part of a message is read.
+const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
 const BOUNDARY_BYTES: u64 = 256;
 /// How much of a prompt or reply is kept for the preview.
@@ -100,6 +106,12 @@ impl Scan {
         matches!(self.identity, Some(None))
     }
 
+    /// The conversation's ID, once declared as one that resumes.
+    #[cfg(feature = "host")]
+    pub(crate) fn conversation(&self) -> Option<&str> {
+        self.identity.as_ref()?.as_ref().map(|(id, _)| id.as_str())
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test_with_title(title: String) -> Self {
         Self {
@@ -154,6 +166,84 @@ pub fn scan(
         uncache(&file);
     }
     Some(scan)
+}
+
+/// A message as it was written, by the reader or by the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Said {
+    pub by_reader: bool,
+    pub text: String,
+}
+
+/// What was said in the next stretch of a transcript.
+#[cfg(feature = "host")]
+#[derive(Debug)]
+pub(crate) struct Stretch {
+    /// Where it stopped, to go on from.
+    pub place: Scan,
+    pub said: Vec<Said>,
+    /// Whether it began at the start, so what was read before no longer counts.
+    pub anew: bool,
+    /// Whether nothing more is there to read.
+    pub ended: bool,
+}
+
+/// Reads what was said in the transcript at `path` after `previous`, in about
+/// `length` bytes of it, with the picker's rules for what is a message.
+/// `None` means it was cancelled or the file could not be read.
+#[cfg(feature = "host")]
+pub(crate) fn listen(
+    provider: Provider,
+    path: &Path,
+    previous: Option<&Scan>,
+    length: u64,
+    cancel: &AtomicBool,
+) -> Option<Stretch> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let previous = previous.filter(|previous| continues(&mut file, len, previous));
+    let anew = previous.is_none();
+    let mut scan = previous.cloned().unwrap_or_default();
+    if scan.settled_negative() {
+        return Some(Stretch {
+            place: scan,
+            said: Vec::new(),
+            anew,
+            ended: true,
+        });
+    }
+    if len >= UNCACHE_BYTES {
+        read_uncached(&file);
+    }
+    let from = scan.offset;
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut reader = Records::new(provider, path, &mut scan);
+    reader.said = Some(Vec::new());
+    let stopped = read_records(
+        &mut file,
+        &mut reader,
+        (from, len),
+        (READ_CHUNK, MAX_SAID_BYTES),
+        cancel,
+        |reader| reader.scan.settled_negative() || reader.scan.offset - from >= length,
+    )?;
+    let said = reader.said.take().unwrap_or_default();
+    // Only what going on needs: the excerpts are the picker's, and add up.
+    let mut place = Scan {
+        offset: scan.offset,
+        identity: scan.identity,
+        ..Scan::default()
+    };
+    place.boundary = boundary(&mut file, &place)?;
+    if len >= UNCACHE_BYTES {
+        uncache(&file);
+    }
+    Some(Stretch {
+        ended: !stopped || place.settled_negative(),
+        place,
+        said,
+        anew,
+    })
 }
 
 /// What [`read_records`] feeds.
@@ -377,6 +467,8 @@ struct Records<'a> {
     /// The whole text of the prompt the last record held, when a reader
     /// wants each prompt as it is found rather than only the excerpts.
     newest_prompt: Option<Option<(String, bool)>>,
+    /// Every message as it was written, when a reader wants them all.
+    said: Option<Vec<Said>>,
     finder: Finders,
 }
 
@@ -473,6 +565,7 @@ impl<'a> Records<'a> {
             scan,
             reply: None,
             newest_prompt: None,
+            said: None,
             finder: Finders::new(),
         }
     }
@@ -494,6 +587,7 @@ impl<'a> Records<'a> {
                 let reply = self.finder.assistant.within(line) && self.finder.text.within(line);
                 if reply && declared {
                     self.scan.found.replies += 1;
+                    self.hear_claude(line);
                     let kept = self.reply.get_or_insert_default();
                     kept.clear();
                     kept.extend_from_slice(line);
@@ -573,6 +667,11 @@ impl<'a> Records<'a> {
                     }
                     Some("assistant") => {
                         self.scan.found.replies += 1;
+                        if self.said.is_some()
+                            && let Some(reply) = content_text(&message["content"])
+                        {
+                            self.hear(false, &reply);
+                        }
                         let kept = self.reply.get_or_insert_default();
                         kept.clear();
                         kept.extend_from_slice(line);
@@ -723,6 +822,7 @@ impl<'a> Records<'a> {
                     Some("AgentMessage") => {
                         self.scan.found.replies += 1;
                         if let Some(reply) = content_text(&item["content"]) {
+                            self.hear(false, &reply);
                             self.scan.found.last_reply = Some(excerpt(&reply));
                         }
                     }
@@ -741,6 +841,7 @@ impl<'a> Records<'a> {
             (Some("event_msg"), Some("agent_message")) => {
                 self.scan.found.replies += 1;
                 if let Some(reply) = text(&payload["message"]) {
+                    self.hear(false, &reply);
                     self.scan.found.last_reply = Some(excerpt(&reply));
                 }
             }
@@ -753,7 +854,35 @@ impl<'a> Records<'a> {
         }
     }
 
+    fn hear(&mut self, by_reader: bool, text: &str) {
+        if let Some(said) = &mut self.said {
+            said.push(Said {
+                by_reader,
+                text: text.trim().to_owned(),
+            });
+        }
+    }
+
+    /// Hears the reply in `line`, unless it is a subagent's or only says that
+    /// the provider could not answer.
+    fn hear_claude(&mut self, line: &[u8]) {
+        if self.said.is_none() {
+            return;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        if value["type"] == "assistant"
+            && value["isSidechain"] != true
+            && value["isApiErrorMessage"] != true
+            && let Some(reply) = content_text(&value["message"]["content"])
+        {
+            self.hear(false, &reply);
+        }
+    }
+
     fn prompt(&mut self, prompt: String, has_image: bool) {
+        self.hear(true, &prompt);
         if let Some(newest) = &mut self.newest_prompt {
             *newest = Some((prompt.clone(), has_image));
         }
@@ -890,7 +1019,7 @@ fn content_text(content: &Value) -> Option<String> {
         if !joined.is_empty() {
             joined.push('\n');
         }
-        joined.push_str(&text[..text.floor_char_boundary(text.len().min(32 * 1024))]);
+        joined.push_str(&text[..text.floor_char_boundary(text.len().min(PART_BYTES))]);
     }
     (!joined.trim().is_empty()).then_some(joined)
 }

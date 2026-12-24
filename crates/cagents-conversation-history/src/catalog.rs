@@ -50,6 +50,18 @@ pub struct Candidate {
     version: FileVersion,
 }
 
+#[cfg(feature = "host")]
+impl Candidate {
+    pub(crate) fn modified_ms(&self) -> i64 {
+        self.modified_ms
+    }
+
+    /// The version of the file it was found as, to tell whether it changed.
+    pub(crate) fn stamp(&self) -> Vec<u8> {
+        postcard::to_stdvec(&self.version).unwrap_or_default()
+    }
+}
+
 /// A saved conversation as listed, without the session it would resume as.
 /// The session is built only for the one the reader chooses.
 #[derive(Debug, Clone, Serialize, Deserialize)]

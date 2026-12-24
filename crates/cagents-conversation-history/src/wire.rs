@@ -84,6 +84,39 @@ pub enum Request {
     /// Search the histories of this computer's own accounts, for a client
     /// that lists none itself, such as a paired phone's.
     Search(crate::conversation_search::Search),
+    /// Look for `query` in everything said in the conversations kept here,
+    /// for the person at a window that lists them itself. The first starts
+    /// reading what was said, and one of no words does only that.
+    Messages { query: String },
+}
+
+/// The conversations in which somebody said some of a query's words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Messages {
+    pub heard: Vec<Heard>,
+    /// Transcripts looked through to their end, of how many there are.
+    pub read: usize,
+    pub total: usize,
+    /// Whether more is being read, so asking again can find more.
+    pub reading: bool,
+    /// Whether reading stopped short, so what was said may be missing.
+    pub failed: bool,
+}
+
+/// What was said in a conversation of a query's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Heard {
+    pub provider: crate::agent::Provider,
+    /// The conversation's ID.
+    pub conversation: String,
+    /// Which of the query's words were said, the first in the lowest bit.
+    pub words: u64,
+    /// Whether one message has the query as typed.
+    pub whole: bool,
+    /// What the closest message says around it, in one line.
+    pub passage: Option<String>,
+    /// Whether the person wrote that message, rather than the agent.
+    pub by_reader: bool,
 }
 
 /// A remembered mode can enter the launch only if the device checked it.
@@ -127,6 +160,7 @@ pub enum Reply {
     DraftModel(Option<String>),
     TranscriptMissing(bool),
     Search(crate::conversation_search::Found),
+    Messages(Messages),
 }
 
 fn yes() -> bool {
