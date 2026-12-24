@@ -35,13 +35,34 @@ fn locked(lines: &[String]) -> Option<String> {
     let lock = lines
         .iter()
         .rev()
-        .take_while(|line| {
-            is_verdict(line) || line.starts_with("! ") || line.starts_with("Another git process")
-        })
+        .take_while(|line| is_verdict(line) || follows_lock(line))
         .find_map(|line| lock_file(line))?;
     Some(format!(
         "Another Git command is at work in this repository. Try again in a moment. If nothing is running, one that crashed left its lock behind: delete {lock}, then try again."
     ))
+}
+
+/// Whether Git prints `line` after saying what is locked: its advice, which
+/// ran to five lines before Git 2.54, or the refs a fetch or push went over.
+fn follows_lock(line: &str) -> bool {
+    let line = line.trim_start();
+    [
+        "Another git process seems to be running in this repository",
+        "Lock may be held by process ",
+        "Lock was held by process ",
+        "From ",
+        "To ",
+        "! ",
+    ]
+    .iter()
+    .any(|start| line.starts_with(start))
+        || [
+            "an editor opened by 'git commit'. Please make sure all processes",
+            "are terminated then try again. If it still fails, a git process",
+            "may have crashed in this repository earlier:",
+            "remove the file manually to continue.",
+        ]
+        .contains(&line)
 }
 
 fn lock_file(line: &str) -> Option<String> {
@@ -147,6 +168,23 @@ mod tests {
                 "/srv/demo/.git/index.lock",
             ),
             (
+                "fatal: Unable to create '/srv/demo/.git/index.lock': File exists.\n\n\
+                 Another git process seems to be running in this repository, e.g.\n\
+                 an editor opened by 'git commit'. Please make sure all processes\n\
+                 are terminated then try again. If it still fails, a git process\n\
+                 may have crashed in this repository earlier:\n\
+                 remove the file manually to continue.",
+                "/srv/demo/.git/index.lock",
+            ),
+            (
+                "error: cannot lock ref 'refs/remotes/origin/main': Unable to create \
+                 '/srv/demo/.git/refs/remotes/origin/main.lock': File exists.\n\n\
+                 Another git process seems to be running in this repository, or the lock file may be stale\n\
+                 From /srv/demo\n \
+                 ! a704f72..5a5c091  main       -> origin/main  (unable to update local ref)",
+                "/srv/demo/.git/refs/remotes/origin/main.lock",
+            ),
+            (
                 "error: could not lock config file .git/config: File exists\n\
                  error: unable to write upstream branch configuration",
                 ".git/config.lock",
@@ -217,6 +255,9 @@ mod tests {
         for quoted in [
             "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.\n\n\
              Another git process seems to be running in this repository",
+            "fatal: Unable to create '/tmp/case/.git/index.lock': File exists.\n\n\
+             Another git process seems to be running in this repository, e.g.\n\
+             remove the file manually to continue.",
             "fatal: unable to auto-detect email address (got 'ci@host.(none)')",
             "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
             "Host key verification failed.",
