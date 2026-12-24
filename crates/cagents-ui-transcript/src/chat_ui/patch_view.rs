@@ -1047,7 +1047,11 @@ impl PatchModel {
             unplaced,
         )];
         if options.asks {
-            groups.push(vec![("Ask an agent", DiffTextCommand::AskAgent, nothing)]);
+            groups.push(vec![(
+                "Ask about these lines",
+                DiffTextCommand::AskAgent,
+                nothing,
+            )]);
         }
         groups.push(vec![("Select all", DiffTextCommand::SelectAll, None)]);
         text_menu(groups, &|command| on_event(Event::Text(command)))

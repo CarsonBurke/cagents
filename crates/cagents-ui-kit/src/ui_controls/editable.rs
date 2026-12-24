@@ -776,6 +776,25 @@ mod tests {
         }
     }
 
+    /// The menu copies and cuts what this answers, so a hidden value would
+    /// reach the clipboard as it is.
+    #[test]
+    fn a_hidden_fields_menu_has_nothing_to_copy() {
+        use cosmic::widget::HasSelectableText;
+
+        for (secret, offered) in [(false, Some("find")), (true, None)] {
+            let field = TextInput::new("Token", "find")
+                .secure(secret)
+                .on_input(|value| value);
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            field.inner.select_all(&mut tree.children[0]);
+            assert_eq!(
+                field.inner.selected_text(&tree.children[0]).as_deref(),
+                offered
+            );
+        }
+    }
+
     #[test]
     fn a_text_editor_shares_its_selection_and_pastes_on_a_middle_click() {
         use cosmic::iced::widget::text_editor::{self, Action, Edit};

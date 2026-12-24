@@ -450,6 +450,7 @@ impl State {
                     .into(),
             ])
             .spacing(space::S)
+            .wrap()
             .into(),
         );
         let rows = widget::column::with_children(rows).spacing(space::S);

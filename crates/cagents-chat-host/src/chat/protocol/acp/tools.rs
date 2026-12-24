@@ -212,6 +212,10 @@ impl Calls {
         }
         if let Some(name) = update["name"].as_str() {
             call.name = name.to_owned();
+        } else if call.name.is_empty() && call.title == "Run ask_question" {
+            // Such a title is all that says which tool it is until the name
+            // comes, and it says nothing to a reader.
+            call.name = "ask_question".to_owned();
         }
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
@@ -712,7 +716,7 @@ impl Call {
     }
 
     fn is_question(&self) -> bool {
-        self.name == "ask_question" || self.title == "Run ask_question"
+        self.name == "ask_question"
     }
 
     fn content(&self, body: &CallBody) -> ItemContent {

@@ -514,7 +514,6 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     suspend fun workChanges(item: String, range: String?) = controller.workChanges(item, range)
     suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
     suspend fun workNext(item: String) = controller.workNext(item)
-    suspend fun mergeQuestion(item: String, shown: String?) = controller.mergeQuestion(item, shown)
     suspend fun takeStep(step: Call) = controller.takeStep(step)
 
     /** Why a step with a branch wasn't taken, or may not have been, for the person. */
@@ -523,8 +522,12 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
         return StepProblem(step, if (lost && e is ConnectionLost) "The answer was lost, so it may have been done." else explain(e), lost)
     }
 
-    /** Why asking about a merge, or the merge itself, came to nothing. */
-    internal fun mergeFailure(e: Exception): String = explain(e)
+    private val merges = mutableMapOf<String, PullRequestMerge>()
+
+    /** Merging the pull request of [item], the same for every page that shows it. */
+    internal fun merge(item: String) = merges.getOrPut(item) {
+        PullRequestMerge(item, viewModelScope, remote.map { it.live }, controller::takeStep, { controller.mergeQuestion(item, it) }, ::explain, ::tell)
+    }
 
     private val workPrefs = app.getSharedPreferences("work", android.content.Context.MODE_PRIVATE)
     private val _sectionsOpen = MutableStateFlow(workPrefs.getBoolean("sections_open", false))

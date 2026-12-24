@@ -644,7 +644,7 @@ impl RecentRanks {
     }
 }
 
-mod matching;
+pub(super) mod matching;
 
 #[cfg(test)]
 thread_local! {
@@ -2340,7 +2340,7 @@ impl Cagents {
             });
         match standing {
             Some(standing) => {
-                let mark = if standing == Standing::Working {
+                let mark = if matches!(standing, Standing::Working | Standing::Stopping) {
                     '●'
                 } else {
                     '◌'

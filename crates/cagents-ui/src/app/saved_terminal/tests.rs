@@ -383,6 +383,47 @@ fn inventory_failure_is_actionable_and_never_dormant_ready() {
     assert!(!app.terminal_start_in_flight(card));
 }
 
+/// An install whose terminal is gone, or can't be asked about, isn't running:
+/// its agent can be installed again until its tab is tried again.
+#[test]
+fn a_disconnected_install_does_not_count_as_running() {
+    use crate::account::install;
+    use crate::agent::Provider;
+
+    for absent in [true, false] {
+        let (mut app, card, mut source) = fixture();
+        source.launch = install::recipe(
+            Provider::Claude,
+            crate::model::LaunchRecipe::shell("/fixture".into()).unwrap(),
+        );
+        app.card_state_mut(card).unwrap().kind = CardKind::Terminal(source.clone());
+        let request = pending(&mut app, card, &source);
+        drop(app.sync_installs());
+        assert!(app.account_ui.installing(Provider::Claude));
+
+        drop(app.update_saved_terminal(complete(
+            card,
+            source,
+            request,
+            if absent {
+                Ok(None)
+            } else {
+                Err("inventory unavailable".into())
+            },
+        )));
+        drop(app.sync_installs());
+        assert!(
+            !app.account_ui.installing(Provider::Claude),
+            "absent={absent}"
+        );
+        assert!(!app.account_ui.looking_for_test());
+
+        drop(app.inspect_saved_terminal(card));
+        drop(app.sync_installs());
+        assert!(app.account_ui.installing(Provider::Claude));
+    }
+}
+
 /// A daemon that answers again is asked about the saved terminals it left
 /// unchecked, and not about one it already said it doesn't have.
 #[test]

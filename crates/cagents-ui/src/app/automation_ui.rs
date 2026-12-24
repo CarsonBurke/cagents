@@ -188,7 +188,7 @@ impl Cagents {
 
     /// Whether the automations themselves are in view: an Automations card
     /// showing its Commands tab shows the commands instead.
-    fn automations_visible(&self) -> bool {
+    pub(super) fn automations_visible(&self) -> bool {
         !self.automation_ui.shows_commands()
             && self.durable.cards.iter().any(|card| {
                 card.kind == CardKind::Automations

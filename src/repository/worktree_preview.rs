@@ -20,8 +20,8 @@ pub struct WorktreeRefs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeOutcome {
     pub start: WorktreeStart,
-    /// Set when it starts at a local branch whose copy on a remote, as last
-    /// fetched, is at another commit.
+    /// Set when it starts at a local branch or at its copy on a remote, as
+    /// last fetched, and the two are at different commits.
     pub local_copy: Option<LocalCopy>,
 }
 
@@ -38,6 +38,8 @@ pub enum WorktreeStart {
 /// A local branch and the remote one it is a copy of, at different commits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LocalCopy {
+    /// The local one, such as `main`.
+    pub local: String,
     pub oid: Oid,
     /// The remote one, such as `origin/main`.
     pub remote: String,
@@ -178,7 +180,10 @@ impl WorktreeRefs {
                 branch.as_str().to_owned(),
                 self.local_copy(self.local(branch.as_str())?),
             ),
-            BaseRevision::RemoteRef(name) => (name.strip_prefix("refs/remotes/")?.to_owned(), None),
+            BaseRevision::RemoteRef(name) => {
+                let name = name.strip_prefix("refs/remotes/")?;
+                (name.to_owned(), self.copied_here(name))
+            }
         };
         Some(WorktreeOutcome {
             start: WorktreeStart::NewBranch { base },
@@ -234,6 +239,13 @@ impl WorktreeRefs {
         })
     }
 
+    /// The local branch that is a copy of `remote`, such as `origin/main`.
+    fn copied_here(&self, remote: &str) -> Option<LocalCopy> {
+        let (_, branch) = self.of_remote(remote)?;
+        self.local_copy(self.local(branch)?)
+            .filter(|copy| copy.remote == remote)
+    }
+
     /// The remote branch `local` is a copy of: of those with its name, the
     /// one it tracks, else `origin`'s, else the only one. A branch started
     /// from `origin/main` may track that under its own name, which it is no
@@ -247,6 +259,7 @@ impl WorktreeRefs {
             .or_else(|| copies.iter().find(|(remote, _)| *remote == "origin"))
             .or_else(|| copies.first().filter(|_| copies.len() == 1))?;
         (remote.oid != local.oid).then(|| LocalCopy {
+            local: name.to_owned(),
             oid: local.oid.clone(),
             remote: remote.name.short_name().to_owned(),
             remote_oid: remote.oid.clone(),
@@ -368,11 +381,20 @@ mod tests {
             assert_eq!(start(branch, base), None, "{branch:?} from {base:?}");
         }
 
-        // Only a local base that differs from its remote copy says so.
-        assert_eq!(refs.outcome("new", "").unwrap().local_copy, None);
-        assert_eq!(refs.outcome("new", "origin/main").unwrap().local_copy, None);
+        // A base says so when it and its copy differ, whichever it is.
         assert_eq!(refs.outcome("new", "mine").unwrap().local_copy, None);
+        assert_eq!(
+            refs.outcome("new", "origin/theirs").unwrap().local_copy,
+            None
+        );
         let copy = refs.outcome("new", "main").unwrap().local_copy.unwrap();
+        for remote in ["", "origin/main"] {
+            assert_eq!(
+                refs.outcome("new", remote).unwrap().local_copy.as_ref(),
+                Some(&copy)
+            );
+        }
+        assert_eq!(copy.local, "main");
         assert_eq!(copy.remote, "origin/main");
         assert_eq!(
             git.ahead_behind(&refs.directory, &copy.oid, &copy.remote_oid, &token)
