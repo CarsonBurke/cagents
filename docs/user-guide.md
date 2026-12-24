@@ -198,6 +198,8 @@ last column.
 | Stage / unstage the open file | `Ctrl+Shift+S` | `Cmd+Shift+S` |
 | Save file | `Ctrl+S` | `Cmd+S` |
 | Make Tab move focus out of file editors, or indent again | `Ctrl+Shift+M` | `Cmd+Ctrl+M` |
+| Go to a line of the open file | `Ctrl+G` | `Cmd+L` |
+| Go back to where you were before a jump / forward again | `Alt+Left` / `Alt+Right` | `Cmd+Ctrl+Left` / `Cmd+Ctrl+Right` |
 
 These act only while the experiment they name is on:
 
@@ -267,7 +269,9 @@ determine which models and permissions are available.
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
   nothing now is left out. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for channels and worktrees. **Up** and **Down**, or
+  commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
+  or `:42:7` goes to that line and column of it, and so does its path with them, as
+  a compiler prints it. **Up** and **Down**, or
   **Tab** and **Shift+Tab**, move the highlight while you keep typing;
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
@@ -1167,7 +1171,9 @@ pull request anywhere in cagents, makes its title regular. To do that without
 opening it, select it and press **Mark as read**.
 
 `↑` and `↓` move through the list and `Enter` opens a row: its pull request, or
-its worktree when it has none. `Space` selects the row, holding `Shift` selects
+its worktree when it has none. A pull request opened with `Enter` leaves the
+keyboard on its row while the list is in view beside it, so `↓` and `Enter` go
+on to the next. `Space` selects the row, holding `Shift` selects
 as you move, and `Ctrl+A` selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` or `Shift` and click. Rows you select
 stay selected when a filter hides them, but are left alone until they are
@@ -1947,6 +1953,10 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   palette offers the same actions. **Ctrl+Space** requests completion; arrow keys choose a
   result and **Tab** or **Enter** applies it. Hover over a symbol for details,
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
+- **Alt+Left**, or the mouse's back button, returns to where you were before a
+  definition, a line or another file took you away, and **Alt+Right** goes forward
+  again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a
+  line to go to; `:42:7` in the command palette goes to line 42, column 7.
 
 ### Images and diffs in the editor
 

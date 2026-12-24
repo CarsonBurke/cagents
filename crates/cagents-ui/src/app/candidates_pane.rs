@@ -99,6 +99,7 @@ impl Cagents {
         // A click with Ctrl or Shift held selects rather than opens.
         self.candidates_ui.set_modifiers(self.keyboard_modifiers);
         self.candidates_ui.set_unusable(self.unusable_providers());
+        let had_row = self.candidates_ui.keyboard_focus().is_some();
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();
@@ -119,6 +120,7 @@ impl Cagents {
         if needs_follow_up {
             tasks.push(self.candidates_caught_up());
         }
+        tasks.push(self.hand_keyboard_to_candidates(had_row));
         Task::batch(tasks)
     }
 
@@ -146,6 +148,33 @@ impl Cagents {
                 .map(|effect| self.candidates_effect(effect))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// The listed row the keyboard goes to when `card`, the Work pane, is
+    /// given it by a key. After the pointer it goes to the pane's title, as
+    /// a row taking it would scroll the list away from what is pointed at.
+    pub(super) fn candidates_row_for_keys(&self, card: CardId) -> Option<widget::Id> {
+        (!crate::interaction::pointer_pressed_last()
+            && matches!(self.cards.get(&card), Some(CardRuntime::Work))
+            && self.candidates_enabled()
+            && self.work_ui.shows_candidates())
+        .then(|| self.candidates_ui.keyboard_focus())
+        .flatten()
+    }
+
+    /// Moves the keyboard from the Work pane's title, which holds it while
+    /// the list is read, to the list's row now that there is one. `had_row`
+    /// says whether there was one before.
+    pub(super) fn hand_keyboard_to_candidates(&self, had_row: bool) -> Task<Message> {
+        let row = self
+            .workspace
+            .focused()
+            .filter(|card| !had_row && self.card_holds_keyboard(*card))
+            .and_then(|card| Some((card, self.candidates_row_for_keys(card)?)));
+        row.map_or_else(Task::none, |(card, row)| {
+            crate::workspace_widget::handoff_focus(self.card_header_widget_id(card), row)
+                .map(cosmic::Action::App)
+        })
     }
 
     /// Shows the Work pane on the candidates, opening `id`'s page when
@@ -402,8 +431,8 @@ impl Cagents {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
-            Effect::Opened(read) => remember_read(read).discard(),
-            Effect::MarkRead(read) => remember_read(read),
+            Effect::Opened(read) => remember_read(read, Action::LookKept),
+            Effect::MarkRead(read) => remember_read(read, Action::MarkedRead),
             Effect::Steward(command) => {
                 self.steward_command(command, steward_ui::Place::Candidates)
             }
@@ -467,6 +496,23 @@ impl Cagents {
             let worktree = item?.worktree.as_ref()?;
             Some(Destination::Worktree(worktree.path.clone()))
         });
+        // Opened with a key, a pull request leaves the keyboard on its row, so
+        // the next one is an arrow away.
+        let list = self
+            .workspace
+            .focused()
+            .filter(|list| self.candidates_row_for_keys(*list).is_some());
+        if let (Some(list), Some(Destination::PullRequest { number, .. })) = (list, &destination)
+            && let Some(project) = self
+                .sidebar_model
+                .projects
+                .iter()
+                .find(|project| project.repository == card.project)
+                .map(|project| project.id)
+            && self.reviews_pull_request(project, *number)
+        {
+            return self.review_pull_request_from(Some(list), project, *number, false);
+        }
         match destination {
             Some(destination) => {
                 self.update_work_ui(crate::work_ui::Action::OpenDestination(card, destination))
@@ -514,14 +560,14 @@ impl Cagents {
         };
         pane.read = Some(now);
         self.candidates_ui.take_read(&read);
-        remember_read(read).discard()
+        remember_read(read, Action::LookKept)
     }
 
     /// Opens a pull request where no pane here shows it.
     pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
         let read = self.candidates_ui.opened_on_github(url.as_str());
         Task::batch([
-            read.map_or_else(Task::none, |read| remember_read(read).discard()),
+            read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
             self.open_clicked_link(url),
         ])
     }
@@ -846,7 +892,7 @@ fn looks(
 }
 
 /// Has the daemon remember that the person has seen this work.
-fn remember_read(read: Read) -> Task<Message> {
+fn remember_read(read: Read, answer: fn(Result<(), String>) -> Action) -> Task<Message> {
     candidates_request(
         false,
         transport::Purpose::Mutation,
@@ -865,7 +911,7 @@ fn remember_read(read: Read) -> Task<Message> {
             }
             Ok(())
         },
-        Action::MarkedRead,
+        answer,
     )
 }
 

@@ -85,9 +85,6 @@ internal fun shareTargets(tree: AgentsTree): List<ShareTarget> {
 internal fun matching(targets: List<ShareTarget>, words: String): List<ShareTarget> =
     if (words.isBlank()) targets else targets.filter { one -> listOfNotNull(one.title, one.place).any { it.contains(words.trim(), ignoreCase = true) } }
 
-/** How many chats a list has before a search helps more than it takes up. */
-private const val SEARCH_FROM = 9
-
 /** A chat on one of the computers that can take what was shared. */
 private data class PlacedTarget(val vm: MainViewModel, val target: ShareTarget)
 

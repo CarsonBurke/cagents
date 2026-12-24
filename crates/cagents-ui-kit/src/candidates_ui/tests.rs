@@ -1581,6 +1581,40 @@ fn a_selection_is_marked_as_read() {
     );
 }
 
+/// A look the daemon didn't keep leaves the work unread, without a notice about
+/// something the person never asked for. One older than the last changes nothing.
+#[test]
+fn a_look_that_was_not_kept_leaves_the_work_unread() {
+    let items = vec![branch("atlas", "a", "First", 1)];
+    let mut scanned = board(&["atlas"], items.clone());
+    scanned.projects[0].scanned_at_unix_ms = Some(SCANNED);
+    let mut state = viewing(scanned, Vec::new());
+    let unopened = || HashMap::from([(named(&items[0]), None)]);
+    read_looks(&mut state, Vec::new(), unopened());
+    let read = |head: &str, at_unix_ms| Read {
+        items: vec![(
+            named(&items[0]),
+            Look {
+                at_unix_ms,
+                head: Some(head.repeat(40)),
+            },
+        )],
+        filed: Vec::new(),
+    };
+    state.take_read(&read("a", SCANNED));
+    assert!(unread(&state).is_empty());
+    state.take_read(&read("b", SCANNED - 1));
+    assert!(unread(&state).is_empty(), "the later look stands");
+
+    let effects = state.update(Action::LookKept(Err("gone".into())));
+    let [Effect::List(ticket, _)] = effects[..] else {
+        panic!("{effects:?}");
+    };
+    let listed = Listed::new(Vec::new(), Vec::new(), None).with_looks(Some(unopened()));
+    state.update(Action::Listed(ticket, Ok(Some(listed))));
+    assert_eq!(unread(&state), ["First"]);
+}
+
 /// A scan that began before the person last opened the work can be what shows
 /// its new commit, and the daemon keeps only a later look.
 #[test]
@@ -2123,6 +2157,20 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
     mark(&mut state, "/atlas/.git");
     assert_eq!(picked(&state), ["Third"]);
+}
+
+/// Given the keyboard, the list takes it on a row, where Enter opens it: the
+/// first, or the one the keyboard was last on.
+#[test]
+fn the_keyboard_arrives_on_a_row() {
+    assert_eq!(State::default().keyboard_focus(), None, "nothing is listed");
+    let mut state = inbox();
+    let first = state.shown[0].clone();
+    assert_eq!(state.keyboard_focus(), Some(row_id(&first)));
+    state.update(Action::Step(1));
+    state.update(Action::Step(1));
+    let second = state.shown[1].clone();
+    assert_eq!(state.keyboard_focus(), Some(row_id(&second)));
 }
 
 #[test]

@@ -1107,34 +1107,25 @@ impl Cagents {
         let retained = current
             .into_iter()
             .filter(|id| {
-                (self.keeps_local_projection(*id) && !shared.contains(id))
-                    || (!shared.contains(id) && self.keeps_interacting_automation_pane(*id, view))
-                    || self.shared_views.retained.contains(id)
-                    || self.reopen_pending(*id)
-                    || self.awaits_first_publication(*id, view)
-                    || (view.panes.is_empty() && self.chat_is_unused_default(*id))
-                    || self
-                        .card_state(*id)
-                        .is_some_and(|card| card.kind.is_utility())
+                !shared.contains(id)
+                    && (self.keeps_local_projection(*id)
+                        || self.keeps_interacting_automation_pane(*id, view)
+                        || self.shared_views.retained.contains(id)
+                        || self.reopen_pending(*id)
+                        || self.awaits_first_publication(*id, view)
+                        || (view.panes.is_empty() && self.chat_is_unused_default(*id))
+                        || self
+                            .card_state(*id)
+                            .is_some_and(|card| card.kind.is_utility()))
             })
             .collect::<Vec<_>>();
         let mut visible = strip.iter().map(|pane| pane.id).collect::<Vec<_>>();
         let mut held = Vec::new();
         for id in retained {
-            // A fenced card the view does not place keeps its local place:
-            // after the nearest card it followed here. So does a pane still
-            // reopening, which is not shared until it starts, and a chat yet
-            // to be published, rather than jumping to the end of the strip
-            // meanwhile.
-            if shared.contains(&id)
-                || !(self.keeps_local_projection(id)
-                    || self.keeps_interacting_automation_pane(id, view)
-                    || self.reopen_pending(id)
-                    || self.awaits_first_publication(id, view))
-            {
-                visible.push(id);
-                continue;
-            }
+            // A card the view does not place, such as one still reopening, one
+            // kept for its unsaved work, or a page such as Work, keeps its
+            // local place: after the nearest card it followed here, rather
+            // than jumping to the end of the strip.
             let before = local_order
                 .iter()
                 .position(|prior| *prior == id)
@@ -1882,6 +1873,11 @@ impl Cagents {
         detached: &HashSet<CardId>,
         background_automation: Option<CardId>,
     ) {
+        let positions = visible
+            .iter()
+            .enumerate()
+            .map(|(position, id)| (*id, position))
+            .collect::<HashMap<_, _>>();
         let mut visible = visible.iter().copied().collect::<HashSet<_>>();
         // A pane the user is closing here stays until that close finishes,
         // which a transfer elsewhere must not turn into a failed one.
@@ -1977,6 +1973,8 @@ impl Cagents {
                 })
                 .cloned(),
         );
+        // Cards no view lists stand among the shared ones, not after them.
+        cards.sort_by_key(|card| positions.get(&card.id).copied().unwrap_or(usize::MAX));
         let previous_focus = self.workspace.focused();
         let withdrawn_automation = previous_focus
             .filter(|card| detached.contains(card))
