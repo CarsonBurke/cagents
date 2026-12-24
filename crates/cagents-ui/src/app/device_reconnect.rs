@@ -89,7 +89,7 @@ struct Reconnect {
     request: Request,
     phase: Phase,
     opening_here: bool,
-    /// The device couldn't be reached, so it may only be asleep.
+    /// The network didn't get to the device, so it may only be asleep.
     away: bool,
     /// Numbers the waits between looks; an older one's answer means nothing.
     wait: u64,
@@ -110,7 +110,8 @@ impl Reconnect {
         reachability: Option<Reachability>,
     ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
-        self.away = reachability.is_some();
+        self.away = crate::device::may_be_asleep(reachability, &reason);
+        self.seen_open = false;
         let device = self.request.device.clone();
         cosmic::task::future(async move {
             let failure =
@@ -142,17 +143,18 @@ impl Reconnect {
         let Request { device, slot, .. } = self.request.clone();
         cosmic::task::future(async move {
             tokio::time::sleep(LOOK_AGAIN).await;
-            let look = tokio::task::spawn_blocking(move || {
-                if crate::instance::window_running(&slot).unwrap_or(false) {
-                    Look::Open
-                } else if away && crate::device::reachable(&device).unwrap_or(false) {
-                    Look::Reachable
-                } else {
-                    Look::Away
-                }
+            let open = tokio::task::spawn_blocking(move || {
+                crate::instance::window_running(&slot).unwrap_or(false)
             })
             .await
-            .unwrap_or(Look::Away);
+            .unwrap_or(false);
+            let look = if open {
+                Look::Open
+            } else if away && crate::device::answers(&device).await {
+                Look::Reachable
+            } else {
+                Look::Away
+            };
             ReconnectMessage::Looked(wait, look)
         })
     }
@@ -666,10 +668,11 @@ mod tests {
     fn a_device_that_was_asleep_reconnects_by_itself_once_it_can_be_reached() {
         let away = || {
             let mut screen = screen(Phase::Checking);
-            drop(screen.diagnose("asleep".into(), Some(Reachability::Unreachable)));
+            let reason = "connect to host build-host port 22: No route to host";
+            drop(screen.diagnose(reason.into(), Some(Reachability::Unreachable)));
             drop(
                 screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(
-                    "asleep".into(),
+                    reason.into(),
                 ))),
             );
             assert!(screen.away);
@@ -688,6 +691,20 @@ mod tests {
         drop(screen.update(ReconnectMessage::Looked(screen.wait, Look::Reachable)));
         assert!(matches!(screen.phase, Phase::Connecting));
         assert_eq!(screen.retries, 0);
+
+        // A refused login or a stuck service is no nap, and asking again by
+        // itself could get this computer locked out.
+        for (reason, reachability) in [
+            (
+                "me@build-host: Permission denied (publickey)",
+                Reachability::Unreachable,
+            ),
+            ("Connection timed out", Reachability::Unresponsive),
+        ] {
+            let mut screen = away();
+            drop(screen.diagnose(reason.into(), Some(reachability)));
+            assert!(!screen.away, "{reason}");
+        }
 
         // Opening here meanwhile is the person's choice, and stands.
         let mut screen = away();
