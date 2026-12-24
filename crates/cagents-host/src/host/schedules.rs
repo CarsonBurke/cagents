@@ -1269,9 +1269,13 @@ fn apply(schedule: &mut Schedule, request: Request, now: u64) -> Result<Outcome,
                     format!("Cron expression {cron:?} matches no time in the future: {error}")
                 })?
                 .due_ms;
+            // A one-time job's cron would be worded as though it repeated.
+            let words = recurring
+                .then(|| crate::automations::schedule::cadence(&cron))
+                .flatten();
             let job = ScheduledJob {
                 id: new_id(schedule),
-                description: chat::schedule::describe(&cron),
+                description: words.unwrap_or_else(|| cron.clone()),
                 cron,
                 prompt,
                 recurring,

@@ -260,83 +260,6 @@ impl Fired {
     }
 }
 
-/// How often a five-field cron expression runs, in words, for its common
-/// shapes: `Every 10 minutes`, `Every day at 9:05 AM`, `Weekdays at 9:00
-/// AM`. Any other expression is given as it is.
-pub fn describe(cron: &str) -> String {
-    describe_common(cron).unwrap_or_else(|| cron.trim().to_owned())
-}
-
-fn describe_common(cron: &str) -> Option<String> {
-    let fields: Vec<&str> = cron.split_whitespace().collect();
-    let [minute, hour, day, month, weekday] = fields.as_slice() else {
-        return None;
-    };
-    let number = |field: &str, max: u32| field.parse::<u32>().ok().filter(|value| *value <= max);
-    let step = |field: &str| {
-        field
-            .strip_prefix("*/")
-            .and_then(|step| step.parse::<u32>().ok())
-    };
-    if (*day, *month) != ("*", "*") {
-        return None;
-    }
-    let clock = |hour: u32, minute: u32| {
-        let (twelve, half) = match hour {
-            0 => (12, "AM"),
-            1..=11 => (hour, "AM"),
-            12 => (12, "PM"),
-            _ => (hour - 12, "PM"),
-        };
-        format!("{twelve}:{minute:02} {half}")
-    };
-    match (*minute, *hour, *weekday) {
-        ("*", "*", "*") => Some("Every minute".into()),
-        (minute, "*", "*") if step(minute).is_some() => match step(minute)? {
-            0 => None,
-            1 => Some("Every minute".into()),
-            n => Some(format!("Every {n} minutes")),
-        },
-        (minute, "*", "*") => Some(match number(minute, 59)? {
-            0 => "Every hour".into(),
-            at => format!("Every hour at :{at:02}"),
-        }),
-        (minute, hour, "*") if step(hour).is_some() => {
-            let at = number(minute, 59)?;
-            let every = match step(hour)? {
-                0 => return None,
-                1 => "Every hour".to_owned(),
-                n => format!("Every {n} hours"),
-            };
-            Some(if at == 0 {
-                every
-            } else {
-                format!("{every} at :{at:02}")
-            })
-        }
-        (minute, hour, weekday) => {
-            let at = clock(number(hour, 23)?, number(minute, 59)?);
-            const DAYS: [&str; 7] = [
-                "Sunday",
-                "Monday",
-                "Tuesday",
-                "Wednesday",
-                "Thursday",
-                "Friday",
-                "Saturday",
-            ];
-            match weekday {
-                "*" => Some(format!("Every day at {at}")),
-                "1-5" => Some(format!("Weekdays at {at}")),
-                day => Some(format!(
-                    "Every {} at {at}",
-                    DAYS[number(day, 7)? as usize % 7]
-                )),
-            }
-        }
-    }
-}
-
 /// Prompts Claude Code resolves to its own autonomous-loop instructions.
 const AUTONOMOUS_PROMPTS: [&str; 2] = ["<<autonomous-loop>>", "<<autonomous-loop-dynamic>>"];
 
@@ -849,30 +772,6 @@ mod tests {
         // Another custom UUID is not one.
         let other = uuid::Builder::from_custom_bytes([7; 16]).into_uuid();
         assert_eq!(Fired::of_id(&other.to_string()), None);
-    }
-
-    #[test]
-    fn common_cron_shapes_read_in_words() {
-        for (cron, words) in [
-            ("* * * * *", "Every minute"),
-            ("*/1 * * * *", "Every minute"),
-            ("*/10 * * * *", "Every 10 minutes"),
-            ("0 * * * *", "Every hour"),
-            ("7 * * * *", "Every hour at :07"),
-            ("0 */2 * * *", "Every 2 hours"),
-            ("15 */3 * * *", "Every 3 hours at :15"),
-            ("5 9 * * *", "Every day at 9:05 AM"),
-            ("0 0 * * *", "Every day at 12:00 AM"),
-            ("30 13 * * 1-5", "Weekdays at 1:30 PM"),
-            ("0 12 * * 1", "Every Monday at 12:00 PM"),
-            ("0 12 * * 7", "Every Sunday at 12:00 PM"),
-            ("0 12 1 * *", "0 12 1 * *"),
-            ("*/0 * * * *", "*/0 * * * *"),
-            ("61 * * * *", "61 * * * *"),
-            ("1,2 * * * *", "1,2 * * * *"),
-        ] {
-            assert_eq!(describe(cron), words, "{cron}");
-        }
     }
 
     #[test]
