@@ -366,6 +366,56 @@ fn an_agent_goes_on_when_the_helper_that_reopens_it_is_killed() {
     work.assert_went_on();
 }
 
+/// Closed while the killed helper was still to be given up, the agent leaves
+/// that start to nobody. It doesn't keep the worktree from being deleted.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_killed_start_of_a_closed_agent_does_not_hold_its_worktree() {
+    if isolated_retained() {
+        return;
+    }
+    let mut work = AtWork::new();
+    let (arrived, release) = crate::host::chat::retained_actor::startup_install_fixture::arm_next();
+    work.courier = Some(mailbox::Courier::start(&work.host).unwrap());
+    work.lose_helper();
+    arrived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .unwrap();
+    work.owner = other_helper(Some(&work.owner));
+    work.lose_helper();
+    process(
+        &work.host,
+        Authority::default(),
+        Operation::Close(work.agent),
+    )
+    .unwrap();
+    release.send(()).unwrap();
+    eventually(
+        || work.host.lock().unwrap().chat_spawning.is_empty(),
+        "the killed start was never given up",
+    );
+    assert!(!work.host.lock().unwrap().native_actor_startups.is_empty());
+    let directory = registry(&work.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(work.agent)
+        .unwrap()
+        .spec
+        .target
+        .directory;
+    let worktree =
+        crate::host::worktree_removal::Reservation::install(&work.host, &directory).unwrap();
+    eventually(
+        || worktree.ensure_unoccupied(&work.host).is_ok(),
+        "the killed start still holds the worktree",
+    );
+    assert_nothing_held(&work.host, None);
+}
+
 /// As above, once it was installed but before its provider was ready.
 #[test]
 #[cfg_attr(
