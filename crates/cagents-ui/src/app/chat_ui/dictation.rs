@@ -2460,7 +2460,7 @@ mod tests {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.name_in_draft("@notes.md", super::super::completion::Kind::File);
         assert!(runtime.dictating());
-        assert_eq!(draft(&app, card), "Look at @notes.md ");
+        assert_eq!(draft(&app, card), "Look at @notes.md");
         hear(&mut app, final_text("again"));
         assert_eq!(draft(&app, card), "Look at @notes.md again");
         drop(app.handle_chat_ui(Action::DictationDiscard(target)));
