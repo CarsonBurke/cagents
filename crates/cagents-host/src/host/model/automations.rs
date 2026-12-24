@@ -1036,6 +1036,7 @@ impl Registry {
         }
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
+        tell_of_failed_start(&tx, &automation, &firing, now_ms)?;
         if pause && automation.execution_revision == firing.revision {
             automation_audit::record(
                 &tx,
@@ -1806,6 +1807,8 @@ impl Registry {
         let key = occurrence_key(revision, &trigger);
         // It waited for a precheck slot until it was too late to start.
         let no_slot = automation.definition.precheck.is_some() && precheck_slots_full(&tx)?;
+        // It could not have started in time either.
+        let overlaps = automation.active_firing.is_some();
         let firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -1820,14 +1823,18 @@ impl Registry {
             finished_ms: Some(now_ms),
             agent: None,
             run: None,
-            skip: Some(if no_slot {
+            skip: Some(if overlaps {
+                SkipReason::Overlap
+            } else if no_slot {
                 SkipReason::Capacity
             } else {
                 SkipReason::MissedDeadline
             }),
             diagnostic: Some(format!(
                 "{}Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
-                if no_slot {
+                if overlaps {
+                    "An earlier run was still active. "
+                } else if no_slot {
                     "All precheck slots were occupied. "
                 } else {
                     ""
@@ -1851,7 +1858,7 @@ impl Registry {
         )?;
         // Where the latest can still run, the reader has that run instead.
         if next.due_ms > now_ms {
-            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+            super::automation_sign_ins::missed(&tx, &firing, now_ms)?;
         }
         automation.next = Some(next);
         automation.updated_ms = now_ms;
@@ -2657,16 +2664,41 @@ fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), Stri
 /// Without settling its items in the steward queue, which a store going back
 /// to before the queue no longer has.
 fn write_automation_alone(tx: &Connection, automation: &Automation) -> Result<(), String> {
-    let last: Option<String> = tx.query_row("SELECT record FROM automation_firings WHERE automation=?1 ORDER BY created_ms DESC,id DESC LIMIT 1", [automation.id.to_string()], |row| row.get(0))
-        .optional().map_err(|error| error.to_string())?;
-    let last_state = last
-        .map(|record| decode::<Firing>(&record).map(|firing| firing.state))
-        .transpose()?;
+    let last_state = last_state(tx, automation)?;
     require_one_builtin(tx, automation)?;
     tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9,builtin=?10 WHERE id=?1 AND deleted_ms IS NULL",
         params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// How the run the list tells of stands: the newest under way, or else the
+/// newest there was. A time skipped because a run was under way says nothing
+/// that run doesn't, and would hide how it ends.
+fn last_state(tx: &Connection, automation: &Automation) -> Result<Option<FiringState>, String> {
+    let held = encode(&automation.held().collect::<Vec<_>>())?;
+    for which in [
+        "id IN (SELECT value FROM json_each(?2))",
+        "json_extract(record,'$.skip') IS NOT 'overlap'",
+        // Only the times skipped for a run are left once that is pruned.
+        "1",
+    ] {
+        let record: Option<String> = tx
+            .prepare_cached(&format!(
+                "SELECT record FROM automation_firings WHERE automation=?1 AND {which}
+                 AND ?2 IS NOT NULL ORDER BY created_ms DESC,id DESC LIMIT 1"
+            ))
+            .and_then(|mut query| {
+                query
+                    .query_row(params![automation.id.to_string(), held], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?;
+        if let Some(record) = record {
+            return decode::<Firing>(&record).map(|firing| Some(firing.state));
+        }
+    }
+    Ok(None)
 }
 
 fn builtin_key(automation: &Automation) -> Option<&str> {
@@ -3116,7 +3148,7 @@ impl Registry {
         if firing.state == FiringState::Skipped
             && matches!(firing.trigger, Trigger::Scheduled { .. })
         {
-            super::automation_sign_ins::skipped(&tx, &firing, now_ms)?;
+            super::automation_sign_ins::missed(&tx, &firing, now_ms)?;
         }
         if let Some(input) = input {
             tx.execute(
@@ -3294,6 +3326,7 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_firing(&tx, &firing)?;
         write_automation(&tx, &automation)?;
+        tell_of_failed_start(&tx, &automation, &firing, now_ms)?;
         if firing.state == FiringState::Interrupted {
             automation_audit::record(
                 &tx,
@@ -3891,6 +3924,28 @@ fn fail_unsent_run(
         if automation.reuse_agent == Some(agent.id) {
             automation.reuse_agent = None;
         }
+    }
+    Ok(())
+}
+
+/// Tells the reader of a scheduled run that failed with no agent to tell of
+/// it, as when its precheck timed out: its automation goes on, and may fail so
+/// each time. One that stopped at it is told of for that.
+fn tell_of_failed_start(
+    tx: &Transaction<'_>,
+    automation: &Automation,
+    firing: &Firing,
+    now_ms: u64,
+) -> Result<(), String> {
+    if automation.enabled
+        && firing.state == FiringState::Failed
+        && firing.run.is_none()
+        && matches!(
+            firing.trigger,
+            crate::automations::Trigger::Scheduled { .. }
+        )
+    {
+        super::automation_sign_ins::missed(tx, firing, now_ms)?;
     }
     Ok(())
 }

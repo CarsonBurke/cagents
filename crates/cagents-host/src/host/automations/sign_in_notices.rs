@@ -1,8 +1,9 @@
 //! Tells the reader, once, of a signed-out account that automations wait
-//! for, of what keeps an automation from starting its run, or of a run its
-//! schedule skipped. As with the other automation attention, nothing waits for the notification journal
-//! under the registry's lock, and what the journal hasn't confirmed is sent
-//! again after a restart.
+//! for, of what keeps an automation from starting its run, or of a scheduled
+//! run that was skipped or failed before it had an agent. As with the other
+//! automation attention, nothing waits for the notification journal under the
+//! registry's lock, and what the journal hasn't confirmed is sent again after
+//! a restart.
 use std::{
     sync::mpsc,
     time::{Duration, Instant},
@@ -12,7 +13,9 @@ use super::notifications::{RECEIPT_POLL, RETRY};
 use crate::{
     automations::SkipReason,
     host::{
-        agent_execution::SharedRegistry, model::automation_sign_ins::Untold, notifications::Handle,
+        agent_execution::SharedRegistry,
+        model::automation_sign_ins::{Missed, Untold},
+        notifications::Handle,
     },
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -23,6 +26,8 @@ const SIGNED_OUT: &str =
     "Its account is signed out. Sign in to it under Accounts, and it goes on by itself.";
 const REFUSED: &str =
     "Its run can't start. Open the run to see what stops it; it starts by itself once it can.";
+
+const FAILED: &str = "Its run failed before its agent started. Its history says why.";
 
 /// What a notice says of a run that was skipped for `reason`.
 fn skipped(reason: &SkipReason) -> &'static str {
@@ -150,7 +155,7 @@ fn event(untold: &Untold, name: &str) -> Event {
         destination: None,
         evidence: Evidence {
             key: untold.evidence_key(),
-            kind: if untold.skipped.is_some() {
+            kind: if untold.missed.is_some() {
                 Kind::Failed
             } else {
                 Kind::Waiting
@@ -158,8 +163,9 @@ fn event(untold: &Untold, name: &str) -> Event {
         },
         content: (!conversation.is_empty()).then(|| Content {
             conversation,
-            preview: presentation::plain_preview(match &untold.skipped {
-                Some(reason) => skipped(reason),
+            preview: presentation::plain_preview(match &untold.missed {
+                Some(Missed::Skipped(reason)) => skipped(reason),
+                Some(Missed::Failed) => FAILED,
                 None if untold.is_refused_start() => REFUSED,
                 None => SIGNED_OUT,
             }),

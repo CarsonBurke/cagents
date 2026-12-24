@@ -2105,12 +2105,23 @@ impl State {
         })
     }
     fn refresh_last_outcome(&mut self, firing: &Firing, newest_page: bool) {
+        // As the daemon lists it: a time skipped because a run was under way
+        // would hide how that run stands.
+        if firing.skip == Some(crate::automations::SkipReason::Overlap) {
+            return;
+        }
         let key = (firing.created_ms, firing.id);
         let known = self.last_firings.get(&firing.automation).copied();
         if known.is_some_and(|latest| key < latest) || (!newest_page && known != Some(key)) {
             return;
         }
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == firing.automation) {
+            // Nor does one that is over tell of an automation still at another.
+            if !firing.state.is_active()
+                && row.active_firing.is_some_and(|active| active != firing.id)
+            {
+                return;
+            }
             row.last_state = Some(firing.state);
             self.last_firings.insert(firing.automation, key);
             row.waiting = firing.waits_for().map(str::to_owned);
