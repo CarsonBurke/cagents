@@ -372,7 +372,10 @@ pub enum Action {
     StewardMenu(bool),
     Steward(steward_ui::Command),
     /// Why the steward queue couldn't be changed as asked here.
-    StewardFailed(String),
+    StewardFailed {
+        what: &'static str,
+        error: String,
+    },
     DismissMenu(bool),
     Discard {
         delete_worktree: bool,
@@ -413,7 +416,7 @@ impl Action {
                 | Self::Compared(_)
                 | Self::Rendered(..)
                 | Self::Sent(..)
-                | Self::StewardFailed(_)
+                | Self::StewardFailed { .. }
                 | Self::Discarded(..)
                 | Self::ChannelReady(_)
         )
@@ -423,7 +426,10 @@ impl Action {
     pub(super) fn answers_change(&self) -> bool {
         matches!(
             self,
-            Self::Sent(..) | Self::StewardFailed(_) | Self::Discarded(..) | Self::ChannelReady(_)
+            Self::Sent(..)
+                | Self::StewardFailed { .. }
+                | Self::Discarded(..)
+                | Self::ChannelReady(_)
         )
     }
 }
@@ -1142,11 +1148,8 @@ impl Page {
                 self.notice = None;
                 vec![Effect::Steward(command)]
             }
-            Action::StewardFailed(error) => {
-                self.notice = Some(format!(
-                    "The steward queue couldn’t be changed: {}",
-                    crate::design::failure_cause(&error)
-                ));
+            Action::StewardFailed { what, error } => {
+                self.notice = Some(format!("{what} {}", crate::design::failure_cause(&error)));
                 Vec::new()
             }
             Action::DismissMenu(open) => {
