@@ -81,6 +81,12 @@ fn serve() -> String {
                         "<title>leads</title><script>setTimeout(() => { location = '/broken'; }, 1500)\
                          </script>",
                     ),
+                    // Refuses whoever answers, and asks nothing more.
+                    "/closed" if known => ("401 Unauthorized", "<title>closed</title>"),
+                    "/closed" => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"closed\"",
+                        "<title>asks</title>",
+                    ),
                     "/private/bare" if !known => (
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"cagents says hello\"",
                         "",
@@ -91,8 +97,6 @@ fn serve() -> String {
                     ),
                     "/private/data" => ("200 OK", ""),
                     "/private/broken" => ("500 Internal Server Error", ""),
-                    // Refused after all, with nothing asked.
-                    "/private/closed" => ("401 Unauthorized", "<title>closed</title>"),
                     "/private/file" => (
                         "200 OK\r\nContent-Disposition: attachment; filename=\"a.bin\"",
                         "a file",
@@ -257,8 +261,8 @@ fn an_answer_that_is_refused_is_forgotten() {
     assert_eq!(asked(&host).kind, asks(false));
 }
 
-/// Signs in at `path`, whose server then opens no page or refuses without
-/// asking, and expects to be asked anew elsewhere there.
+/// Signs in at `path`, whose server then opens no page, and expects to be
+/// asked anew elsewhere there.
 fn forgotten_after(name: &str, path: &str) {
     let base = serve();
     let host = Host::start(name);
@@ -289,9 +293,21 @@ fn a_sign_in_for_a_page_that_never_comes_is_forgotten() {
     forgotten_after("sign-in-cut", "/private/cut");
 }
 
+/// Chromium drops the answer that was refused, but not one given before it.
 #[test]
-fn an_answer_refused_without_asking_again_is_forgotten() {
-    forgotten_after("sign-in-closed", "/private/closed");
+fn a_refusal_that_asks_nothing_more_forgets_an_earlier_answer() {
+    let base = serve();
+    let host = Host::start("sign-in-closed");
+    host.open(format!("{base}/private/"), None);
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "inside 200");
+    go(&host, format!("{base}/closed"));
+    sign_in(&host, &asked(&host), "engine");
+    opened(&host, "closed");
+    // Its title comes before it has loaded.
+    std::thread::sleep(Duration::from_secs(1));
+    go(&host, format!("{base}/private/"));
+    assert_eq!(asked(&host).kind, asks(false));
 }
 
 #[test]
