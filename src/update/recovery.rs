@@ -300,6 +300,13 @@ impl Census {
     pub(crate) fn digest(&self) -> Result<String, UpdateError> {
         Ok(sha256_hex(serde_json::to_vec(self)?))
     }
+    /// How conversation `id` was launched.
+    #[cfg(feature = "host")]
+    pub(super) fn chat_launch(&self, id: crate::model::TerminalId) -> Option<&crate::chat::Launch> {
+        let chat = self.chats.iter().find(|chat| chat.id == id)?;
+        Some(&chat.launch)
+    }
+
     pub fn load(path: &Path) -> Result<Self, UpdateError> {
         let census: Self = serde_json::from_slice(&read_private(path, JOB_STATE_LIMIT)?)?;
         census.validate()?;

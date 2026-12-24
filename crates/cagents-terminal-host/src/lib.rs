@@ -21,6 +21,7 @@ pub mod terminal {
     mod service_init;
     mod worker;
 
+    pub use worker::LastAgentHint;
     pub use worker::ParkedTerminalPromotion;
     #[cfg(any(test, feature = "test-support"))]
     pub use worker::RenderStreamFixture;

@@ -169,7 +169,12 @@ impl<'a> Lines<'a> {
         let deletes = self.model.absent[1] && removed.len() == old_lines.len();
         // A rename is a change of its own, which no selected line asks for.
         let name = if creates { path } else { old_path };
-        let mut patch = header(name, creates, deletes);
+        let mode = if self.model.executable[usize::from(creates)] {
+            "100755"
+        } else {
+            "100644"
+        };
+        let mut patch = header(name, mode, creates, deletes);
 
         // Blocks whose context would meet are one, as `git diff` writes them.
         let mut blocks: Vec<Range<usize>> = Vec::new();
@@ -303,13 +308,14 @@ fn write_block(patch: &mut String, lines: &[Edit<'_>], lead: usize, shift: &mut 
     }
 }
 
-fn header(path: &Path, creates: bool, deletes: bool) -> String {
+/// `mode` is that of the file that comes or goes.
+fn header(path: &Path, mode: &str, creates: bool, deletes: bool) -> String {
     let (old, new) = (named("a", path), named("b", path));
     let mut header = format!("diff --git {old} {new}\n");
     if creates {
-        header.push_str("new file mode 100644\n");
+        let _ = writeln!(header, "new file mode {mode}");
     } else if deletes {
-        header.push_str("deleted file mode 100644\n");
+        let _ = writeln!(header, "deleted file mode {mode}");
     }
     // Without the tab, a name with a space would end at it.
     let ended = |name: &str| {

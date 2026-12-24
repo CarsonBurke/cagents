@@ -88,6 +88,23 @@ pub(super) enum Standing {
     },
 }
 
+/// Whether `line`, found in `text` at `at`, is there as it was sent. One word,
+/// such as "yes", can also be part of another, as in "yesterday". More than a
+/// word isn't there by accident, and may have been written on from since.
+fn stands_alone(text: &str, at: usize, line: &str) -> bool {
+    // Scripts without cases, such as Chinese, don't set words apart.
+    let joins = |next: Option<char>| {
+        next.is_some_and(|next| next.is_lowercase() || next.is_uppercase() || next.is_numeric())
+    };
+    line.contains(char::is_whitespace)
+        || !joins(text[..at].chars().next_back()) && !joins(text[at + line.len()..].chars().next())
+}
+
+/// Said of a Stop for a turn that ended before the Stop arrived, while the
+/// agent's next one runs on.
+pub(super) const STOP_CAME_LATE: &str =
+    "That turn had already ended. Press Stop again to stop the next one.";
+
 impl Runtime {
     /// What the composer says now, if anything.
     pub(super) fn composer_note(&self) -> Option<&str> {
@@ -151,6 +168,23 @@ impl Runtime {
     pub(super) fn note_still_stopping(&mut self, note: impl Into<String>) {
         self.composer_notes.attempt = Some((note.into(), Answers::Stopping));
         self.composer_notes.insert = None;
+    }
+
+    /// Says that a Stop stopped nothing, until the draft changes or Stop is
+    /// pressed again.
+    pub(super) fn note_stop_came_late(&mut self) {
+        self.note_attempt(STOP_CAME_LATE);
+    }
+
+    /// Puts away what an earlier Stop had to say, now that another goes.
+    pub(super) fn forget_late_stop(&mut self) {
+        let attempt = &mut self.composer_notes.attempt;
+        if attempt
+            .as_ref()
+            .is_some_and(|(note, _)| note == STOP_CAME_LATE)
+        {
+            *attempt = None;
+        }
     }
 
     /// [`Self::note_attempt`] for a try that also started attachment
@@ -253,7 +287,10 @@ impl Runtime {
                 true
             } else {
                 let text = self.unsent_text();
-                sent.lines.iter().any(|line| text.contains(line.as_str()))
+                sent.lines.iter().any(|line| {
+                    text.match_indices(line.as_str())
+                        .any(|(at, _)| stands_alone(&text, at, line))
+                })
             }
         })
     }
@@ -265,7 +302,11 @@ impl Runtime {
             .sent
             .as_ref()
             .and_then(|sent| sent.lines.first())
-            .is_some_and(|line| self.unsent_text().trim_start().starts_with(line.as_str()))
+            .is_some_and(|line| {
+                let text = self.unsent_text();
+                let text = text.trim_start();
+                text.starts_with(line.as_str()) && stands_alone(text, 0, line)
+            })
     }
 
     /// The conversation shows the message, which has left the draft.

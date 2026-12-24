@@ -290,7 +290,8 @@ pub struct ShowArgs {
     /// Print a result whole rather than its last lines.
     #[arg(long, conflicts_with = "tail")]
     pub full: bool,
-    /// How many of a result's last lines to print.
+    /// How many of a result's last lines to print; pictures in earlier ones
+    /// are named too.
     #[arg(long, default_value_t = 20)]
     pub tail: usize,
 }

@@ -1,7 +1,7 @@
 use super::{
     super::{
         test_support::{a11y_nodes, button_bounds, laid_out},
-        tests::{chat_runtime, limited_automatic_chat},
+        tests::{chat_runtime, limited_automatic_chat, live_chat},
     },
     *,
 };
@@ -9,6 +9,7 @@ use crate::ui_controls::Calendar;
 use jiff::{Timestamp, tz::TimeZone};
 
 const NOW: &str = "2026-12-02T12:00:00Z";
+const NOW_MS: u64 = 1_796_212_800_000;
 /// At 15:30 that day.
 const RESET_MS: u64 = 1_796_225_400_000;
 
@@ -40,12 +41,13 @@ fn answer(app: &mut Cagents, target: Target, answer: Result<Vec<LimitWaitView>, 
     drop(app.handle_chat_ui(Action::LimitWaitRead(target, asked, answer)));
 }
 
-/// What the notice says at `now`, with the buttons it can be answered by.
+/// What the notice announces at `now`, with the names of the buttons it can be
+/// answered by.
 fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(String, Vec<String>)> {
     let mut view = app
         .chat_runtime(target)
         .unwrap()
-        .limit_wait_notice(&calendar(now))?;
+        .limit_wait_notice(None, &calendar(now))?;
     let renderer = crate::app::tests::headless_renderer();
     let (tree, node) = laid_out(&mut view, &renderer, iced::Size::new(width, 800.0));
     let accessible = view.as_widget().a11y_nodes(
@@ -65,7 +67,10 @@ fn notice(app: &Cagents, target: Target, now: &str, width: f32) -> Option<(Strin
                 "{label} fits {width} px: {bounds:?}"
             );
             buttons.push(label);
-        } else if let Some(text) = node.value().or(node.label()) {
+        } else if node.live().is_some()
+            && let Some(text) = node.value().or(node.label())
+        {
+            // A button's own text is no part of what the notice announces.
             words.push(text.to_owned());
         }
     }
@@ -137,7 +142,7 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
         (
             with(LimitWaitState::Overdue),
             "2026-12-03T17:00:00Z",
-            "Usage came back yesterday at 15:30, so this chat waits for you to start it.",
+            "Usage came back yesterday at 15:30. This chat waits for you to start it.",
             &["Start now"],
         ),
         (
@@ -190,4 +195,171 @@ fn a_press_is_answered_before_an_older_question() {
     let (words, buttons) = notice(&app, target, NOW, 700.0).unwrap();
     assert!(words.contains(refusal), "{words}");
     assert_eq!(buttons, ["Try now", "Don’t continue"]);
+}
+
+const REPORT: &str = "You've hit your weekly limit · resets Dec 2, 3:30pm (UTC)";
+
+fn said_item(id: &str, role: chat::Role, text: &str) -> Arc<chat::Item> {
+    Arc::new(chat::Item {
+        id: id.into(),
+        role,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: chat::Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    })
+}
+
+/// The turn of a chat on screen ends at [`NOW`] on a usage limit, which its
+/// agent also says.
+fn stopped_by_limit(app: &mut Cagents, target: Target) {
+    // A chat nobody sees works out no notices.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    let handle = runtime.handle().unwrap().clone();
+    super::super::tests::publish(app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = Some(NOW_MS);
+        snapshot.error = Some(REPORT.into());
+        snapshot.items = vec![
+            said_item("ask", chat::Role::User, "Carry on"),
+            said_item("answer", chat::Role::Assistant, REPORT),
+        ];
+    });
+}
+
+fn notices(app: &Cagents, target: Target) -> usize {
+    let runtime = chat_runtime(app, target.card);
+    runtime
+        .turns
+        .iter()
+        .map(|turn| runtime.placed_turn_notices(turn).len())
+        .sum()
+}
+
+/// The limit is said once: by the line above the composer while the daemon
+/// waits, else by the transcript, and never also as the agent's answer.
+#[test]
+fn a_limit_is_said_in_one_place() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    stopped_by_limit(&mut app, target);
+    let runtime = chat_runtime(&app, target.card);
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    assert!(
+        runtime.failure_ui.item("answer").is_some(),
+        "the agent's own line is part of the notice"
+    );
+    assert_eq!(notices(&app, target), 1);
+
+    let waiting = LimitWaitView {
+        own: true,
+        ..view(&app, target)
+    };
+    answer(&mut app, target, Ok(vec![waiting]));
+    assert_eq!(notices(&app, target), 0);
+    assert!(
+        chat_runtime(&app, target.card).failure_closes(),
+        "nor does a caption say it a second time"
+    );
+    let (words, buttons) = notice(&app, target, NOW, 320.0).unwrap();
+    assert_eq!(
+        words,
+        "Work has reached its weekly limit. Continues by itself today at 15:30, when it resets."
+    );
+    assert_eq!(
+        buttons,
+        [
+            "Try now",
+            "Don’t continue",
+            "Show technical details for Codex weekly limit reached"
+        ]
+    );
+
+    drop(app.ask_limit_wait(target));
+    answer(&mut app, target, Ok(Vec::new()));
+    assert_eq!(notices(&app, target), 1);
+}
+
+/// What the provider said of its reset is repeated only while it is still to
+/// come, with advice that fits.
+#[test]
+fn a_reset_that_passed_is_not_shown_as_still_to_come() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    stopped_by_limit(&mut app, target);
+    let runtime = chat_runtime(&app, target.card);
+    let incident = &runtime.failure_ui.incidents[0];
+    runtime.limit_ways.replace(Ways {
+        another_account: true,
+        ..Ways::default()
+    });
+    let words = |now| runtime.limit_words(incident, &calendar(now));
+    assert_eq!(
+        words(NOW),
+        (
+            "Codex weekly limit reached · resets today at 15:30".to_owned(),
+            "Wait until it resets, or start a new chat on another account."
+        )
+    );
+    assert_eq!(
+        words("2026-12-02T15:31:00Z"),
+        (
+            "Codex weekly limit reached".to_owned(),
+            "Its reset time has passed. Send a message to try again."
+        )
+    );
+}
+
+/// Another account is suggested only to someone who has one.
+#[test]
+fn a_limit_on_the_only_account_suggests_no_other() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    stopped_by_limit(&mut app, target);
+    assert!(
+        app.limit_ways(chat_runtime(&app, target.card))
+            .another_account
+    );
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("only-account"));
+    let target = chat_runtime(&app, card).target;
+    stopped_by_limit(&mut app, target);
+    let ways = app.limit_ways(chat_runtime(&app, card));
+    assert_eq!(ways, Ways::default());
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.limit_ways.replace(ways);
+    for (named, advice) in [
+        (None, "Wait until it resets."),
+        (Some("Codex weekly limit reached"), "Try again later."),
+    ] {
+        if let Some(summary) = named {
+            runtime.failure_ui.incidents[0].summary = summary.into();
+        }
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(runtime.limit_words(incident, &calendar(NOW)).1, advice);
+    }
+}
+
+/// The daemon not knowing the reset doesn't have the line deny what the
+/// provider said, unless that has passed.
+#[test]
+fn the_line_says_a_reset_only_the_provider_named() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let target = asked(&mut app);
+    stopped_by_limit(&mut app, target);
+    let unknown = LimitWaitView {
+        own: true,
+        until_ms: None,
+        ..view(&app, target)
+    };
+    answer(&mut app, target, Ok(vec![unknown]));
+    let (words, _) = notice(&app, target, NOW, 700.0).unwrap();
+    assert!(words.contains("It should reset today at 15:30."), "{words}");
+    let (words, _) = notice(&app, target, "2026-12-02T15:31:00Z", 700.0).unwrap();
+    assert!(words.contains("When it resets isn’t known"), "{words}");
 }

@@ -9,11 +9,12 @@ use std::{
     time::Duration,
 };
 
-use super::own::Commit;
+use super::own::{Commit, Log};
 use crate::{
     repository::{
-        CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
-        StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
+        CancellationToken, GitParseError, Oid, ProcessExecutor, ProcessFailureKind,
+        RepositoryError, RepositoryService, StatusSnapshot, nul_terminated_lines, parse_numstat,
+        parse_status,
     },
     work::{Size, first_sentence},
 };
@@ -95,6 +96,10 @@ const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
 /// is all subject.
 const SUBJECT_CHARS: usize = 240;
 
+/// How many times reading commits may fail before those still unread wait for
+/// the next read: enough to find three bad heads among several hundred.
+const MOST_FAILURES: usize = 32;
+
 /// How long comparing one branch's trees may take. Others wait for it.
 const SIZE_WITHIN: Duration = Duration::from_secs(30);
 
@@ -172,6 +177,18 @@ fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
         remaining = rest;
         Some(batch)
     })
+}
+
+fn names(heads: &[OsString]) -> impl Iterator<Item = String> {
+    heads.iter().map(|head| head.to_string_lossy().into_owned())
+}
+
+/// Whether a read that failed so would fail for fewer heads as well, or take
+/// as long again to.
+fn waits_for_later(error: &RepositoryError) -> bool {
+    matches!(error, RepositoryError::Process(failure)
+        if !matches!(failure.kind, ProcessFailureKind::Exit | ProcessFailureKind::OutputLimit)
+            || failure.signal.is_some())
 }
 
 pub(super) struct Census<'a, E> {
@@ -271,39 +288,79 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
 
     /// Every commit one of `heads` reaches and `base` doesn't, in as few
     /// processes as the argument budget allows. A head that is not here is
-    /// passed over.
+    /// passed over, and one Git fails on, such as for a damaged commit or too
+    /// many long messages, costs only itself its answer. It fails when no
+    /// head could be read.
     pub(super) fn commits_beyond(
         &self,
         repository: &Path,
         base: &str,
         heads: &[&str],
         cancellation: &CancellationToken,
-    ) -> Result<Vec<(String, Commit)>, RepositoryError> {
-        let heads = heads.iter().map(OsString::from).collect::<Vec<_>>();
-        let mut commits = Vec::new();
-        for batch in ref_batches(&heads) {
-            commits.extend(
-                self.git
-                    .query(
-                        repository,
-                        [
-                            "log",
-                            "--ignore-missing",
-                            "--no-show-signature",
-                            "--encoding=UTF-8",
-                            &format!("--format={COMMIT_FORMAT}"),
-                            &format!("^{base}"),
-                        ]
-                        .into_iter()
-                        .map(OsString::from)
-                        .chain(batch.iter().cloned())
-                        .chain(["--".into()]),
-                    )
-                    .local_objects()
-                    .parse(cancellation, parse_commits)?,
-            );
+    ) -> Result<Log, RepositoryError> {
+        let refs = heads.iter().map(OsString::from).collect::<Vec<_>>();
+        let mut waiting = ref_batches(&refs).collect::<Vec<_>>();
+        let mut log = Log::default();
+        let mut failed = None;
+        let mut failures = 0;
+        while let Some(batch) = waiting.pop() {
+            let error = match self.log_beyond(repository, base, batch, cancellation) {
+                Ok(read) => {
+                    log.commits.extend(read);
+                    continue;
+                }
+                Err(error) => error,
+            };
+            failures += 1;
+            if waits_for_later(&error) || cancellation.is_cancelled() {
+                waiting.push(batch);
+                failed = Some(error);
+                break;
+            }
+            if batch.len() > 1 && failures < MOST_FAILURES {
+                let (first, rest) = batch.split_at(batch.len() / 2);
+                waiting.extend([rest, first]);
+            } else {
+                log.unread.extend(names(batch));
+                failed = Some(error);
+            }
         }
-        Ok(commits)
+        log.unread.extend(waiting.into_iter().flat_map(names));
+        match failed {
+            Some(error) if log.unread.len() == refs.len() => Err(error),
+            Some(error) => {
+                tracing::debug!(%error, heads = log.unread.len(), "the commits of some branches could not be read");
+                Ok(log)
+            }
+            None => Ok(log),
+        }
+    }
+
+    fn log_beyond(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[OsString],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Commit)>, RepositoryError> {
+        self.git
+            .query(
+                repository,
+                [
+                    "log",
+                    "--ignore-missing",
+                    "--no-show-signature",
+                    "--encoding=UTF-8",
+                    &format!("--format={COMMIT_FORMAT}"),
+                    &format!("^{base}"),
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .chain(heads.iter().cloned())
+                .chain(["--".into()]),
+            )
+            .local_objects()
+            .parse(cancellation, parse_commits)
     }
 
     /// What the commits `head` has and `base` lacks change together. A
@@ -710,6 +767,7 @@ mod tests {
         let commits = census
             .commits_beyond(root, &base, &[&head, A], &cancellation)
             .unwrap()
+            .commits
             .into_iter()
             .collect::<BTreeMap<_, _>>();
         assert_eq!(
@@ -738,6 +796,59 @@ mod tests {
         assert_eq!(size(&head).unwrap(), size(&second).unwrap());
         assert_eq!(size(&base).unwrap(), Size::default());
         assert!(size(A).is_err());
+    }
+
+    #[test]
+    fn a_damaged_branch_costs_no_other_its_commits() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=me@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let commit = |subject: &str| {
+            git(&["commit", "-q", "--allow-empty", "-m", subject]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q"]);
+        let base = commit("base");
+        let heads = ["a", "b", "c", "d", "e"].map(|branch| {
+            git(&["switch", "-q", "-c", branch, &base]);
+            let first = commit(&format!("first of {branch}"));
+            (first, commit(&format!("second of {branch}")))
+        });
+        let (lost, damaged) = &heads[2];
+        let (directory, file) = lost.split_at(2);
+        fs::remove_file(root.join(".git/objects").join(directory).join(file)).unwrap();
+
+        let service = RepositoryService::system("git");
+        let census = Census::new(&service);
+        let read =
+            |heads: &[&str]| census.commits_beyond(root, &base, heads, &CancellationToken::new());
+        let all = heads.each_ref().map(|(_, head)| head.as_str());
+        let log = read(&all).unwrap();
+        assert_eq!(log.unread, std::slice::from_ref(damaged));
+        let found = log
+            .commits
+            .iter()
+            .map(|(_, commit)| commit.subject.as_str())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(found.len(), 8, "{found:?}");
+        assert!(found.contains("first of a") && found.contains("second of e"));
+        assert!(read(&[damaged]).is_err());
     }
 
     #[test]

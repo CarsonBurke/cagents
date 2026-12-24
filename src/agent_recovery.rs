@@ -2102,12 +2102,15 @@ pub struct ForegroundObservation {
 /// Every node stats, reads `cmdline`, resolves `cwd`, reads up to 128 KiB of
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
+///
+/// Last comes whether every process there could be read and none is an agent,
+/// which an observation without one doesn't say.
 #[cfg(feature = "host")]
 pub fn foreground_observation(
     pid: libc::pid_t,
     base: &LaunchRecipe,
     reports: &[reports::Report],
-) -> (ForegroundObservation, Option<HintSource>) {
+) -> (ForegroundObservation, Option<HintSource>, bool) {
     let Some(group) = foreground_group(pid) else {
         return Default::default();
     };
@@ -2124,12 +2127,14 @@ pub fn foreground_observation(
     );
     let (hint, reported_session) = evidence.hint.resolve().ok().flatten().unwrap_or_default();
     let source = hint.as_ref().and(evidence.hint_source);
+    let agent = evidence.agent.resolve();
+    let no_agent = matches!(agent, Ok(None));
     let observation = ForegroundObservation {
         hint,
-        agent: evidence.agent.resolve().ok().flatten(),
+        agent: agent.ok().flatten(),
         reported_session,
     };
-    (observation, source)
+    (observation, source, no_agent)
 }
 
 /// The environment that decides which permission mode an agent CLI runs in,

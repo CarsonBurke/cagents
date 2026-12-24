@@ -580,6 +580,11 @@ fn fetch_captured_head<E: ProcessExecutor>(
         .fetch_url
         .as_ref()
         .ok_or("PR remote has no fetch URL")?;
+    let source = if plan.request.head_branch_deleted {
+        plan.request.expected_head.as_str().to_owned()
+    } else {
+        plan.request.head_branch.full_ref()
+    };
     // A synthetic remote carries the captured RAW endpoint in environment
     // configuration. Git applies its usual URL rewrite once, while neither a
     // credential-bearing URL nor a rewritten secret enters process argv.
@@ -594,7 +599,7 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
-            format!("+{}:{private_ref}", plan.request.head_branch.full_ref()).into(),
+            format!("+{source}:{private_ref}").into(),
         ])
         .env("GIT_CONFIG_COUNT", (count + 1).to_string())
         .env(

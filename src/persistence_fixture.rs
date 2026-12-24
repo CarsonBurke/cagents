@@ -9,6 +9,8 @@
 #[cfg(any(feature = "ui", test))]
 #[path = "../crates/cagents-window-store/src/persistence/chat_terminal_handoff.rs"]
 mod chat_terminal_handoff;
+#[path = "../crates/cagents-window-store/src/persistence/held_queue.rs"]
+mod held_queue;
 #[path = "../crates/cagents-window-store/src/persistence/load.rs"]
 mod load;
 #[path = "../crates/cagents-window-store/src/persistence/project_owners.rs"]

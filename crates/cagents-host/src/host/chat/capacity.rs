@@ -446,12 +446,33 @@ fn make_room(host: &SharedHost) -> bool {
     spares.into_iter().any(|spare| stop_spare(host, spare))
 }
 
+/// Asks an idle actor to stop at the generation the daemon last heard, and once
+/// more if only that was out of date: text and items reach the daemon without
+/// an announcement, and a refusal is what tells it of them. The actor still
+/// decides whether it is idle. After another turn the caller's reasons for
+/// choosing this chat no longer hold, so it is not asked again.
+fn ask_while_idle(
+    handle: &Handle,
+    generation: u64,
+    ask: impl Fn(u64) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let finished_at = handle.finished_at();
+    if ask(generation)? {
+        return Ok(true);
+    }
+    let current = handle.resident_generation();
+    if current == generation || handle.finished_at() != finished_at {
+        return Ok(false);
+    }
+    ask(current)
+}
+
 /// Stops one candidate under a teardown fence, after checking again that it
 /// is the same attachment, still qualifies and still owes nothing. Its
 /// agent's start gate keeps a prompt from being sent to it meanwhile; one
 /// already starting is left alone rather than waited for, since its start
-/// may itself be making room. The actor refuses unless it is idle at the
-/// generation read here.
+/// may itself be making room. The actor refuses unless it is idle, as
+/// [`ask_while_idle`] says.
 fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     let gate = candidate
         .agent
@@ -502,7 +523,9 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
             return false;
         }
     };
-    let stopped = candidate.handle.try_stop_if_idle(generation, detached);
+    let stopped = ask_while_idle(&candidate.handle, generation, |generation| {
+        candidate.handle.try_stop_if_idle(generation, detached)
+    });
     if stopped.is_err() {
         stopping.defer_until_settled();
     } else {

@@ -528,8 +528,10 @@ reconciled on refresh. The cache retains up to 32 recent reviews within a
   discussion counts; the viewed progress stays visible above the list.
 - One pane serves each repository, and a restored pane reopens its pull request,
   at the file you left it on, once GitHub has been read.
-- Settings → Browser & links → **Open pull requests in** switches rows back to plain
-  links.
+- **Open pull request** in a worktree's menu opens that worktree's pull request
+  here.
+- Settings → Browser & links → **Open pull requests in** switches rows and that
+  menu back to plain links.
 
 The header names the pull request and holds its whole-PR controls; the title,
 author, and branches read in full beneath it, with the viewed progress beside
@@ -594,6 +596,11 @@ GitHub.
 
 Only you can merge this way. cagents never merges by itself, and it refuses
 agents, whatever their permissions, on this computer and on linked ones.
+
+From your phone, open the pull request under **Work** and press **Merge…**. It
+asks the same question and follows the same rules. A phone you paired before it
+could merge has to be allowed first: press **Allow…** beside it in the phone
+menu.
 
 ### Work on a pull request's code
 
@@ -960,6 +967,21 @@ sessions did, and `forge_error` says why GitHub could not be asked. When GitHub
 never said which pull request it is, sessions that worked on it can be missing,
 which `holders_incomplete` marks.
 
+### A chat goes on when its agents finish
+
+A chat that started agents with cagents can end its turn and carries on by itself
+when they finish, fail or ask it something. You don't have to tell it. Ends that
+come close together come as one message from cagents, which also says how many
+agents haven't finished. This works after an update or a restart too, and uses
+your allowance as any turn does.
+
+A chat you stopped stays stopped until you write to it, press **Send now** or have
+it go on after a usage limit, and is then told what ended in the last seven days.
+One you closed stays closed, and opening it again just to read it sets nothing off:
+it too waits until you write. A chat whose last turn failed isn't told either, until
+you take it up again. While a chat asks you something, or a message of yours waits
+in it, the news waits as well. At a usage limit it comes once the chat can go on.
+
 ### Problems go back to the agent
 
 When a pull request you handed over conflicts with its base branch, fails a check
@@ -985,16 +1007,16 @@ turn:
   who can push to the repository.
 
 An agent hears of a problem once at each commit. After two tries at the same
-problem, or six messages about one pull request within 24 hours, it needs you.
-A message of yours waiting for the agent goes first, and so does a question it
+problem, or six messages about one pull request within 24 hours, it needs you. A
+message of yours waiting for the agent goes first, and so does a question it
 asked you. An agent at its usage limit is told once the limit is over. One you
-closed is left as it is, and one that runs in a terminal is never told. One you
-stopped is left until it works again, as when you write to it, and so are the
-agents it started. A message cagents left it that it had not begun on when you
-stopped it is never given to it, and still counts as sent. When cagents
-can't tell for certain which agent a pull request belongs to, it tells nobody.
-Each computer counts its own messages, so two computers with agents on the same
-pull request can each send that many.
+closed is left as it is, also once you open it again, until you write to it, and
+one that runs in a terminal is never told. One you stopped is left until it works
+again, as when you write to it, and so are the agents it started. A message
+cagents left it that it had not begun on when you stopped it is never given to
+it, and still counts as sent. When cagents can't tell for certain which agent a
+pull request belongs to, it tells nobody. Each computer counts its own messages,
+so two computers with agents on the same pull request can each send that many.
 
 The Work board and `cagents work` say with the pull request how it stands, such as
 "Sent back to its agent" or "Needs you: `test` still fails after two tries". Where
@@ -2066,10 +2088,12 @@ removed but not taken back.
 **Stop** also takes back everything waiting, so nothing you wrote before it
 starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. What you write
-after pressing it goes once the turn has stopped. When the turn is stopped from
-another window, your phone or the command line, the messages stay in the queue
-and read **Waiting for you**. **Send now** sends them, and so does the next
-message you send. A turn that ends by itself sends the queue as usual.
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
+or the command line, the messages stay in the queue. They read **Waits for you
+after the stop** while it stops and **Waiting for you** once it has. **Send
+now** sends them then, and so does the next message you send, also one written
+while the turn is stopping. A turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 

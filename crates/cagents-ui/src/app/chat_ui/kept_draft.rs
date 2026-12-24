@@ -135,8 +135,8 @@ impl Cagents {
                 format!("{}\n{text}", held.text)
             };
         }
-        // Prompts an update held, saved for this pane before it reopened
-        // and not yet sent, are kept as what was written first.
+        // Prompts saved for this pane before it reopened and not yet sent
+        // are kept as what was written first.
         if let Some(held) = self.chat_ui.held_for_update.get(&card) {
             let written = held.iter().map(|prompt| prompt.text.as_str());
             text = written
@@ -826,6 +826,7 @@ impl Cagents {
         if let Some(CardRuntime::Chat(_)) = self.cards.get(&closed) {
             self.stash_unsent_chat(closed);
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&closed) {
+                runtime.followups.clear();
                 runtime.replace_draft(text_editor::Content::new());
                 runtime.replace_attachments(Vec::new());
                 runtime.commands.forget_unconfirmed();
@@ -837,6 +838,7 @@ impl Cagents {
             || self.chat_ui.waiting.contains_key(&closed)
             || self.chat_ui.restored_queues.contains_key(&closed)
             || self.chat_ui.sending_on_close.contains_key(&closed)
+            || self.chat_ui.held_for_update.contains_key(&closed)
     }
 
     /// Gives `card` the unsent draft `source` holds without a runtime.
@@ -1496,6 +1498,26 @@ mod tests {
         assert_eq!(runtime.composer_note(), None);
         assert!(!runtime.may_have_arrived());
         assert!(app.persistent_workspace().chat_drafts_sending.is_empty());
+    }
+
+    /// A message of one word isn't still there because another word has it in
+    /// it. Written on from, it is.
+    #[test]
+    fn a_short_message_is_not_found_inside_another_word() {
+        let project = tempfile::tempdir().unwrap();
+        let (mut app, card) = reopen_in_doubt(project.path());
+        let target = chat_runtime(&app, card).target;
+        let mut doubt = |after: &str| {
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.replace_draft(text_editor::Content::with_text("yes"));
+            runtime.note_may_have_arrived(true);
+            runtime.replace_draft(text_editor::Content::with_text(after));
+            (runtime.may_have_arrived(), runtime.begins_with_maybe_sent())
+        };
+        assert_eq!(doubt("yesterday it passed"), (false, false));
+        assert_eq!(doubt("the eyes"), (false, false));
+        assert_eq!(doubt("yesterday I said yes."), (true, false));
+        assert_eq!(doubt("yes, and the seed too"), (true, true));
     }
 
     /// Writing more below a message that may have arrived neither ends its

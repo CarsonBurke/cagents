@@ -116,12 +116,10 @@ pub enum Request {
         channel: ChannelId,
         surface: cagents::agent_execution::Surface,
         provider: String,
-        permission_mode: Option<String>,
-        model: Option<String>,
-        reasoning: Option<String>,
-        account: Option<String>,
+        choices: Choices,
         prompt: String,
         idempotency_key: String,
+        attached: Option<Attached>,
     },
     SearchHistory(history::Query),
     ReopenConversation(TerminalId),
@@ -168,47 +166,38 @@ impl Request {
                 account,
                 prompt,
                 idempotency_key,
-            } => (|| {
-                if uuid::Uuid::parse_str(&idempotency_key).is_err() {
-                    return Err(bad_request(
-                        "Start the agent with a UUID as its idempotency key.",
-                    ));
-                }
-                if prompt.trim().is_empty() {
-                    return Err(bad_request("Write the agent's first message."));
-                }
-                if model
-                    .as_deref()
-                    .is_some_and(|model| model.trim().is_empty() || model != model.trim())
-                {
-                    return Err(bad_request("Name the model by its ID."));
-                }
-                if reasoning
-                    .as_deref()
-                    .is_some_and(|effort| !valid_reasoning_effort(effort))
-                {
-                    return Err(bad_request("Name the reasoning effort as the agent does."));
-                }
-                Ok(Self::StartSession {
-                    channel: channel_id(&channel)?,
-                    surface: match surface {
-                        api::Surface::Chat => cagents::agent_execution::Surface::Chat,
-                        api::Surface::Terminal => cagents::agent_execution::Surface::Terminal,
-                        api::Surface::Unknown => {
-                            return Err(bad_request(
-                                "This computer's cagents can't start an agent there; update it.",
-                            ));
-                        }
-                    },
-                    provider,
+            } => started(
+                &channel,
+                surface,
+                provider,
+                Choices {
                     permission_mode,
                     model,
                     reasoning,
                     account,
-                    prompt,
-                    idempotency_key,
+                },
+                prompt,
+                idempotency_key,
+                None,
+            ),
+            api::Call::StartAttached(start) => {
+                Attached::of(start.images, start.files, &start.prompt).and_then(|attached| {
+                    started(
+                        &start.channel,
+                        api::Surface::Chat,
+                        start.provider,
+                        Choices {
+                            permission_mode: start.permission_mode,
+                            model: start.model,
+                            reasoning: start.reasoning,
+                            account: start.account,
+                        },
+                        start.prompt,
+                        start.idempotency_key,
+                        Some(attached),
+                    )
                 })
-            })(),
+            }
             api::Call::SearchHistory {
                 query,
                 project,
@@ -226,6 +215,19 @@ impl Request {
                 .map(Self::ResumeConversation),
             _ => return None,
         })
+    }
+
+    /// Takes the staged files it names, so that nothing else sends them. One
+    /// that isn't there matters only if the agent hasn't started yet.
+    pub fn take_files(&mut self, staged: &super::files::Files) {
+        if let Self::StartSession {
+            attached: Some(attached),
+            ..
+        } = self
+            && !attached.uploads.is_empty()
+        {
+            attached.files = staged.take(&attached.uploads);
+        }
     }
 
     /// Whether it changes the computer; reading the options or the histories
@@ -313,12 +315,10 @@ impl Request {
                 channel,
                 surface,
                 provider,
-                permission_mode,
-                model,
-                reasoning,
-                account,
+                choices,
                 prompt,
                 idempotency_key,
+                attached,
             } => {
                 let workspace = read_model(control)?;
                 let (project, directory) = channel_home(&workspace, channel)?;
@@ -339,20 +339,161 @@ impl Request {
                     channel,
                     surface,
                     &provider,
-                    Choices {
-                        permission_mode,
-                        model,
-                        reasoning,
-                        account,
-                    },
+                    choices,
                     prompt,
                     idempotency_key,
                 )?;
-                start(control, submit)
+                match attached {
+                    None => accept(control, submit),
+                    Some(attached) => attached.start(control, submit),
+                }
+                .map(|accepted| Done::started(&accepted.agent))
             }
             Self::SearchHistory(query) => history::search(control, query),
             Self::ReopenConversation(session) => history::reopen(control, session),
             Self::ResumeConversation(resume) => history::resume(control, resume),
+        }
+    }
+}
+
+/// A `session.start`, or with `attached` a `session.start_attached`, whose
+/// parameters fit on their own.
+fn started(
+    channel: &str,
+    surface: api::Surface,
+    provider: String,
+    choices: Choices,
+    prompt: String,
+    idempotency_key: String,
+    attached: Option<Attached>,
+) -> Result<Request, api::Error> {
+    if uuid::Uuid::parse_str(&idempotency_key).is_err() {
+        return Err(bad_request(
+            "Start the agent with a UUID as its idempotency key.",
+        ));
+    }
+    if prompt.trim().is_empty() {
+        return Err(bad_request("Write the agent's first message."));
+    }
+    if choices
+        .model
+        .as_deref()
+        .is_some_and(|model| model.trim().is_empty() || model != model.trim())
+    {
+        return Err(bad_request("Name the model by its ID."));
+    }
+    if choices
+        .reasoning
+        .as_deref()
+        .is_some_and(|effort| !valid_reasoning_effort(effort))
+    {
+        return Err(bad_request(
+            "Name the reasoning effort as the agent does.",
+        ));
+    }
+    Ok(Request::StartSession {
+        channel: channel_id(channel)?,
+        surface: match surface {
+            api::Surface::Chat => cagents::agent_execution::Surface::Chat,
+            api::Surface::Terminal => cagents::agent_execution::Surface::Terminal,
+            api::Surface::Unknown => {
+                return Err(bad_request(
+                    "This computer's cagents can't start an agent there; update it.",
+                ));
+            }
+        },
+        provider,
+        choices,
+        prompt,
+        idempotency_key,
+        attached,
+    })
+}
+
+/// What a new agent's first message carries.
+#[derive(Debug)]
+pub struct Attached {
+    images: Vec<api::ImageUpload>,
+    /// The staged files, as the phone names them.
+    uploads: Vec<String>,
+    /// Those files, once [`Request::take_files`] looked for them.
+    files: Result<super::files::Taken, api::Error>,
+}
+
+impl Attached {
+    fn of(
+        images: Vec<api::ImageUpload>,
+        uploads: Vec<String>,
+        prompt: &str,
+    ) -> Result<Self, api::Error> {
+        if (images.is_empty() && uploads.is_empty())
+            || images.len() > api::MAX_UPLOAD_IMAGES
+            || uploads.len() > api::MAX_UPLOAD_FILES
+        {
+            return Err(bad_request(&format!(
+                "Attach up to {} images and {} files to the first message.",
+                api::MAX_UPLOAD_IMAGES,
+                api::MAX_UPLOAD_FILES
+            )));
+        }
+        if prompt.len() > api::MAX_IMAGE_TEXT_BYTES
+            || images
+                .iter()
+                .any(|image| image.name.len() > api::MAX_IMAGE_NAME_BYTES)
+        {
+            return Err(bad_request("The message or an image name is too long."));
+        }
+        Ok(Self {
+            images,
+            uploads,
+            files: Ok(super::files::Taken::default()),
+        })
+    }
+
+    /// Has the daemon accept `submit` with these. A repeat of a start whose
+    /// answer was lost stores nothing again and needs no file: the first one
+    /// has them.
+    fn start(self, control: &mut ControlClient, submit: Submit) -> Result<Accepted, api::Error> {
+        let key = submit.idempotency_key.clone();
+        match control
+            .agent(Authority::default(), Operation::Submitted(key))
+            .map_err(not_done)?
+        {
+            Reply::Submitted(None) => {}
+            // The daemon compares it with the start it has.
+            Reply::Submitted(Some(_)) => return accept(control, submit),
+            _ => {
+                return Err(error(
+                    api::ErrorCode::Unavailable,
+                    "Couldn't find out whether the agent was started already.",
+                ));
+            }
+        }
+        if !control.starts_attached() {
+            return Err(error(
+                api::ErrorCode::Unavailable,
+                "Update cagents on the computer to attach files to a new chat.",
+            ));
+        }
+        let files = self.files?;
+        let mut attachments = super::details::store_images(&self.images)?;
+        attachments.extend(files.attachments());
+        let sent = files.sent();
+        match control.start_attached(Authority::default(), submit, attachments) {
+            Ok(accepted) => {
+                sent.delivered();
+                Ok(accepted)
+            }
+            Err(failure) => {
+                // One that may have started its agent has the files.
+                if matches!(
+                    failure,
+                    ControlError::NotSent(_) | ControlError::Remote { .. }
+                ) {
+                    sent.refused();
+                }
+                Err(not_accepted(failure))
+            }
         }
     }
 }
@@ -1190,6 +1331,7 @@ fn channel_home(
 
 /// What the phone chose for a new agent, each absent to leave it to the
 /// provider.
+#[derive(Debug)]
 pub struct Choices {
     pub permission_mode: Option<String>,
     pub model: Option<String>,
@@ -1332,10 +1474,6 @@ fn submission(
 /// start used.
 const DIFFERENT_START: &str = "idempotency key already identifies a different agent request";
 
-fn start(control: &mut ControlClient, submit: Submit) -> Result<Done, api::Error> {
-    accept(control, submit).map(|accepted| Done::started(&accepted.agent))
-}
-
 /// Has the daemon accept a start, which it carries out after it answers.
 pub(super) fn accept(control: &mut ControlClient, submit: Submit) -> Result<Accepted, api::Error> {
     match control.agent(Authority::default(), Operation::Submit(submit)) {
@@ -1346,18 +1484,21 @@ pub(super) fn accept(control: &mut ControlClient, submit: Submit) -> Result<Acce
             "The computer's cagents background service answered the start with something else, so it may or \
              may not have started the agent. Look for it before starting another.",
         )),
+        Err(error) => Err(not_accepted(error)),
+    }
+}
+
+fn not_accepted(error: ControlError) -> api::Error {
+    match error {
         // The key names an earlier start that asked for something else,
         // which may have started its agent: a retry after the phone changed
         // the start, which it must not.
-        Err(ControlError::Remote { message, .. }) if message.contains(DIFFERENT_START) => {
-            Err(different_start())
+        ControlError::Remote { message, .. } if message.contains(DIFFERENT_START) => {
+            different_start()
         }
         // Starting again with the same key answers with the agent it
         // started, if it did.
-        Err(error) => Err(unsure(
-            error,
-            "The computer may or may not have started the agent",
-        )),
+        error => unsure(error, "The computer may or may not have started the agent"),
     }
 }
 

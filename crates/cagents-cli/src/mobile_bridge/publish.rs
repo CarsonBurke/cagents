@@ -31,7 +31,7 @@ use cagents::{
         MutationOutcome, Oid, PathSelection, PushOutcome, PushRequest, PushTarget, RemoteBranch,
         RemoteRecord, RepoPath, RepositoryReply, RepositoryRequest, RepositorySnapshot,
         StageRequest, UNREADABLE_REQUEST, UnstageRequest, ValidatedBranchName, ValidatedRefName,
-        WorkRange,
+        WorkRange, submodules_unpushed,
     },
     work::{Forge, PullRequestState},
 };
@@ -414,7 +414,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         {
             return Ok(Err(LANDS_HERE.into()));
         }
-        let (commits, more_commits) = match &destination.at {
+        let (commits, more_commits, earlier_commits) = match &destination.at {
             Some(at) if *at == head => return Ok(Ok(None)),
             Some(at) => {
                 let range = self.reader.range(object(at), object(&head))?;
@@ -430,7 +430,7 @@ impl<R: Repository + Change> Steps<'_, R> {
                 if range.merge_base == head {
                     return Ok(Ok(None));
                 }
-                (range.commits, range.more_commits)
+                (range.commits, range.more_commits, range.earlier_commits)
             }
             None => {
                 let own = self.own_range(&head)?;
@@ -441,8 +441,12 @@ impl<R: Repository + Change> Steps<'_, R> {
                 // the branch's own commits, those of a base it lacks go too.
                 match self.unpublished(standing, &destination, &head)? {
                     Some(range) if range.merge_base == head => return Ok(Ok(None)),
-                    Some(range) => (range.commits, range.more_commits),
-                    None => (own.map(|range| range.commits).unwrap_or_default(), true),
+                    Some(range) => (range.commits, range.more_commits, range.earlier_commits),
+                    None => (
+                        own.map(|range| range.commits).unwrap_or_default(),
+                        true,
+                        None,
+                    ),
                 }
             }
         };
@@ -451,8 +455,8 @@ impl<R: Repository + Change> Steps<'_, R> {
         };
         if !destination.unpushed_submodules.is_empty() {
             return Ok(Err(format!(
-                "No remote has the commits these submodules are at: {}. Push them there first.",
-                destination.unpushed_submodules.join(", ")
+                "{}.",
+                submodules_unpushed(&destination.unpushed_submodules)
             )));
         }
         let mut offer = api::PushOffer {
@@ -460,6 +464,7 @@ impl<R: Repository + Change> Steps<'_, R> {
             branch: standing.branch.as_str().to_owned(),
             commits: commits.into_iter().map(work_commit).collect(),
             more_commits,
+            earlier_commits,
             address: shown_address(address),
             remote: destination.remote,
             remote_branch: destination.branch,
@@ -738,21 +743,22 @@ impl<R: Repository + Change> Steps<'_, R> {
             return Err(changed_since("committed"));
         };
         let status = &standing.snapshot.status;
-        if staged_only {
+        let mut staged = Staged::Nothing;
+        let made = if staged_only {
             if offer.staged.is_empty() && offer.first_staged.is_none() {
                 return Err(bad_request("Nothing is staged apart from the rest."));
             }
             let shown: Vec<_> = status.area(ChangeArea::Staged).cloned().collect();
-            return self.commit_staged(&standing, message, &shown);
-        }
-        let mut staged = Staged::Nothing;
-        self.stage(&standing, &status.entries, &mut staged)
-            .and_then(|()| self.commit_staged(&standing, message, &status.entries))
-            .map_err(|error| match error.code {
-                // It may be under way still, with what is staged.
-                api::ErrorCode::OutcomeUnknown => error,
-                _ => self.put_back(&standing, staged, error),
-            })
+            self.commit_staged(&standing, message, &shown)
+        } else {
+            self.stage(&standing, &status.entries, &mut staged)
+                .and_then(|()| self.commit_staged(&standing, message, &status.entries))
+        };
+        made.map_err(|error| match error.code {
+            // It may be under way still, with what is staged.
+            api::ErrorCode::OutcomeUnknown => error,
+            _ => self.put_back(&standing, staged, error),
+        })
     }
 
     /// Commits what is staged, which the person was `shown`.
@@ -797,8 +803,8 @@ impl<R: Repository + Change> Steps<'_, R> {
 
     /// Takes back out of the index what [`Self::stage`] put there for a
     /// commit that wasn't made, for the reason `error` gives, which also says
-    /// what is staged otherwise than before. What an agent staged since stays,
-    /// and so do the files themselves.
+    /// what is staged otherwise than before. What was staged by anything else
+    /// since stays, and so do the files themselves.
     fn put_back(
         &mut self,
         standing: &Standing,
@@ -806,7 +812,7 @@ impl<R: Repository + Change> Steps<'_, R> {
         mut error: api::Error,
     ) -> api::Error {
         let ours = match staged {
-            Staged::Nothing => return error,
+            Staged::Nothing => BTreeMap::new(),
             Staged::These(ours) => ours,
             Staged::Unknown => {
                 error.message.push_str(STILL_STAGED);
@@ -814,7 +820,9 @@ impl<R: Repository + Change> Steps<'_, R> {
             }
         };
         let Ok(now) = self.reader.snapshot().map(|snapshot| snapshot.status) else {
-            error.message.push_str(STILL_STAGED);
+            if !ours.is_empty() {
+                error.message.push_str(STILL_STAGED);
+            }
             return error;
         };
         let before = &standing.snapshot.status.entries;
@@ -882,6 +890,16 @@ impl<R: Repository + Change> Steps<'_, R> {
             "that was staged before isn't any more.",
             "that were staged before aren't any more.",
         );
+        let others: Vec<_> = has
+            .keys()
+            .copied()
+            .filter(|path| !had.contains_key(path) && !ours.contains_key(*path))
+            .collect();
+        if let Some(others) = first_and_more(&others) {
+            error
+                .message
+                .push_str(&format!("\nAlso staged meanwhile: {others}."));
+        }
         error
     }
 
@@ -905,13 +923,9 @@ impl<R: Repository + Change> Steps<'_, R> {
             .map(|file| &file.path)
             .filter(|path| !shown.contains(path))
             .collect();
-        if let [first, others @ ..] = &unseen[..] {
-            let what = match others.len() {
-                0 => format!("{} went", first.display()),
-                more => format!("{} and {} went", first.display(), count(more, "more file")),
-            };
+        if let Some(unseen) = first_and_more(&unseen) {
             text.push_str(&format!(
-                " {what} with it too, staged while the commit was being made."
+                " {unseen} went with it too, staged while the commit was being made."
             ));
         }
         text
@@ -1349,6 +1363,15 @@ fn ending(said: &str) -> String {
     let end = &said[start..];
     let end = end.split_once('\n').map_or(end, |(_, whole)| whole);
     format!("…\n{end}")
+}
+
+/// The first of `paths` by its name, and how many more there are.
+fn first_and_more(paths: &[&RepoPath]) -> Option<String> {
+    let (first, others) = paths.split_first()?;
+    Some(match others.len() {
+        0 => first.display().into_owned(),
+        more => format!("{} and {}", first.display(), count(more, "more file")),
+    })
 }
 
 fn count(n: usize, what: &str) -> String {

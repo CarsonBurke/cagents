@@ -28,8 +28,10 @@ mod conversation;
 mod details;
 mod files;
 mod history;
+mod merge;
 mod overview;
 mod partials;
+mod pictures;
 mod presence;
 mod publish;
 mod push;
@@ -61,6 +63,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     mobile::access::{self, Ability, Allowed, Claim},
     model::{HostSessionProof, TerminalId},
+    terminal::ipc::capabilities::Capability::PullRequestMerge,
 };
 
 /// How many reads of what can start one phone may have under way at once.
@@ -100,6 +103,8 @@ pub struct Scope {
     pub start_work: bool,
     /// It may commit, push and open pull requests.
     pub publish: bool,
+    /// It may merge pull requests.
+    pub merge: bool,
 }
 
 impl From<Allowed> for Scope {
@@ -107,6 +112,7 @@ impl From<Allowed> for Scope {
         Self {
             start_work: allowed.allows(Ability::StartWork),
             publish: allowed.allows(Ability::Publish),
+            merge: allowed.allows(Ability::Merge),
         }
     }
 }
@@ -119,6 +125,7 @@ impl Scope {
             api::Access::Read | api::Access::Attend | api::Access::Direct => return Ok(()),
             api::Access::StartWork => (self.start_work, "start work"),
             api::Access::Publish => (self.publish, "commit, push or open pull requests"),
+            api::Access::Merge => (self.merge, "merge pull requests"),
         };
         if allowed {
             return Ok(());
@@ -133,11 +140,14 @@ impl Scope {
         })
     }
 
-    /// The features [`FEATURES`] lists that this pairing doesn't allow.
+    /// The features this bridge knows that this pairing doesn't allow.
     fn withheld(self) -> Vec<api::Feature> {
         [
             (self.start_work, api::Feature::StartWork),
             (self.publish, api::Feature::Publish),
+            (self.merge, api::Feature::Merge),
+            // Files an agent names, which it could be led to name.
+            (self.start_work, api::Feature::Pictures),
         ]
         .into_iter()
         .filter_map(|(allowed, feature)| (!allowed).then_some(feature))
@@ -374,6 +384,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::Publish,
     api::Feature::Usage,
     api::Feature::AccountDefault,
+    api::Feature::Pictures,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -450,6 +461,10 @@ struct Daemon {
     stages_files: bool,
     /// It says what became of a message whose answer was lost.
     tells_what_was_sent: bool,
+    /// It starts an agent whose first message carries files.
+    starts_attached: bool,
+    /// It merges pull requests.
+    merges: bool,
 }
 
 impl Daemon {
@@ -460,6 +475,8 @@ impl Daemon {
             limit_waits: control.tells_limit_waits(),
             stages_files: control.stages_files(),
             tells_what_was_sent: control.tells_what_was_sent(),
+            starts_attached: control.starts_attached(),
+            merges: control.supports(PullRequestMerge),
         }
     }
 }
@@ -468,16 +485,23 @@ impl Daemon {
 /// computer's VAPID key to name, without which a phone couldn't subscribe,
 /// and [`api::Feature::AnswerUnwatched`], [`api::Feature::History`],
 /// [`api::Feature::LimitWaits`], [`api::Feature::AttachFiles`],
-/// [`api::Feature::ResumeUploads`] and [`api::Feature::MessageKeys`] only when
-/// the daemon serves them. What `scope` doesn't allow is withheld.
+/// [`api::Feature::ResumeUploads`], [`api::Feature::MessageKeys`],
+/// [`api::Feature::StartAttachments`] and [`api::Feature::Merge`] only when
+/// the daemon serves them. What `scope` doesn't allow is withheld, unless the
+/// daemon couldn't do it anyway.
 fn welcome(
     api_version: u32,
     scope: Scope,
     push: Option<api::PushKey>,
     daemon: Daemon,
 ) -> api::Welcome {
-    let withheld = scope.withheld();
+    let mut withheld = scope.withheld();
     let mut features = FEATURES.to_vec();
+    if daemon.merges {
+        features.push(api::Feature::Merge);
+    } else {
+        withheld.retain(|feature| *feature != api::Feature::Merge);
+    }
     features.retain(|feature| !withheld.contains(feature));
     if daemon.answers_pending {
         features.push(api::Feature::AnswerUnwatched);
@@ -494,6 +518,9 @@ fn welcome(
     }
     if daemon.tells_what_was_sent {
         features.push(api::Feature::MessageKeys);
+    }
+    if daemon.starts_attached && daemon.stages_files && scope.start_work {
+        features.push(api::Feature::StartAttachments);
     }
     if push.is_some() {
         features.push(api::Feature::PushWake);
@@ -902,7 +929,7 @@ impl Bridge {
             outcome_slots: Arc::new(()),
             searches: Arc::default(),
             settings: work::installation_settings(),
-            detail: Arc::default(),
+            detail: Arc::new(details::Shared::new(scope.start_work)),
             terminal: None,
             outbox,
             push,
@@ -1068,6 +1095,26 @@ impl Bridge {
                     Ok(done)
                 })
             }
+            call @ (api::Call::AskMerge { .. } | api::Call::MergePullRequest { .. }) => {
+                let request = merge::Request::of(call).expect("a merge");
+                let slot = if request.merges() {
+                    Slot::take(
+                        &self.publish_slot,
+                        1,
+                        "The computer is still merging or pushing other work; try again \
+                         shortly.",
+                    )
+                } else {
+                    Slot::take(
+                        &self.board_slots,
+                        MAX_BOARD_READS,
+                        "The computer is still reading other work; try again shortly.",
+                    )
+                }?;
+                self.apart(id, "mobile-merge", slot, move |control, _| {
+                    request.run(control)
+                })
+            }
             api::Call::AcknowledgeNotification { id: notice } => {
                 let notice = uuid::Uuid::parse_str(&notice)
                     .map_err(|_| Failure::Refused(not_found("No such notice.")))?;
@@ -1140,8 +1187,17 @@ impl Bridge {
             api::Call::ReadImage {
                 session,
                 item,
+                picture,
                 cursor,
-            } => self.read_detail(id, &session, details::Request::Image { item, cursor }),
+            } => self.read_detail(
+                id,
+                &session,
+                details::Request::Image {
+                    item,
+                    picture,
+                    cursor,
+                },
+            ),
             api::Call::SendImage {
                 session,
                 text,
@@ -1287,12 +1343,14 @@ impl Bridge {
             | api::Call::CreateWorktree { .. }
             | api::Call::CreateChannel { .. }
             | api::Call::StartSession { .. }
+            | api::Call::StartAttached(_)
             | api::Call::ReopenConversation { .. }
             | api::Call::ResumeConversation { .. }
             | api::Call::SearchHistory { .. }) => {
-                let request = work::Request::of(call)
+                let mut request = work::Request::of(call)
                     .expect("a call about work to start or go on with")
                     .map_err(Failure::Refused)?;
+                request.take_files(&self.files);
                 if matches!(request, work::Request::SearchHistory(_)) {
                     self.search(id, request)
                 } else {

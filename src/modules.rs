@@ -35,6 +35,8 @@ pub mod automations;
 pub mod browser_agent;
 pub mod candidates;
 pub mod chat;
+#[cfg(any(feature = "ui", feature = "host", not(test)))]
+pub mod chat_pictures;
 pub mod close_proof;
 pub mod commands;
 pub use cagents_os::companion;
@@ -58,7 +60,6 @@ pub mod device_stats;
 pub mod device_trust;
 pub mod diagnostics;
 pub use cagents_os::digest;
-#[cfg(feature = "ui")]
 pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_read;

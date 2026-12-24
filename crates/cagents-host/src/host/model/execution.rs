@@ -4,6 +4,7 @@ mod admission;
 pub(super) mod limits;
 pub(super) mod saved_conversation;
 
+pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
 pub(super) use admission::{limit_reached, rehome_automation_agent};
 pub(in crate::host) use limits::HeldRun;
@@ -20,6 +21,10 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Prefixes the key of the run that sends an agent's first prompt again after
+/// its provider asked it to sign in; the first run's ID follows.
+pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 
 // Archived automation agents keep their records and session IDs for Run
 // history. The view excludes them before any live inventory or limit is read.
@@ -500,6 +505,17 @@ pub(crate) const NOT_CONTINUED_AFTER_UPDATE: &str =
 /// The rest of [`NOT_CONTINUED_AFTER_UPDATE`], after the reason.
 const QUEUE_GOES_ON: &str = "Prompts queued behind it are sent after the update, in order";
 
+/// Whether a cagents update alone cut `run` short, or left unrecorded how it
+/// ended, rather than anyone who meant to stop it.
+pub(in crate::host) fn ended_by_update(run: &Run) -> bool {
+    run.state == State::Cancelled
+        && run.result.diagnostic.as_deref().is_some_and(|diagnostic| {
+            diagnostic == CARRIED_THROUGH_UPDATE
+                || diagnostic != STOPPED_FOR_UPDATE_BRIEF
+                    && diagnostic.starts_with(STOPPED_FOR_UPDATE_BRIEF)
+        })
+}
+
 /// Runs that go on with the turn a confirmed update stopped: each was taken
 /// back into its agent's queue, at its head, so whichever daemon serves next
 /// asks its conversation to carry on rather than sending its prompt again.
@@ -636,15 +652,16 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
 /// queue under the same ID, ahead of everything queued behind it, to carry
 /// on with that turn once the update ends. It keeps its start and provider
-/// key, as the provider had its prompt; what the stopped turn produced gives
-/// way to what carrying on produces. The update's mark ends here, so a daemon
-/// lost while the run carries on leaves it as any run under way.
-fn take_back_for_continuation_in(tx: &Transaction<'_>, run: Run) -> Result<Run, ExecutionError> {
-    // One already past a usage limit now carries on from the update instead.
-    tx.execute(
-        "DELETE FROM agent_run_limits WHERE run = ?1",
-        [run.id.to_string()],
-    )?;
+/// key, as the provider had its prompt. What it reported of the stopped turn,
+/// `result`, joins what carrying on produces once the run ends. The update's
+/// mark ends here, so a daemon lost while the run carries on leaves it as any
+/// run under way.
+fn take_back_for_continuation_in(
+    tx: &Transaction<'_>,
+    run: Run,
+    result: ResultSummary,
+) -> Result<Run, ExecutionError> {
+    limits::keep_over_update(tx, &run, result)?;
     take_back_in(tx, run, true)
 }
 
@@ -2666,6 +2683,24 @@ impl Registry {
         decode(&request)
     }
 
+    /// The images and files `run`'s prompt carries. They are kept beside the
+    /// request rather than in it: a repeat, whose files are kept at other
+    /// paths, is the same request. A daemon from before them ignores them.
+    pub(crate) fn agent_request_attachments(
+        &self,
+        run: RunId,
+    ) -> Result<Vec<crate::chat::Attachment>, String> {
+        let attachments: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(request, '$.attachments') FROM agent_runs WHERE id = ?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        attachments.map_or_else(|| Ok(Vec::new()), |attachments| decode(&attachments))
+    }
+
     /// How firmly `agent` holds to its account, by whether the request that
     /// created it named one. `None` for an automation, whose account is
     /// settled when it is saved, whoever chose it.
@@ -3505,7 +3540,7 @@ impl Registry {
                         && suspended == Some(UpdateSuspension::Stopped)
                         && continues_after_update(&tx, &run)?
                     {
-                        take_back_for_continuation_in(&tx, run)?;
+                        take_back_for_continuation_in(&tx, run, ResultSummary::default())?;
                         changed = true;
                         continue;
                     }
@@ -4414,8 +4449,9 @@ fn apply_run_update(
             let suspension = update_suspension(tx, id)?;
             // A run that was to go on past a usage limit ends as that stopped
             // it, not as an update did.
-            let mut left = limits::stopped(tx, id)?;
-            let limited = run.state == State::Accepted && left.is_some();
+            let mut left = limits::left(tx, id)?;
+            let limited = run.state == State::Accepted
+                && left.as_ref().is_some_and(limits::Stopped::is_limited);
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
@@ -4428,7 +4464,7 @@ fn apply_run_update(
                     && continues_after_update(tx, &run)?
                     || state == State::Interrupted && carrying_on && !forgone)
             {
-                return take_back_for_continuation_in(tx, run);
+                return take_back_for_continuation_in(tx, run, result);
             }
             // One an update stopped after its dispatcher claimed it but
             // before its provider started it, whose daemon was lost before
