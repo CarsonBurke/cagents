@@ -843,6 +843,44 @@ mod tests {
         }
     }
 
+    /// What the form editor of `content` answers to `event` with the pointer
+    /// at `x`, once `content` has done it.
+    fn point_in_editor(
+        content: &mut widget::text_editor::Content<Renderer>,
+        tree: &mut Tree,
+        x: f32,
+        event: Event,
+    ) -> Vec<widget::text_editor::Action> {
+        let mut primary = PrimarySelection(String::new());
+        let actions = {
+            let mut editor = TextEditor::new("Message", &*content).on_action(|action| action);
+            point(&mut editor, tree, &mut primary, x, event)
+        };
+        for action in &actions {
+            content.perform(action.clone());
+        }
+        actions
+    }
+
+    fn editor_tree(content: &widget::text_editor::Content<Renderer>) -> Tree {
+        let editor = TextEditor::new("Message", content).on_action(|action| action);
+        Tree::new(&editor as &dyn Widget<widget::text_editor::Action, Theme, Renderer>)
+    }
+
+    #[test]
+    fn the_first_click_after_a_right_click_places_the_caret() {
+        use widget::text_editor::{Action, Content};
+
+        let mut content = Content::with_text("one line");
+        let mut tree = editor_tree(&content);
+        let right = pressed(mouse::Button::Right);
+        assert!(point_in_editor(&mut content, &mut tree, 1.0, right).is_empty());
+        let left = pressed(mouse::Button::Left);
+        let actions = point_in_editor(&mut content, &mut tree, 390.0, left);
+        assert!(matches!(actions[..], [Action::Click(_)]), "{actions:?}");
+        assert_eq!(content.cursor().position.column, "one line".len());
+    }
+
     #[test]
     fn text_editor_drops_a_pending_paste_when_content_is_replaced() {
         use cosmic::iced::{

@@ -2402,7 +2402,6 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
-    context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
     hover: Option<(Position, Instant, bool)>,
     /// The published hover whose popup is on screen. The pointer leaving it
@@ -2449,7 +2448,6 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
         self.pending_paste.clear();
         self.drag_click = None;
         self.keyboard_selection = false;
-        self.context_menu_position = None;
     }
 
     /// Clears focus, selection, and all interaction state.
@@ -2502,7 +2500,6 @@ where
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
-            context_menu_position: None,
             pending_edit: None,
             hover: None,
             shown_hover: None,
@@ -2974,7 +2971,8 @@ where
             shell.request_redraw();
             return;
         }
-        // Handle context menu and focus-loss on clicks outside.
+        // Focus-loss on clicks outside, and the right click that opens the
+        // host's context menu.
         {
             let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
             let text_bounds = layout.bounds();
@@ -2988,42 +2986,32 @@ where
                 state.blur();
             }
 
-            match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                    if let Some(pos) = visible_cursor.position_over(text_bounds) {
-                        if state.focus.is_none() {
-                            state.focus = Some(Focus::now());
-                        }
-                        state.context_menu_position = Some(pos);
-                        if let Some(on_context_menu) = &self.on_context_menu {
-                            let content_bounds = layout.bounds().shrink(self.text_padding());
-                            let hit = content_bounds
-                                .contains(pos)
-                                .then(|| {
-                                    let internal = self.content.0.borrow();
-                                    let local = pos
-                                        - content_bounds.position()
-                                        - Vector::new(internal.horizontal_translation(), 0.0);
-                                    let cursor = internal.editor.buffer().hit(local.x, local.y)?;
-                                    Some(Position {
-                                        line: cursor.line,
-                                        column: cursor.index,
-                                    })
-                                })
-                                .flatten();
-                            shell.publish(on_context_menu(hit));
-                        }
-                        shell.capture_event();
-                        return;
-                    }
+            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+                && let Some(pos) = visible_cursor.position_over(text_bounds)
+            {
+                if state.focus.is_none() {
+                    state.focus = Some(Focus::now());
                 }
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    if state.context_menu_position.take().is_some() {
-                        shell.capture_event();
-                        return;
-                    }
+                if let Some(on_context_menu) = &self.on_context_menu {
+                    let content_bounds = layout.bounds().shrink(self.text_padding());
+                    let hit = content_bounds
+                        .contains(pos)
+                        .then(|| {
+                            let internal = self.content.0.borrow();
+                            let local = pos
+                                - content_bounds.position()
+                                - Vector::new(internal.horizontal_translation(), 0.0);
+                            let cursor = internal.editor.buffer().hit(local.x, local.y)?;
+                            Some(Position {
+                                line: cursor.line,
+                                column: cursor.index,
+                            })
+                        })
+                        .flatten();
+                    shell.publish(on_context_menu(hit));
                 }
-                _ => {}
+                shell.capture_event();
+                return;
             }
         }
 

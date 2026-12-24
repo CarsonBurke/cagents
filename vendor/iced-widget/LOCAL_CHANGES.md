@@ -239,3 +239,12 @@ content with itself and never does. `iced-core`'s text and libcosmic's flex row
 do the same. Coverage:
 `ui_controls::accessible_bounds::tests` in `crates/cagents-ui-kit`. Remove this
 when the pinned dependency does it.
+
+## A click after a right click in `TextEditor`
+
+A right click records where libcosmic's wrapper opens its menu. Upstream the
+next left click only cleared that and did nothing else. The message box and the
+form editors use the widget without that menu, so their first click after a
+right click was lost. The click now clears it and still places the caret.
+Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
+when upstream's click does both.

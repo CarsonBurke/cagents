@@ -2266,7 +2266,6 @@ fn clipped_and_external_presses_blur_without_publishing_editor_actions() {
             let state = tree.state.downcast_ref::<State<highlighter::PlainText>>();
             assert!(state.focus.is_none());
             assert!(state.drag_click.is_none());
-            assert!(state.context_menu_position.is_none());
             assert_eq!(
                 (content.text(), content.cursor(), content.selection()),
                 before
@@ -2307,11 +2306,22 @@ fn visible_pointer_presses_keep_editor_and_context_menu_behavior() {
         assert!(state.focus.is_some());
         if button == mouse::Button::Right {
             assert!(actions.is_empty());
-            assert!(state.context_menu_position.is_some());
-        } else {
-            assert!(matches!(actions.as_slice(), [Action::Click(_)]));
-            assert!(state.context_menu_position.is_none());
+            // The menu is the host's, and may close without the editor
+            // seeing a press: the next click in the text still counts.
+            assert!(pointer_event(
+                &mut editor,
+                &mut tree,
+                &node,
+                &renderer,
+                (
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    Point::new(90.0, 30.0),
+                ),
+                &viewport,
+                &mut actions,
+            ));
         }
+        assert!(matches!(actions.as_slice(), [Action::Click(_)]));
     }
 }
 

@@ -906,10 +906,9 @@ where
                 Event::Mouse(mouse::Event::ButtonPressed(
                     mouse::Button::Left,
                 )) => {
-                    if state.context_menu_position.take().is_some() {
-                        shell.capture_event();
-                        return;
-                    }
+                    // cagents: this press closes a menu shown there, and
+                    // still places the caret.
+                    state.context_menu_position = None;
                 }
                 _ => {}
             }
