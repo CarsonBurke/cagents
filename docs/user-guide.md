@@ -1621,10 +1621,12 @@ The definition is saved separately from schedules. The request appears in the
 chat that asked for it, between its transcript and composer (above the
 terminal, for an agent in a terminal), and the sidebar marks that chat,
 its channel and its project as waiting for your approval, whichever project the
-window shows. A request whose chat isn't open appears at the top of
-the window while that project is shown. You get one notification too, unless you
-turned off the ones for agents that need you or are looking at the chat. **Review request** opens **Approve scheduled work?** with the saved prompt,
-schedule and timezone, directory, channel, account, model, permissions, and any
+window shows. A request whose chat isn't open has its own row under its
+project in the sidebar, which opens the review from any project, and appears at
+the top of the window while its project is shown. You get one notification too,
+unless you turned off the ones for agents that need you or are looking at the
+chat. **Review request** opens **Approve scheduled work?** with the saved
+prompt, schedule and timezone, directory, channel, account, model, permissions, and any
 shell precheck. **Approve and enable** atomically creates the schedule and its
 approval receipt; **Decline** creates no schedule. The waiting chat
 receives that decision without asking you to copy a terminal command.

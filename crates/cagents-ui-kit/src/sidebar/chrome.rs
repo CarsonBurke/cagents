@@ -726,6 +726,10 @@ pub(super) fn filtered_projects<'a>(
         .iter()
         .filter_map(|project| {
             let project_matches = query.is_empty() || project.matches(query.as_ref());
+            // Each request is a row of the project's own, found by its name.
+            let offers_request = nav.project_requests(project.id).iter().any(|request| {
+                project_matches || search_score(&fold(&request.name), query.as_ref()).is_some()
+            });
             // A project that stands in for its contents (see
             // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
@@ -735,8 +739,8 @@ pub(super) fn filtered_projects<'a>(
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
             if project.stand_in().is_some() {
-                return (project_matches || !project.operations.is_empty()).then_some(
-                    FilteredProject {
+                return (project_matches || offers_request || !project.operations.is_empty())
+                    .then_some(FilteredProject {
                         project,
                         worktrees: Vec::new(),
                         channels: Vec::new(),
@@ -745,8 +749,7 @@ pub(super) fn filtered_projects<'a>(
                         nav,
                         drawn_followed_card,
                         name_edge: Default::default(),
-                    },
-                );
+                    });
             }
             let mut channels =
                 channels_in_display_order(project.channels.iter().filter(|channel| {
@@ -798,11 +801,14 @@ pub(super) fn filtered_projects<'a>(
             let visible = match nav.filter {
                 SidebarFilter::All => {
                     project_matches
+                        || offers_request
                         || !worktrees.is_empty()
                         || !channels.is_empty()
                         || !cards.is_empty()
                 }
-                SidebarFilter::Attention => !channels.is_empty() || !cards.is_empty(),
+                SidebarFilter::Attention => {
+                    !channels.is_empty() || !cards.is_empty() || offers_request
+                }
             };
             (visible || !project.operations.is_empty()).then_some(FilteredProject {
                 project,
@@ -839,6 +845,11 @@ pub(super) fn filtered_projects<'a>(
                         .cards
                         .iter()
                         .filter_map(|card| card.search_rank(project.project, &query)),
+                )
+                .chain(
+                    nav.project_requests(project.project.id)
+                        .iter()
+                        .filter_map(|request| search_score(&fold(&request.name), &query)),
                 )
                 .min()
                 .unwrap_or(usize::MAX)
